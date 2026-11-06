@@ -5,7 +5,7 @@
 //! colour, read-only preference) the page keeps per connection in
 //! `gui_state.toml`.
 //!
-//! No GPUI here: the view renders what [`build_listing`] returns.
+//! No UI here: the view renders what [`build_listing`] returns.
 
 use crate::docker::{DockerContainer, DockerDaemon, ReachHint};
 use crate::store::{RecentEntry, SessionEntry};

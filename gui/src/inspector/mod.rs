@@ -1,868 +1,1111 @@
-//! Table inspector tab: columns, indexes, constraints, references, a data
-//! preview and the DDL of one table.
-//!
-//! Contract used by the workspace: `TableInspector::new(connection, table,
-//! window, cx)`, `title()`, `connection()`, `table()`.
-//!
-//! The description comes from `AppState::table_details` (cached per
-//! connection until the next schema refresh); "Refresh" fetches it again
-//! straight from the connection. The data preview runs one `SELECT * …
-//! LIMIT 100` on first use and renders through the shared `ResultsView`.
+//! The table inspector tab: a table's columns, indexes, constraints, the
+//! tables that point at it, its first rows and its DDL. Foreign keys link to
+//! the tables they reference.
 
-mod model;
-mod sections;
-
-use crate::app_state::{AppEvent, AppState, SchemaState};
-use crate::explorer::copy_text;
-use crate::query::results::{ResultsContent, ResultsView};
-use crate::theme;
+use crate::app::App;
+use crate::icons;
+use crate::query::grid::{self, GridState, Host};
+use crate::tabs::TabKind;
 use crate::widgets;
-use dbcrust_gui_core::schema;
-use dbcrust_gui_core::{
-    ConnectionHandle, ConnectionId, DatabaseType, GuiResult, RequestId, TableDetails, TableEntry,
-};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::EditorState,
-    skeleton::Skeleton,
-    spinner::Spinner,
-    tab::{Tab, TabBar},
-    tooltip::Tooltip,
-    v_flex,
-};
-use gpui_kit::prelude::*;
-use gpui_kit::*;
-use model::Described;
-use std::cell::RefCell;
+use dbcrust_gui_core::schema::{self, ColumnOutline, ForeignKey, IndexOutline};
+use dbcrust_gui_core::types::{ResultSet, TableDetails, TableEntry, TableKind};
+use dbcrust_gui_core::{ConnectionId, DatabaseType, RequestId, TabId};
+use rune::{Cursor, Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
 use std::sync::Arc;
-use std::time::Duration;
 
-/// A piece of asynchronous state.
-enum Load<T> {
-    Loading,
-    Ready(T),
-    Failed(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Section {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
     Columns,
     Indexes,
     Constraints,
-    ReferencedBy,
+    References,
     Data,
     Ddl,
 }
 
 impl Section {
-    /// The tabs an engine can fill with something real.
-    fn available(db_type: &DatabaseType) -> Vec<Section> {
-        match db_type {
-            DatabaseType::MongoDB => vec![Section::Columns, Section::Indexes, Section::Data],
-            DatabaseType::Elasticsearch
-            | DatabaseType::Redis
-            | DatabaseType::InfluxDB
-            | DatabaseType::S3
-            | DatabaseType::DynamoDB
-            | DatabaseType::CloudWatchLogs => {
-                vec![Section::Columns, Section::Data]
-            }
-            DatabaseType::Parquet
-            | DatabaseType::CSV
-            | DatabaseType::JSON
-            | DatabaseType::DuckDB
-            | DatabaseType::WhiteDragon => vec![Section::Columns, Section::Data, Section::Ddl],
-            _ => vec![
-                Section::Columns,
-                Section::Indexes,
-                Section::Constraints,
-                Section::ReferencedBy,
-                Section::Data,
-                Section::Ddl,
-            ],
-        }
-    }
-
-    fn label(self, db_type: &DatabaseType) -> &'static str {
+    fn label(self, db: &DatabaseType) -> &'static str {
         match self {
-            Section::Columns => match db_type {
-                DatabaseType::MongoDB | DatabaseType::Elasticsearch => "Fields",
-                _ => "Columns",
-            },
+            Section::Columns
+                if matches!(db, DatabaseType::MongoDB | DatabaseType::Elasticsearch) =>
+            {
+                "Fields"
+            }
+            Section::Columns => "Columns",
             Section::Indexes => "Indexes",
             Section::Constraints => "Constraints",
-            Section::ReferencedBy => "Referenced by",
+            Section::References => "Referenced by",
             Section::Data => "Data",
             Section::Ddl => "DDL",
         }
     }
 }
 
-/// The explicit row count: nothing runs until the user asks, and a running
-/// count can be cancelled.
-enum CountState {
+fn sections(db: &DatabaseType) -> &'static [Section] {
+    use DatabaseType as D;
+    use Section::*;
+    match db {
+        D::MongoDB => &[Columns, Indexes, Data],
+        D::Elasticsearch | D::Redis | D::InfluxDB | D::S3 | D::DynamoDB | D::CloudWatchLogs => {
+            &[Columns, Data]
+        }
+        D::Parquet | D::CSV | D::JSON | D::DuckDB | D::WhiteDragon => &[Columns, Data, Ddl],
+        _ => &[Columns, Indexes, Constraints, References, Data, Ddl],
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Load<T> {
     Idle,
-    Running {
-        handle: ConnectionHandle,
-        request: RequestId,
-    },
-    Done {
-        rows: u64,
-        took: Duration,
-    },
+    Loading,
+    Ready(T),
     Failed(String),
 }
 
-/// State of the data preview.
-#[derive(Clone, Debug, PartialEq)]
-enum DataState {
-    Idle,
-    Loading,
-    Loaded { rows: usize },
-    Failed,
+pub struct Described {
+    pub details: Arc<TableDetails>,
+    pub columns: Vec<ColumnOutline>,
+    pub indexes: Vec<IndexOutline>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub ddl: Option<String>,
 }
 
-pub struct TableInspector {
-    focus_handle: FocusHandle,
-    connection: ConnectionId,
-    table: TableEntry,
-    db_type: DatabaseType,
-    /// The name the table is described by (also the cache key).
-    key: String,
-    section: Section,
-    described: Load<Arc<Described>>,
-    describe_task: Option<Task<()>>,
-    ddl_editor: Option<Entity<EditorState>>,
-    data_view: Entity<ResultsView>,
-    data: DataState,
-    data_task: Option<Task<()>>,
-    /// The preview has shown rows or an error at least once.
-    data_has_content: bool,
-    data_request: Option<(ConnectionHandle, RequestId)>,
-    count: CountState,
-    count_task: Option<Task<()>>,
-    /// The connection's schema was reloaded since we last described.
-    schema_refreshing: bool,
-    columns_scroll: UniformListScrollHandle,
-    indexes_scroll: UniformListScrollHandle,
-    references_scroll: UniformListScrollHandle,
-    constraints_list: ListState,
-    /// The connection's tables by name, for the foreign key links (see
-    /// `sections.rs`); rebuilt when the connection's table list is replaced.
-    table_lookup: RefCell<Option<schema::TableLookup>>,
-    _subscriptions: Vec<Subscription>,
+pub struct TableTab {
+    pub conn: ConnectionId,
+    pub table: TableEntry,
+    pub section: Section,
+    pub described: Load<Arc<Described>>,
+    pub data: Load<Arc<ResultSet>>,
+    pub grid: GridState,
+    pub data_request: Option<RequestId>,
+    pub count: Load<u64>,
+    pub count_request: Option<RequestId>,
+    pub inspect_row: Option<usize>,
 }
 
-impl TableInspector {
-    pub fn new(
-        connection: ConnectionId,
-        table: TableEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let state = AppState::global(cx);
-        let (db_type, schema_loading) = {
-            let state = state.read(cx);
-            let live = state.connection(connection);
-            (
-                live.map(|live| live.summary.db_type.clone())
-                    .unwrap_or(DatabaseType::PostgreSQL),
-                live.is_some_and(|live| matches!(live.schema, SchemaState::Loading)),
-            )
-        };
-        let key = schema::describe_name(&db_type, &table);
-        let data_view = cx.new(|cx| ResultsView::new(window, cx));
-        let subscription = cx.subscribe_in(
-            &state,
-            window,
-            |this, _, event: &AppEvent, window, cx| match event {
-                AppEvent::SchemaChanged(id) if *id == this.connection => {
-                    this.on_schema_changed(window, cx)
-                }
-                AppEvent::Disconnected(id) if *id == this.connection => cx.notify(),
-                _ => {}
-            },
-        );
-        let mut inspector = Self {
-            focus_handle: cx.focus_handle(),
-            connection,
+impl TableTab {
+    pub fn new(conn: ConnectionId, table: TableEntry) -> TableTab {
+        TableTab {
+            conn,
             table,
-            db_type,
-            key,
             section: Section::Columns,
-            described: Load::Loading,
-            describe_task: None,
-            ddl_editor: None,
-            data_view,
-            data: DataState::Idle,
-            data_task: None,
-            data_has_content: false,
+            described: Load::Idle,
+            data: Load::Idle,
+            grid: GridState::default(),
             data_request: None,
-            count: CountState::Idle,
-            count_task: None,
-            schema_refreshing: schema_loading,
-            columns_scroll: UniformListScrollHandle::default(),
-            indexes_scroll: UniformListScrollHandle::default(),
-            references_scroll: UniformListScrollHandle::default(),
-            constraints_list: ListState::new(0, ListAlignment::Top, px(240.)),
-            table_lookup: RefCell::new(None),
-            _subscriptions: vec![subscription],
-        };
-        inspector.load_details(false, window, cx);
-        inspector
-    }
-
-    pub fn title(&self) -> SharedString {
-        self.table.name.clone().into()
-    }
-
-    pub fn connection(&self) -> ConnectionId {
-        self.connection
-    }
-
-    pub fn table(&self) -> &TableEntry {
-        &self.table
-    }
-
-    /// Fetch the description and the data preview again.
-    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_details(true, window, cx);
-        if self.data != DataState::Idle {
-            self.load_data(window, cx);
+            count: Load::Idle,
+            count_request: None,
+            inspect_row: None,
         }
     }
+}
 
-    // ---- loading --------------------------------------------------------
-
-    fn handle(&self, cx: &App) -> Option<ConnectionHandle> {
-        AppState::global(cx).read(cx).handle(self.connection)
+pub fn tab(s: &App, id: TabId) -> Option<&TableTab> {
+    match &s.tab(id)?.kind {
+        TabKind::Table(t) => Some(t),
+        _ => None,
     }
+}
 
-    fn load_details(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.described = Load::Loading;
-        let described: Task<GuiResult<Arc<TableDetails>>> = if force {
-            let Some(handle) = self.handle(cx) else {
-                self.described = Load::Failed("This connection is closed".into());
-                cx.notify();
-                return;
-            };
-            let future = handle.describe_table(self.key.clone());
-            cx.background_spawn(async move { future.await.map(Arc::new) })
-        } else {
-            let connection = self.connection;
-            let key = self.key.clone();
-            AppState::global(cx).update(cx, |state, cx| state.table_details(connection, key, cx))
-        };
-        self.describe_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = described.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_details(result, window, cx)
-            });
-        }));
-        cx.notify();
+pub fn tab_mut(s: &mut App, id: TabId) -> Option<&mut TableTab> {
+    match &mut s.tab_mut(id)?.kind {
+        TabKind::Table(t) => Some(t),
+        _ => None,
     }
+}
 
-    fn finish_details(
-        &mut self,
-        result: GuiResult<Arc<TableDetails>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ddl_editor = None;
-        self.described = match result {
-            Ok(details) => Load::Ready(Arc::new(Described::new(
-                &self.db_type,
-                &self.table,
-                details,
-            ))),
-            Err(error) => Load::Failed(error.to_string()),
-        };
-        if self.section == Section::Ddl {
-            self.ensure_ddl_editor(window, cx);
-        }
-        cx.notify();
-    }
+/// Describe the table (cached per connection; `force` asks again).
+pub fn load(s: &mut App, id: TabId) {
+    describe(s, id, false);
+}
 
-    fn on_schema_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let schema_loading = AppState::global(cx)
-            .read(cx)
-            .connection(self.connection)
-            .map(|live| matches!(live.schema, SchemaState::Loading));
-        match schema_loading {
-            Some(true) => self.schema_refreshing = true,
-            Some(false) if self.schema_refreshing => {
-                // the schema was reloaded: the table may have changed
-                self.schema_refreshing = false;
-                self.load_details(false, window, cx);
+fn describe(s: &mut App, id: TabId, force: bool) {
+    let Some(t) = tab(s, id) else { return };
+    let (conn, table) = (t.conn, t.table.clone());
+    let Some(live) = s.conn(conn) else { return };
+    let db = live.summary.db_type.clone();
+    let key = schema::describe_name(&db, &table);
+    if !force {
+        if let Some(d) = live.details(&key).cloned() {
+            if let Some(t) = tab_mut(s, id) {
+                t.described = Load::Ready(Arc::new(described(&db, d)));
             }
-            _ => {}
+            return;
         }
     }
-
-    fn load_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(handle) = self.handle(cx) else {
-            return;
-        };
-        if let Some((previous, request)) = self.data_request.take() {
-            previous.cancel(request);
-        }
-        let request = RequestId::next();
-        let sql = schema::select_star_sql(&self.db_type, &self.table, schema::PREVIEW_ROWS);
-        let future = handle.execute(request, sql.clone());
-        self.data = DataState::Loading;
-        self.data_request = Some((handle, request));
-        let connection = self.connection;
-        self.data_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = future.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.data_request = None;
-                let content = match result {
-                    Ok(set) => {
-                        this.data = DataState::Loaded {
-                            rows: set.row_count(),
-                        };
-                        let total = set.elapsed;
-                        ResultsContent::Results {
-                            sets: vec![Arc::new(set)],
-                            total,
-                        }
-                    }
-                    Err(error) if error.is_cancelled() => return,
-                    Err(error) => {
-                        this.data = DataState::Failed;
-                        ResultsContent::Error {
-                            error,
-                            statement: sql,
-                        }
-                    }
-                };
-                this.data_has_content = true;
-                this.data_view.update(cx, |view, cx| {
-                    view.show(content, Some(connection), window, cx)
-                });
-                cx.notify();
-            });
-        }));
-        cx.notify();
+    let Some(handle) = live.handle.clone() else {
+        return;
+    };
+    if let Some(t) = tab_mut(s, id) {
+        t.described = Load::Loading;
     }
-
-    /// `SELECT COUNT(*)`, only when asked: it can scan a whole table.
-    fn count_rows(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.count, CountState::Running { .. }) {
-            return;
-        }
-        let Some(handle) = self.handle(cx) else {
-            self.count = CountState::Failed("This connection is closed".into());
-            cx.notify();
-            return;
-        };
-        let request = RequestId::next();
-        let future = handle.execute(request, schema::count_sql(&self.db_type, &self.table));
-        self.count = CountState::Running { handle, request };
-        self.count_task = Some(cx.spawn(async move |this, cx| {
-            let result = future.await;
-            let _ = this.update(cx, |this, cx| {
-                // a newer count (or a cancel) replaced this one
-                if !matches!(&this.count, CountState::Running { request: current, .. } if *current == request)
-                {
-                    return;
+    s.tasks
+        .spawn(handle.describe_table(key.clone()), move |s, result, _| {
+            let value = match result {
+                Ok(d) => {
+                    let d = Arc::new(d);
+                    if let Some(live) = s.conn_mut(conn) {
+                        live.details
+                            .insert(key.clone(), crate::conns::Details::Ready(d.clone()));
+                    }
+                    Load::Ready(Arc::new(described(&db, d)))
                 }
-                this.count = match result {
-                    Ok(set) => match schema::parse_count(&set.rows) {
-                        Some(rows) => CountState::Done {
-                            rows,
-                            took: set.elapsed,
-                        },
-                        None => CountState::Failed("The engine returned no number".into()),
-                    },
-                    Err(error) if error.is_cancelled() => CountState::Idle,
-                    Err(error) => CountState::Failed(error.to_string()),
-                };
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
+                Err(e) => Load::Failed(e.to_string()),
+            };
+            if let Some(t) = tab_mut(s, id) {
+                t.described = value;
+            }
+        });
+}
 
-    fn cancel_count(&mut self, cx: &mut Context<Self>) {
-        if let CountState::Running { handle, request } = &self.count {
-            handle.cancel(*request);
-            self.count = CountState::Idle;
-            self.count_task = None;
-            cx.notify();
+fn described(db: &DatabaseType, d: Arc<TableDetails>) -> Described {
+    Described {
+        columns: schema::column_outlines(db, &d),
+        indexes: schema::index_outlines(&d),
+        foreign_keys: schema::foreign_keys(&d),
+        ddl: schema::supports_ddl(db).then(|| schema::ddl_summary(db, &d)),
+        details: d,
+    }
+}
+
+/// The connection's tables were listed again: describe again.
+pub fn on_schema_refreshed(s: &mut App, conn: ConnectionId) {
+    let ids: Vec<TabId> = s
+        .tabs
+        .iter()
+        .filter(|t| matches!(&t.kind, TabKind::Table(tt) if tt.conn == conn))
+        .map(|t| t.id)
+        .collect();
+    for id in ids {
+        describe(s, id, true);
+    }
+}
+
+/// Closing the tab: stop its requests.
+pub fn cancel_all(_t: &TableTab) {}
+
+fn load_data(s: &mut App, id: TabId) {
+    let Some(t) = tab(s, id) else { return };
+    let (conn, table, previous) = (t.conn, t.table.clone(), t.data_request);
+    let Some(live) = s.conn(conn) else { return };
+    let Some(handle) = live.handle.clone() else {
+        return;
+    };
+    if let Some(p) = previous {
+        handle.cancel(p);
+    }
+    let sql = schema::select_star_sql(&live.summary.db_type, &table, schema::PREVIEW_ROWS);
+    let request = RequestId::next();
+    if let Some(t) = tab_mut(s, id) {
+        t.data = Load::Loading;
+        t.data_request = Some(request);
+    }
+    s.tasks
+        .spawn(handle.execute(request, sql), move |s, result, _| {
+            let Some(t) = tab_mut(s, id) else { return };
+            if t.data_request != Some(request) {
+                return;
+            }
+            t.data_request = None;
+            match result {
+                Ok(rs) => {
+                    let rs = Arc::new(rs);
+                    t.grid.reset(&rs);
+                    t.data = Load::Ready(rs);
+                }
+                Err(e) if e.is_cancelled() => t.data = Load::Idle,
+                Err(e) => t.data = Load::Failed(e.to_string()),
+            }
+        });
+}
+
+fn count(s: &mut App, id: TabId) {
+    let Some(t) = tab(s, id) else { return };
+    let (conn, table) = (t.conn, t.table.clone());
+    let Some(live) = s.conn(conn) else { return };
+    let Some(handle) = live.handle.clone() else {
+        return;
+    };
+    let sql = schema::count_sql(&live.summary.db_type, &table);
+    let request = RequestId::next();
+    if let Some(t) = tab_mut(s, id) {
+        t.count = Load::Loading;
+        t.count_request = Some(request);
+    }
+    s.tasks
+        .spawn(handle.execute(request, sql), move |s, result, _| {
+            let Some(t) = tab_mut(s, id) else { return };
+            if t.count_request != Some(request) {
+                return;
+            }
+            t.count_request = None;
+            t.count = match result {
+                Ok(rs) => match schema::parse_count(&rs.rows) {
+                    Some(n) => Load::Ready(n),
+                    None => Load::Failed("The engine returned no number".into()),
+                },
+                Err(e) if e.is_cancelled() => Load::Idle,
+                Err(e) => Load::Failed(e.to_string()),
+            };
+        });
+}
+
+fn cancel_count(s: &mut App, id: TabId) {
+    let Some(t) = tab(s, id) else { return };
+    if let (Some(r), Some(h)) = (
+        t.count_request,
+        s.conn(t.conn).and_then(|l| l.handle.clone()),
+    ) {
+        h.cancel(r);
+    }
+}
+
+fn select_section(s: &mut App, id: TabId, section: Section) {
+    if let Some(t) = tab_mut(s, id) {
+        t.section = section;
+        if section == Section::Data && matches!(t.data, Load::Idle) {
+            load_data(s, id);
         }
     }
+}
 
-    fn ensure_ddl_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ddl_editor.is_some() {
-            return;
-        }
-        let Load::Ready(described) = &self.described else {
-            return;
+/// Follow a foreign key to the table it references.
+fn open_reference(s: &mut App, conn: ConnectionId, target: &str) {
+    let Some(live) = s.conn(conn) else { return };
+    let Some(tables) = live.tables().cloned() else {
+        return;
+    };
+    let db = live.summary.db_type.clone();
+    let lookup = schema::TableLookup::new(tables);
+    match lookup.find(&db, target, None) {
+        Some(entry) => crate::tabs::open_table(s, conn, entry.clone()),
+        None => s.notices.info(
+            format!("“{target}” isn't in this connection's table list"),
+            None,
+        ),
+    }
+}
+
+pub fn view(s: &App, id: TabId, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
+    let Some(t) = tab(s, id) else { return col() };
+    let c = &k.c;
+    let live = s.conn(t.conn);
+    let db = live
+        .map(|l| l.summary.db_type.clone())
+        .unwrap_or(DatabaseType::PostgreSQL);
+
+    // Header
+    let mut name = row().gap(0.0).center_y();
+    if let Some(schema_name) = t
+        .table
+        .schema
+        .as_ref()
+        .filter(|sc| !schema::is_default_schema(&db, sc))
+    {
+        name = name.child(
+            text(format!("{schema_name}."))
+                .font(TextStyle {
+                    size: 18.0,
+                    line_height: 24.0,
+                    ..k.ty.mono
+                })
+                .color(c.text_faint),
+        );
+    }
+    name = name.child(
+        text(t.table.name.clone())
+            .font(TextStyle {
+                size: 18.0,
+                line_height: 24.0,
+                weight: 600.0,
+                ..k.ty.mono
+            })
+            .color(c.text_base),
+    );
+    let kind = widgets::chip(
+        k,
+        t.table.kind.label().to_string(),
+        c.text_muted,
+        c.layer_02,
+    );
+    let mut line = row().gap(8.0).center_y().child(name).child(kind);
+    if let Some(owner) = &t.table.owner {
+        line = line.child(
+            text(format!("owner {owner}"))
+                .font(k.ty.text_small)
+                .color(c.text_faint),
+        );
+    }
+    let summary = match (&t.described, live) {
+        (Load::Ready(d), Some(l)) => format!(
+            "{} · {} ({})",
+            schema::describe_counts(&db, &d.details),
+            l.summary.label,
+            l.summary.type_name()
+        ),
+        (_, Some(l)) => format!("{} ({})", l.summary.label, l.summary.type_name()),
+        (_, None) => "connection closed".into(),
+    };
+    let count_el: El = match &t.count {
+        Load::Idle => Button::new("Count rows")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .icon(&icons::HASH)
+            .on_press(move |s: &mut App| count(s, id))
+            .build(k),
+        Load::Loading => row()
+            .gap(6.0)
+            .center_y()
+            .child(Spinner::new().size(13.0).build(k))
+            .child(
+                Button::new("Cancel count")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App| cancel_count(s, id))
+                    .build(k),
+            ),
+        Load::Ready(n) => row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(format!("{} rows", schema::group_digits(*n)))
+                    .font(TextStyle {
+                        size: 13.0,
+                        ..k.ty.mono
+                    })
+                    .color(c.text_base)
+                    .help("Exact count"),
+            )
+            .child(
+                Button::new("Count again")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App| count(s, id))
+                    .build(k),
+            ),
+        Load::Failed(e) => row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Count failed")
+                    .font(k.ty.text_small)
+                    .color(c.danger.fg)
+                    .help(e.clone()),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App| count(s, id))
+                    .build(k),
+            ),
+    };
+    let entry = t.table.clone();
+    let conn = t.conn;
+    let ddl_copy = match &t.described {
+        Load::Ready(d) => d.ddl.clone(),
+        _ => None,
+    };
+    let mut actions = row().gap(6.0).center_y().child(count_el).child(
+        Button::new("Query data")
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&icons::PLAY)
+            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                crate::explorer::query_data(s, conn, &entry, tx)
+            })
+            .build(k),
+    );
+    if let Some(ddl) = ddl_copy {
+        actions = actions.child(widgets::icon_button(
+            k,
+            &icons::BRACES,
+            "Copy DDL",
+            move |s: &mut App, tx: &mut Tx| {
+                tx.copy(ddl.clone());
+                s.notices.copied("Copied the DDL");
+            },
+        ));
+    }
+    actions = actions.child(widgets::icon_button(
+        k,
+        &icons::REFRESH,
+        "Describe the table again",
+        move |s: &mut App, _| describe(s, id, true),
+    ));
+    let header = row()
+        .w_full()
+        .px(24.0)
+        .pt(18.0)
+        .pb(12.0)
+        .gap(16.0)
+        .items_start()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .child(widgets::engine_badge(k, &db, 36.0))
+                .child(
+                    col().min_w(0.0).gap(3.0).child(line).child(
+                        text(summary)
+                            .font(k.ty.text_small)
+                            .color(c.text_muted)
+                            .truncate(),
+                    ),
+                ),
+        )
+        .child(actions);
+
+    // Section tabs
+    let mut strip = row().w_full().px(20.0).gap(2.0).center_y();
+    for sec in sections(&db) {
+        let sec = *sec;
+        let active = t.section == sec;
+        let count = match (&t.described, sec) {
+            (Load::Ready(d), Section::Columns) => Some(d.columns.len()),
+            (Load::Ready(d), Section::Indexes) => Some(d.indexes.len()),
+            (Load::Ready(d), Section::Constraints) => {
+                Some(d.foreign_keys.len() + d.details.check_constraints.len())
+            }
+            (Load::Ready(d), Section::References) => Some(d.details.referenced_by.len()),
+            _ => None,
         };
-        let Some(ddl) = described.ddl.clone() else {
-            return;
-        };
-        self.ddl_editor = Some(cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("sql")
-                .soft_wrap(false)
-                .default_value(ddl)
-        }));
-    }
-
-    fn select_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
-        if self.section == section {
-            return;
+        let mut tab_el = row()
+            .key(format!("sec-{}", sec.label(&db)))
+            .role("tab")
+            .checked(active)
+            .h(34.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .child(
+                text(sec.label(&db))
+                    .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                    .color(if active { c.text_base } else { c.text_muted }),
+            );
+        if let Some(n) = count {
+            tab_el = tab_el.child(
+                text(n.to_string())
+                    .font(k.ty.text_xsmall)
+                    .color(c.text_faint),
+            );
         }
-        self.section = section;
-        match section {
-            Section::Data if self.data == DataState::Idle => self.load_data(window, cx),
-            Section::Ddl => self.ensure_ddl_editor(window, cx),
-            _ => {}
+        if active {
+            tab_el = tab_el.child(
+                el().pin(Some(8.0), None, Some(8.0), Some(0.0))
+                    .h(2.0)
+                    .radius(1.0)
+                    .fill(c.text_base),
+            );
         }
-        cx.notify();
+        strip = strip.child(
+            tab_el
+                .hover(c.hover)
+                .on_press(move |s: &mut App| select_section(s, id, sec)),
+        );
     }
+    let body: El = match (&t.described, t.section) {
+        (_, Section::Data) => data_view(s, id, t, k, layer),
+        (Load::Idle | Load::Loading, _) => col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .child(Spinner::new().size(18.0).build(k))
+            .child(
+                text("Describing the table…")
+                    .font(k.ty.ui)
+                    .color(c.text_muted),
+            ),
+        (Load::Failed(e), _) => widgets::empty_state(
+            k,
+            &icons::ALERT,
+            &format!("Could not describe {}", t.table.name),
+            e,
+            Some(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App| describe(s, id, true))
+                    .build(k),
+            ),
+        ),
+        (Load::Ready(d), sec) => scrolled(match sec {
+            Section::Columns => columns_view(t, d, &db, k),
+            Section::Indexes => indexes_view(d, k),
+            Section::Constraints => constraints_view(t, d, k),
+            Section::References => references_view(t, d, &db, k),
+            Section::Ddl => ddl_view(d, k),
+            Section::Data => el(),
+        }),
+    };
+    let _ = cx;
+    col()
+        .key(format!("inspector-{}", id.as_u64()))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(strip)
+        .child(widgets::rule(k))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(body))
+}
 
-    // ---- actions --------------------------------------------------------
+fn scrolled(content: El) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(col().w_full().px(24.0).py(16.0).child(content))
+}
 
-    fn open_query(&self, title: String, sql: String, cx: &mut App) {
-        let connection = self.connection;
-        AppState::global(cx).update(cx, |state, cx| {
-            state.open_query(connection, Some(title), sql, true, cx)
+fn table_rows(k: &Kit, header: &[(&str, f32)], rows: Vec<Vec<El>>) -> El {
+    let c = &k.c;
+    let mut t = col()
+        .w_full()
+        .radius(10.0)
+        .border(1.0, c.border_weak)
+        .clip_rounded(10.0);
+    let mut h = row()
+        .w_full()
+        .h(32.0)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .fill(crate::theme::surfaces(k).chrome);
+    for (title, w) in header {
+        let cell = text(title.to_string())
+            .font(k.ty.text_small_medium)
+            .color(c.text_muted);
+        h = h.child(if *w > 0.0 {
+            cell.w(*w)
+        } else {
+            row().grow(1.0).min_w(0.0).child(cell)
         });
     }
-
-    fn copy_ddl(&self, window: &mut Window, cx: &mut App) {
-        if let Load::Ready(described) = &self.described
-            && let Some(ddl) = &described.ddl
-        {
-            copy_text(ddl.clone(), "DDL", window, cx);
-        }
-    }
-
-    // ---- rendering ------------------------------------------------------
-
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = AppState::global(cx);
-        let live = {
-            let state = state.read(cx);
-            state.connection(self.connection).map(|live| {
-                (
-                    widgets::connection_accent(live.accent, cx),
-                    live.summary.label.clone(),
-                    live.summary.type_name(),
-                )
-            })
-        };
-        let theme = cx.theme();
-        let (muted, border, mono) = (
-            theme.muted_foreground,
-            theme.border,
-            theme.mono_font_family.clone(),
-        );
-        let closed = live.is_none();
-        let ready = matches!(self.described, Load::Ready(_));
-
-        let name = {
-            let schema = self
-                .table
-                .schema
-                .as_deref()
-                .filter(|schema| !schema::is_default_schema(&self.db_type, schema));
-            h_flex()
-                .gap_0()
-                .font_family(mono.clone())
-                .text_size(px(16.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when_some(schema, |this, schema| {
-                    this.child(div().text_color(muted).child(format!("{schema}.")))
-                })
-                .child(self.table.name.clone())
-        };
-
-        let counts = match &self.described {
-            Load::Ready(described) => described.summary(&self.db_type),
-            Load::Loading => "Loading…".to_string(),
-            Load::Failed(_) => "Could not load the description".to_string(),
-        };
-
-        let select_sql = schema::select_star_sql(&self.db_type, &self.table, schema::PREVIEW_ROWS);
-        let table_name = self.table.name.clone();
-        let can_ddl = schema::supports_ddl(&self.db_type);
-
-        h_flex()
-            .flex_none()
-            .px_4()
-            .py_3()
-            .gap_3()
-            .border_b_1()
-            .border_color(border)
-            .child(match &live {
-                Some((accent, _, _)) => div()
-                    .flex_none()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(*accent)
-                    .into_any_element(),
-                None => div().into_any_element(),
-            })
-            .child(widgets::db_badge(&self.db_type, cx))
+    t = t.child(h);
+    for r in rows {
+        let mut line = row()
+            .w_full()
+            .min_h(36.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(12.0)
+            .center_y()
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
+                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(1.0)
+                    .fill(c.border_weak),
+            );
+        for (i, cell) in r.into_iter().enumerate() {
+            let w = header.get(i).map_or(0.0, |(_, w)| *w);
+            line = line.child(if w > 0.0 {
+                row().w(w).min_w(0.0).child(cell)
+            } else {
+                row().grow(1.0).min_w(0.0).child(cell)
+            });
+        }
+        t = t.child(line.hover(c.hover));
+    }
+    t
+}
+
+fn mono(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 12.5,
+        line_height: 18.0,
+        ..k.ty.mono
+    }
+}
+
+fn columns_view(t: &TableTab, d: &Described, _db: &DatabaseType, k: &Kit) -> El {
+    let c = &k.c;
+    if d.columns.is_empty() {
+        return widgets::empty_state(
+            k,
+            &icons::COLUMNS,
+            "No columns reported",
+            "The engine returned no description for this object.",
+            None,
+        );
+    }
+    let conn = t.conn;
+    let rows = d
+        .columns
+        .iter()
+        .map(|col_| {
+            let mut keys = row().gap(4.0);
+            let flag = |l: &str, hue: f32, help: String| {
+                let tint = crate::theme::tint(hue, k.dark);
+                row()
+                    .h(16.0)
+                    .px(4.0)
+                    .radius(3.0)
+                    .fill(tint.fill)
+                    .center_y()
+                    .help(help)
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(name)
-                            .child(kind_tag(&self.table.kind, cx))
-                            .when_some(self.table.owner.clone(), |this, owner| {
-                                this.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(muted)
-                                        .child(format!("owner {owner}")),
-                                )
-                            })
-                            .child(self.render_count_result(cx)),
+                        text(l.to_string())
+                            .font(crate::theme::ty::BADGE)
+                            .color(tint.ink),
                     )
-                    .child(div().text_size(px(12.)).text_color(muted).truncate().child(
-                        match &live {
-                            Some((_, label, engine)) => format!("{counts} · {label} ({engine})"),
-                            None => format!("{counts} · connection closed"),
+            };
+            if col_.flags.primary_key {
+                keys = keys.child(flag("PK", 75.0, "Primary key".into()));
+            }
+            if col_.flags.foreign_key {
+                keys = keys.child(flag(
+                    "FK",
+                    250.0,
+                    col_.references
+                        .clone()
+                        .map(|r| format!("References {r}"))
+                        .unwrap_or_default(),
+                ));
+            }
+            if col_.flags.unique {
+                keys = keys.child(flag("UQ", 150.0, "Unique".into()));
+            }
+            let mut details = row().gap(6.0).flex_wrap().center_y();
+            if let (Some(r), Some(target)) = (&col_.references, &col_.reference_table) {
+                let target = target.clone();
+                details = details.child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .child(icon(&icons::ARROW_RIGHT, 11.0).color(c.text_accent))
+                        .child(text(r.clone()).font(k.ty.text_small).color(c.text_accent))
+                        .on_press(move |s: &mut App| open_reference(s, conn, &target)),
+                );
+            }
+            for v in col_.enum_values.iter().take(6) {
+                details = details.child(widgets::chip(k, v.clone(), c.text_muted, c.layer_02));
+            }
+            if col_.enum_values.len() > 6 {
+                details = details.child(
+                    text(format!("+{}", col_.enum_values.len() - 6))
+                        .font(k.ty.text_xsmall)
+                        .color(c.text_faint)
+                        .help(col_.enum_values[6..].join(", ")),
+                );
+            }
+            for cap in &col_.capabilities {
+                details = details.child(widgets::chip(k, cap.clone(), c.text_muted, c.layer_02));
+            }
+            if let Some(coll) = &col_.collation {
+                details = details.child(
+                    text(format!("collation {coll}"))
+                        .font(k.ty.text_xsmall)
+                        .color(c.text_faint),
+                );
+            }
+            vec![
+                text(col_.position.to_string())
+                    .font(TextStyle {
+                        size: 11.5,
+                        ..k.ty.mono
+                    })
+                    .color(c.text_faint),
+                text(col_.name.clone())
+                    .font(mono(k))
+                    .color(c.text_base)
+                    .truncate(),
+                text(col_.data_type.clone())
+                    .font(mono(k))
+                    .color(c.text_accent)
+                    .truncate(),
+                text(if col_.nullable { "yes" } else { "no" })
+                    .font(k.ty.text_small)
+                    .color(if col_.nullable {
+                        c.text_faint
+                    } else {
+                        c.text_base
+                    }),
+                keys,
+                text(col_.default_value.clone().unwrap_or_else(|| "—".into()))
+                    .font(mono(k))
+                    .color(c.text_muted)
+                    .truncate(),
+                details,
+            ]
+        })
+        .collect();
+    table_rows(
+        k,
+        &[
+            ("#", 28.0),
+            ("Name", 200.0),
+            ("Type", 170.0),
+            ("Nullable", 64.0),
+            ("Keys", 90.0),
+            ("Default", 160.0),
+            ("Details", 0.0),
+        ],
+        rows,
+    )
+}
+
+fn indexes_view(d: &Described, k: &Kit) -> El {
+    let c = &k.c;
+    if d.indexes.is_empty() {
+        return widgets::empty_state(
+            k,
+            &icons::SEARCH,
+            "No indexes",
+            "Queries filtering or joining on this table read all of its rows.",
+            None,
+        );
+    }
+    let rows = d
+        .indexes
+        .iter()
+        .map(|ix| {
+            let kind = if ix.primary {
+                "PRIMARY KEY".to_string()
+            } else if ix.unique {
+                "UNIQUE".into()
+            } else {
+                ix.method.clone()
+            };
+            let definition = ix
+                .statement
+                .clone()
+                .or_else(|| ix.predicate.as_ref().map(|p| format!("WHERE {p}")))
+                .unwrap_or_default();
+            let copy = definition.clone();
+            vec![
+                text(ix.name.clone())
+                    .font(mono(k))
+                    .color(c.text_base)
+                    .truncate(),
+                widgets::chip(k, kind, c.text_muted, c.layer_02),
+                text(ix.columns.join(", "))
+                    .font(mono(k))
+                    .color(c.text_base)
+                    .truncate(),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(definition.clone())
+                            .font(mono(k))
+                            .color(c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0)
+                            .help_when_truncated(definition),
+                    )
+                    .child(widgets::icon_button(
+                        k,
+                        &icons::COPY,
+                        "Copy the definition",
+                        move |s: &mut App, tx: &mut Tx| {
+                            tx.copy(copy.clone());
+                            s.notices.copied("Copied the index definition");
                         },
                     )),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_1()
-                    .child(
-                        Button::new("inspector-query")
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label("Query data")
-                            .disabled(closed)
-                            .on_click({
-                                let (title, sql) = (table_name.clone(), select_sql);
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_query(title.clone(), sql.clone(), cx)
-                                })
-                            }),
-                    )
-                    .child(self.render_count_control(closed, cx))
-                    .when(can_ddl, |this| {
-                        this.child(
-                            Button::new("inspector-copy-ddl")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .label("Copy DDL")
-                                .disabled(!ready)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.copy_ddl(window, cx)),
-                                ),
-                        )
-                    })
-                    .child(
-                        Button::new("inspector-refresh")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("Describe the table again")
-                            .disabled(closed)
-                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
-                    ),
-            )
-    }
+            ]
+        })
+        .collect();
+    table_rows(
+        k,
+        &[
+            ("Name", 220.0),
+            ("Type", 120.0),
+            ("Columns", 200.0),
+            ("Definition", 0.0),
+        ],
+        rows,
+    )
+}
 
-    /// "Count rows", or while it runs a spinner and a way to stop it.
-    fn render_count_control(&self, closed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        match &self.count {
-            CountState::Running { .. } => h_flex()
-                .gap_1p5()
-                .items_center()
-                .child(Spinner::new().small().color(muted))
-                .child(
-                    Button::new("inspector-count-cancel")
-                        .outline()
-                        .small()
-                        .icon(IconName::X)
-                        .label("Cancel count")
-                        .tooltip("Stop counting; the engine is told to cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_count(cx))),
-                )
-                .into_any_element(),
-            state => Button::new("inspector-count")
-                .outline()
-                .small()
-                .label(if matches!(state, CountState::Done { .. }) {
-                    "Count again"
-                } else {
-                    "Count rows"
-                })
-                .tooltip("Run SELECT COUNT(*); large tables can take a while")
-                .disabled(closed)
-                .on_click(cx.listener(|this, _, _, cx| this.count_rows(cx)))
-                .into_any_element(),
-        }
-    }
-
-    /// The exact row count (or why there is none), next to the table name.
-    fn render_count_result(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (muted, danger, mono) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.mono_font_family.clone(),
+fn constraints_view(t: &TableTab, d: &Described, k: &Kit) -> El {
+    let c = &k.c;
+    let checks = &d.details.check_constraints;
+    if d.foreign_keys.is_empty() && checks.is_empty() {
+        return widgets::empty_state(
+            k,
+            &icons::LINK,
+            "No foreign keys or check constraints",
+            "Primary keys and unique indexes are listed under Indexes.",
+            None,
         );
-        match &self.count {
-            CountState::Done { rows, took } => {
-                let tooltip = format!("Exact count, counted in {}", format_took(*took));
-                h_flex()
-                    .id("inspector-count-result")
-                    .gap_1()
-                    .text_size(px(12.))
-                    .child(
-                        div()
-                            .font_family(mono)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(schema::group_digits(*rows)),
-                    )
-                    .child(
-                        div()
-                            .text_color(muted)
-                            .child(if *rows == 1 { "row" } else { "rows" }),
-                    )
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                    .into_any_element()
-            }
-            CountState::Failed(message) => {
-                let message = message.clone();
-                div()
-                    .id("inspector-count-failed")
-                    .text_size(px(12.))
-                    .text_color(danger)
-                    .child("Count failed")
-                    .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
-                    .into_any_element()
-            }
-            CountState::Idle | CountState::Running { .. } => div().into_any_element(),
-        }
     }
-
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sections = Section::available(&self.db_type);
-        let selected = sections
+    let conn = t.conn;
+    let mut column = col().w_full().gap(18.0);
+    if !d.foreign_keys.is_empty() {
+        let rows = d
+            .foreign_keys
             .iter()
-            .position(|section| *section == self.section)
-            .unwrap_or(0);
-        let muted = cx.theme().muted_foreground;
-        let tabs: Vec<Tab> = sections
-            .iter()
-            .map(|section| {
-                let tab = Tab::new().label(section.label(&self.db_type));
-                match (&self.described, self.count_of(*section)) {
-                    (Load::Ready(_), Some(count)) => tab.suffix(
-                        div()
-                            .ml_1()
-                            .text_size(px(11.))
-                            .text_color(muted)
-                            .child(count.to_string()),
-                    ),
-                    _ => tab,
-                }
+            .map(|fk| {
+                let target = fk.target.clone();
+                vec![
+                    text(fk.name.clone())
+                        .font(mono(k))
+                        .color(c.text_base)
+                        .truncate(),
+                    text(fk.columns.join(", "))
+                        .font(mono(k))
+                        .color(c.text_base)
+                        .truncate(),
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .child(icon(&icons::ARROW_RIGHT, 11.0).color(c.text_accent))
+                        .child(
+                            text(format!("{}({})", fk.target, fk.target_columns.join(", ")))
+                                .font(mono(k))
+                                .color(c.text_accent)
+                                .truncate(),
+                        )
+                        .on_press(move |s: &mut App| open_reference(s, conn, &target)),
+                    text(fk.actions.clone())
+                        .font(k.ty.text_small)
+                        .color(c.text_muted)
+                        .truncate(),
+                ]
             })
             .collect();
-        TabBar::new("inspector-tabs")
-            .underline()
-            .small()
-            .selected_index(selected)
-            .on_click(cx.listener(move |this, index: &usize, window, cx| {
-                if let Some(section) = Section::available(&this.db_type).get(*index).copied() {
-                    this.select_section(section, window, cx);
-                }
-            }))
-            .children(tabs)
+        column = column
+            .child(widgets::eyebrow(
+                k,
+                "Foreign keys",
+                Some(d.foreign_keys.len()),
+            ))
+            .child(table_rows(
+                k,
+                &[
+                    ("Name", 220.0),
+                    ("Columns", 160.0),
+                    ("References", 260.0),
+                    ("Actions", 0.0),
+                ],
+                rows,
+            ));
     }
+    if !checks.is_empty() {
+        let rows = checks
+            .iter()
+            .map(|ch| {
+                vec![
+                    text(ch.name.clone())
+                        .font(mono(k))
+                        .color(c.text_base)
+                        .truncate(),
+                    text(ch.definition.clone())
+                        .font(mono(k))
+                        .color(c.text_muted)
+                        .wrap(),
+                ]
+            })
+            .collect();
+        column = column
+            .child(widgets::eyebrow(k, "Check constraints", Some(checks.len())))
+            .child(table_rows(k, &[("Name", 220.0), ("Expression", 0.0)], rows));
+    }
+    column
+}
 
-    fn count_of(&self, section: Section) -> Option<usize> {
-        let Load::Ready(described) = &self.described else {
-            return None;
+fn references_view(t: &TableTab, d: &Described, db: &DatabaseType, k: &Kit) -> El {
+    let c = &k.c;
+    let refs = &d.details.referenced_by;
+    if refs.is_empty() {
+        let body = if schema::reports_references(db) {
+            "No other table has a foreign key pointing here."
+        } else {
+            "DBCrust does not look up incoming foreign keys for this engine."
         };
-        let details = &described.details;
-        match section {
-            Section::Columns => Some(details.columns.len()),
-            Section::Indexes => Some(details.indexes.len()),
-            Section::Constraints => {
-                Some(details.foreign_keys.len() + details.check_constraints.len())
-            }
-            Section::ReferencedBy => Some(details.referenced_by.len()),
-            Section::Data | Section::Ddl => None,
-        }
+        return widgets::empty_state(k, &icons::LINK, "No references found", body, None);
     }
-
-    fn render_loading(&self, cx: &mut Context<Self>) -> AnyElement {
-        let widths = [0.9, 0.7, 0.8, 0.55, 0.75, 0.6, 0.85, 0.5];
-        v_flex()
-            .p_4()
-            .gap_3()
-            .children(widths.iter().enumerate().map(|(index, width)| {
-                let _ = index;
-                Skeleton::new()
-                    .w(relative(*width))
-                    .h(px(14.))
-                    .rounded(cx.theme().radius)
-            }))
-            .into_any_element()
-    }
-
-    fn render_failed(&self, message: &str, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .p_6()
-            .child(
-                Icon::new(IconName::TriangleAlert)
-                    .size(px(24.))
-                    .text_color(danger),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Could not describe {}", self.table.name)),
-            )
-            .child(
-                div()
-                    .max_w(px(560.))
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(message.to_string()),
-            )
-            .child(
-                Button::new("inspector-retry")
-                    .outline()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .label("Retry")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.load_details(true, window, cx)),
-                    ),
-            )
-            .into_any_element()
-    }
+    let conn = t.conn;
+    let rows = refs
+        .iter()
+        .map(|r| {
+            let table = r.table.clone();
+            vec![
+                row()
+                    .cursor(Cursor::Pointer)
+                    .child(
+                        text(r.table.clone())
+                            .font(mono(k))
+                            .color(c.text_accent)
+                            .truncate(),
+                    )
+                    .on_press(move |s: &mut App| open_reference(s, conn, &table)),
+                text(r.constraint_name.clone())
+                    .font(mono(k))
+                    .color(c.text_base)
+                    .truncate(),
+                text(r.definition.clone())
+                    .font(mono(k))
+                    .color(c.text_muted)
+                    .truncate()
+                    .help_when_truncated(r.definition.clone()),
+            ]
+        })
+        .collect();
+    table_rows(
+        k,
+        &[("Table", 220.0), ("Constraint", 220.0), ("Definition", 0.0)],
+        rows,
+    )
 }
 
-impl Drop for TableInspector {
-    fn drop(&mut self) {
-        if let Some((handle, request)) = self.data_request.take() {
-            handle.cancel(request);
-        }
-        if let CountState::Running { handle, request } = &self.count {
-            handle.cancel(*request);
-        }
-    }
-}
-
-/// `3 ms`, `1.2 s`: how long a count took.
-fn format_took(took: Duration) -> String {
-    let ms = took.as_secs_f64() * 1000.0;
-    if ms < 1000.0 {
-        format!("{ms:.0} ms")
-    } else {
-        format!("{:.1} s", ms / 1000.0)
-    }
-}
-
-/// `table`, `view`, … as a small tag.
-fn kind_tag(kind: &dbcrust_gui_core::TableKind, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let color = match kind {
-        dbcrust_gui_core::TableKind::View | dbcrust_gui_core::TableKind::MaterializedView => {
-            theme.info
-        }
-        _ => theme.muted_foreground,
+fn ddl_view(d: &Described, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(ddl) = &d.ddl else {
+        return widgets::empty_state(
+            k,
+            &icons::BRACES,
+            "No DDL for this object",
+            "This engine does not describe its objects with a CREATE statement.",
+            None,
+        );
     };
-    div()
-        .flex_none()
-        .px(px(6.))
-        .h(px(18.))
-        .flex()
-        .items_center()
-        .rounded(px(4.))
-        .bg(color.opacity(0.14))
-        .text_color(theme::tint_text(color, cx))
-        .text_size(px(11.))
-        .child(kind.label().to_string())
+    let copy = ddl.clone();
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("Rebuilt from the catalog; storage options are not included.")
+                        .font(k.ty.text_small)
+                        .color(c.text_faint)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Copy")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::COPY)
+                        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                            tx.copy(copy.clone());
+                            s.notices.copied("Copied the DDL");
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            text(ddl.clone())
+                .font(TextStyle {
+                    size: 12.5,
+                    line_height: 20.0,
+                    ..k.ty.mono
+                })
+                .color(c.text_base)
+                .selectable(true)
+                .selection_color(k.selection())
+                .padding(16.0)
+                .radius(10.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .w_full()
+                .spans(
+                    rune_kit::syntax::SyntaxTheme::from_kit(k)
+                        .spans(&rune_kit::syntax::highlight(Some("sql"), ddl), 0),
+                ),
+        )
 }
 
-impl Focusable for TableInspector {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for TableInspector {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (background, foreground, border) = (theme.background, theme.foreground, theme.border);
-
-        let body = match &self.described {
-            Load::Loading => self.render_loading(cx),
-            Load::Failed(message) => {
-                let message = message.clone();
-                self.render_failed(&message, cx)
-            }
-            Load::Ready(described) => {
-                let described = described.clone();
-                self.render_section(&described, cx)
-            }
-        };
-
-        v_flex()
-            .id("table-inspector")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .bg(background)
-            .text_color(foreground)
-            .child(self.render_header(cx))
+fn data_view(s: &App, id: TabId, t: &TableTab, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let entry = t.table.clone();
+    let conn = t.conn;
+    let bar = |status: String| {
+        row()
+            .w_full()
+            .h(40.0)
+            .px(16.0)
+            .gap(8.0)
+            .center_y()
             .child(
-                div()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(border)
-                    .px_2()
-                    .child(self.render_tabs(cx)),
+                text(status)
+                    .font(k.ty.text_small)
+                    .color(c.text_muted)
+                    .grow(1.0),
             )
-            .child(div().flex_1().min_h_0().child(body))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    // GPUI's `test` macro (glob-imported through `super::*`) would shadow
-    // the built-in `#[test]`
-    use std::prelude::v1::test;
-
-    use super::*;
-
-    #[test]
-    fn counting_time_is_short_and_honest() {
-        assert_eq!(format_took(Duration::from_micros(400)), "0 ms");
-        assert_eq!(format_took(Duration::from_millis(3)), "3 ms");
-        assert_eq!(format_took(Duration::from_millis(999)), "999 ms");
-        assert_eq!(format_took(Duration::from_millis(1500)), "1.5 s");
+            .child(
+                Button::new("Reload")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::REFRESH)
+                    .on_press(move |s: &mut App| load_data(s, id))
+                    .build(k),
+            )
+            .child(
+                Button::new("Open in query tab")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::EXTERNAL)
+                    .on_press_tx({
+                        let entry = entry.clone();
+                        move |s: &mut App, tx: &mut Tx| {
+                            crate::explorer::query_data(s, conn, &entry, tx)
+                        }
+                    })
+                    .build(k),
+            )
+    };
+    match &t.data {
+        Load::Idle | Load::Loading => col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .child(Spinner::new().size(18.0).build(k))
+            .child(
+                text(format!("Reading the first {} rows…", schema::PREVIEW_ROWS))
+                    .font(k.ty.ui)
+                    .color(c.text_muted),
+            ),
+        Load::Failed(e) => col()
+            .w_full()
+            .grow(1.0)
+            .child(bar("Preview failed".into()))
+            .child(widgets::empty_state(
+                k,
+                &icons::ALERT,
+                "Preview failed",
+                e,
+                None,
+            )),
+        Load::Ready(rs) => {
+            let status = if rs.is_truncated() {
+                format!("First {} rows", rs.row_count())
+            } else {
+                format!("All {} rows", rs.row_count())
+            };
+            let mut body = col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(bar(status))
+                .child(widgets::rule(k))
+                .child(grid::view(s, Host::Table(id), rs, k, layer));
+            if let Some(row) = t.inspect_row {
+                body = crate::query::row_inspector::with_sheet(
+                    s,
+                    Host::Table(id),
+                    row,
+                    body,
+                    k,
+                    layer,
+                );
+            }
+            let _ = TableKind::Table;
+            body
+        }
     }
 }

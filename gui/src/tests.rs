@@ -1,0 +1,445 @@
+//! End-to-end tests: the real app state and view in Rune's headless
+//! runtime, connected to a real SQLite file, driven through the same
+//! functions the controls call. Background work lands through `poll`, so
+//! each test steps frames until what it waits for has happened.
+
+use crate::app::{self, App};
+use crate::query::{Outcome, Output};
+use crate::tabs::TabKind;
+use dbcrust_gui_core::{ConnectRequest, GuiError, TabId};
+use rune::{Env, Runtime};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn runtime() -> Runtime<App> {
+    let mut rt = Runtime::new(
+        App::demo(),
+        crate::shell::view,
+        (1440.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.poll = Some(app::poll);
+    rt.state.tasks.set_waker(Arc::new(|| {}));
+    rt.frame(0.0);
+    rt
+}
+
+/// Step frames until `done` holds (background work is real: give it time).
+fn wait(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(&rt.state) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(15));
+        rt.frame(1.0 / 60.0);
+    }
+    rt.frame(1.0 / 60.0);
+}
+
+fn sqlite_url(dir: &tempfile::TempDir) -> String {
+    let path = dir.path().join("shop.db");
+    std::fs::File::create(&path).expect("create the database file");
+    format!("sqlite://{}", path.display())
+}
+
+fn connect(rt: &mut Runtime<App>, url: String) -> TabId {
+    rt.update(move |s, _| crate::conns::connect(s, ConnectRequest::url(url), "shop.db".into()));
+    wait(rt, "the connection", |s| {
+        s.conns.len() == 1 && s.conns[0].tables().is_some()
+    });
+    rt.state.active_tab
+}
+
+fn run_all(rt: &mut Runtime<App>, tab: TabId, sql: &str) {
+    let sql = sql.to_string();
+    rt.update(move |s, tx| {
+        s.query_mut(tab).expect("a query tab").set_text(sql);
+        crate::query::run::run_all(s, tab, tx);
+    });
+    wait(rt, "the run", move |s| {
+        s.query(tab).is_some_and(|q| !q.is_running())
+    });
+}
+
+#[test]
+fn connecting_opens_a_query_tab_that_runs_a_batch_and_shows_its_last_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    assert!(
+        matches!(rt.state.tab(tab).map(|t| &t.kind), Some(TabKind::Query(_))),
+        "a connect opens a query tab"
+    );
+
+    run_all(
+        &mut rt,
+        tab,
+        "create table customers (id integer primary key, name text, country text);\n\
+         insert into customers values (1, 'Ada', 'GB'), (2, 'Grace', NULL), (3, '', 'US');\n\
+         select * from customers order by id;",
+    );
+    let q = rt.state.query(tab).unwrap();
+    let Output::Results {
+        outcomes,
+        failure,
+        shown,
+        ..
+    } = &q.output
+    else {
+        panic!("results expected, got {:?}", q.output)
+    };
+    assert!(failure.is_none());
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(*shown, 2, "the last statement with rows is in front");
+    let Outcome::Rows(rs) = &outcomes[2] else {
+        panic!("rows expected")
+    };
+    assert_eq!(rs.columns, ["id", "name", "country"]);
+    assert_eq!(rs.rows[1][2], None, "NULL stays NULL");
+    assert_eq!(
+        rs.rows[2][1].as_deref(),
+        Some(""),
+        "and empty text stays empty"
+    );
+    assert!(q.grid.is_for(rs), "the grid was sized for these rows");
+    assert!(!q.is_stale());
+    assert!(rt.find("grid").is_some(), "the grid is drawn");
+
+    // The history keeps every statement.
+    assert_eq!(rt.state.history.len(), 3);
+}
+
+#[test]
+fn a_failing_statement_stops_the_batch_and_keeps_what_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    run_all(
+        &mut rt,
+        tab,
+        "create table t (x integer);\nselect nope from t;\nselect 1;",
+    );
+    let q = rt.state.query(tab).unwrap();
+    let Output::Results {
+        outcomes, failure, ..
+    } = &q.output
+    else {
+        panic!("results expected, got {:?}", q.output)
+    };
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "the statement after the error did not run"
+    );
+    let f = failure.as_ref().expect("the failure is kept");
+    assert!(matches!(f.error, GuiError::Query(_)), "{:?}", f.error);
+    assert!(f.sql.contains("nope"));
+
+    // A single failing statement is a full error page.
+    run_all(&mut rt, tab, "select nope from t;");
+    assert!(matches!(
+        rt.state.query(tab).unwrap().output,
+        Output::Failed(_)
+    ));
+    assert!(rt.find("error").is_some());
+}
+
+#[test]
+fn the_explorer_lists_tables_and_describes_one_when_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    run_all(
+        &mut rt,
+        tab,
+        "create table orders (id integer primary key, total real not null);",
+    );
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| crate::conns::refresh_schema(s, id));
+    wait(&mut rt, "the schema", |s| {
+        s.conns[0]
+            .tables()
+            .is_some_and(|t| t.iter().any(|e| e.name == "orders"))
+    });
+
+    let entry = rt.state.conns[0]
+        .tables()
+        .unwrap()
+        .iter()
+        .find(|e| e.name == "orders")
+        .cloned()
+        .unwrap();
+    let node = format!("c{}|t:{}", id.as_u64(), entry.qualified_name());
+    assert!(
+        rt.find(&node).is_some(),
+        "the table row {node} is in the tree"
+    );
+    rt.update(move |s, _| crate::tabs::open_table(s, id, entry));
+    wait(&mut rt, "the description", |s| {
+        s.front().is_some_and(|t| matches!(&t.kind, TabKind::Table(tt) if matches!(tt.described, crate::inspector::Load::Ready(_))))
+    });
+    let Some(TabKind::Table(tt)) = rt.state.front().map(|t| &t.kind) else {
+        panic!()
+    };
+    let crate::inspector::Load::Ready(d) = &tt.described else {
+        panic!()
+    };
+    assert_eq!(
+        d.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "total"]
+    );
+}
+
+#[test]
+fn completion_offers_the_columns_of_the_table_in_the_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    run_all(
+        &mut rt,
+        tab,
+        "create table people (id integer, nickname text);",
+    );
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| crate::conns::refresh_schema(s, id));
+    wait(&mut rt, "the schema", |s| {
+        s.conns[0].tables().is_some_and(|t| !t.is_empty())
+    });
+
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.set_text("select nick from people");
+        q.editor.set_caret("select nick".len());
+        crate::query::completion::open(s, tab);
+    });
+    wait(&mut rt, "the columns", move |s| {
+        s.query(tab)
+            .unwrap()
+            .completion
+            .items
+            .iter()
+            .any(|c| c.label == "nickname")
+    });
+    rt.update(move |s, _| crate::query::completion::accept(s, tab, None));
+    assert_eq!(
+        rt.state.query(tab).unwrap().text(),
+        "select nickname from people"
+    );
+}
+
+#[test]
+fn explain_shows_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    run_all(&mut rt, tab, "create table t (x integer);");
+    rt.update(move |s, tx| {
+        s.query_mut(tab)
+            .unwrap()
+            .set_text("select * from t where x = 1;");
+        crate::query::run::explain(s, tab, false, tx);
+    });
+    wait(&mut rt, "the plan", move |s| {
+        s.query(tab).is_some_and(|q| !q.is_running())
+    });
+    let q = rt.state.query(tab).unwrap();
+    assert!(matches!(q.output, Output::Plan(_)), "{:?}", q.output);
+    assert!(q.plan.model.is_some());
+    assert!(rt.find("plan").is_some());
+}
+
+#[test]
+fn disconnecting_keeps_the_tab_text_and_reconnecting_binds_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = sqlite_url(&dir);
+    let mut rt = runtime();
+    let tab = connect(&mut rt, url.clone());
+    rt.update(move |s, _| s.query_mut(tab).unwrap().set_text("select 42;"));
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| crate::conns::disconnect(s, id));
+    rt.frame(1.0 / 60.0);
+    let q = rt.state.query(tab).expect("the tab stays");
+    assert_eq!(q.conn, None);
+    assert_eq!(q.text(), "select 42;");
+
+    rt.update(move |s, _| crate::conns::connect(s, ConnectRequest::url(url), "shop.db".into()));
+    wait(&mut rt, "the new connection", |s| s.conns.len() == 1);
+    assert!(
+        rt.state.query(tab).unwrap().conn.is_some(),
+        "the draft bound again"
+    );
+}
+
+#[test]
+fn every_scene_renders() {
+    for (name, scene) in crate::scenes::SCENES {
+        let mut state = App::demo();
+        scene(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            crate::shell::view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("main").is_some(),
+            "scene {name} draws the main panel"
+        );
+    }
+}
+
+#[test]
+fn the_form_saves_a_session_without_connecting_and_lists_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.db");
+    std::fs::File::create(&path).unwrap();
+    let mut rt = runtime();
+    let p = path.display().to_string();
+    rt.update(move |s, _| {
+        crate::home::open_new_form(s);
+        let f = &mut s.home.form;
+        f.kind = crate::home::form::Kind::Engine(dbcrust_gui_core::DatabaseType::SQLite);
+        f.path.replace_text(p);
+        f.name.replace_text("events-local".to_string());
+        crate::home::form::save(s);
+    });
+    wait(&mut rt, "the saved session", |s| {
+        s.home.sessions.iter().any(|x| x.name == "events-local")
+    });
+    assert!(rt.state.conns.is_empty(), "saving does not connect");
+    let key = dbcrust_gui_core::launcher::session_key("events-local");
+    assert_eq!(
+        rt.state.home.selected.as_deref(),
+        Some(key.as_str()),
+        "the saved session is selected"
+    );
+    assert_eq!(rt.state.home.pane, crate::home::Pane::Details);
+
+    // Connecting it from the list opens it and reuses it the second time.
+    let k2 = key.clone();
+    rt.update(move |s, _| crate::home::connect_key(s, &k2, None));
+    wait(&mut rt, "the connection", |s| s.conns.len() == 1);
+    rt.update(move |s, _| crate::home::connect_key(s, &key, None));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.conns.len(),
+        1,
+        "an open connection on the same target is reused"
+    );
+}
+
+#[test]
+fn a_failed_connect_stays_on_its_entry_until_dismissed() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        crate::home::open_new_form(s);
+        let f = &mut s.home.form;
+        f.kind = crate::home::form::Kind::Engine(dbcrust_gui_core::DatabaseType::SQLite);
+        f.path
+            .replace_text("/nonexistent/dir/missing.db".to_string());
+    });
+    rt.update(crate::home::form::connect);
+    let key = rt.state.home.form.attempt_key();
+    let k = key.clone();
+    wait(&mut rt, "the failure", move |s| {
+        s.home
+            .attempt(&k)
+            .is_some_and(|a| matches!(a.state, crate::home::attempts::State::Failed { .. }))
+    });
+    assert!(rt.state.conns.is_empty());
+    let k = key.clone();
+    rt.update(move |s, _| crate::home::attempts::dismiss(s, &k));
+    assert!(rt.state.home.attempt(&key).is_none());
+}
+
+#[test]
+fn a_setting_applies_in_memory_at_once() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        crate::settings::ensure_loaded(s);
+        crate::settings::set(s, "default_limit", "250");
+    });
+    assert_eq!(rt.state.store.read(|c| c.default_limit), 250);
+    assert!(rt.state.settings.save_due.is_some(), "a save is scheduled");
+    rt.update(|s, _| crate::settings::set(s, "default_limit", "not a number"));
+    assert!(
+        rt.state.settings.errors.contains_key("default_limit"),
+        "an invalid value is reported"
+    );
+    assert_eq!(
+        rt.state.store.read(|c| c.default_limit),
+        250,
+        "and changes nothing"
+    );
+}
+
+#[test]
+fn a_query_saved_by_name_binds_the_tab_and_shows_in_the_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    rt.update(move |s, _| {
+        s.query_mut(tab).unwrap().set_text("select 1 as one;");
+        crate::files::save_named(
+            s,
+            tab,
+            "one".into(),
+            dbcrust_gui_core::dbcrust_app::config::NamedQueryScope::Global,
+        )
+        .unwrap();
+    });
+    let q = rt.state.query(tab).unwrap();
+    assert!(
+        matches!(&q.target, Some(crate::query::SaveTarget::Saved { name, .. }) if name == "one")
+    );
+    assert!(!q.is_modified());
+    rt.update(move |s, _| s.query_mut(tab).unwrap().set_text("select 2;"));
+    assert!(
+        rt.state.query(tab).unwrap().is_modified(),
+        "an edit marks the tab modified"
+    );
+    rt.update(|s, _| crate::settings::saved_queries::ensure(s));
+    assert!(rt.state.settings.saved.all.iter().any(|q| q.name == "one"));
+}
+
+#[test]
+fn renaming_a_tab_keeps_focus_until_return_and_a_blank_title_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    rt.update(move |s, _| crate::tabs::start_rename(s, tab));
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.query(tab).unwrap().renaming.is_some(),
+        "the rename field stays open"
+    );
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.renaming.as_mut().unwrap().replace_text("Weekly report");
+        crate::tabs::commit_rename(s, tab);
+    });
+    assert_eq!(rt.state.query(tab).unwrap().title, "Weekly report");
+    rt.update(move |s, _| {
+        crate::tabs::start_rename(s, tab);
+        s.query_mut(tab)
+            .unwrap()
+            .renaming
+            .as_mut()
+            .unwrap()
+            .replace_text("   ");
+        crate::tabs::commit_rename(s, tab);
+    });
+    assert_eq!(rt.state.query(tab).unwrap().title, "Weekly report");
+}

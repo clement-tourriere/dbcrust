@@ -9,7 +9,7 @@
 //! - DataFusion: one titled text block per plan type.
 //! - Anything else: JSON pretty-printed, or the cells as text.
 //!
-//! Everything here is pure and unit-tested; the GPUI view only draws it.
+//! Everything here is pure and unit-tested; the view only draws it.
 
 use crate::types::ExplainRaw;
 use dbcrust_core::database::DatabaseType;

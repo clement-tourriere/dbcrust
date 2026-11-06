@@ -87,8 +87,8 @@ pub struct GuiState {
     pub theme_name: Option<String>,
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
-    /// Base font size in pixels: the whole interface scales with it
-    /// (GPUI sizes everything in `rem`).
+    /// Base font size in pixels of the interface (kept for files written by
+    /// earlier versions; the Rune app sizes its text from the theme).
     pub ui_font_size: f32,
     /// Last Vault address typed on the connect page.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,8 +149,8 @@ impl GuiState {
     pub const DEFAULT_UI_FONT_SIZE: f32 = 16.0;
     pub const MIN_UI_FONT_SIZE: f32 = 12.0;
     pub const MAX_UI_FONT_SIZE: f32 = 22.0;
-    /// What the editor used before the size became a setting (GPUI Kit's
-    /// monospace size).
+    /// What the editor used before the size became a setting (the
+    /// previous editor's monospace size).
     pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 13.0;
     pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
     pub const MAX_EDITOR_FONT_SIZE: f32 = 24.0;

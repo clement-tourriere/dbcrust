@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
-description = "GPUI-free backend of the DBCrust desktop app: per-connection database workers, config/storage ownership, and pure query/result/schema models"
+description = "Backend of the DBCrust desktop app, with no UI framework: per-connection database workers, config/storage ownership, and pure query/result/schema models"
 
 [dependencies]
 # The shared layers the CLI is built on, never the CLI crate itself (`dbcrust`:

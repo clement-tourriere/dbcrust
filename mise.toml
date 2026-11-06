@@ -76,11 +76,11 @@ done
 # ══════════════════════════════════════════════════════════════════════════════
 
 [tasks."gui:dev"]
-description = "Run the desktop app (debug build of the app, optimised dependencies)"
+description = "Run the desktop app (Rune: debug build of the app, optimised dependencies)"
 run = "cargo run -p dbcrust-gui --profile gui-dev"
 
 [tasks."gui:build"]
-description = "Build the desktop app in release mode (target/gui-release/dbcrust-gui)"
+description = "Build the desktop app (Rune) in release mode (target/gui-release/dbcrust-gui)"
 run = "cargo build -p dbcrust-gui --profile gui-release"
 
 [tasks."gui:install"]
@@ -92,18 +92,21 @@ description = "Build a macOS DBCrust.app bundle into target/gui-release/bundle/"
 run = "bash gui/bundle/macos/bundle.sh"
 
 [tasks."gui:test"]
-description = "Run the desktop app backend tests (no GPUI needed)"
-run = "cargo test -p dbcrust-gui-core"
+description = "Run the desktop app tests: backend (dbcrust-gui-core) and headless end-to-end (dbcrust-gui, Rune runtime, no GPU or display)"
+run = [
+  "cargo test -p dbcrust-gui-core",
+  "cargo test -p dbcrust-gui",
+]
 
 [tasks."gui:lint"]
-description = "Clippy on the desktop app crates (same flags as CI)"
+description = "Clippy on both desktop app crates (same flags as CI)"
 run = [
   "cargo clippy -p dbcrust-gui-core --all-targets --no-deps -- -D warnings",
-  "cargo clippy -p dbcrust-gui --no-deps -- -D warnings",
+  "cargo clippy -p dbcrust-gui --all-targets --no-deps -- -D warnings",
 ]
 
 [tasks."gui:screenshots"]
-description = "Render the README/docs screenshots headlessly (seeded demo database)"
+description = "Render the README/docs screenshots from the app's headless Rune scenes (demo data; `-- query` for one scene)"
 run = "bash gui/scripts/screenshots.sh"
 
 [tasks."gui:clean"]

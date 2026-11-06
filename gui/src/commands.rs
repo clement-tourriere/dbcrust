@@ -1,64 +1,23 @@
-//! The catalogue of user commands. Everything that lists commands — key
-//! bindings, the native menu bar, the command palette — iterates
-//! [`AppCommand::iter`], so adding an action means adding one variant here
-//! (strum drives the rest) and nothing drifts.
-//!
-//! Handlers live with the views: query actions in the query tab, the rest
-//! in the workspace (`workspace/mod.rs`) and `lifecycle.rs`.
+//! Every command of the app, in one catalogue (strum `EnumIter`): key
+//! bindings, the command palette and tooltips all come from here, so a new
+//! command shows up everywhere at once.
 
-use crate::actions as act;
-use gpui_kit::assets::IconName;
-use gpui_kit::*;
-use std::rc::Rc;
+use crate::app::App;
+use crate::icons;
+use rune::{Icon, Key, KeyEvent, Tx};
 use strum::{EnumIter, IntoEnumIterator};
 
-/// Where a command belongs in the palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter)]
-pub enum CommandCategory {
-    Query,
-    Tabs,
-    Connection,
-    Results,
-    View,
-    App,
-}
-
-impl CommandCategory {
-    pub fn label(self) -> &'static str {
-        match self {
-            CommandCategory::Query => "Query",
-            CommandCategory::Tabs => "Tabs",
-            CommandCategory::Connection => "Connection",
-            CommandCategory::Results => "Results",
-            CommandCategory::View => "View",
-            CommandCategory::App => "App",
-        }
-    }
-}
-
-/// The key context of the query tab's root view.
-pub const QUERY_TAB_CONTEXT: &str = "QueryTab";
-/// The editor is an `Input`; inside a query tab our bindings must outrank the
-/// editor's own (`secondary-enter` and `secondary-.` are taken there).
-const QUERY_EDITOR_CONTEXT: &str = "QueryTab > Input";
-/// The results panel's key context.
-pub const RESULTS_CONTEXT: &str = "Results";
-
-/// One variant per action in `actions.rs`. Declaration order is the order of
-/// menu items and palette rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter)]
-pub enum AppCommand {
-    // File
+pub enum Command {
     NewQuery,
     NewConnection,
     OpenSqlFile,
-    SaveSqlFile,
-    SaveNamedQuery,
+    SaveQuery,
+    SaveQueryAs,
     SaveSession,
     Disconnect,
     CloseTab,
     ReopenClosedTab,
-    // Query
     RunStatement,
     RunAll,
     CancelQuery,
@@ -66,770 +25,478 @@ pub enum AppCommand {
     ExplainAnalyze,
     FormatSql,
     ToggleReadOnly,
-    CopySelection,
     ExportResults,
-    // View
     ToggleSidebar,
     FocusExplorer,
     RefreshSchema,
     ToggleTheme,
     CommandPalette,
-    // Window
     ShowHome,
     NextTab,
     PreviousTab,
     SwitchTab,
     RenameTab,
-    GoToTab1,
-    GoToTab2,
-    GoToTab3,
-    GoToTab4,
-    GoToTab5,
-    GoToTab6,
-    GoToTab7,
-    GoToTab8,
-    GoToTab9,
-    // App
     About,
     OpenSettings,
     ManageSavedQueries,
     Quit,
 }
 
-/// The native menu a command appears in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuSlot {
-    App,
-    File,
-    View,
+pub enum Category {
+    Tabs,
+    Connection,
     Query,
-    Window,
+    Results,
+    View,
+    App,
 }
 
-impl MenuSlot {
-    pub fn title(self) -> &'static str {
-        match self {
-            MenuSlot::App => "DBCrust",
-            MenuSlot::File => "File",
-            MenuSlot::View => "View",
-            MenuSlot::Query => "Query",
-            MenuSlot::Window => "Window",
-        }
-    }
-}
-
-impl AppCommand {
-    /// Sentence-case label (palette, tooltips). A trailing `…` means the
-    /// command asks for more input.
+impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            AppCommand::NewQuery => "New query",
-            AppCommand::NewConnection => "New connection…",
-            AppCommand::OpenSqlFile => "Open SQL file…",
-            AppCommand::SaveSqlFile => "Save as…",
-            AppCommand::SaveNamedQuery => "Save",
-            AppCommand::SaveSession => "Save connection as session…",
-            AppCommand::Disconnect => "Disconnect",
-            AppCommand::CloseTab => "Close tab",
-            AppCommand::ReopenClosedTab => "Reopen closed tab",
-            AppCommand::RunStatement => "Run statement",
-            AppCommand::RunAll => "Run all",
-            AppCommand::CancelQuery => "Cancel query",
-            AppCommand::ExplainStatement => "Explain statement",
-            AppCommand::ExplainAnalyze => "Explain analyze",
-            AppCommand::FormatSql => "Format SQL",
-            AppCommand::ToggleReadOnly => "Toggle read-only mode",
-            AppCommand::CopySelection => "Copy selected cells",
-            AppCommand::ExportResults => "Export results…",
-            AppCommand::ToggleSidebar => "Toggle sidebar",
-            AppCommand::FocusExplorer => "Focus explorer",
-            AppCommand::RefreshSchema => "Refresh schema",
-            AppCommand::ToggleTheme => "Toggle theme",
-            AppCommand::CommandPalette => "Show command palette",
-            AppCommand::ShowHome => "Show connections",
-            AppCommand::NextTab => "Next tab",
-            AppCommand::PreviousTab => "Previous tab",
-            AppCommand::SwitchTab => "Go to tab…",
-            AppCommand::RenameTab => "Rename tab",
-            AppCommand::GoToTab1 => "Go to tab 1",
-            AppCommand::GoToTab2 => "Go to tab 2",
-            AppCommand::GoToTab3 => "Go to tab 3",
-            AppCommand::GoToTab4 => "Go to tab 4",
-            AppCommand::GoToTab5 => "Go to tab 5",
-            AppCommand::GoToTab6 => "Go to tab 6",
-            AppCommand::GoToTab7 => "Go to tab 7",
-            AppCommand::GoToTab8 => "Go to tab 8",
-            AppCommand::GoToTab9 => "Go to last tab",
-            AppCommand::About => "About DBCrust",
-            AppCommand::OpenSettings => "Settings…",
-            AppCommand::ManageSavedQueries => "Manage saved queries…",
-            AppCommand::Quit => "Quit DBCrust",
+            Category::Tabs => "Tabs",
+            Category::Connection => "Connection",
+            Category::Query => "Query",
+            Category::Results => "Results",
+            Category::View => "View",
+            Category::App => "App",
         }
     }
+}
 
-    /// Title-case label for the native menu bar.
-    pub fn menu_label(self) -> String {
-        title_case(self.label())
+/// A key chord: `secondary` is ⌘ on macOS and Ctrl elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub key: ChordKey,
+    pub secondary: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// The Control key itself (Ctrl-Tab), whatever the platform.
+    pub ctrl: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChordKey {
+    Char(char),
+    Enter,
+    Tab,
+    F(u8),
+    PageUp,
+    PageDown,
+}
+
+const fn sec(c: char) -> Chord {
+    Chord {
+        key: ChordKey::Char(c),
+        secondary: true,
+        shift: false,
+        alt: false,
+        ctrl: false,
     }
+}
+const fn sec_shift(c: char) -> Chord {
+    Chord {
+        key: ChordKey::Char(c),
+        secondary: true,
+        shift: true,
+        alt: false,
+        ctrl: false,
+    }
+}
+const fn sec_alt(c: char) -> Chord {
+    Chord {
+        key: ChordKey::Char(c),
+        secondary: true,
+        shift: false,
+        alt: true,
+        ctrl: false,
+    }
+}
 
-    /// Extra search terms for the palette.
-    pub fn keywords(self) -> &'static [&'static str] {
-        match self {
-            AppCommand::NewQuery => &["tab", "editor", "sql", "console"],
-            AppCommand::NewConnection => &["connect", "database", "home", "open"],
-            AppCommand::OpenSqlFile => &["load", "import", "script"],
-            AppCommand::SaveSqlFile => &[
-                "save to file",
-                "export",
-                "write",
-                "script",
-                "sql file",
-                "named query",
-            ],
-            AppCommand::SaveNamedQuery => &[
-                "write",
-                "file",
-                "bookmark",
-                "snippet",
-                "favorite",
-                "named query",
-            ],
-            AppCommand::SaveSession => &["bookmark", "favorite", "connection"],
-            AppCommand::Disconnect => &["close", "connection", "logout"],
-            AppCommand::CloseTab => &["remove"],
-            AppCommand::ReopenClosedTab => &["undo close", "restore", "recover", "draft"],
-            AppCommand::RunStatement => &["execute", "current", "play"],
-            AppCommand::RunAll => &["execute", "script", "everything"],
-            AppCommand::CancelQuery => &["stop", "abort", "interrupt"],
-            AppCommand::ExplainStatement => &["plan", "execution plan", "optimizer"],
-            AppCommand::ExplainAnalyze => &["plan", "profile", "timing", "analyze"],
-            AppCommand::FormatSql => &["beautify", "pretty", "indent"],
-            AppCommand::ToggleReadOnly => &["guard", "safe", "lock", "write"],
-            AppCommand::CopySelection => &["clipboard", "cells", "rows"],
-            AppCommand::ExportResults => &["csv", "json", "markdown", "save", "download"],
-            AppCommand::ToggleSidebar => &["explorer", "panel", "hide", "show"],
-            AppCommand::FocusExplorer => &["sidebar", "tables", "schema", "tree"],
-            AppCommand::RefreshSchema => &["reload", "tables", "metadata"],
-            AppCommand::ToggleTheme => &["dark", "light", "appearance", "mode"],
-            AppCommand::CommandPalette => &["search", "commands", "quick open"],
-            AppCommand::ShowHome => &["home", "connect", "welcome", "start"],
-            AppCommand::NextTab => &["switch", "forward"],
-            AppCommand::PreviousTab => &["switch", "back"],
-            AppCommand::SwitchTab => &["switch", "find", "open tabs", "jump", "quick open"],
-            AppCommand::RenameTab => &["title", "name", "label", "tab name"],
-            AppCommand::GoToTab1
-            | AppCommand::GoToTab2
-            | AppCommand::GoToTab3
-            | AppCommand::GoToTab4
-            | AppCommand::GoToTab5
-            | AppCommand::GoToTab6
-            | AppCommand::GoToTab7
-            | AppCommand::GoToTab8
-            | AppCommand::GoToTab9 => &["switch", "jump", "number"],
-            AppCommand::About => &["version", "license", "help"],
-            AppCommand::OpenSettings => &["preferences", "config", "options", "appearance"],
-            AppCommand::ManageSavedQueries => {
-                &["named queries", "snippets", "bookmarks", "edit", "delete"]
+impl Chord {
+    pub fn matches(&self, ev: &KeyEvent) -> bool {
+        let m = ev.mods;
+        if m.shift != self.shift || m.alt != self.alt {
+            return false;
+        }
+        let ctrl_ok = if self.ctrl {
+            m.ctrl
+        } else {
+            !m.ctrl || (!cfg!(target_os = "macos") && self.secondary)
+        };
+        if !ctrl_ok {
+            return false;
+        }
+        match self.key {
+            ChordKey::Char(c) => self.secondary && ev.is_command(c),
+            ChordKey::Enter => matches!(ev.key, Key::Enter) && m.cmd == self.secondary,
+            ChordKey::Tab => matches!(ev.key, Key::Tab) && m.cmd == self.secondary,
+            ChordKey::F(n) => {
+                matches!(ev.key, Key::Function(f) if f == n) && m.cmd == self.secondary
             }
-            AppCommand::Quit => &["exit", "close app"],
+            ChordKey::PageUp => matches!(ev.key, Key::PageUp) && m.cmd == self.secondary,
+            ChordKey::PageDown => matches!(ev.key, Key::PageDown) && m.cmd == self.secondary,
         }
     }
 
-    pub fn category(self) -> CommandCategory {
-        match self {
-            AppCommand::RunStatement
-            | AppCommand::RunAll
-            | AppCommand::CancelQuery
-            | AppCommand::ExplainStatement
-            | AppCommand::ExplainAnalyze
-            | AppCommand::SaveNamedQuery
-            | AppCommand::OpenSqlFile
-            | AppCommand::SaveSqlFile
-            | AppCommand::FormatSql => CommandCategory::Query,
-            AppCommand::NewQuery
-            | AppCommand::CloseTab
-            | AppCommand::ReopenClosedTab
-            | AppCommand::NextTab
-            | AppCommand::PreviousTab
-            | AppCommand::SwitchTab
-            | AppCommand::RenameTab
-            | AppCommand::GoToTab1
-            | AppCommand::GoToTab2
-            | AppCommand::GoToTab3
-            | AppCommand::GoToTab4
-            | AppCommand::GoToTab5
-            | AppCommand::GoToTab6
-            | AppCommand::GoToTab7
-            | AppCommand::GoToTab8
-            | AppCommand::GoToTab9
-            | AppCommand::ShowHome => CommandCategory::Tabs,
-            AppCommand::NewConnection
-            | AppCommand::Disconnect
-            | AppCommand::RefreshSchema
-            | AppCommand::ToggleReadOnly
-            | AppCommand::SaveSession => CommandCategory::Connection,
-            AppCommand::CopySelection | AppCommand::ExportResults => CommandCategory::Results,
-            AppCommand::FocusExplorer
-            | AppCommand::ToggleSidebar
-            | AppCommand::ToggleTheme
-            | AppCommand::CommandPalette => CommandCategory::View,
-            AppCommand::ManageSavedQueries
-            | AppCommand::OpenSettings
-            | AppCommand::About
-            | AppCommand::Quit => CommandCategory::App,
-        }
-    }
-
-    pub fn icon(self) -> IconName {
-        match self {
-            AppCommand::NewQuery => IconName::FilePlus,
-            AppCommand::NewConnection => IconName::PlugZap,
-            AppCommand::OpenSqlFile => IconName::FolderOpen,
-            AppCommand::SaveSqlFile => IconName::FileDown,
-            AppCommand::SaveNamedQuery => IconName::BookmarkPlus,
-            AppCommand::SaveSession => IconName::Save,
-            AppCommand::Disconnect => IconName::Unplug,
-            AppCommand::CloseTab => IconName::Close,
-            AppCommand::ReopenClosedTab => IconName::Undo2,
-            AppCommand::RunStatement => IconName::Play,
-            AppCommand::RunAll => IconName::ListVideo,
-            AppCommand::CancelQuery => IconName::CircleStop,
-            AppCommand::ExplainStatement => IconName::ChartNetwork,
-            AppCommand::ExplainAnalyze => IconName::Gauge,
-            AppCommand::FormatSql => IconName::WandSparkles,
-            AppCommand::ToggleReadOnly => IconName::Lock,
-            AppCommand::CopySelection => IconName::Copy,
-            AppCommand::ExportResults => IconName::Download,
-            AppCommand::ToggleSidebar => IconName::PanelLeft,
-            AppCommand::FocusExplorer => IconName::FolderTree,
-            AppCommand::RefreshSchema => IconName::RefreshCw,
-            AppCommand::ToggleTheme => IconName::SunMoon,
-            AppCommand::CommandPalette => IconName::Command,
-            AppCommand::ShowHome => IconName::House,
-            AppCommand::NextTab => IconName::ChevronRight,
-            AppCommand::PreviousTab => IconName::ChevronLeft,
-            AppCommand::SwitchTab => IconName::PanelTop,
-            AppCommand::RenameTab => IconName::Pencil,
-            AppCommand::GoToTab1
-            | AppCommand::GoToTab2
-            | AppCommand::GoToTab3
-            | AppCommand::GoToTab4
-            | AppCommand::GoToTab5
-            | AppCommand::GoToTab6
-            | AppCommand::GoToTab7
-            | AppCommand::GoToTab8
-            | AppCommand::GoToTab9 => IconName::Hash,
-            AppCommand::About => IconName::Info,
-            AppCommand::OpenSettings => IconName::Settings,
-            AppCommand::ManageSavedQueries => IconName::Bookmark,
-            AppCommand::Quit => IconName::Power,
-        }
-    }
-
-    /// Default key bindings, strongest first (the first is the one shown in
-    /// menus and tooltips). `secondary` is ⌘ on macOS and Ctrl elsewhere.
-    pub fn shortcuts(self) -> &'static [&'static str] {
+    /// The key caps, as shown in tooltips and the palette.
+    pub fn caps(&self) -> Vec<String> {
         let mac = cfg!(target_os = "macos");
+        let mut caps = Vec::new();
+        if mac {
+            if self.ctrl {
+                caps.push("⌃".to_string());
+            }
+            if self.alt {
+                caps.push("⌥".to_string());
+            }
+            if self.shift {
+                caps.push("⇧".to_string());
+            }
+            if self.secondary {
+                caps.push("⌘".to_string());
+            }
+        } else {
+            if self.ctrl || self.secondary {
+                caps.push("Ctrl".to_string());
+            }
+            if self.alt {
+                caps.push("Alt".to_string());
+            }
+            if self.shift {
+                caps.push("Shift".to_string());
+            }
+        }
+        caps.push(match self.key {
+            ChordKey::Char(',') => ",".into(),
+            ChordKey::Char('.') => ".".into(),
+            ChordKey::Char(c) => c.to_ascii_uppercase().to_string(),
+            ChordKey::Enter => "↵".into(),
+            ChordKey::Tab => "⇥".into(),
+            ChordKey::F(n) => format!("F{n}"),
+            ChordKey::PageUp => "PgUp".into(),
+            ChordKey::PageDown => "PgDn".into(),
+        });
+        caps
+    }
+
+    /// One string ("⌘⇧T", "Ctrl+Shift+T").
+    pub fn label(&self) -> String {
+        let caps = self.caps();
+        if cfg!(target_os = "macos") {
+            caps.concat()
+        } else {
+            caps.join("+")
+        }
+    }
+}
+
+impl Command {
+    pub fn label(self) -> &'static str {
+        use Command::*;
         match self {
-            AppCommand::RunStatement => &["secondary-enter"],
-            AppCommand::RunAll => &["secondary-shift-enter"],
-            AppCommand::ExplainStatement => &["secondary-e"],
-            AppCommand::ExplainAnalyze => &["secondary-shift-e"],
-            AppCommand::CancelQuery => &["secondary-."],
-            AppCommand::FormatSql => &["shift-alt-f"],
-            AppCommand::SaveNamedQuery => &["secondary-s"],
-            AppCommand::OpenSqlFile => &["secondary-o"],
-            AppCommand::SaveSqlFile => &["secondary-shift-s"],
-            AppCommand::NewQuery => &["secondary-t"],
-            AppCommand::CloseTab => &["secondary-w"],
-            AppCommand::ReopenClosedTab => &["secondary-shift-t"],
-            AppCommand::NextTab if mac => &["ctrl-tab", "cmd-shift-]"],
-            AppCommand::NextTab => &["ctrl-tab", "ctrl-pagedown"],
-            AppCommand::PreviousTab if mac => &["ctrl-shift-tab", "cmd-shift-["],
-            AppCommand::PreviousTab => &["ctrl-shift-tab", "ctrl-pageup"],
-            AppCommand::SwitchTab => &["secondary-p"],
-            AppCommand::RenameTab => &["f2"],
-            AppCommand::GoToTab1 => &["secondary-1"],
-            AppCommand::GoToTab2 => &["secondary-2"],
-            AppCommand::GoToTab3 => &["secondary-3"],
-            AppCommand::GoToTab4 => &["secondary-4"],
-            AppCommand::GoToTab5 => &["secondary-5"],
-            AppCommand::GoToTab6 => &["secondary-6"],
-            AppCommand::GoToTab7 => &["secondary-7"],
-            AppCommand::GoToTab8 => &["secondary-8"],
-            AppCommand::GoToTab9 => &["secondary-9"],
-            AppCommand::NewConnection => &["secondary-n"],
-            AppCommand::CommandPalette => &["secondary-k", "secondary-shift-p"],
-            AppCommand::ToggleSidebar => &["secondary-b"],
-            AppCommand::OpenSettings => &["secondary-,"],
-            AppCommand::RefreshSchema => &["secondary-r"],
-            AppCommand::FocusExplorer => &["secondary-0"],
-            AppCommand::ShowHome => &["secondary-shift-h"],
-            AppCommand::ToggleTheme => &["secondary-alt-t"],
-            AppCommand::CopySelection => &["secondary-c"],
-            AppCommand::ExportResults => &["secondary-alt-e"],
-            AppCommand::Quit => &["secondary-q"],
-            AppCommand::ManageSavedQueries
-            | AppCommand::Disconnect
-            | AppCommand::ToggleReadOnly
-            | AppCommand::SaveSession
-            | AppCommand::About => &[],
+            NewQuery => "New query",
+            NewConnection => "New connection…",
+            OpenSqlFile => "Open SQL file…",
+            SaveQuery => "Save",
+            SaveQueryAs => "Save as…",
+            SaveSession => "Save connection as session…",
+            Disconnect => "Disconnect",
+            CloseTab => "Close tab",
+            ReopenClosedTab => "Reopen closed tab",
+            RunStatement => "Run statement",
+            RunAll => "Run all",
+            CancelQuery => "Cancel query",
+            ExplainStatement => "Explain statement",
+            ExplainAnalyze => "Explain analyze",
+            FormatSql => "Format SQL",
+            ToggleReadOnly => "Toggle read-only mode",
+            ExportResults => "Export results…",
+            ToggleSidebar => "Toggle sidebar",
+            FocusExplorer => "Filter tables",
+            RefreshSchema => "Refresh schema",
+            ToggleTheme => "Toggle theme",
+            CommandPalette => "Show command palette",
+            ShowHome => "Show connections",
+            NextTab => "Next tab",
+            PreviousTab => "Previous tab",
+            SwitchTab => "Go to tab…",
+            RenameTab => "Rename tab",
+            About => "About DBCrust",
+            OpenSettings => "Settings…",
+            ManageSavedQueries => "Manage saved queries…",
+            Quit => "Quit DBCrust",
         }
     }
 
-    /// Key contexts the shortcuts are bound in. `None` binds everywhere;
-    /// query commands are bound again inside the editor to outrank its
-    /// built-in bindings.
-    fn key_contexts(self) -> &'static [Option<&'static str>] {
+    pub fn category(self) -> Category {
+        use Command::*;
         match self {
-            AppCommand::CopySelection => &[Some(RESULTS_CONTEXT)],
-            _ if self.category() == CommandCategory::Query => &[None, Some(QUERY_EDITOR_CONTEXT)],
-            _ => &[None],
+            NewQuery | CloseTab | ReopenClosedTab | ShowHome | NextTab | PreviousTab
+            | SwitchTab | RenameTab => Category::Tabs,
+            NewConnection | SaveSession | Disconnect | ToggleReadOnly | RefreshSchema => {
+                Category::Connection
+            }
+            OpenSqlFile | SaveQuery | SaveQueryAs | RunStatement | RunAll | CancelQuery
+            | ExplainStatement | ExplainAnalyze | FormatSql => Category::Query,
+            ExportResults => Category::Results,
+            ToggleSidebar | FocusExplorer | ToggleTheme | CommandPalette => Category::View,
+            About | OpenSettings | ManageSavedQueries | Quit => Category::App,
         }
     }
 
-    /// The position `Go to tab N` jumps to (1-based; 9 is the last tab).
-    pub fn tab_number(self) -> Option<usize> {
+    pub fn icon(self) -> &'static Icon {
+        use Command::*;
         match self {
-            AppCommand::GoToTab1 => Some(1),
-            AppCommand::GoToTab2 => Some(2),
-            AppCommand::GoToTab3 => Some(3),
-            AppCommand::GoToTab4 => Some(4),
-            AppCommand::GoToTab5 => Some(5),
-            AppCommand::GoToTab6 => Some(6),
-            AppCommand::GoToTab7 => Some(7),
-            AppCommand::GoToTab8 => Some(8),
-            AppCommand::GoToTab9 => Some(9),
-            _ => None,
+            NewQuery => &icons::FILE_PLUS,
+            NewConnection => &icons::PLUG,
+            OpenSqlFile => &icons::FOLDER_OPEN,
+            SaveQuery => &icons::BOOKMARK,
+            SaveQueryAs => &icons::SAVE,
+            SaveSession => &icons::SAVE,
+            Disconnect => &icons::UNPLUG,
+            CloseTab => &icons::X,
+            ReopenClosedTab => &icons::UNDO,
+            RunStatement => &icons::PLAY,
+            RunAll => &icons::PLAY_ALL,
+            CancelQuery => &icons::STOP,
+            ExplainStatement => &icons::PLAN,
+            ExplainAnalyze => &icons::GAUGE,
+            FormatSql => &icons::WAND,
+            ToggleReadOnly => &icons::LOCK,
+            ExportResults => &icons::DOWNLOAD,
+            ToggleSidebar => &icons::PANEL_LEFT,
+            FocusExplorer => &icons::SEARCH,
+            RefreshSchema => &icons::REFRESH,
+            ToggleTheme => &icons::SUN,
+            CommandPalette => &icons::COMMAND,
+            ShowHome => &icons::HOME,
+            NextTab => &icons::CHEVRON_RIGHT,
+            PreviousTab => &icons::CHEVRON_LEFT,
+            SwitchTab => &icons::ROWS,
+            RenameTab => &icons::PENCIL,
+            About => &icons::INFO,
+            OpenSettings => &icons::SETTINGS,
+            ManageSavedQueries => &icons::BOOKMARK,
+            Quit => &icons::X,
         }
     }
 
-    /// Listed in the command palette. ⌘1…⌘9 are not: nine "Go to tab N" rows
-    /// would bury the commands, and "Go to tab…" lists the tabs by name.
-    pub fn in_palette(self) -> bool {
-        self.tab_number().is_none()
-    }
-
-    /// Native menu this command is listed in, if any.
-    pub fn menu(self) -> Option<MenuSlot> {
+    /// Extra words the palette matches.
+    pub fn keywords(self) -> &'static str {
+        use Command::*;
         match self {
-            AppCommand::NewQuery
-            | AppCommand::NewConnection
-            | AppCommand::OpenSqlFile
-            | AppCommand::SaveSqlFile
-            | AppCommand::SaveNamedQuery
-            | AppCommand::SaveSession
-            | AppCommand::Disconnect
-            | AppCommand::CloseTab
-            | AppCommand::ReopenClosedTab => Some(MenuSlot::File),
-            AppCommand::RunStatement
-            | AppCommand::RunAll
-            | AppCommand::CancelQuery
-            | AppCommand::ExplainStatement
-            | AppCommand::ExplainAnalyze
-            | AppCommand::FormatSql
-            | AppCommand::ToggleReadOnly
-            | AppCommand::CopySelection
-            | AppCommand::ExportResults => Some(MenuSlot::Query),
-            AppCommand::ToggleSidebar
-            | AppCommand::FocusExplorer
-            | AppCommand::RefreshSchema
-            | AppCommand::ToggleTheme
-            | AppCommand::CommandPalette => Some(MenuSlot::View),
-            AppCommand::ShowHome
-            | AppCommand::NextTab
-            | AppCommand::PreviousTab
-            | AppCommand::SwitchTab
-            | AppCommand::RenameTab => Some(MenuSlot::Window),
-            // ⌘1…⌘9 are shortcuts of the tab bar, not menu items
-            AppCommand::GoToTab1
-            | AppCommand::GoToTab2
-            | AppCommand::GoToTab3
-            | AppCommand::GoToTab4
-            | AppCommand::GoToTab5
-            | AppCommand::GoToTab6
-            | AppCommand::GoToTab7
-            | AppCommand::GoToTab8
-            | AppCommand::GoToTab9 => None,
-            AppCommand::ManageSavedQueries => Some(MenuSlot::File),
-            AppCommand::About | AppCommand::OpenSettings | AppCommand::Quit => Some(MenuSlot::App),
+            NewQuery => "tab editor sql console",
+            NewConnection => "connect database home open",
+            OpenSqlFile => "load import script",
+            SaveQuery => "write file bookmark snippet favorite named query",
+            SaveQueryAs => "save to file export write script sql file named query",
+            SaveSession => "bookmark favorite connection",
+            Disconnect => "close connection logout",
+            CloseTab => "remove",
+            ReopenClosedTab => "undo close restore recover draft",
+            RunStatement => "execute current play",
+            RunAll => "execute script everything",
+            CancelQuery => "stop abort interrupt",
+            ExplainStatement => "plan execution plan optimizer",
+            ExplainAnalyze => "plan profile timing analyze",
+            FormatSql => "beautify pretty indent",
+            ToggleReadOnly => "guard safe lock write",
+            ExportResults => "csv json markdown save download",
+            ToggleSidebar => "explorer panel hide show",
+            FocusExplorer => "sidebar tables schema tree explorer focus",
+            RefreshSchema => "reload tables metadata",
+            ToggleTheme => "dark light appearance mode",
+            CommandPalette => "search commands quick open",
+            ShowHome => "home connect welcome start connections",
+            NextTab => "switch forward",
+            PreviousTab => "switch back",
+            SwitchTab => "switch find open tabs jump quick open",
+            RenameTab => "title name label tab name",
+            About => "version license help",
+            OpenSettings => "preferences config options appearance",
+            ManageSavedQueries => "named queries snippets bookmarks edit delete",
+            Quit => "exit close app",
         }
     }
 
-    /// A divider is drawn above this command in its menu.
-    fn separator_before(self) -> bool {
+    /// Default key bindings, the first one shown in hints.
+    pub fn chords(self) -> Vec<Chord> {
+        use Command::*;
+        let ctrl_tab = Chord {
+            key: ChordKey::Tab,
+            secondary: false,
+            shift: false,
+            alt: false,
+            ctrl: true,
+        };
+        match self {
+            NewQuery => vec![sec('t')],
+            NewConnection => vec![sec('n')],
+            OpenSqlFile => vec![sec('o')],
+            SaveQuery => vec![sec('s')],
+            SaveQueryAs => vec![sec_shift('s')],
+            CloseTab => vec![sec('w')],
+            ReopenClosedTab => vec![sec_shift('t')],
+            RunStatement => vec![Chord {
+                key: ChordKey::Enter,
+                secondary: true,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            }],
+            RunAll => vec![Chord {
+                key: ChordKey::Enter,
+                secondary: true,
+                shift: true,
+                alt: false,
+                ctrl: false,
+            }],
+            CancelQuery => vec![sec('.')],
+            ExplainStatement => vec![sec('e')],
+            ExplainAnalyze => vec![sec_shift('e')],
+            FormatSql => vec![Chord {
+                key: ChordKey::Char('f'),
+                secondary: true,
+                shift: true,
+                alt: true,
+                ctrl: false,
+            }],
+            ExportResults => vec![sec_alt('e')],
+            ToggleSidebar => vec![sec('b')],
+            FocusExplorer => vec![sec('0')],
+            RefreshSchema => vec![sec('r')],
+            ToggleTheme => vec![sec_alt('t')],
+            CommandPalette => vec![sec('k'), sec_shift('p')],
+            ShowHome => vec![sec_shift('h')],
+            NextTab => vec![ctrl_tab, sec_shift(']')],
+            PreviousTab => vec![
+                Chord {
+                    shift: true,
+                    ..ctrl_tab
+                },
+                sec_shift('['),
+            ],
+            SwitchTab => vec![sec('p')],
+            RenameTab => vec![Chord {
+                key: ChordKey::F(2),
+                secondary: false,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            }],
+            OpenSettings => vec![sec(',')],
+            Quit => vec![sec('q')],
+            SaveSession | Disconnect | ToggleReadOnly | About | ManageSavedQueries => vec![],
+        }
+    }
+
+    pub fn shortcut(self) -> Option<String> {
+        self.chords().first().map(Chord::label)
+    }
+
+    /// Commands that act on the active connection.
+    pub fn needs_connection(self) -> bool {
         matches!(
             self,
-            AppCommand::OpenSqlFile
-                | AppCommand::SaveSession
-                | AppCommand::CloseTab
-                | AppCommand::CancelQuery
-                | AppCommand::ExplainStatement
-                | AppCommand::FormatSql
-                | AppCommand::CopySelection
-                | AppCommand::FocusExplorer
-                | AppCommand::ToggleTheme
-                | AppCommand::NextTab
-                | AppCommand::OpenSettings
-                | AppCommand::Quit
+            Command::Disconnect
+                | Command::RefreshSchema
+                | Command::ToggleReadOnly
+                | Command::SaveSession
         )
     }
 
-    pub fn action(self) -> Box<dyn Action> {
-        match self {
-            AppCommand::RunStatement => Box::new(act::RunStatement),
-            AppCommand::RunAll => Box::new(act::RunAll),
-            AppCommand::ExplainStatement => Box::new(act::ExplainStatement),
-            AppCommand::ExplainAnalyze => Box::new(act::ExplainAnalyze),
-            AppCommand::CancelQuery => Box::new(act::CancelQuery),
-            AppCommand::SaveNamedQuery => Box::new(act::SaveNamedQuery),
-            AppCommand::OpenSqlFile => Box::new(act::OpenSqlFile),
-            AppCommand::SaveSqlFile => Box::new(act::SaveSqlFile),
-            AppCommand::FormatSql => Box::new(act::FormatSql),
-            AppCommand::NewQuery => Box::new(act::NewQuery),
-            AppCommand::CloseTab => Box::new(act::CloseTab),
-            AppCommand::ReopenClosedTab => Box::new(act::ReopenClosedTab),
-            AppCommand::NextTab => Box::new(act::NextTab),
-            AppCommand::PreviousTab => Box::new(act::PreviousTab),
-            AppCommand::SwitchTab => Box::new(act::SwitchTab),
-            AppCommand::RenameTab => Box::new(act::RenameTab),
-            AppCommand::GoToTab1 => Box::new(act::GoToTab1),
-            AppCommand::GoToTab2 => Box::new(act::GoToTab2),
-            AppCommand::GoToTab3 => Box::new(act::GoToTab3),
-            AppCommand::GoToTab4 => Box::new(act::GoToTab4),
-            AppCommand::GoToTab5 => Box::new(act::GoToTab5),
-            AppCommand::GoToTab6 => Box::new(act::GoToTab6),
-            AppCommand::GoToTab7 => Box::new(act::GoToTab7),
-            AppCommand::GoToTab8 => Box::new(act::GoToTab8),
-            AppCommand::GoToTab9 => Box::new(act::GoToTab9),
-            AppCommand::NewConnection => Box::new(act::NewConnection),
-            AppCommand::Disconnect => Box::new(act::Disconnect),
-            AppCommand::RefreshSchema => Box::new(act::RefreshSchema),
-            AppCommand::ToggleReadOnly => Box::new(act::ToggleReadOnly),
-            AppCommand::SaveSession => Box::new(act::SaveSession),
-            AppCommand::CopySelection => Box::new(act::CopySelection),
-            AppCommand::ExportResults => Box::new(act::ExportResults),
-            AppCommand::ShowHome => Box::new(act::ShowHome),
-            AppCommand::OpenSettings => Box::new(act::OpenSettings),
-            AppCommand::ManageSavedQueries => Box::new(act::ManageSavedQueries),
-            AppCommand::CommandPalette => Box::new(act::CommandPalette),
-            AppCommand::FocusExplorer => Box::new(act::FocusExplorer),
-            AppCommand::ToggleSidebar => Box::new(act::ToggleSidebar),
-            AppCommand::ToggleTheme => Box::new(act::ToggleTheme),
-            AppCommand::About => Box::new(act::About),
-            AppCommand::Quit => Box::new(act::Quit),
-        }
-    }
-
-    /// The command behind an action, if it is one of ours.
-    pub fn from_action(action: &dyn Action) -> Option<AppCommand> {
-        AppCommand::iter().find(|command| command.action().partial_eq(action))
+    pub fn all() -> impl Iterator<Item = Command> {
+        Command::iter()
     }
 }
 
-/// `Save connection as session…` → `Save Connection as Session…`.
-fn title_case(label: &str) -> String {
-    const SMALL_WORDS: [&str; 6] = ["as", "a", "an", "the", "to", "of"];
-    label
-        .split(' ')
-        .enumerate()
-        .map(|(ix, word)| {
-            if ix > 0 && SMALL_WORDS.contains(&word) {
-                return word.to_string();
-            }
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
-                _ => word.to_string(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// The command a key chord stands for.
+pub fn for_key(ev: &KeyEvent) -> Option<Command> {
+    Command::iter().find(|c| c.chords().iter().any(|ch| ch.matches(ev)))
 }
 
-/// Register every command's shortcuts. Call after `gpui_kit::init` so ours
-/// are defined later than (and so outrank) the components' bindings where
-/// they share a context.
-pub fn bind_keys(cx: &mut App) {
-    let mut bindings = Vec::new();
-    for command in AppCommand::iter() {
-        // Later bindings win ties, so register the primary shortcut last:
-        // it is the one menus, tooltips and the palette display
-        for shortcut in command.shortcuts().iter().rev() {
-            for context in command.key_contexts() {
-                match key_binding(shortcut, command.action(), *context) {
-                    Some(binding) => bindings.push(binding),
-                    None => tracing::error!(
-                        "invalid shortcut {shortcut:?} for {command:?} in {context:?}"
-                    ),
-                }
+/// `⌘1`…`⌘9`: the tab at that position (9 is the last).
+pub fn tab_number(ev: &KeyEvent) -> Option<usize> {
+    if !ev.mods.cmd || ev.mods.shift || ev.mods.alt {
+        return None;
+    }
+    match ev.key {
+        Key::Command(c @ '1'..='9') => Some(c as usize - '0' as usize),
+        _ => None,
+    }
+}
+
+/// Do what `command` says.
+pub fn run(s: &mut App, command: Command, tx: &mut Tx) {
+    use Command::*;
+    s.menu = None;
+    match command {
+        NewQuery => crate::tabs::new_query(s, tx),
+        NewConnection => crate::home::open_new_form(s),
+        OpenSqlFile => crate::files::open_sql_file(s, tx),
+        SaveQuery => crate::files::save(s, tx),
+        SaveQueryAs => crate::files::save_as(s, tx),
+        SaveSession => crate::dialogs::open_save_session(s),
+        Disconnect => {
+            if let Some(id) = s.active_conn {
+                crate::lifecycle::request_disconnect(s, vec![id]);
             }
         }
-    }
-    cx.bind_keys(bindings);
-}
-
-fn key_binding(
-    keystrokes: &str,
-    action: Box<dyn Action>,
-    context: Option<&str>,
-) -> Option<KeyBinding> {
-    let predicate = match context {
-        Some(context) => Some(Rc::new(KeyBindingContextPredicate::parse(context).ok()?)),
-        None => None,
-    };
-    KeyBinding::load(
-        keystrokes,
-        action,
-        predicate,
-        false,
-        None,
-        &DummyKeyboardMapper,
-    )
-    .ok()
-}
-
-/// The native menu bar, built from [`AppCommand::iter`].
-pub fn menus() -> Vec<Menu> {
-    let command_items = |slot: MenuSlot| {
-        let mut items = Vec::new();
-        for command in AppCommand::iter().filter(|command| command.menu() == Some(slot)) {
-            if command.separator_before() && !items.is_empty() {
-                items.push(MenuItem::separator());
+        CloseTab => crate::tabs::close(s, s.active_tab, tx),
+        ReopenClosedTab => crate::tabs::reopen_closed(s, tx),
+        RunStatement => crate::query::run::run_current(s, s.active_tab, tx),
+        RunAll => crate::query::run::run_all(s, s.active_tab, tx),
+        CancelQuery => crate::query::run::cancel(s, s.active_tab),
+        ExplainStatement => crate::query::run::explain(s, s.active_tab, false, tx),
+        ExplainAnalyze => crate::query::run::explain(s, s.active_tab, true, tx),
+        FormatSql => crate::query::format_sql(s, s.active_tab),
+        ToggleReadOnly => {
+            if let Some(live) = s.active() {
+                let (id, ro) = (live.id, !live.summary.read_only);
+                crate::conns::set_read_only(s, id, ro);
             }
-            items.push(MenuItem::Action {
-                name: command.menu_label().into(),
-                action: command.action(),
-                os_action: None,
-                checked: false,
-                disabled: false,
-            });
         }
-        items
-    };
-
-    let mut app_menu = command_items(MenuSlot::App);
-    // Standard macOS Services submenu, between Settings and Quit
-    if let Some(quit_ix) = app_menu.len().checked_sub(1) {
-        app_menu.insert(quit_ix, MenuItem::separator());
-        app_menu.insert(
-            quit_ix,
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-        );
+        ExportResults => crate::query::results::export(s, s.active_tab, None, tx),
+        ToggleSidebar => s.sidebar.toggle(),
+        FocusExplorer => crate::explorer::focus_filter(s),
+        RefreshSchema => {
+            if let Some(id) = s.active_conn {
+                crate::conns::refresh_schema(s, id);
+            }
+        }
+        ToggleTheme => crate::lifecycle::toggle_theme(s, tx),
+        CommandPalette => crate::palette::open(s, crate::palette::Mode::All),
+        ShowHome => crate::tabs::show_home(s),
+        NextTab => crate::tabs::cycle(s, 1),
+        PreviousTab => crate::tabs::cycle(s, -1),
+        SwitchTab => crate::palette::open(s, crate::palette::Mode::Tabs),
+        RenameTab => crate::tabs::start_rename(s, s.active_tab),
+        About => s.dialog = Some(crate::dialogs::Dialog::About),
+        OpenSettings => crate::tabs::open_settings(s, None),
+        ManageSavedQueries => {
+            crate::tabs::open_settings(s, Some(crate::settings::Page::SavedQueries))
+        }
+        Quit => crate::lifecycle::request_quit(s, tx),
     }
-
-    let edit_item =
-        |name: &'static str, action: Box<dyn Action>, os_action: OsAction| MenuItem::Action {
-            name: name.into(),
-            action,
-            os_action: Some(os_action),
-            checked: false,
-            disabled: false,
-        };
-    use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-    let edit_menu = vec![
-        edit_item("Undo", Box::new(Undo), OsAction::Undo),
-        edit_item("Redo", Box::new(Redo), OsAction::Redo),
-        MenuItem::separator(),
-        edit_item("Cut", Box::new(Cut), OsAction::Cut),
-        edit_item("Copy", Box::new(Copy), OsAction::Copy),
-        edit_item("Paste", Box::new(Paste), OsAction::Paste),
-        edit_item("Select All", Box::new(SelectAll), OsAction::SelectAll),
-    ];
-
-    vec![
-        Menu::new(MenuSlot::App.title()).items(app_menu),
-        Menu::new(MenuSlot::File.title()).items(command_items(MenuSlot::File)),
-        Menu::new("Edit").items(edit_menu),
-        Menu::new(MenuSlot::View.title()).items(command_items(MenuSlot::View)),
-        Menu::new(MenuSlot::Query.title()).items(command_items(MenuSlot::Query)),
-        Menu::new(MenuSlot::Window.title()).items(command_items(MenuSlot::Window)),
-    ]
-}
-
-/// The dock menu (right-click on the app icon).
-pub fn dock_menu() -> Vec<MenuItem> {
-    [AppCommand::NewQuery, AppCommand::NewConnection]
-        .into_iter()
-        .map(|command| MenuItem::Action {
-            name: command.menu_label().into(),
-            action: command.action(),
-            os_action: None,
-            checked: false,
-            disabled: false,
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    // GPUI's `test` macro (glob-imported through `super::*`) would shadow
-    // the built-in `#[test]`
-    use std::prelude::v1::test;
-
     use super::*;
-    use gpui_kit::{
-        Context, Entity, IntoElement, Render, TestAppContext, Window, WindowOptions, div,
-    };
-    use std::collections::HashMap;
+    use std::collections::HashSet;
 
     #[test]
-    fn every_shortcut_and_context_parses() {
-        for command in AppCommand::iter() {
-            for shortcut in command.shortcuts() {
-                assert!(
-                    Keystroke::parse(shortcut).is_ok(),
-                    "{command:?}: bad shortcut {shortcut}"
-                );
-            }
-            for context in command.key_contexts().iter().flatten() {
-                assert!(
-                    KeyBindingContextPredicate::parse(context).is_ok(),
-                    "{command:?}: bad context {context}"
-                );
+    fn labels_are_unique_and_no_two_commands_share_a_chord() {
+        let mut labels = HashSet::new();
+        let mut chords = Vec::new();
+        for c in Command::iter() {
+            assert!(labels.insert(c.label()), "{c:?}");
+            for ch in c.chords() {
+                assert!(!chords.contains(&ch), "{c:?} reuses {}", ch.label());
+                chords.push(ch);
             }
         }
-    }
-
-    #[test]
-    fn no_two_commands_share_a_keystroke_in_one_context() {
-        let mut seen: HashMap<(String, Option<&str>), AppCommand> = HashMap::new();
-        for command in AppCommand::iter() {
-            for shortcut in command.shortcuts() {
-                for context in command.key_contexts() {
-                    let key = (shortcut.to_string(), *context);
-                    if let Some(other) = seen.insert(key, command) {
-                        panic!("{command:?} and {other:?} both bind {shortcut} in {context:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn labels_are_unique_and_actions_round_trip() {
-        let mut labels = std::collections::HashSet::new();
-        for command in AppCommand::iter() {
-            assert!(
-                labels.insert(command.label()),
-                "duplicate label {}",
-                command.label()
-            );
-            let action = command.action();
-            assert_eq!(AppCommand::from_action(action.as_ref()), Some(command));
-        }
-    }
-
-    #[test]
-    fn menu_labels_use_title_case() {
-        assert_eq!(
-            title_case("Save connection as session…"),
-            "Save Connection as Session…"
-        );
-        assert_eq!(title_case("Open SQL file…"), "Open SQL File…");
-        assert_eq!(title_case("Toggle read-only mode"), "Toggle Read-only Mode");
-        assert_eq!(AppCommand::Quit.menu_label(), "Quit DBCrust");
-    }
-
-    #[test]
-    fn menus_list_every_menu_command_once() {
-        let menus = menus();
-        let listed: usize = menus
-            .iter()
-            .flat_map(|menu| menu.items.iter())
-            .filter(|item| {
-                matches!(
-                    item,
-                    MenuItem::Action {
-                        os_action: None,
-                        ..
-                    }
-                )
-            })
-            .count();
-        assert_eq!(
-            listed,
-            AppCommand::iter().filter(|c| c.menu().is_some()).count()
-        );
-    }
-
-    #[test]
-    fn query_commands_outrank_the_editor_bindings() {
-        assert!(
-            AppCommand::RunStatement
-                .key_contexts()
-                .contains(&Some(QUERY_EDITOR_CONTEXT))
-        );
-        assert_eq!(AppCommand::RunStatement.shortcuts(), &["secondary-enter"]);
-    }
-
-    // ----- Key dispatch: our bindings against the editor's own -----
-
-    use gpui_kit::component::input::{Editor, EditorState};
-    use gpui_kit::test::TestWindowExt as _;
-
-    /// A query tab's shape: a `QueryTab` key context around an editor.
-    struct EditorHost {
-        editor: Entity<EditorState>,
-        runs: usize,
-        cancels: usize,
-        explains: usize,
-        analyzes: usize,
-    }
-
-    impl Render for EditorHost {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .key_context(QUERY_TAB_CONTEXT)
-                .on_action(cx.listener(|this, _: &act::RunStatement, _, _| this.runs += 1))
-                .on_action(cx.listener(|this, _: &act::CancelQuery, _, _| this.cancels += 1))
-                .on_action(cx.listener(|this, _: &act::ExplainStatement, _, _| this.explains += 1))
-                .on_action(cx.listener(|this, _: &act::ExplainAnalyze, _, _| this.analyzes += 1))
-                .child(Editor::new(&self.editor))
-        }
-    }
-
-    #[gpui_kit::test]
-    fn query_shortcuts_win_inside_the_editor(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            bind_keys(cx);
-        });
-        let (handle, host) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| EditorHost {
-                    editor: cx.new(|cx| EditorState::new(window, cx).default_value("select 1")),
-                    runs: 0,
-                    cancels: 0,
-                    explains: 0,
-                    analyzes: 0,
-                })
-            })
-            .expect("open test window")
-        });
-
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let editor = host.read(cx).editor.clone();
-            window.focus(&editor.focus_handle(cx), cx);
-            window.render_frame(cx);
-
-            // ⌘↵ is `Enter { secondary }` in the editor, ⌘. is "code actions"
-            window.press("secondary-enter", cx);
-            window.press("secondary-.", cx);
-            window.press("secondary-e", cx);
-            window.press("secondary-shift-e", cx);
-        })
-        .expect("window");
-
-        cx.update(|cx| {
-            let host = host.read(cx);
-            assert_eq!(host.runs, 1, "run statement");
-            assert_eq!(host.cancels, 1, "cancel query");
-            assert_eq!(host.explains, 1, "explain");
-            assert_eq!(host.analyzes, 1, "explain analyze");
-            // The editor did not take ⌘↵ for a newline
-            assert_eq!(host.editor.read(cx).value().to_string(), "select 1");
-        });
     }
 }

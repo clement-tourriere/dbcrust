@@ -252,14 +252,14 @@ jobs:
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
           version: "1.24.1"
-      # dbcrust-gui-core has no GPUI dependency: it builds anywhere
+      # dbcrust-gui-core has no UI framework dependency: it builds anywhere
       - name: clippy
         run: mbx clippy --locked -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
       - name: tests
         run: mbx test --locked -p dbcrust-gui-core
 
   gui-app:
-    name: GUI · desktop app clippy (${{ matrix.os }})
+    name: GUI · desktop app clippy + tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -274,11 +274,14 @@ jobs:
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
           version: "1.24.1"
-      - name: Install GPUI system libraries
+      # Rune's Linux windowing libraries (Wayland, xkbcommon)
+      - name: Install Rune system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev \
-            libx11-xcb-dev libvulkan1 libzstd-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - name: clippy
-        run: mbx clippy --locked -p dbcrust-gui --no-deps -- -D warnings
+        run: mbx clippy --locked -p dbcrust-gui --all-targets --no-deps -- -D warnings
+      # End-to-end tests in Rune's headless runtime: no GPU, no display
+      - name: tests
+        run: mbx test --locked -p dbcrust-gui

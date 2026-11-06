@@ -21,10 +21,12 @@ mise run build
 mise run build:slim
 mise run check:features
 
-# Desktop app (GPUI Kit): run / release build / backend tests
+# Desktop app (Rune, see gui/ARCHITECTURE.md): run / release build / tests / lint
 mise run gui:dev
 mise run gui:build
-mise run gui:test       # dbcrust-gui-core, no GPUI needed
+mise run gui:test       # dbcrust-gui-core + dbcrust-gui end-to-end tests (headless: no GPU, no display)
+mise run gui:lint       # clippy -D warnings on both GUI crates
+mise run gui:screenshots  # docs screenshots from headless scenes (needs Vulkan/Metal; lavapipe works)
 
 # Build Python package (development)
 mise run py:dev

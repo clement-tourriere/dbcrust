@@ -1,651 +1,609 @@
-//! The right pane for a selected item: what it is, how it will connect, and
-//! the actions (Connect, Test, Edit, and the rest in the overflow menu).
+//! The right pane for a selected entry: what it connects to, how (Docker
+//! routes, environment, access), its attempts, and Connect / Test / Edit.
 
-use super::attempts::{self, EditHandler};
-use super::ui::{
-    docker_badge, footer_bar, mono, property, property_card, scroll_body, shortcut_hint,
-    state_block, state_dot,
+use super::attempts;
+use crate::app::App;
+use crate::icons;
+use crate::menus::{self, Entry as MenuEntry};
+use crate::widgets;
+use dbcrust_gui_core::launcher::{
+    self, DockerListState, Entry, EnvColor, EnvTag, Publish, Source, TargetIdentity,
 };
-use super::{HomeView, ui};
-use crate::app_state::AppState;
-use crate::widgets::{engine_badge, env_tag};
-use dbcrust_gui_core::ConnectionId;
-use dbcrust_gui_core::DatabaseTypeExt;
-use dbcrust_gui_core::launcher::{DockerListState, Entry, Publish, Source, publish_state};
-use dbcrust_gui_core::url_builder as urls;
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    notification::Notification,
-    switch::Switch,
-    v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
-use std::rc::Rc;
+use dbcrust_gui_core::{ConnectionId, DatabaseTypeExt};
+use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
 
-impl HomeView {
-    pub(super) fn render_details(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return self.render_no_selection(cx);
-        };
-        let content = self.details_content(&entry, cx);
-        let footer = self.details_footer(&entry, window, cx);
-        v_flex()
-            .size_full()
-            .child(scroll_body("details-body", content))
-            .child(footer)
-            .into_any_element()
-    }
-
-    fn render_no_selection(&self, cx: &Context<Self>) -> AnyElement {
-        let new = Button::new("empty-new")
-            .primary()
-            .icon(IconName::Plus)
-            .label("New connection")
-            .on_click(cx.listener(|this, _, window, cx| this.open_new_form(window, cx)))
-            .into_any_element();
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(state_block(
-                IconName::PlugZap,
-                "Pick a connection",
-                "Choose one on the left to see how it connects, or create a new one.",
-                vec![new],
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    fn container_of(&self, entry: &Entry) -> Option<&dbcrust_gui_core::docker::DockerContainer> {
-        let Source::Docker(ix) = entry.source else {
-            return None;
-        };
-        match &self.docker {
-            DockerListState::Ready { containers, .. } => containers.get(ix),
-            _ => None,
+/// The live connection standing for list entry `key`, if one is open.
+pub fn live_for(s: &App, key: &str) -> Option<ConnectionId> {
+    let listing = s.home.listing();
+    let entry = listing.entry(key)?;
+    let identity: TargetIdentity = match entry.source {
+        Source::Session(i) => {
+            let name = &s.home.sessions.get(i)?.name;
+            s.home
+                .session_identities
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, id)| id.clone())?
         }
+        Source::Recent(i) => TargetIdentity::from_url(&s.home.recents.get(i)?.url)?,
+        Source::Docker(i) => {
+            let DockerListState::Ready { containers, .. } = &s.home.docker else {
+                return None;
+            };
+            let pin = s.home.daemon.as_ref().and_then(launcher::daemon_pin);
+            TargetIdentity::container(&containers.get(i)?.name, pin.as_deref())
+        }
+    };
+    s.conns
+        .iter()
+        .find(|c| c.identity.as_ref() == Some(&identity))
+        .map(|c| c.id)
+}
+
+fn container<'a>(s: &'a App, e: &Entry) -> Option<&'a dbcrust_gui_core::docker::DockerContainer> {
+    let Source::Docker(i) = e.source else {
+        return None;
+    };
+    let DockerListState::Ready { containers, .. } = &s.home.docker else {
+        return None;
+    };
+    containers.get(i)
+}
+
+pub fn view(s: &App, k: &Kit, cx: &mut Cx<App>, _layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let listing = s.home.listing();
+    let Some(e) = s
+        .home
+        .selected
+        .as_deref()
+        .and_then(|key| listing.entry(key))
+        .cloned()
+    else {
+        return widgets::empty_state(
+            k,
+            &icons::PLUG,
+            "Pick a connection",
+            "Choose one on the left to see how it connects, or create a new one.",
+            Some(
+                Button::new("New connection")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .icon(&icons::PLUS)
+                    .on_press(|s: &mut App| super::open_new_form(s))
+                    .build(k),
+            ),
+        );
+    };
+    let key = e.key.clone();
+    let meta = s.home.meta(&key);
+    let forced = super::forced_read_only(s);
+    let docker = container(s, &e);
+    let stopped = docker.is_some_and(|d| !d.running);
+    let live = live_for(s, &key);
+    let engine = e.db_type.clone();
+
+    // Header
+    let badge = match &engine {
+        Some(db) => widgets::engine_badge(k, db, 44.0),
+        None => widgets::source_badge(k, &icons::CONTAINER, 220.0, 44.0),
+    };
+    let mut sub = row().gap(8.0).center_y().flex_wrap();
+    if let Some(db) = &engine {
+        sub = sub.child(text(db.display_name()).font(k.ty.ui).color(c.text_muted));
     }
-
-    fn details_content(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let meta = self.meta(&entry.key);
-        let tag = meta.env_tag();
-        let forced_read_only = forced_read_only(cx);
-        let read_only = meta.read_only || forced_read_only;
-        let live_id = self.live_for(entry, None, cx);
-        let live = live_id.is_some();
-        let container = self.container_of(entry);
-        let engine_name = entry
-            .db_type
-            .as_ref()
-            .map_or("Database", |db| db.display_name());
-
-        // Header: badge, name, one line of identity
-        let badge = match &entry.db_type {
-            Some(db) => engine_badge(db, 44., cx),
-            None => docker_badge(44., cx),
-        };
-        let subline = h_flex()
-            .gap_2()
-            .items_center()
-            .flex_wrap()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child(engine_name)
-            .when(container.is_some(), |this| this.child("·").child("Docker"))
-            .children(tag.as_ref().map(|tag| env_tag(tag, cx)))
-            .when(read_only, |this| {
-                this.child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .text_color(theme.warning)
-                        .child(Icon::new(IconName::Lock).size(px(12.)))
-                        .child("Read-only"),
-                )
-            });
-        let header = h_flex().gap_4().items_center().child(badge).child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
+    if docker.is_some() {
+        sub = sub.child(text("· Docker").font(k.ty.ui).color(c.text_muted));
+    }
+    if let Some(tag) = meta.env_tag() {
+        sub = sub.child(widgets::env_tag(k, &tag));
+    }
+    if meta.read_only || forced {
+        sub = sub.child(widgets::read_only_chip(k));
+    }
+    let mut header = row().w_full().gap(14.0).center_y().child(badge).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(e.title.clone())
+                    .font(crate::theme::ty::PAGE_TITLE)
+                    .color(c.text_base)
+                    .truncate(),
+            )
+            .child(sub),
+    );
+    if live.is_some()
+        && !s
+            .home
+            .attempts
+            .iter()
+            .any(|a| a.target == key && a.is_running())
+    {
+        header = header.child(
+            row()
+                .h(24.0)
+                .px(9.0)
+                .gap(6.0)
+                .radius(12.0)
+                .center_y()
+                .fill(c.success.bg)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(c.success.icon))
                 .child(
-                    div()
-                        .truncate()
-                        .text_size(px(22.))
-                        .line_height(relative(1.2))
-                        .font_semibold()
-                        .child(entry.title.clone()),
-                )
-                .child(subline),
+                    text("Connected")
+                        .font(k.ty.text_small_medium)
+                        .color(c.success.fg),
+                ),
         );
-
-        // The state of the connection, then anything the attempts say
-        let state_line = self.state_line(entry, live, cx);
-        let view = cx.entity();
-        let edit_entry = entry.clone();
-        let edit: EditHandler = Rc::new(move |window, cx| {
-            let entry = edit_entry.clone();
-            view.update(cx, |this, cx| this.edit_entry(&entry, false, window, cx));
-        });
-        let panels = attempts::attempt_panels(&entry.key, Some(edit), cx);
-
-        // Properties
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let value = |text: String| div().min_w_0().child(text).into_any_element();
-        match (container, entry.source) {
-            (Some(container), _) => {
-                rows.push(
-                    property(
-                        "Container",
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(state_dot(if container.running {
-                                theme.success
-                            } else {
-                                theme.muted_foreground
-                            }))
-                            .child(if container.running {
-                                "Running"
-                            } else {
-                                "Stopped"
-                            })
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(container.status.clone()),
-                            ),
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-                if let DockerListState::Ready {
-                    context: Some(context),
-                    ..
-                } = &self.docker
-                {
-                    rows.push(
-                        property("Context", mono(context.clone(), cx), cx).into_any_element(),
-                    );
-                }
-                rows.push(
-                    property("Image", mono(container.image.clone(), cx), cx).into_any_element(),
-                );
-                rows.push(
-                    property(
-                        "Database port",
-                        match container.container_port {
-                            Some(port) => mono(port.to_string(), cx).into_any_element(),
-                            None => div()
-                                .text_color(theme.muted_foreground)
-                                .child("Unknown")
-                                .into_any_element(),
-                        },
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-                let publish = publish_state(container);
-                rows.push(
-                    property(
-                        "Publishing",
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(publish.status_line())
-                            .when(matches!(publish, Publish::NotPublished), |this| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("DBCrust picks the route"),
-                                )
-                            }),
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-                rows.push(
-                    property(
-                        "Route",
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child(self.route_text(entry, live_id, cx)),
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-            }
-            (None, Source::Session(_) | Source::Recent(_)) => {
-                rows.push(
-                    property("Connection", mono(self.target_text(entry), cx), cx)
-                        .into_any_element(),
-                );
-                rows.push(property("Engine", engine_name, cx).into_any_element());
-                if let Some(age) = self.last_used(entry) {
-                    rows.push(property("Last used", value(age), cx).into_any_element());
-                }
-            }
-            (None, Source::Docker(_)) => {}
-        }
-        rows.push(
-            property(
-                "Environment",
-                match &tag {
-                    Some(tag) => env_tag(tag, cx).into_any_element(),
-                    None => div()
-                        .text_color(theme.muted_foreground)
-                        .child("Not set")
-                        .into_any_element(),
-                },
-                cx,
-            )
-            .into_any_element(),
-        );
-        let access_key = entry.key.clone();
-        rows.push(
-            property(
-                "Access",
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        Switch::new("access-read-only")
-                            .checked(read_only)
-                            .disabled(forced_read_only)
-                            .label("Open read-only")
-                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                this.set_read_only_preference(&access_key, *checked, cx);
-                            })),
-                    )
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        if forced_read_only {
-                            "Settings make every connection read-only"
-                        } else if read_only {
-                            "Writes are blocked"
-                        } else {
-                            "Reads and writes"
-                        },
-                    )),
-                cx,
-            )
-            .into_any_element(),
-        );
-
-        let note = self.credentials_note(entry);
-
-        v_flex()
-            .w_full()
-            .gap_5()
-            .child(header)
-            .children(state_line)
-            .children(panels)
-            .child(property_card(rows, cx))
-            .children(note.map(|note| {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(note)
-            }))
-            .into_any_element()
     }
 
-    /// "Connected" / "Not connected" with its dot.
-    fn state_line(&self, entry: &Entry, live: bool, cx: &App) -> Option<AnyElement> {
-        let theme = cx.theme();
-        let running = attempts::is_busy(&entry.key, cx);
-        if running {
-            return None;
+    // Properties
+    let mono = rune::TextStyle {
+        size: 12.5,
+        ..k.ty.mono
+    };
+    let value = |t: String| text(t).font(k.ty.ui).color(c.text_base).wrap();
+    let mut props = col()
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .radius(10.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak);
+    match (&e.source, docker) {
+        (Source::Docker(_), Some(d)) => {
+            let state = row()
+                .gap(6.0)
+                .center_y()
+                .child(el().size(7.0, 7.0).radius(3.5).fill(if d.running {
+                    c.success.icon
+                } else {
+                    c.icon_faint
+                }))
+                .child(
+                    text(if d.running { "Running" } else { "Stopped" })
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text(d.status.clone())
+                        .font(k.ty.text_small)
+                        .color(c.text_faint)
+                        .truncate(),
+                );
+            props = props.child(widgets::property(k, "Container", state));
+            if let DockerListState::Ready {
+                context: Some(ctx), ..
+            } = &s.home.docker
+            {
+                props = props.child(widgets::property(k, "Context", value(ctx.clone())));
+            }
+            props = props.child(widgets::property(
+                k,
+                "Image",
+                text(d.image.clone()).font(mono).color(c.text_base).wrap(),
+            ));
+            props = props.child(widgets::property(
+                k,
+                "Database port",
+                value(d.container_port.map_or("Unknown".into(), |p| p.to_string())),
+            ));
+            let publish = launcher::publish_state(d);
+            let mut pub_line = col().gap(2.0).child(value(publish.status_line()));
+            if publish == Publish::NotPublished {
+                pub_line = pub_line.child(
+                    text("DBCrust picks the route when you connect")
+                        .font(k.ty.text_small)
+                        .color(c.text_faint),
+                );
+            }
+            props = props.child(widgets::property(k, "Publishing", pub_line));
+            let route = if !d.running {
+                "Start the container to connect".to_string()
+            } else {
+                live.and_then(|id| s.conn(id))
+                    .and_then(|l| l.handle.as_ref())
+                    .and_then(|h| h.route())
+                    .map(|r| match &r.helper {
+                        Some(h) => format!("{} · {h} relay", r.kind.label()),
+                        None => format!("{} · {}:{}", r.kind.label(), r.host, r.port),
+                    })
+                    .unwrap_or_else(|| match publish {
+                        Publish::Published { host, port } => {
+                            format!("Direct through {host}:{port}")
+                        }
+                        _ => "Chosen when you connect".into(),
+                    })
+            };
+            props = props.child(widgets::property(k, "Route", value(route)));
         }
-        if live {
-            return Some(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .font_medium()
-                    .text_color(theme.success)
-                    .child(state_dot(theme.success))
-                    .child("Connected")
-                    .into_any_element(),
+        (Source::Session(i), _) => {
+            if let Some(session) = s.home.sessions.get(*i) {
+                props = props.child(widgets::property(
+                    k,
+                    "Connection",
+                    text(session.target.clone())
+                        .font(mono)
+                        .color(c.text_base)
+                        .wrap(),
+                ));
+            }
+            if let Some(db) = &engine {
+                props = props.child(widgets::property(
+                    k,
+                    "Engine",
+                    value(db.display_name().into()),
+                ));
+            }
+        }
+        (Source::Recent(i), _) => {
+            if let Some(r) = s.home.recents.get(*i) {
+                props = props.child(widgets::property(
+                    k,
+                    "Connection",
+                    text(launcher::recent_endpoint(r))
+                        .font(mono)
+                        .color(c.text_base)
+                        .wrap(),
+                ));
+                let age = chrono::Utc::now()
+                    .signed_duration_since(r.timestamp)
+                    .num_seconds();
+                props = props.child(widgets::property(
+                    k,
+                    "Last used",
+                    value(dbcrust_gui_core::url_builder::relative_age(age)),
+                ));
+            }
+            if let Some(db) = &engine {
+                props = props.child(widgets::property(
+                    k,
+                    "Engine",
+                    value(db.display_name().into()),
+                ));
+            }
+        }
+        _ => {}
+    }
+    props = props.child(widgets::property(
+        k,
+        "Environment",
+        env_picker(&key, meta.env_tag(), k),
+    ));
+    let ro_hint = if forced {
+        "Settings make every connection read-only"
+    } else if meta.read_only {
+        "Writes are blocked"
+    } else {
+        "Reads and writes"
+    };
+    let key_ro = key.clone();
+    props = props.child(widgets::property(
+        k,
+        "Access",
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(
+                Switch::new(meta.read_only || forced)
+                    .label("Open read-only")
+                    .hide_label()
+                    .disabled(forced)
+                    .on_toggle(move |s: &mut App| {
+                        let mut m = s.home.meta(&key_ro);
+                        m.read_only = !m.read_only;
+                        super::set_meta(s, m);
+                    })
+                    .build(k),
+            )
+            .child(
+                col()
+                    .gap(1.0)
+                    .child(
+                        text("Open read-only")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base),
+                    )
+                    .child(text(ro_hint).font(k.ty.text_small).color(c.text_faint)),
+            ),
+    ));
+
+    let note = match (&e.source, &engine) {
+        (Source::Docker(_), _) => {
+            Some("User, password and database come from the container's environment variables.")
+        }
+        (Source::Session(_), Some(db)) if !db.is_file_based() => Some(
+            "Passwords are never stored with a saved connection: DBCrust finds them in its secret store, ~/.pgpass or ~/.my.cnf, or runs the session’s password_command.",
+        ),
+        _ => None,
+    };
+    let mut content = col()
+        .w_full()
+        .max_w(680.0)
+        .gap(18.0)
+        .child(header)
+        .child(attempts::panels(
+            s,
+            &key,
+            k,
+            (!matches!(e.source, Source::Docker(_))).then(|| key.clone()),
+        ))
+        .child(props);
+    if let Some(n) = note {
+        content = content.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(icon(&icons::INFO, 13.0).color(c.icon_faint).mt(2.0))
+                .child(
+                    text(n)
+                        .font(k.ty.text_small)
+                        .color(c.text_faint)
+                        .wrap()
+                        .shrink()
+                        .min_w(0.0)
+                        .grow(1.0),
+                ),
+        );
+    }
+
+    // Footer
+    let wide = cx.layout_size("main").is_some_and(|[w, _]| w >= 1000.0);
+    let mut hints = row().gap(16.0).center_y().grow(1.0);
+    if stopped {
+        hints = hints.child(
+            text("Stopped containers can't be connected to. Start it, then refresh.")
+                .font(k.ty.text_small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    } else {
+        hints = hints.child(widgets::hint(k, &["↵"], "Connect"));
+        if wide {
+            hints = hints.child(widgets::hint(k, &["⇧", "↵"], "Read-only"));
+        }
+        if !matches!(e.source, Source::Docker(_)) {
+            hints = hints.child(widgets::hint(k, &[widgets::mod_key(), "E"], "Edit"));
+        }
+    }
+    let busy =
+        s.home.attempts.iter().any(|a| {
+            (a.target == key || a.target == attempts::test_target(&key)) && a.is_running()
+        });
+    let (kc, kt, ke, km) = (key.clone(), key.clone(), key.clone(), key.clone());
+    let reuse = live.is_some_and(|id| {
+        s.conn(id)
+            .is_some_and(|l| l.summary.read_only == (meta.read_only || forced))
+    });
+    let primary_label = if reuse { "Open workspace" } else { "Connect" };
+    let mut buttons = row().gap(6.0).center_y();
+    buttons = buttons.child(widgets::icon_button(
+        k,
+        &icons::MORE,
+        "More",
+        move |s: &mut App, _| s.toggle_menu(&format!("entry:{km}")),
+    ));
+    if !matches!(e.source, Source::Docker(_)) {
+        buttons = buttons.child(
+            Button::new("Edit")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut App| super::form::edit_entry(s, &ke, false))
+                .build(k),
+        );
+    }
+    buttons = buttons
+        .child(
+            Button::new("Test")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(stopped || busy)
+                .help("Connect and close again: nothing is opened or recorded")
+                .on_press(move |s: &mut App| super::test_key(s, &kt))
+                .build(k),
+        )
+        .child(
+            Button::new(primary_label)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .icon(if reuse {
+                    &icons::ARROW_RIGHT
+                } else {
+                    &icons::PLUG
+                })
+                .disabled(stopped || busy)
+                .on_press(move |s: &mut App| super::connect_key(s, &kc, None))
+                .build(k),
+        );
+    let footer = row()
+        .key("details-footer")
+        .w_full()
+        .h(60.0)
+        .px(28.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            el().key("rule")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(1.0)
+                .fill(c.border_weak),
+        )
+        .child(hints)
+        .child(buttons);
+    col()
+        .key("details")
+        .w_full()
+        .h_full()
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .px(28.0)
+                        .pt(24.0)
+                        .pb(28.0)
+                        .items_center()
+                        .child(content),
+                ),
+        )
+        .child(footer)
+}
+
+/// The environment pills: None, Local, Development, Staging, Production.
+fn env_picker(key: &str, current: Option<EnvTag>, k: &Kit) -> El {
+    let c = &k.c;
+    let mut pills = row().gap(6.0).flex_wrap();
+    let none_selected = current.is_none();
+    let k0 = key.to_string();
+    pills = pills.child(pill(k, "None", None, none_selected, move |s: &mut App| {
+        let mut m = s.home.meta(&k0);
+        m.set_env(None);
+        super::set_meta(s, m);
+    }));
+    for (label, color) in launcher::ENVIRONMENT_PRESETS {
+        let selected = current.as_ref().is_some_and(|t| t.label == label);
+        let kk = key.to_string();
+        pills = pills.child(pill(k, label, Some(color), selected, move |s: &mut App| {
+            let mut m = s.home.meta(&kk);
+            m.set_env(Some(EnvTag {
+                label: label.to_string(),
+                color,
+            }));
+            super::set_meta(s, m);
+        }));
+    }
+    let _ = c;
+    pills
+}
+
+fn pill(
+    k: &Kit,
+    label: &str,
+    color: Option<EnvColor>,
+    selected: bool,
+    f: impl Fn(&mut App) + 'static,
+) -> El {
+    let c = &k.c;
+    let tint = color.map(|col| crate::theme::env_tint(col, k));
+    let mut p = row()
+        .h(24.0)
+        .px(9.0)
+        .gap(6.0)
+        .radius(12.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .border(
+            1.0,
+            if selected {
+                tint.map_or(c.border_strong, |t| t.solid)
+            } else {
+                c.border_weak
+            },
+        )
+        .child(
+            text(label.to_string())
+                .font(k.ty.text_small_medium)
+                .color(if selected { c.text_base } else { c.text_muted }),
+        );
+    if let Some(t) = tint {
+        p = p.child(el().size(7.0, 7.0).radius(3.5).fill(t.solid));
+        if selected {
+            p = p.fill(t.fill);
+        }
+    } else if selected {
+        p = p.fill(c.layer_02);
+    }
+    p.hover(c.hover).on_press(f)
+}
+
+/// The context / "…" menu of a list entry.
+pub fn entry_menu(s: &App, e: &Entry, k: &Kit, layer: &mut Vec<El>) {
+    let id = format!("entry:{}", e.key);
+    if !s.menu_open(&id) {
+        return;
+    }
+    let key = e.key.clone();
+    let is_docker = matches!(e.source, Source::Docker(_));
+    let is_session = matches!(e.source, Source::Session(_));
+    let target = match e.source {
+        Source::Docker(_) => e.title.clone(),
+        _ => e.subtitle.clone(),
+    };
+    let (k1, k2, k3, k4, k5) = (
+        key.clone(),
+        key.clone(),
+        key.clone(),
+        key.clone(),
+        key.clone(),
+    );
+    let entries = move || {
+        let mut v: Vec<MenuEntry> = vec![
+            menus::icon_item(&icons::PLUG, "Connect", move |s, _| {
+                super::connect_key(s, &k1, None)
+            })
+            .shortcut("↵")
+            .into(),
+            menus::icon_item(&icons::LOCK, "Connect read-only", move |s, _| {
+                super::connect_key(s, &k2, Some(true))
+            })
+            .shortcut("⇧↵")
+            .into(),
+        ];
+        if !is_docker {
+            v.push(
+                menus::icon_item(&icons::PENCIL, "Edit", move |s, _| {
+                    super::form::edit_entry(s, &k3, false)
+                })
+                .shortcut(format!("{}E", widgets::mod_key()))
+                .into(),
             );
         }
-        None
-    }
-
-    /// The target of a saved or recent connection, as stored (no password).
-    fn target_text(&self, entry: &Entry) -> String {
-        match entry.source {
-            Source::Session(ix) => self
-                .sessions
-                .get(ix)
-                .map(|session| session.target.clone())
-                .unwrap_or_default(),
-            Source::Recent(ix) => self
-                .recents
-                .get(ix)
-                .map(|recent| {
-                    let url = recent.url.split(" # ").next().unwrap_or(&recent.url);
-                    urls::parse_target(url)
-                        .map(|target| urls::describe_target(&target))
-                        .unwrap_or_else(|| recent.display_name.clone())
-                })
-                .unwrap_or_default(),
-            Source::Docker(_) => String::new(),
-        }
-    }
-
-    /// When the connection was last opened, from the recent list.
-    fn last_used(&self, entry: &Entry) -> Option<String> {
-        let now = super::unix_now();
-        let age = |recent: &dbcrust_gui_core::store::RecentEntry| {
-            urls::relative_age((now - recent.timestamp.timestamp()).max(0))
-        };
-        match entry.source {
-            Source::Recent(ix) => self.recents.get(ix).map(age),
-            Source::Session(ix) => {
-                let session = self.sessions.get(ix)?;
-                self.recents
-                    .iter()
-                    .find(|recent| {
-                        recent.db_type == session.db_type && recent.display_name == session.target
-                    })
-                    .map(age)
-            }
-            Source::Docker(_) => None,
-        }
-    }
-
-    /// What the route will be, or was.
-    fn route_text(&self, entry: &Entry, live: Option<ConnectionId>, cx: &App) -> String {
-        let Some(container) = self.container_of(entry) else {
-            return String::new();
-        };
-        if !container.running {
-            return "Start the container to connect".to_string();
-        }
-        // After connecting, the route the backend actually used
-        let used = live.and_then(|id| {
-            AppState::global(cx)
-                .read(cx)
-                .connection(id)
-                .and_then(|live| live.handle.route())
-        });
-        match (used, publish_state(container)) {
-            (Some(route), _) => attempts::route_text(&route),
-            (None, Publish::Published { host, port }) => format!("Direct through {host}:{port}"),
-            (None, _) => "Chosen when you connect".to_string(),
-        }
-    }
-
-    /// A reminder about credentials, where it matters.
-    fn credentials_note(&self, entry: &Entry) -> Option<String> {
-        match entry.source {
-            Source::Docker(_) => Some(
-                "User, password and database come from the container's environment variables."
-                    .to_string(),
-            ),
-            Source::Session(ix) => {
-                let session = self.sessions.get(ix)?;
-                (!session.db_type.is_file_based()).then(|| {
-                    "Passwords are never stored with a saved connection. DBCrust uses \
-                     ~/.dbcrust, pgpass or .my.cnf."
-                        .to_string()
-                })
-            }
-            Source::Recent(_) => None,
-        }
-    }
-
-    fn details_footer(
-        &self,
-        entry: &Entry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let key = entry.key.clone();
-        let meta = self.meta(&key);
-        let forced = forced_read_only(cx);
-        let read_only = meta.read_only || forced;
-        let live = self.live_for(entry, Some(read_only), cx).is_some();
-        let busy = attempts::is_busy(&key, cx);
-        let container = self.container_of(entry);
-        let stopped = container.is_some_and(|container| !container.running);
-        let editable = true;
-
-        let left: AnyElement = if stopped {
-            h_flex()
-                .gap_2()
-                .items_center()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(IconName::Info).size(px(13.)))
-                .child("Stopped containers can't be connected to. Start it, then refresh.")
-                .into_any_element()
-        } else {
-            h_flex()
-                .gap_4()
-                .child(shortcut_hint(&["↵"], "Connect", cx))
-                // The footer shares its width with four buttons
-                .when(window.viewport_size().width >= px(1100.), |this| {
-                    this.child(shortcut_hint(&["⇧", "↵"], "Read-only", cx))
-                })
-                .child(shortcut_hint(
-                    &[&format!("{}E", ui::modifier_label())],
-                    "Edit",
-                    cx,
-                ))
-                .into_any_element()
-        };
-
-        let connect_key = key.clone();
-        let test_key = key.clone();
-        let view = cx.entity();
-        let edit_entry = entry.clone();
-        let menu_entry = entry.clone();
-        let more = Button::new("details-more")
-            .ghost()
-            .icon(IconName::Ellipsis)
-            .tooltip("More actions")
-            .dropdown_menu(move |menu, window, _| {
-                entry_menu(&view, &menu_entry, stopped, false, menu, window)
-            });
-
-        let edit = Button::new("details-edit")
-            .ghost()
-            .label("Edit")
-            .tooltip(format!("Edit ({}E)", ui::modifier_label()))
-            .disabled(!editable)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.edit_entry(&edit_entry, false, window, cx);
-            }));
-        let test = Button::new("details-test")
-            .outline()
-            .label("Test")
-            .disabled(stopped || busy)
-            .tooltip("Connect and close again: nothing is opened or recorded")
-            .on_click(cx.listener(move |this, _, _, cx| this.test_key(&test_key, cx)));
-        let connect = Button::new("details-connect")
-            .primary()
-            .label(if live { "Open workspace" } else { "Connect" })
-            .disabled(stopped || busy)
-            .loading(busy)
-            .on_click(cx.listener(move |this, _, _, cx| this.connect_key(&connect_key, None, cx)));
-
-        footer_bar(
-            left,
-            h_flex()
-                .gap_2()
-                .child(more)
-                .child(edit)
-                .child(test)
-                .child(connect),
-            cx,
-        )
-        .into_any_element()
-    }
-
-    /// What "Copy target" puts on the clipboard: the target without any
-    /// password.
-    fn copyable_target(&self, entry: &Entry) -> String {
-        match entry.source {
-            Source::Docker(_) => entry.title.clone(),
-            _ => {
-                let text = self.target_text(entry);
-                if text.is_empty() {
-                    entry.subtitle.clone()
+        v.push(MenuEntry::Separator);
+        v.push(
+            menus::item(
+                if is_session {
+                    "Duplicate"
                 } else {
-                    text
-                }
-            }
-        }
-    }
-}
-
-/// The actions of one list entry: the overflow menu of the details footer,
-/// and (with `full`) the context menu of its row, which also offers the
-/// actions the footer has as buttons.
-pub(super) fn entry_menu(
-    view: &Entity<HomeView>,
-    entry: &Entry,
-    stopped: bool,
-    full: bool,
-    menu: PopupMenu,
-    window: &mut Window,
-) -> PopupMenu {
-    let key = entry.key.clone();
-    let connect = {
-        let key = key.clone();
-        window.listener_for(view, move |this, _: &ClickEvent, _, cx| {
-            this.connect_key(&key, None, cx)
-        })
-    };
-    let connect_ro = {
-        let key = key.clone();
-        window.listener_for(view, move |this, _: &ClickEvent, _, cx| {
-            this.connect_key(&key, Some(true), cx)
-        })
-    };
-    let edit = {
-        let entry = entry.clone();
-        window.listener_for(view, move |this, _: &ClickEvent, window, cx| {
-            this.edit_entry(&entry, false, window, cx)
-        })
-    };
-    let duplicate = {
-        let entry = entry.clone();
-        window.listener_for(view, move |this, _: &ClickEvent, window, cx| {
-            this.edit_entry(&entry, true, window, cx)
-        })
-    };
-    let copy = {
-        let entry = entry.clone();
-        window.listener_for(view, move |this, _: &ClickEvent, window, cx| {
-            let text = this.copyable_target(&entry);
-            crate::clipboard::write(text, cx);
-            window.push_notification(Notification::success("Copied the target"), cx);
-        })
-    };
-    let remove = {
-        let entry = entry.clone();
-        window.listener_for(view, move |this, _: &ClickEvent, window, cx| {
-            this.confirm_remove(&entry, window, cx)
-        })
-    };
-    let removable = !matches!(entry.source, Source::Docker(_));
-    let remove_label = match entry.source {
-        Source::Session(_) => "Delete…",
-        _ => "Remove from Recent…",
-    };
-    let modifier = ui::modifier_label();
-    let mut menu = menu;
-    if full {
-        menu = menu
-            .item(
-                PopupMenuItem::element(move |_, cx| menu_row("Connect", "↵", cx))
-                    .disabled(stopped)
-                    .on_click(connect),
+                    "Save as connection…"
+                },
+                move |s, _| super::form::edit_entry(s, &k4, true),
             )
-            .item(
-                PopupMenuItem::element(move |_, cx| menu_row("Connect read-only", "⇧↵", cx))
-                    .disabled(stopped)
-                    .on_click(connect_ro),
-            )
-            .item(
-                PopupMenuItem::element(move |_, cx| menu_row("Edit", &format!("{modifier}E"), cx))
-                    .on_click(edit),
-            )
-            .separator();
-    } else {
-        menu = menu.item(
-            PopupMenuItem::element(move |_, cx| menu_row("Connect read-only", "⇧↵", cx))
-                .disabled(stopped)
-                .on_click(connect_ro),
+            .into(),
         );
-    }
-    menu = menu
-        .item(
-            PopupMenuItem::new(match entry.source {
-                Source::Session(_) => "Duplicate",
-                _ => "Save as connection…",
+        let t = target.clone();
+        v.push(
+            menus::icon_item(&icons::COPY, "Copy target", move |s, tx: &mut Tx| {
+                tx.copy(t.clone());
+                s.notices.copied("Copied the target");
             })
-            .on_click(duplicate),
-        )
-        .item(PopupMenuItem::new("Copy target").on_click(copy));
-    if removable {
-        menu = menu.separator().item(
-            PopupMenuItem::element(move |_, cx| {
-                menu_row(remove_label, &format!("{modifier}⌫"), cx)
-            })
-            .on_click(remove),
+            .into(),
         );
-    }
-    menu
-}
-
-/// A menu line with its shortcut at the right.
-fn menu_row(label: &str, shortcut: &str, cx: &App) -> Div {
-    h_flex()
-        .w_full()
-        .min_w(px(190.))
-        .gap_6()
-        .justify_between()
-        .child(label.to_string())
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(shortcut.to_string()),
-        )
-}
-
-/// Settings → "Open connections read-only" makes every connection
-/// read-only. Read without blocking: render paths never wait for the store.
-pub(super) fn forced_read_only(cx: &App) -> bool {
-    thread_local! {
-        static LAST_KNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    let current = AppState::global(cx)
-        .read(cx)
-        .store()
-        .try_read(|config| config.read_only_default);
-    match current {
-        Some(forced) => {
-            LAST_KNOWN.with(|last| last.set(forced));
-            forced
+        if !is_docker {
+            v.push(MenuEntry::Separator);
+            v.push(
+                menus::icon_item(
+                    &icons::TRASH,
+                    if is_session {
+                        "Delete…"
+                    } else {
+                        "Remove from Recent…"
+                    },
+                    move |s, _| super::confirm_remove(s, &k5),
+                )
+                .into(),
+            );
         }
-        None => LAST_KNOWN.with(std::cell::Cell::get),
-    }
+        v
+    };
+    let fallback = None;
+    menus::context(s, k, &id, fallback, entries, layer);
 }

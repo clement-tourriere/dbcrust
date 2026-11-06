@@ -1,4 +1,4 @@
-//! Backend of the DBCrust desktop app. No GPUI here: everything in this
+//! Backend of the DBCrust desktop app. No UI framework here: everything in this
 //! crate is plain Rust, unit-tested with `cargo test -p dbcrust-gui-core`
 //! on any OS.
 //!

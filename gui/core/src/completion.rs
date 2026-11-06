@@ -1,6 +1,6 @@
 //! SQL completion candidates for the query editor.
 //!
-//! Pure logic, no GPUI: the editor asks [`analyze`] what is being typed at
+//! Pure logic, no UI: the editor asks [`analyze`] what is being typed at
 //! the caret (a table name? a column of an alias? a keyword?), looks up the
 //! columns of the tables the statement references ([`Plan::needed_tables`]),
 //! then asks [`suggest`] for ranked [`Candidate`]s.

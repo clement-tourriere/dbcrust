@@ -1,1242 +1,467 @@
-//! The New / Edit connection form.
-//!
-//! One searchable engine picker (Servers / Files), real default values, a
-//! Name, Host + Port and User + Password rows, an encryption summary with a
-//! disclosure, read-only, an optional environment, and a footer with the
-//! sanitized target and Test / Save / Connect. A URL is an input method:
-//! "Paste connection URL…" fills the fields and keeps the options they have
-//! no control for.
+//! The New / Edit connection form: an engine and its real defaults, the
+//! fields that engine needs, encryption, environment and access, a
+//! "paste a URL" shortcut, and Test / Save / Connect. Save keeps it in the
+//! list without connecting (never with a password); Connect records it as a
+//! recent connection.
 
-use super::attempts;
-use super::ui::{
-    docker_badge, footer_bar, group_label, mono, scroll_body, shortcut_hint, vault_badge,
-};
-use super::vault;
-use crate::app_state::AppState;
-use crate::widgets::{engine_badge, env_swatch};
-use dbcrust_gui_core::dbcrust_app::config::SavedSession;
-use dbcrust_gui_core::docker::{DockerContainer, DockerDaemon};
-use dbcrust_gui_core::launcher::{
-    self, ConnectionMeta, ENVIRONMENT_PRESETS, EnvColor, EnvTag, FORM_KEY_PREFIX, TargetIdentity,
-    form_key,
-};
+use super::{Pane, attempts};
+use crate::app::App;
+use crate::icons;
+use crate::widgets;
+use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
+use dbcrust_gui_core::docker::DockerDaemon;
+use dbcrust_gui_core::launcher::{self, DockerListState, EnvColor, EnvTag, Source, TargetIdentity};
 use dbcrust_gui_core::url_builder::{
-    self as urls, ConnectionSpec, DockerSpec, PASSWORD_MASK, SSL_MODES, Target, TlsSetting,
-    VaultSpec,
+    self as urls, ConnectionSpec, DockerSpec, Target, TlsSetting, VaultSpec,
 };
-use dbcrust_gui_core::{
-    ConfigStore, ConnectRequest, ConnectTarget, DatabaseType, DatabaseTypeExt, GuiError, GuiResult,
-    dbcrust_core::database::ConnectionInfo,
+use dbcrust_gui_core::{ConnectRequest, ConnectTarget, DatabaseType, DatabaseTypeExt};
+use rune::{
+    Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row,
+    text,
 };
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IndexPath, Selectable as _, Sizable as _,
-    StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    form::{Form, field, v_form},
-    h_flex,
-    input::{Input, InputContentType, InputEvent, InputState},
-    searchable_list::{SearchableGroup, SearchableListItem, SearchableVec},
-    select::{Select, SelectEvent, SelectState},
-    switch::Switch,
-    v_flex,
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance, Switch, TextInput,
 };
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
-use std::path::PathBuf;
 
-/// Whether the form is making a new connection or editing a saved one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FormMode {
-    New,
-    Edit { session: String },
-}
-
-/// What the form hands to the page when the user acts.
-#[derive(Clone, Debug)]
-pub struct Submission {
-    /// The URL of the connection, password included (what Save parses).
-    pub url: String,
-    /// The request that connects (or tests) exactly this. A listed container
-    /// is requested through the daemon that listed it, with the edited user,
-    /// database and options applied.
-    pub request: ConnectRequest,
-    /// What the request opens: kept with the live connection.
-    pub identity: TargetIdentity,
-    /// How a recent entry of this connection is stored (no password).
-    pub recent_url: String,
-    /// The form subject this submission belongs to (see
-    /// [`ConnectionForm::generation`]).
-    pub generation: u64,
-    /// The key its attempts are filed under.
-    pub attempt_key: String,
-    /// How many edits the form had when this was taken.
-    pub revision: u64,
-    /// What to call it in messages (the name, or what would be saved).
-    pub subject: String,
-    /// The name to save under.
-    pub name: String,
-    pub read_only: bool,
-    pub env: Option<EnvTag>,
-    pub mode: FormMode,
-}
-
-pub enum FormEvent {
-    Connect(Submission),
-    Test(Submission),
-    Save(Submission),
-}
-
-impl EventEmitter<FormEvent> for ConnectionForm {}
-
-// ── Engine picker ──────────────────────────────────────────────────────
-
-#[derive(Clone)]
-struct EngineItem {
-    engine: DatabaseType,
-}
-
-impl SearchableListItem for EngineItem {
-    type Value = DatabaseType;
-
-    fn title(&self) -> SharedString {
-        self.engine.display_name().into()
-    }
-
-    fn display_title(&self) -> Option<AnyElement> {
-        None
-    }
-
-    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hint: SharedString = match self.engine.default_port() {
-            Some(port) => format!(":{port}").into(),
-            None => "file".into(),
-        };
-        h_flex()
-            .w_full()
-            .gap_2p5()
-            .items_center()
-            .child(engine_badge(&self.engine, 22., cx))
-            .child(div().flex_1().child(self.engine.display_name()))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
-            )
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.engine
-    }
-
-    fn matches(&self, query: &str) -> bool {
-        let haystack = format!(
-            "{} {}",
-            self.engine.display_name(),
-            urls::engine_aliases(&self.engine)
-        )
-        .to_lowercase();
-        let query = query.trim().to_lowercase();
-        haystack.contains(&query)
-    }
-}
-
-type EngineList = SearchableVec<SearchableGroup<EngineItem>>;
-
-fn engine_list() -> EngineList {
-    let (files, servers): (Vec<_>, Vec<_>) = urls::connectable_engines()
-        .into_iter()
-        .partition(|db| db.is_file_based());
-    let group = |title: &'static str, engines: Vec<DatabaseType>| {
-        SearchableGroup::new(title).items(engines.into_iter().map(|engine| EngineItem { engine }))
-    };
-    SearchableVec::new(vec![group("Servers", servers), group("Files", files)])
-}
-
-/// Where the engine sits in the grouped list (for the initial selection).
-fn engine_index(engine: &DatabaseType) -> IndexPath {
-    let (files, servers): (Vec<_>, Vec<_>) = urls::connectable_engines()
-        .into_iter()
-        .partition(|db| db.is_file_based());
-    match servers.iter().position(|db| db == engine) {
-        Some(row) => IndexPath::default().section(0).row(row),
-        None => IndexPath::default()
-            .section(1)
-            .row(files.iter().position(|db| db == engine).unwrap_or(0)),
-    }
-}
-
-/// First entry of the SSL select: write no `sslmode` at all.
-const SSL_DEFAULT: &str = "Default";
-
-fn ssl_choices() -> Vec<&'static str> {
-    std::iter::once(SSL_DEFAULT).chain(SSL_MODES).collect()
-}
-
-/// What the form connects to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
     Engine(DatabaseType),
     Docker,
     Vault,
 }
 
-/// A field a message can point at.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mode {
+    New,
+    Edit { session: String },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Field {
+pub enum Field {
     Name,
     Host,
     Port,
     Path,
     Container,
+    Vault,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct FieldError {
-    pub(super) field: Field,
-    pub(super) message: SharedString,
+pub struct Form {
+    pub mode: Mode,
+    pub kind: Kind,
+    pub name: TextEdit,
+    pub host: TextEdit,
+    pub port: TextEdit,
+    pub user: TextEdit,
+    pub password: TextEdit,
+    pub database: TextEdit,
+    pub path: TextEdit,
+    pub delimiter: TextEdit,
+    pub header: bool,
+    pub reveal: bool,
+    pub container: TextEdit,
+    pub docker_daemon: Option<DockerDaemon>,
+    pub vault: Option<VaultSpec>,
+    /// Every URL option (sslmode, tls, kept ones).
+    pub options: Vec<(String, String)>,
+    pub tls_open: bool,
+    pub env: Option<EnvTag>,
+    pub read_only: bool,
+    pub url_open: bool,
+    pub url: TextEdit,
+    pub url_error: Option<String>,
+    pub error: Option<(Field, String)>,
+    pub engine_open: bool,
+    pub ssl_open: bool,
+    pub saving: bool,
+    pub generation: u64,
+    pub revision: u64,
+    /// Put the caret in the first field on the next frame.
+    pub focus_first: bool,
 }
 
-pub struct ConnectionForm {
-    focus_handle: FocusHandle,
-    mode: FormMode,
-    /// Set when leaving an edit: the next time the form opens it starts over.
-    needs_reset: bool,
-    /// Loaded from a list item (an edit, a copy): not a draft of the user's
-    /// own, so leaving it drops it.
-    seeded: bool,
-    /// Changes whenever the form is pointed at another subject (reset, a
-    /// loaded item, a pasted URL). Attempts and saves are tagged with it, so
-    /// a result never lands on a form it does not belong to.
-    generation: u64,
-    /// The generation whose Save is in flight.
-    saving: Option<u64>,
-    /// Counts every edit of the form (a field, the engine, a switch, the
-    /// environment): a Save only finishes a form nobody has edited since.
-    fields_revision: u64,
-    /// Counts the edits that change what a connection would open. Attempts
-    /// are filed under it, so a result belongs to the fields it was run for;
-    /// unlike the generation it keeps the discovered container's daemon.
-    connection_revision: u64,
-    /// The Docker daemon a discovered container was listed from: requests
-    /// for it go to that daemon, whatever context is current later.
-    docker_daemon: Option<DockerDaemon>,
-    pub(super) kind: Kind,
-    engine_select: Entity<SelectState<EngineList>>,
-    pub(super) name: Entity<InputState>,
-    pub(super) host: Entity<InputState>,
-    pub(super) port: Entity<InputState>,
-    pub(super) user: Entity<InputState>,
-    password: Entity<InputState>,
-    pub(super) database: Entity<InputState>,
-    path: Entity<InputState>,
-    delimiter: Entity<InputState>,
-    container: Entity<InputState>,
-    pub(super) import: Entity<InputState>,
-    ssl_mode: Entity<SelectState<Vec<&'static str>>>,
-    pub(super) tls: bool,
-    csv_header: bool,
-    read_only: bool,
-    pub(super) env: Option<EnvTag>,
-    advanced_open: bool,
-    import_open: bool,
-    import_error: Option<SharedString>,
-    /// Scheme and options of a parsed URL the fields cannot show; kept so
-    /// the connection still carries them.
-    scheme: Option<String>,
-    pub(super) extra_options: Vec<(String, String)>,
-    vault: Option<VaultSpec>,
-    pub(super) error: Option<FieldError>,
-    _subscriptions: Vec<Subscription>,
-}
+static FORM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-impl ConnectionForm {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = |window: &mut Window, cx: &mut Context<Self>, placeholder: &'static str| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-        };
-        let name = input(window, cx, "Untitled connection");
-        let host = input(window, cx, "Host name or IP address");
-        let port = input(window, cx, "Port");
-        let user = input(window, cx, "User");
-        let password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("Password")
-        });
-        let database = input(window, cx, "Database");
-        let path = input(window, cx, "Path to the file");
-        let delimiter = input(window, cx, ",");
-        let container = input(window, cx, "Container name");
-        let import = input(
-            window,
-            cx,
-            "postgres://user@host:5432/database, a docker:// URL or a file path",
-        );
-        let ssl_mode =
-            cx.new(|cx| SelectState::new(ssl_choices(), Some(IndexPath::default()), window, cx));
-        let engine_select = cx.new(|cx| {
-            SelectState::new(
-                engine_list(),
-                Some(engine_index(&DatabaseType::PostgreSQL)),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
-
-        let mut form = Self {
-            focus_handle: cx.focus_handle(),
-            mode: FormMode::New,
-            needs_reset: false,
-            seeded: false,
-            generation: 1,
-            saving: None,
-            fields_revision: 0,
-            connection_revision: 0,
-            docker_daemon: None,
+impl Form {
+    pub fn new() -> Form {
+        let mut f = Form {
+            mode: Mode::New,
             kind: Kind::Engine(DatabaseType::PostgreSQL),
-            engine_select,
-            name,
-            host,
-            port,
-            user,
-            password,
-            database,
-            path,
-            delimiter,
-            container,
-            import,
-            ssl_mode,
-            tls: false,
-            csv_header: true,
-            read_only: false,
-            env: None,
-            advanced_open: false,
-            import_open: false,
-            import_error: None,
-            scheme: None,
-            extra_options: Vec::new(),
+            name: TextEdit::new(""),
+            host: TextEdit::new(""),
+            port: TextEdit::new(""),
+            user: TextEdit::new(""),
+            password: TextEdit::new("").secure(),
+            database: TextEdit::new(""),
+            path: TextEdit::new(""),
+            delimiter: TextEdit::new(""),
+            header: true,
+            reveal: false,
+            container: TextEdit::new(""),
+            docker_daemon: None,
             vault: None,
+            options: Vec::new(),
+            tls_open: false,
+            env: None,
+            read_only: false,
+            url_open: false,
+            url: TextEdit::new(""),
+            url_error: None,
             error: None,
-            _subscriptions: Vec::new(),
+            engine_open: false,
+            ssl_open: false,
+            saving: false,
+            generation: FORM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            revision: 0,
+            focus_first: false,
         };
-        let inputs = [
-            form.name.clone(),
-            form.host.clone(),
-            form.port.clone(),
-            form.user.clone(),
-            form.password.clone(),
-            form.database.clone(),
-            form.path.clone(),
-            form.delimiter.clone(),
-            form.container.clone(),
-        ];
-        for input in &inputs {
-            // The name labels the connection; every other field is part of it
-            let is_name = *input == form.name;
-            form._subscriptions.push(cx.subscribe_in(
-                input,
-                window,
-                move |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.error = None;
-                        this.touch(!is_name, cx);
-                        this.refresh_name_hint(window, cx);
-                        cx.notify();
-                    }
-                },
-            ));
-        }
-        form._subscriptions.push(cx.subscribe_in(
-            &form.import,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.import_error = None;
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => this.apply_import(window, cx),
-                _ => {}
-            },
-        ));
-        form._subscriptions.push(cx.subscribe(
-            &form.ssl_mode,
-            |this, _, _: &SelectEvent<Vec<&'static str>>, cx| {
-                this.error = None;
-                this.touch(true, cx);
-                cx.notify();
-            },
-        ));
-        form._subscriptions.push(cx.subscribe_in(
-            &form.engine_select,
-            window,
-            |this, _, event: &SelectEvent<EngineList>, window, cx| {
-                let SelectEvent::Confirm(Some(engine)) = event else {
-                    return;
-                };
-                this.set_engine(engine.clone(), window, cx);
-            },
-        ));
-        form.apply_defaults(&DatabaseType::PostgreSQL, None, window, cx);
-        form
+        f.apply_defaults(&DatabaseType::PostgreSQL, None);
+        f
     }
 
-    // ── Public surface ────────────────────────────────────────────────
-
-    /// Put the caret on the engine picker (screenshots and tests open its
-    /// menu from there).
-    #[doc(hidden)]
-    pub fn focus_engine_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.engine_select
-            .update(cx, |select, cx| select.focus(window, cx));
-    }
-
-    pub fn mode(&self) -> &FormMode {
-        &self.mode
-    }
-
-    /// Identifies what the form is about right now.
-    #[cfg(test)]
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// The key under which the attempts of this form's subject are filed.
-    pub fn attempt_key(&self) -> String {
-        form_key(self.generation, self.connection_revision)
-    }
-
-    /// The form is about something else now: results of earlier subjects no
-    /// longer belong to it.
-    fn new_subject(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.docker_daemon = None;
-        self.touch(true, cx);
-    }
-
-    /// The user edited the form. `connection`: what it would open changed,
-    /// so results of earlier attempts no longer describe it.
-    pub(super) fn touch(&mut self, connection: bool, cx: &mut Context<Self>) {
-        self.fields_revision += 1;
-        if !connection {
-            return;
-        }
-        self.connection_revision += 1;
-        let key = self.attempt_key();
-        let keep = [key.clone(), attempts::test_target(&key)];
-        AppState::global(cx).update(cx, |state, cx| {
-            state.retire_attempts(FORM_KEY_PREFIX, &keep, cx)
-        });
-    }
-
-    /// Put the caret in the first field the user fills.
-    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.needs_reset {
-            self.reset(window, cx);
-        }
-        let target = match &self.kind {
-            Kind::Engine(db) if db.is_file_based() => Some(&self.path),
-            Kind::Engine(_) => Some(&self.host),
-            Kind::Docker => Some(&self.container),
-            Kind::Vault => None,
-        };
-        match target {
-            Some(input) => input.update(cx, |input, cx| input.focus(window, cx)),
-            None => window.focus(&self.focus_handle, cx),
-        }
-    }
-
-    /// Start over with a blank PostgreSQL connection.
-    pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_subject(cx);
-        self.mode = FormMode::New;
-        self.needs_reset = false;
-        self.seeded = false;
-        self.kind = Kind::Engine(DatabaseType::PostgreSQL);
-        self.scheme = None;
-        self.extra_options.clear();
-        self.vault = None;
-        self.env = None;
-        self.error = None;
-        self.import_open = false;
-        self.import_error = None;
-        self.advanced_open = false;
-        self.tls = false;
-        self.csv_header = true;
-        self.read_only = false;
-        for input in [
-            &self.name,
-            &self.password,
-            &self.path,
-            &self.container,
-            &self.import,
-            &self.delimiter,
-            &self.database,
-        ] {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        self.ssl_mode.update(cx, |select, cx| {
-            select.set_selected_value(&SSL_DEFAULT, window, cx);
-        });
-        self.engine_select.update(cx, |select, cx| {
-            select.set_selected_value(&DatabaseType::PostgreSQL, window, cx);
-        });
-        self.apply_defaults(&DatabaseType::PostgreSQL, None, window, cx);
-        cx.notify();
-    }
-
-    /// Leaving the form while it shows an edit (or a copy of an item) drops
-    /// it; a draft the user typed stays.
-    pub fn discard_edit(&mut self) {
-        if matches!(self.mode, FormMode::Edit { .. }) || self.seeded {
-            self.needs_reset = true;
-        }
-    }
-
-    /// The Save of `generation` ended. Returns whether the form still shows
-    /// that subject: only then does a successful save finish the form (the
-    /// next New connection starts blank); a form that moved on is left as it
-    /// is.
-    pub fn save_finished(
-        &mut self,
-        generation: u64,
-        revision: u64,
-        saved_as: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.saving == Some(generation) {
-            self.saving = None;
-        }
-        let same_subject = self.generation == generation;
-        // Only a form nobody edited since the Save started is finished by it
-        let owns = same_subject && self.fields_revision == revision;
-        if let Some(name) = saved_as
-            && same_subject
-        {
-            // The saved connection now belongs to this form, edited or not:
-            // the next Save updates it (and renames it) instead of colliding
-            // with it as a "new" one
-            self.mode = FormMode::Edit {
-                session: name.to_string(),
-            };
-            self.seeded = true;
-            if owns {
-                self.needs_reset = true;
-            }
-        }
-        cx.notify();
-        owns
-    }
-
-    /// Esc: close the URL box if it is open. `true` when it was.
-    pub fn dismiss_layer(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.import_open {
-            self.import_open = false;
-            self.import_error = None;
-            cx.notify();
-            return true;
-        }
-        false
-    }
-
-    /// Fill the form from a saved session.
-    pub fn load_session(
-        &mut self,
-        name: &str,
-        saved: &SavedSession,
-        meta: &ConnectionMeta,
-        copy: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reset(window, cx);
-        self.seeded = true;
-        self.mode = if copy {
-            FormMode::New
-        } else {
-            FormMode::Edit {
-                session: name.to_string(),
-            }
-        };
-        let display_name = if copy {
-            format!("{name} copy")
-        } else {
-            name.to_string()
-        };
-        self.set_text(&self.name.clone(), &display_name, window, cx);
-
-        let option = |key: &str| saved.options.get(key).cloned();
-        if let Some(container) = saved.host.strip_prefix("DOCKER:") {
-            self.kind = Kind::Docker;
-            self.set_text(&self.container.clone(), container, window, cx);
-            self.set_text(&self.user.clone(), &saved.user, window, cx);
-            self.set_text(&self.database.clone(), &saved.dbname, window, cx);
-            // The options and TLS the session carries stay with it
-            let mut options: Vec<(String, String)> = saved
-                .options
-                .iter()
-                .filter(|(key, _)| !key.starts_with("vault_") && key.as_str() != "ssl")
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            options.sort();
-            self.extra_options = options;
-            self.tls = saved
-                .options
-                .get("ssl")
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-            self.advanced_open = self.tls || !self.extra_options.is_empty();
-        } else if let (Some(mount), Some(database), Some(role)) = (
-            option("vault_mount"),
-            option("vault_database"),
-            option("vault_role"),
-        ) {
-            self.kind = Kind::Vault;
-            self.vault = Some(VaultSpec {
-                role,
-                mount,
-                database,
-            });
-        } else {
-            let engine = saved.database_type.clone();
-            self.kind = Kind::Engine(engine.clone());
-            self.engine_select.update(cx, |select, cx| {
-                select.set_selected_value(&engine, window, cx);
-            });
-            let mut spec = ConnectionSpec::new(engine.clone());
-            if engine.is_file_based() {
-                spec.path = saved.file_path.clone().unwrap_or_default();
-            } else {
-                spec.host = saved.host.clone();
-                spec.port = Some(saved.port).filter(|port| *port != 0);
-                spec.user = saved.user.clone();
-                spec.database = saved.dbname.clone();
-            }
-            let mut options: Vec<(String, String)> = saved
-                .options
-                .iter()
-                .filter(|(key, _)| !key.starts_with("vault_"))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            options.sort();
-            spec.options = options;
-            self.show_spec(&spec, window, cx);
-        }
-        self.apply_meta(meta, window, cx);
-    }
-
-    /// Fill the form from a URL (a recent connection).
-    pub fn load_url(
-        &mut self,
-        url: &str,
-        name: Option<String>,
-        meta: &ConnectionMeta,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reset(window, cx);
-        self.seeded = true;
-        if let Some(target) = urls::parse_target(url) {
-            self.show_target(target, window, cx);
-        }
-        if let Some(name) = name {
-            self.set_text(&self.name.clone(), &name, window, cx);
-        }
-        self.apply_meta(meta, window, cx);
-    }
-
-    /// Fill the form from a Docker container.
-    /// Fill the form from a Docker container found by discovery. `daemon` is
-    /// the one that listed it: Test and Connect go to that very daemon. No
-    /// user, password or database is filled in: the container's own
-    /// environment supplies them unless the user types some.
-    pub fn load_docker(
-        &mut self,
-        container: &DockerContainer,
-        daemon: Option<DockerDaemon>,
-        meta: &ConnectionMeta,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reset(window, cx);
-        self.seeded = true;
-        self.docker_daemon = daemon;
-        self.kind = Kind::Docker;
-        // The blank form starts with PostgreSQL's login: not the container's
-        for input in [
-            &self.user.clone(),
-            &self.password.clone(),
-            &self.database.clone(),
-        ] {
-            self.set_text(input, "", window, cx);
-        }
-        self.set_text(&self.container.clone(), &container.name, window, cx);
-        self.set_text(&self.name.clone(), &container.name, window, cx);
-        self.apply_meta(meta, window, cx);
-    }
-
-    fn apply_meta(&mut self, meta: &ConnectionMeta, window: &mut Window, cx: &mut Context<Self>) {
-        self.env = meta.env_tag();
-        self.read_only = meta.read_only;
-        self.refresh_name_hint(window, cx);
-        cx.notify();
-    }
-
-    // ── Reading and writing fields ────────────────────────────────────
-
-    pub(super) fn text(&self, input: &Entity<InputState>, cx: &App) -> String {
-        input.read(cx).value().to_string()
-    }
-
-    pub(super) fn set_text(
-        &self,
-        input: &Entity<InputState>,
-        value: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        input.update(cx, |state, cx| state.set_value(value, window, cx));
-    }
-
-    fn selected_ssl_mode(&self, cx: &App) -> Option<&'static str> {
-        self.ssl_mode
-            .read(cx)
-            .selected_value()
-            .copied()
-            .filter(|mode| *mode != SSL_DEFAULT)
-    }
-
-    /// Settings → "Open connections read-only": the backend makes every
-    /// connection read-only whatever the switch says.
-    fn forced_read_only(cx: &App) -> bool {
-        super::details::forced_read_only(cx)
-    }
-
-    fn effective_read_only(&self, cx: &App) -> bool {
-        self.read_only || Self::forced_read_only(cx)
-    }
-
-    /// The fields as a target. `strict` reports what is missing; otherwise
-    /// invalid parts are skipped (for previews).
-    fn target(&self, strict: bool, cx: &App) -> Result<Target, FieldError> {
-        let fail = |field: Field, message: &str| FieldError {
-            field,
-            message: message.to_string().into(),
-        };
-        let (home, cwd) = environment_dirs();
+    pub fn engine(&self) -> Option<&DatabaseType> {
         match &self.kind {
-            Kind::Engine(db) => {
-                let mut spec = ConnectionSpec::new(db.clone());
-                spec.scheme = self.scheme.clone();
-                spec.options = self.extra_options.clone();
-                if db.is_file_based() {
-                    spec.path = self.text(&self.path, cx);
+            Kind::Engine(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Fill host, port and user with `engine`'s defaults where they are empty
+    /// or still hold the previous engine's.
+    fn apply_defaults(&mut self, engine: &DatabaseType, previous: Option<&DatabaseType>) {
+        let new = urls::form_defaults(engine);
+        let old = previous.map(urls::form_defaults);
+        let replace = |edit: &mut TextEdit, value: String, old: Option<String>| {
+            if edit.text.trim().is_empty() || old.is_some_and(|o| o == edit.text) {
+                edit.replace_text(value);
+            }
+        };
+        replace(
+            &mut self.host,
+            new.host.to_string(),
+            old.map(|o| o.host.to_string()),
+        );
+        replace(
+            &mut self.port,
+            new.port.map(|p| p.to_string()).unwrap_or_default(),
+            old.map(|o| o.port.map(|p| p.to_string()).unwrap_or_default()),
+        );
+        replace(
+            &mut self.user,
+            new.user.to_string(),
+            old.map(|o| o.user.to_string()),
+        );
+    }
+
+    pub fn attempt_key(&self) -> String {
+        launcher::form_key(self.generation, self.revision)
+    }
+
+    /// The target the fields describe (`strict`: refuse what can't connect).
+    pub fn target(&self, strict: bool) -> Result<Target, (Field, String)> {
+        match &self.kind {
+            Kind::Engine(engine) => {
+                let mut spec = ConnectionSpec::new(engine.clone());
+                spec.options = self.options.clone();
+                if engine.is_file_based() {
+                    spec.path = self.path.text.trim().to_string();
+                    if *engine == DatabaseType::CSV {
+                        let d = self.delimiter.text.trim();
+                        spec.set_option("delimiter", (!d.is_empty()).then_some(d));
+                        spec.set_option("header", (!self.header).then_some("false"));
+                    }
+                    let home = std::env::var("HOME").ok();
+                    let cwd = std::env::current_dir()
+                        .ok()
+                        .map(|p| p.display().to_string());
                     spec.resolve_path(home.as_deref(), cwd.as_deref());
-                    if *db == DatabaseType::CSV {
-                        spec.set_option(
-                            "header",
-                            Some(if self.csv_header { "true" } else { "false" }),
-                        );
-                        let delimiter = self.text(&self.delimiter, cx);
-                        let delimiter = if delimiter == "\\t" {
-                            "\t".to_string()
-                        } else {
-                            delimiter
-                        };
-                        spec.set_option(
-                            "delimiter",
-                            Some(delimiter.as_str()).filter(|d| !d.is_empty() && *d != ","),
-                        );
-                    }
-                    if strict && let Err(message) = urls::validate(&spec) {
-                        return Err(fail(Field::Path, &message));
-                    }
                 } else {
-                    spec.host = self.text(&self.host, cx).trim().to_string();
-                    if strict && spec.host.is_empty() {
-                        return Err(fail(Field::Host, "Enter a host name or IP address"));
+                    spec.host = self.host.text.trim().to_string();
+                    spec.port = urls::parse_port(&self.port.text).map_err(|e| (Field::Port, e))?;
+                    spec.user = self.user.text.trim().to_string();
+                    spec.password = self.password.text.clone();
+                    spec.database = self.database.text.trim().to_string();
+                    if strict && spec.host.is_empty() && !engine.is_aws() {
+                        return Err((Field::Host, "Enter a host name or IP address".into()));
                     }
-                    spec.port = match urls::parse_port(&self.text(&self.port, cx)) {
-                        Ok(port) => port,
-                        Err(message) if strict => return Err(fail(Field::Port, &message)),
-                        Err(_) => None,
-                    };
-                    spec.user = self.text(&self.user, cx).trim().to_string();
-                    spec.password = self.text(&self.password, cx);
-                    if urls::uses_database_name(db) {
-                        spec.database = self.text(&self.database, cx).trim().to_string();
-                    }
-                    match urls::tls_setting(db) {
-                        TlsSetting::SslMode => {
-                            spec.set_option("sslmode", self.selected_ssl_mode(cx))
-                        }
-                        TlsSetting::Flag(_) => spec.set_tls(self.tls),
-                        TlsSetting::None => {}
-                    }
+                }
+                if strict {
+                    urls::validate(&spec).map_err(|e| {
+                        (
+                            if engine.is_file_based() {
+                                Field::Path
+                            } else {
+                                Field::Host
+                            },
+                            e,
+                        )
+                    })?;
                 }
                 Ok(Target::Database(spec))
             }
             Kind::Docker => {
                 let spec = DockerSpec {
-                    user: self.text(&self.user, cx).trim().to_string(),
-                    password: self.text(&self.password, cx),
-                    container: self.text(&self.container, cx).trim().to_string(),
-                    database: self.text(&self.database, cx).trim().to_string(),
-                    options: self.extra_options.clone(),
-                    use_tls: self.tls,
+                    user: self.user.text.trim().to_string(),
+                    password: self.password.text.clone(),
+                    container: self.container.text.trim().to_string(),
+                    database: self.database.text.trim().to_string(),
+                    options: self
+                        .options
+                        .iter()
+                        .filter(|(k, _)| k != "ssl")
+                        .cloned()
+                        .collect(),
+                    use_tls: self.options.iter().any(|(k, v)| k == "ssl" && v == "true"),
                 };
                 if strict {
                     if spec.container.is_empty() {
-                        return Err(fail(Field::Container, "Enter the container's name"));
+                        return Err((Field::Container, "Enter the container's name".into()));
                     }
-                    if let Err(message) = urls::validate_docker(&spec) {
-                        return Err(fail(Field::Container, &message));
-                    }
+                    urls::validate_docker(&spec).map_err(|e| (Field::Container, e))?;
                 }
                 Ok(Target::Docker(spec))
             }
             Kind::Vault => match &self.vault {
-                Some(spec) if spec.is_complete() => Ok(Target::Vault(spec.clone())),
-                _ if strict => Err(fail(
-                    Field::Name,
-                    "Choose the Vault role and database first",
+                Some(v) if v.is_complete() || !strict => Ok(Target::Vault(v.clone())),
+                _ => Err((
+                    Field::Vault,
+                    "Choose the Vault role and database first".into(),
                 )),
-                other => Ok(Target::Vault(other.clone().unwrap_or_default())),
             },
         }
     }
 
-    /// Show a parsed target in the fields.
-    fn show_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        self.scheme = None;
-        self.extra_options.clear();
-        self.vault = None;
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.error = None;
+    }
+
+    /// Show `target` in the fields.
+    fn show(&mut self, target: Target) {
         match target {
             Target::Database(spec) => {
-                let engine = spec.engine.clone();
-                self.kind = Kind::Engine(engine.clone());
-                self.engine_select.update(cx, |select, cx| {
-                    select.set_selected_value(&engine, window, cx);
-                });
-                self.show_spec(&spec, window, cx);
+                let previous = self.engine().cloned();
+                self.kind = Kind::Engine(spec.engine.clone());
+                let _ = previous;
+                self.host.replace_text(spec.host.clone());
+                self.port
+                    .replace_text(spec.port.map(|p| p.to_string()).unwrap_or_default());
+                self.user.replace_text(spec.user.clone());
+                self.password.replace_text(spec.password.clone());
+                self.database.replace_text(spec.database.clone());
+                self.path.replace_text(spec.path.clone());
+                self.delimiter
+                    .replace_text(spec.option("delimiter").unwrap_or_default().to_string());
+                self.header = spec.option("header") != Some("false");
+                self.options = spec
+                    .options
+                    .iter()
+                    .filter(|(k, _)| k != "delimiter" && k != "header")
+                    .cloned()
+                    .collect();
+                self.tls_open = !self.options.is_empty();
             }
             Target::Docker(spec) => {
                 self.kind = Kind::Docker;
-                self.set_text(&self.container.clone(), &spec.container, window, cx);
-                self.set_text(&self.user.clone(), &spec.user, window, cx);
-                self.set_text(&self.database.clone(), &spec.database, window, cx);
-                self.set_password(&spec.password, window, cx);
-                // What the URL carries beyond the fields stays with the connection
-                self.extra_options = spec.options.clone();
-                self.tls = spec.use_tls;
-                self.advanced_open = self.tls || !self.extra_options.is_empty();
+                self.container.replace_text(spec.container);
+                self.user.replace_text(spec.user);
+                self.password.replace_text(spec.password);
+                self.database.replace_text(spec.database);
+                self.options = spec.options;
+                if spec.use_tls {
+                    self.options.push(("ssl".into(), "true".into()));
+                }
             }
             Target::Vault(spec) => {
                 self.kind = Kind::Vault;
                 self.vault = Some(spec);
             }
         }
-        self.refresh_name_hint(window, cx);
-        cx.notify();
     }
+}
 
-    /// Show a connection spec in the fields of its engine.
-    fn show_spec(&mut self, spec: &ConnectionSpec, window: &mut Window, cx: &mut Context<Self>) {
-        let defaults = urls::form_defaults(&spec.engine);
-        self.scheme = spec.scheme.clone();
-        if spec.engine.is_file_based() {
-            self.set_text(&self.path.clone(), &spec.path, window, cx);
-        } else {
-            let host = if spec.host.is_empty() {
-                defaults.host
-            } else {
-                &spec.host
-            };
-            self.set_text(&self.host.clone(), host, window, cx);
-            let port = spec.port.or(defaults.port);
-            self.set_text(
-                &self.port.clone(),
-                &port.map(|port| port.to_string()).unwrap_or_default(),
-                window,
-                cx,
-            );
-            self.set_text(&self.user.clone(), &spec.user, window, cx);
-            self.set_text(&self.database.clone(), &spec.database, window, cx);
-            self.set_password(&spec.password, window, cx);
-        }
-        self.apply_options(spec, window, cx);
+impl Default for Form {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    fn set_password(&mut self, password: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // A recent entry's sanitized URL carries a placeholder, not a secret
-        let value = if password == PASSWORD_MASK || password == "[REDACTED]" {
-            ""
-        } else {
-            password
-        };
-        self.set_text(&self.password.clone(), value, window, cx);
-    }
-
-    /// Route a parsed URL's options into the controls that own them; the
-    /// rest stay in `extra_options`.
-    fn apply_options(
-        &mut self,
-        spec: &ConnectionSpec,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut rest = Vec::new();
-        self.tls = false;
-        let mut ssl_choice = SSL_DEFAULT;
-        for (key, value) in &spec.options {
-            match (&spec.engine, key.as_str()) {
-                (DatabaseType::PostgreSQL, "sslmode") => {
-                    match SSL_MODES.iter().find(|mode| **mode == value.as_str()) {
-                        Some(mode) => ssl_choice = mode,
-                        None => rest.push((key.clone(), value.clone())),
-                    }
-                }
-                (DatabaseType::CSV, "header") => {
-                    self.csv_header = value.eq_ignore_ascii_case("true")
-                }
-                (DatabaseType::CSV, "delimiter") => {
-                    let shown = if value == "\t" { "\\t" } else { value.as_str() };
-                    self.set_text(&self.delimiter.clone(), shown, window, cx);
-                }
-                (_, "ssl" | "tls" | "secure")
-                    if matches!(urls::tls_setting(&spec.engine), TlsSetting::Flag(_)) =>
-                {
-                    self.tls = matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "true" | "1" | "yes" | "on"
-                    );
-                }
-                _ => rest.push((key.clone(), value.clone())),
-            }
-        }
-        self.extra_options = rest;
-        self.ssl_mode.update(cx, |select, cx| {
-            select.set_selected_value(&ssl_choice, window, cx);
-        });
-        // Show the settings the URL changed
-        self.advanced_open = self.advanced_open
-            || ssl_choice != SSL_DEFAULT
-            || self.tls
-            || !self.extra_options.is_empty();
-    }
-
-    // ── Engines and defaults ──────────────────────────────────────────
-
-    /// Fill host, port and user with the engine's real defaults. A field the
-    /// user has changed from the previous engine's default is left alone.
-    fn apply_defaults(
-        &mut self,
-        engine: &DatabaseType,
-        previous: Option<&DatabaseType>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let defaults = urls::form_defaults(engine);
-        let old = previous.map(urls::form_defaults);
-        let fill = |this: &Self,
-                    input: &Entity<InputState>,
-                    old_default: Option<String>,
-                    new_default: String,
-                    window: &mut Window,
-                    cx: &mut Context<Self>| {
-            let current = this.text(input, cx);
-            let untouched = current.trim().is_empty()
-                || old_default.is_some_and(|old_default| old_default == current.trim());
-            if untouched {
-                this.set_text(input, &new_default, window, cx);
-            }
-        };
-        let port = |defaults: &urls::FormDefaults| {
-            defaults
-                .port
-                .map(|port| port.to_string())
-                .unwrap_or_default()
-        };
-        fill(
-            self,
-            &self.host.clone(),
-            old.map(|old| old.host.to_string()),
-            defaults.host.to_string(),
-            window,
-            cx,
-        );
-        fill(
-            self,
-            &self.port.clone(),
-            old.as_ref().map(port),
-            port(&defaults),
-            window,
-            cx,
-        );
-        fill(
-            self,
-            &self.user.clone(),
-            old.map(|old| old.user.to_string()),
-            defaults.user.to_string(),
-            window,
-            cx,
-        );
-        self.refresh_name_hint(window, cx);
-    }
-
-    pub(super) fn set_engine(
-        &mut self,
-        engine: DatabaseType,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let previous = match &self.kind {
-            Kind::Engine(db) => Some(db.clone()),
-            _ => None,
-        };
-        if previous.as_ref() == Some(&engine) {
-            return;
-        }
-        self.kind = Kind::Engine(engine.clone());
-        self.scheme = None;
-        self.extra_options.clear();
-        self.tls = false;
-        self.error = None;
-        self.touch(true, cx);
-        self.ssl_mode.update(cx, |select, cx| {
-            select.set_selected_value(&SSL_DEFAULT, window, cx);
-        });
-        self.apply_defaults(&engine, previous.as_ref(), window, cx);
-        self.focus(window, cx);
-        cx.notify();
-    }
-
-    /// The Name field's hint is the name Save would use.
-    fn refresh_name_hint(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let suggestion = self
-            .target(false, cx)
-            .ok()
-            .map(|target| urls::suggest_session_name(&target))
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "Untitled connection".to_string());
-        self.name.update(cx, |input, cx| {
-            input.set_placeholder(suggestion, window, cx)
-        });
-    }
-
-    // ── URL import ────────────────────────────────────────────────────
-
-    fn toggle_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.import_open = !self.import_open;
-        self.import_error = None;
-        if self.import_open {
-            // A URL on the clipboard saves the paste
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let text = text.trim().to_string();
-                if text.contains("://") && urls::parse_target(&text).is_some() {
-                    self.set_text(&self.import.clone(), &text, window, cx);
-                }
-            }
-            self.import.update(cx, |input, cx| input.focus(window, cx));
-        }
-        cx.notify();
-    }
-
-    pub(super) fn apply_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.text(&self.import, cx);
-        let (home, cwd) = environment_dirs();
-        match urls::import_target(&text, home.as_deref(), cwd.as_deref()) {
-            Ok(target) => {
-                // A pasted URL is a plain one: another subject, no pinned daemon
-                self.new_subject(cx);
-                self.show_target(target, window, cx);
-                self.set_text(&self.import.clone(), "", window, cx);
-                self.import_open = false;
-                self.import_error = None;
-                self.error = None;
-                self.focus(window, cx);
-            }
-            Err(message) => self.import_error = Some(message.into()),
-        }
-        cx.notify();
-    }
-
-    // ── Acting ────────────────────────────────────────────────────────
-
-    /// Everything the page needs to act on the form, or what is missing.
-    pub(super) fn submission(&self, saving: bool, cx: &App) -> Result<Submission, FieldError> {
-        let target = self.target(true, cx)?;
-        let typed = self.text(&self.name, cx).trim().to_string();
-        let name = if typed.is_empty() {
-            urls::suggest_session_name(&target)
-        } else {
-            typed.clone()
-        };
-        if saving {
-            let taken = AppState::global(cx)
-                .read(cx)
-                .store()
-                .read(|config| config.get_session(&name).is_some());
-            let own_name = matches!(&self.mode, FormMode::Edit { session } if *session == name);
-            if taken && !own_name {
-                return Err(FieldError {
-                    field: Field::Name,
-                    message: format!("A saved connection named “{name}” already exists").into(),
-                });
-            }
-        }
-        let pin = self.docker_daemon.as_ref().and_then(launcher::daemon_pin);
-        let url = urls::build_target_url(&target);
-        let (request, recent_url) = match &target {
-            Target::Docker(spec) => (
-                docker_request(self.docker_daemon.as_ref(), spec),
-                spec.to_target().render(),
-            ),
-            _ => (
-                ConnectRequest::url(url.clone()),
-                dbcrust_gui_core::dbcrust_core::password_sanitizer::sanitize_connection_url(&url),
-            ),
-        };
-        Ok(Submission {
-            url,
-            request,
-            identity: TargetIdentity::from_target(&target, pin.as_deref()),
-            recent_url,
-            generation: self.generation,
-            attempt_key: self.attempt_key(),
-            revision: self.fields_revision,
-            subject: if typed.is_empty() {
-                urls::describe_target(&target)
-            } else {
-                typed
-            },
-            name,
-            read_only: self.effective_read_only(cx),
-            env: self.env.clone(),
-            mode: self.mode.clone(),
-        })
-    }
-
-    fn act(
-        &mut self,
-        saving: bool,
-        event: impl FnOnce(Submission) -> FormEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if attempts::is_busy(&self.attempt_key(), cx) {
-            return;
-        }
-        // One Save of this subject at a time
-        if saving && self.saving == Some(self.generation) {
-            return;
-        }
-        match self.submission(saving, cx) {
-            Ok(submission) => {
-                self.error = None;
-                if saving {
-                    self.saving = Some(submission.generation);
-                }
-                cx.emit(event(submission));
-            }
-            Err(error) => {
-                let input = match error.field {
-                    Field::Name => &self.name,
-                    Field::Host => &self.host,
-                    Field::Port => &self.port,
-                    Field::Path => &self.path,
-                    Field::Container => &self.container,
-                };
-                input.update(cx, |input, cx| input.focus(window, cx));
-                self.error = Some(error);
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A Vault target that is not complete yet needs its wizard first
-        if self.kind == Kind::Vault && self.vault.as_ref().is_none_or(|spec| !spec.is_complete()) {
-            self.open_vault(window, cx);
-            return;
-        }
-        self.act(false, FormEvent::Connect, window, cx);
-    }
-
-    fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.act(false, FormEvent::Test, window, cx);
-    }
-
-    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.act(true, FormEvent::Save, window, cx);
-    }
-
-    fn open_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let spec = self.vault.clone().unwrap_or_default();
-        vault::open_wizard(spec, self.effective_read_only(cx), window, cx);
-    }
-
-    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+/// Edit (or, with `copy`, duplicate) list entry `key` in the form.
+pub fn edit_entry(s: &mut App, key: &str, copy: bool) {
+    let listing = s.home.listing();
+    let Some(entry) = listing.entry(key).cloned() else {
+        return;
+    };
+    let meta = s.home.meta(key);
+    let mut f = Form::new();
+    f.env = meta.env_tag();
+    f.read_only = meta.read_only;
+    match entry.source {
+        Source::Session(i) => {
+            let Some(session) = s.home.sessions.get(i).cloned() else {
                 return;
             };
-            if let Some(path) = paths.into_iter().next() {
-                this.update_in(cx, |this, window, cx| this.choose_file(path, window, cx))
-                    .ok();
-            }
-        })
-        .detach();
-    }
-
-    /// Use a picked file; a file of another format switches the engine
-    /// (`.csv` picked while SQLite is selected, …).
-    fn choose_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let path = path.to_string_lossy().into_owned();
-        if let Some((engine, defaults)) = urls::detect_file_engine(&path) {
-            if self.kind != Kind::Engine(engine.clone()) {
-                self.engine_select.update(cx, |select, cx| {
-                    select.set_selected_value(&engine, window, cx);
-                });
-                self.set_engine(engine.clone(), window, cx);
-            }
-            if engine == DatabaseType::CSV {
-                let tab = defaults
+            let Some(saved) = s.store.read(|c| c.get_session(&session.name).cloned()) else {
+                return;
+            };
+            f.mode = if copy {
+                Mode::New
+            } else {
+                Mode::Edit {
+                    session: session.name.clone(),
+                }
+            };
+            f.name.replace_text(if copy {
+                format!("{} copy", session.name)
+            } else {
+                session.name.clone()
+            });
+            let option = |k: &str| saved.options.get(k).cloned();
+            if let Some(container) = saved.host.strip_prefix("DOCKER:") {
+                f.kind = Kind::Docker;
+                f.container.replace_text(container.to_string());
+                f.user.replace_text(saved.user.clone());
+                f.database.replace_text(saved.dbname.clone());
+                let mut options: Vec<(String, String)> = saved
+                    .options
                     .iter()
-                    .any(|(key, value)| *key == "delimiter" && *value == "\t");
-                self.set_text(
-                    &self.delimiter.clone(),
-                    if tab { "\\t" } else { "" },
-                    window,
-                    cx,
-                );
+                    .filter(|(k, _)| !k.starts_with("vault_"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                options.sort();
+                f.options = options;
+            } else if let (Some(mount), Some(database), Some(role)) = (
+                option("vault_mount"),
+                option("vault_database"),
+                option("vault_role"),
+            ) {
+                f.kind = Kind::Vault;
+                f.vault = Some(VaultSpec {
+                    role,
+                    mount,
+                    database,
+                });
+            } else {
+                let engine = saved.database_type.clone();
+                f.kind = Kind::Engine(engine.clone());
+                let mut spec = ConnectionSpec::new(engine.clone());
+                if engine.is_file_based() {
+                    spec.path = saved.file_path.clone().unwrap_or_default();
+                } else {
+                    spec.host = saved.host.clone();
+                    spec.port = Some(saved.port).filter(|p| *p != 0);
+                    spec.user = saved.user.clone();
+                    spec.database = saved.dbname.clone();
+                }
+                let mut options: Vec<(String, String)> = saved
+                    .options
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("vault_"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                options.sort();
+                spec.options = options;
+                f.show(Target::Database(spec));
             }
         }
-        self.set_text(&self.path.clone(), &path, window, cx);
-        self.touch(true, cx);
-        self.error = None;
-        cx.notify();
+        Source::Recent(i) => {
+            let Some(recent) = s.home.recents.get(i).cloned() else {
+                return;
+            };
+            let url = recent
+                .url
+                .split(" # ")
+                .next()
+                .unwrap_or(&recent.url)
+                .to_string();
+            if let Some(target) = urls::parse_target(&url) {
+                f.show(target);
+            }
+            f.name.replace_text(String::new());
+        }
+        Source::Docker(i) => {
+            let DockerListState::Ready { containers, .. } = &s.home.docker else {
+                return;
+            };
+            let Some(c) = containers.get(i) else { return };
+            f.kind = Kind::Docker;
+            f.container.replace_text(c.name.clone());
+            f.docker_daemon = s.home.daemon.clone();
+            f.name.replace_text(c.name.clone());
+        }
     }
+    s.home.form = f;
+    s.home.pane = Pane::Form;
+    s.home.form.focus_first = true;
 }
 
-fn environment_dirs() -> (Option<String>, Option<String>) {
-    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|dir| dir.to_string_lossy().into_owned());
-    (home, cwd)
+fn effective_read_only(s: &App) -> bool {
+    s.home.form.read_only || super::forced_read_only(s)
 }
 
-/// The request that connects to a container with the form's user, password,
-/// database and options. Through `daemon` (the one that listed the container)
-/// when there is one.
+struct Submission {
+    request: ConnectRequest,
+    identity: TargetIdentity,
+    url: String,
+    recent_url: String,
+    name: String,
+    subject: String,
+}
+
+fn submission(s: &mut App, saving: bool) -> Option<Submission> {
+    let f = &s.home.form;
+    let target = match f.target(true) {
+        Ok(t) => t,
+        Err(e) => {
+            s.home.form.error = Some(e);
+            return None;
+        }
+    };
+    let typed = f.name.text.trim().to_string();
+    let name = if typed.is_empty() {
+        urls::suggest_session_name(&target)
+    } else {
+        typed.clone()
+    };
+    if saving {
+        let taken = s.store.read(|c| c.get_session(&name).is_some());
+        let own = matches!(&f.mode, Mode::Edit { session } if *session == name);
+        if taken && !own {
+            s.home.form.error = Some((
+                Field::Name,
+                format!("A saved connection named “{name}” already exists"),
+            ));
+            return None;
+        }
+    }
+    let pin = f.docker_daemon.as_ref().and_then(launcher::daemon_pin);
+    let url = urls::build_target_url(&target);
+    let (request, recent_url) = match &target {
+        Target::Docker(spec) => (
+            docker_request(f.docker_daemon.as_ref(), spec),
+            spec.to_target().render(),
+        ),
+        _ => (
+            ConnectRequest::url(url.clone()),
+            dbcrust_gui_core::dbcrust_core::password_sanitizer::sanitize_connection_url(&url),
+        ),
+    };
+    let read_only = effective_read_only(s);
+    let vault = s.home.vault_addr.clone();
+    Some(Submission {
+        request: request.read_only(read_only).vault_addr(vault),
+        identity: TargetIdentity::from_target(&target, pin.as_deref()),
+        url,
+        recent_url,
+        subject: if typed.is_empty() {
+            urls::describe_target(&target)
+        } else {
+            typed
+        },
+        name,
+    })
+}
+
 fn docker_request(daemon: Option<&DockerDaemon>, spec: &DockerSpec) -> ConnectRequest {
     let target = spec.to_target();
     let Some(daemon) = daemon else {
@@ -1247,24 +472,120 @@ fn docker_request(daemon: Option<&DockerDaemon>, spec: &DockerSpec) -> ConnectRe
         info.username = target.user.clone();
         info.password = target.password.clone();
         info.database = target.database.clone();
-        // The pin travels in the options: keep it, add the user's
         info.options.extend(target.options.clone());
         info.use_tls = target.use_tls;
     }
     request
 }
 
-/// Save a session without connecting: parse the URL the way DBCrust does,
-/// write it to `sessions.toml`, and drop the old name of a renamed one.
-/// Passwords are not part of a saved session.
-pub(super) fn save_session(
-    store: &ConfigStore,
+/// ⌘↵ / Connect.
+pub fn connect(s: &mut App, _tx: &mut Tx) {
+    if matches!(s.home.form.kind, Kind::Vault)
+        && !s
+            .home
+            .form
+            .vault
+            .as_ref()
+            .is_some_and(VaultSpec::is_complete)
+    {
+        super::vault::open(s);
+        return;
+    }
+    let Some(sub) = submission(s, false) else {
+        return;
+    };
+    let key = s.home.form.attempt_key();
+    let env = s.home.form.env.clone();
+    if env.is_some() || s.home.form.read_only {
+        let mut meta = s.home.meta(&launcher::recent_key(&sub.recent_url));
+        meta.set_env(env.clone());
+        meta.read_only = s.home.form.read_only;
+        super::set_meta(s, meta);
+    }
+    attempts::start(
+        s,
+        attempts::AttemptKind::Connect,
+        key,
+        sub.subject,
+        sub.request,
+        Some(sub.identity),
+        env,
+    );
+}
+
+pub fn test(s: &mut App) {
+    let Some(sub) = submission(s, false) else {
+        return;
+    };
+    let key = attempts::test_target(&s.home.form.attempt_key());
+    attempts::start(
+        s,
+        attempts::AttemptKind::Test,
+        key,
+        sub.subject,
+        sub.request,
+        Some(sub.identity),
+        None,
+    );
+}
+
+/// Save: write the session (no password) without connecting.
+pub fn save(s: &mut App) {
+    if matches!(s.home.form.kind, Kind::Vault) {
+        s.notices.info(
+            "Connect first, then save the session from the workspace",
+            None,
+        );
+        return;
+    }
+    let Some(sub) = submission(s, true) else {
+        return;
+    };
+    let renamed_from = match &s.home.form.mode {
+        Mode::Edit { session } if *session != sub.name => Some(session.clone()),
+        _ => None,
+    };
+    let store = s.store.clone();
+    let (name, url) = (sub.name.clone(), sub.url.clone());
+    let generation = s.home.form.generation;
+    let env = s.home.form.env.clone();
+    let read_only = s.home.form.read_only;
+    s.home.form.saving = true;
+    s.tasks.blocking(
+        move || save_session(&store, &name, &url, renamed_from.clone()).map(|()| renamed_from),
+        move |s, result, _| {
+            s.home.form.saving = false;
+            match result {
+                Ok(renamed_from) => {
+                    let key = launcher::session_key(&sub.name);
+                    if let Some(old) = renamed_from {
+                        s.home.launcher.rename(&launcher::session_key(&old), &key);
+                    }
+                    let mut meta = s.home.meta(&key);
+                    meta.set_env(env);
+                    meta.read_only = read_only;
+                    super::set_meta(s, meta);
+                    super::reload_from_store(s);
+                    if s.home.form.generation == generation {
+                        s.home.filter = launcher::Filter::All;
+                        s.home.search.replace_text("");
+                        super::select(s, key);
+                    }
+                    s.notices.success(format!("Saved “{}”", sub.name), None);
+                }
+                Err(e) => s.notices.error("Couldn't save", e),
+            }
+        },
+    );
+}
+
+fn save_session(
+    store: &dbcrust_gui_core::ConfigStore,
     name: &str,
     url: &str,
     renamed_from: Option<String>,
-) -> GuiResult<()> {
+) -> Result<(), String> {
     let info = match dbcrust_gui_core::dbcrust_docker::docker::DockerTarget::parse(url) {
-        // A container keeps its user, database, options and TLS, but no password
         Some(target) => {
             let mut info = target.to_connection_info();
             if target.use_tls {
@@ -1273,7 +594,7 @@ pub(super) fn save_session(
             info
         }
         None => ConnectionInfo::parse_url(url)
-            .map_err(|e| GuiError::Storage(format!("Could not read this connection: {e}")))?,
+            .map_err(|e| format!("Could not read this connection: {e}"))?,
     };
     store
         .update_sessions(|config| -> Result<(), Box<dyn std::error::Error>> {
@@ -1283,781 +604,905 @@ pub(super) fn save_session(
             }
             Ok(())
         })
-        .map_err(|e| GuiError::Storage(format!("Could not save “{name}”: {e}")))
+        .map_err(|e| format!("Could not save “{name}”: {e}"))
 }
 
-impl Focusable for ConnectionForm {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
+fn form_mut(s: &mut App) -> &mut Form {
+    &mut s.home.form
 }
 
-// ── Rendering ─────────────────────────────────────────────────────────
-
-impl ConnectionForm {
-    fn form(&self) -> Form {
-        v_form().columns(6).label_text_size(rems(0.75))
+/// A text field of the form.
+fn field(
+    k: &Kit,
+    label: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    access: fn(&mut App) -> &mut TextEdit,
+    error: Option<&str>,
+    width: Option<f32>,
+) -> El {
+    let c = &k.c;
+    let mut input = TextInput::new(edit)
+        .width(None)
+        .placeholder(placeholder.to_string())
+        .label(label.to_string())
+        .invalid(error.is_some())
+        .on_edit(access)
+        .on_change(|s: &mut App, _tx: &mut Tx| form_mut(s).changed());
+    if edit.is_secure() {
+        input = input.secure();
     }
-
-    fn field_error(&self, field: Field, cx: &App) -> Option<AnyElement> {
-        self.error
-            .as_ref()
-            .filter(|error| error.field == field)
-            .map(|error| {
-                div()
-                    .mt_1()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(error.message.clone())
-                    .into_any_element()
-            })
-    }
-
-    /// An input with the message of its field underneath.
-    fn with_error(&self, field: Field, input: impl IntoElement, cx: &App) -> AnyElement {
-        v_flex()
-            .w_full()
-            .child(input)
-            .children(self.field_error(field, cx))
-            .into_any_element()
-    }
-
-    fn render_title(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (title, subtitle) = match &self.mode {
-            FormMode::New => (
-                "New connection".to_string(),
-                "Connect once, or save it to keep it in the list.",
-            ),
-            FormMode::Edit { session } => (
-                format!("Edit “{session}”"),
-                "Changes apply the next time you connect.",
-            ),
-        };
-        h_flex()
-            .items_start()
-            .justify_between()
-            .gap_4()
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(22.))
-                            .line_height(relative(1.2))
-                            .font_semibold()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(subtitle),
-                    ),
-            )
-            .child(
-                Button::new("paste-url")
-                    .outline()
-                    .icon(IconName::ClipboardPaste)
-                    .label("Paste connection URL…")
-                    .selected(self.import_open)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_import(window, cx))),
-            )
-    }
-
-    fn render_import(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.import_open {
-            return None;
-        }
-        let theme = cx.theme();
-        Some(
-            v_flex()
-                .w_full()
-                .gap_2()
-                .p_3()
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted.opacity(0.35))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                    "Paste a URL (postgres://, mysql://, sqlite://, mongodb://, \
-                             docker://, vault://…) or the path of a data file. The fields \
-                             below are filled in; options they have no control for are kept.",
-                ))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.import).cleanable(true)),
-                        )
-                        .child(
-                            Button::new("apply-import")
-                                .primary()
-                                .label("Fill form")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.apply_import(window, cx)
-                                    }),
-                                ),
-                        ),
-                )
-                .children(
-                    self.import_error
-                        .clone()
-                        .map(|message| div().text_xs().text_color(theme.danger).child(message)),
-                )
-                .into_any_element(),
+    let mut column = col()
+        .gap(6.0)
+        .min_w(0.0)
+        .child(
+            text(label.to_string())
+                .font(k.ty.text_small_medium)
+                .color(c.text_muted),
         )
+        .child(input.build(k));
+    if let Some(e) = error {
+        column = column.child(
+            text(e.to_string())
+                .font(k.ty.text_small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
     }
+    match width {
+        Some(w) => column.w(w),
+        None => column.grow(1.0).shrink().min_w(0.0),
+    }
+}
 
-    /// A read-only look-alike of the engine picker for Docker and Vault
-    /// targets, which are sources, not engines.
-    fn render_source(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (badge, label) = match self.kind {
-            Kind::Docker => (docker_badge(22., cx), "Docker container"),
-            _ => (vault_badge(22., cx), "Vault dynamic credentials"),
-        };
-        h_flex()
+fn section(k: &Kit, title: &str, body: El) -> El {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(widgets::eyebrow(k, title, None))
+        .child(body)
+}
+
+fn engine_label(db: &DatabaseType) -> String {
+    db.display_name().to_string()
+}
+
+pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let f = &s.home.form;
+    let err = |field: Field| {
+        f.error
+            .as_ref()
+            .filter(|(ff, _)| *ff == field)
+            .map(|(_, m)| m.as_str())
+    };
+    let (title, subtitle) = match &f.mode {
+        Mode::New => (
+            "New connection".to_string(),
+            "Connect once, or save it to keep it in the list.".to_string(),
+        ),
+        Mode::Edit { session } => (
+            format!("Edit “{session}”"),
+            "Changes apply the next time you connect.".to_string(),
+        ),
+    };
+    let mut content = col().w_full().max_w(640.0).gap(22.0);
+    content = content.child(
+        row()
             .w_full()
-            .h(px(32.))
-            .px_2p5()
-            .gap_2p5()
-            .items_center()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted.opacity(0.3))
-            .text_sm()
-            .child(badge)
-            .child(div().flex_1().child(label))
+            .items_start()
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Source"),
+                col()
+                    .grow(1.0)
+                    .gap(4.0)
+                    .child(
+                        text(title)
+                            .font(crate::theme::ty::PAGE_TITLE)
+                            .color(c.text_base),
+                    )
+                    .child(text(subtitle).font(k.ty.ui).color(c.text_muted)),
             )
-            .into_any_element()
+            .child(
+                Button::new(if f.url_open {
+                    "Hide URL"
+                } else {
+                    "Paste connection URL…"
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&icons::LINK)
+                .on_press_tx(|s: &mut App, tx: &mut Tx| toggle_url(s, tx))
+                .build(k),
+            ),
+    );
+    if f.url_open {
+        let mut box_ = col()
+            .w_full()
+            .gap(8.0)
+            .padding(14.0)
+            .radius(10.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .child(text("Paste a URL (postgres://, mysql://, sqlite://, mongodb://, docker://, vault://…) or the path of a data file. The fields below fill in from it.").font(k.ty.text_small).color(c.text_muted).wrap())
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        row().grow(1.0).min_w(0.0).child(
+                            TextInput::new(&f.url).width(None)
+                                .placeholder("postgres://user@localhost:5432/app")
+                                .label("Connection URL")
+                                .on_edit(|s: &mut App| &mut s.home.form.url)
+                                .on_submit(|s: &mut App, _tx: &mut Tx| import_url(s))
+                                .build(k),
+                        ),
+                    )
+                    .child(Button::new("Fill form").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).on_press(|s: &mut App| import_url(s)).build(k)),
+            );
+        if let Some(e) = &f.url_error {
+            box_ = box_.child(
+                text(e.clone())
+                    .font(k.ty.text_small)
+                    .color(c.danger.fg)
+                    .wrap(),
+            );
+        }
+        content = content.child(box_);
     }
 
-    fn render_fields(&self, cx: &Context<Self>) -> AnyElement {
-        let suggestion = self
-            .target(false, cx)
-            .ok()
-            .map(|target| urls::suggest_session_name(&target))
-            .filter(|name| !name.trim().is_empty());
-        let name = self.with_error(Field::Name, Input::new(&self.name).cleanable(true), cx);
-        let engine: AnyElement = match &self.kind {
-            Kind::Engine(_) => Select::new(&self.engine_select)
-                .search_placeholder("Search engines…")
-                .menu_max_h(px(500.))
-                .placeholder("Choose an engine")
-                .into_any_element(),
-            _ => self.render_source(cx),
-        };
-        let mut form =
-            self.form()
-                .child(field().label("Name").col_span(6).child(name).description(
-                    match suggestion {
-                        Some(suggestion) => {
-                            format!("Shown in the list. Empty saves it as “{suggestion}”.")
-                        }
-                        None => "Shown in the list when you save it.".to_string(),
-                    },
-                ))
-                .child(field().label("Engine").col_span(6).child(engine));
+    // Name + engine
+    let suggestion = f
+        .target(false)
+        .ok()
+        .map(|t| urls::suggest_session_name(&t))
+        .unwrap_or_default();
+    let name_field = col().grow(1.0).shrink().min_w(0.0).child(field(
+        k,
+        "Name",
+        &f.name,
+        &suggestion,
+        |s| &mut s.home.form.name,
+        err(Field::Name),
+        None,
+    ));
+    let engine_field: El = match &f.kind {
+        Kind::Engine(engine) => {
+            let engines = urls::connectable_engines();
+            let servers: Vec<(&str, String)> = engines
+                .iter()
+                .filter(|e| !e.is_file_based())
+                .map(|e| ("Servers", engine_label(e)))
+                .collect();
+            let files: Vec<(&str, String)> = engines
+                .iter()
+                .filter(|e| e.is_file_based())
+                .map(|e| ("Files", engine_label(e)))
+                .collect();
+            let grouped: Vec<(&str, &str)> = servers
+                .iter()
+                .chain(files.iter())
+                .map(|(g, n)| (*g, n.as_str()))
+                .collect();
+            let current = engine_label(engine);
+            let select = Select::grouped("engine", &grouped)
+                .appearance(SelectAppearance::Field)
+                .width(240.0)
+                .label("Engine")
+                .current(Some(&current))
+                .open(f.engine_open)
+                .on_toggle(|s: &mut App| s.home.form.engine_open = !s.home.form.engine_open)
+                .on_close(|s: &mut App| s.home.form.engine_open = false)
+                .on_choose(|s: &mut App, v: &str, _tx: &mut Tx| choose_engine(s, v))
+                .build(k, layer);
+            col()
+                .w(240.0)
+                .gap(6.0)
+                .child(
+                    text("Engine")
+                        .font(k.ty.text_small_medium)
+                        .color(c.text_muted),
+                )
+                .child(select)
+        }
+        Kind::Docker => source_box(k, &icons::CONTAINER, "Docker container"),
+        Kind::Vault => source_box(k, &icons::KEY, "Vault dynamic credentials"),
+    };
+    content = content.child(
+        row()
+            .w_full()
+            .gap(14.0)
+            .items_start()
+            .child(name_field)
+            .child(engine_field),
+    );
 
-        match &self.kind {
-            Kind::Engine(db) if db.is_file_based() => {
-                let browse = Button::new("browse")
-                    .ghost()
-                    .xsmall()
-                    .label("Browse…")
-                    .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)));
-                let defaults = urls::form_defaults(db);
-                form = form.child(
-                    field()
-                        .label(format!("{} file", db.display_name()))
-                        .col_span(6)
-                        .child(self.with_error(
-                            Field::Path,
-                            Input::new(&self.path).suffix(browse),
-                            cx,
+    // Target fields
+    let mut target = col().w_full().gap(14.0);
+    match &f.kind {
+        Kind::Engine(engine) if engine.is_file_based() => {
+            let defaults = urls::form_defaults(engine);
+            let browse = Button::new("Browse…")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut App, tx: &mut Tx| browse(s, tx))
+                .build(k);
+            target = target.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_end()
+                    .child(field(
+                        k,
+                        &format!("{} file", engine.display_name()),
+                        &f.path,
+                        defaults.path_hint,
+                        |s| &mut s.home.form.path,
+                        err(Field::Path),
+                        None,
+                    ))
+                    .child(browse),
+            );
+            if *engine == DatabaseType::CSV {
+                target = target.child(
+                    row()
+                        .w_full()
+                        .gap(14.0)
+                        .items_end()
+                        .child(field(
+                            k,
+                            "Delimiter",
+                            &f.delimiter,
+                            "Empty means a comma; \\t is a tab",
+                            |s| &mut s.home.form.delimiter,
+                            None,
+                            Some(240.0),
                         ))
-                        .description(format!("For example {}", defaults.path_hint)),
+                        .child(
+                            Switch::new(f.header)
+                                .label("First row holds the column names")
+                                .on_toggle(|s: &mut App| {
+                                    s.home.form.header = !s.home.form.header;
+                                    s.home.form.changed();
+                                })
+                                .build(k)
+                                .mb(6.0),
+                        ),
                 );
-                if *db == DatabaseType::CSV {
-                    form = form
-                        .child(
-                            field()
-                                .label("Delimiter")
-                                .col_span(2)
-                                .child(Input::new(&self.delimiter))
-                                .description("Empty means a comma; \\t is a tab"),
-                        )
-                        .child(
-                            field().label("Header").col_span(4).child(
-                                h_flex().h(px(32.)).child(
-                                    Switch::new("csv-header")
-                                        .checked(self.csv_header)
-                                        .label("First row holds the column names")
-                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.csv_header = *checked;
-                                            this.touch(true, cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                            ),
-                        );
-                }
             }
-            Kind::Engine(db) => {
-                let defaults = urls::form_defaults(db);
-                form = form
-                    .child(field().label("Host").col_span(4).child(self.with_error(
-                        Field::Host,
-                        Input::new(&self.host),
-                        cx,
-                    )))
-                    .child(field().label("Port").col_span(2).child(self.with_error(
-                        Field::Port,
-                        Input::new(&self.port),
-                        cx,
-                    )))
-                    .child(
-                        field()
-                            .label("User")
-                            .col_span(3)
-                            .child(Input::new(&self.user)),
-                    )
-                    .child(
-                        field().label(urls::secret_label(db)).col_span(3).child(
-                            Input::new(&self.password)
-                                .mask_toggle()
-                                .content_type(InputContentType::Password),
-                        ),
-                    );
-                if let Some(hint) = defaults.database_hint {
-                    form = form.child(
-                        field()
-                            .label("Database")
-                            .col_span(6)
-                            .child(Input::new(&self.database))
-                            .description(hint),
-                    );
-                }
+        }
+        Kind::Engine(engine) => {
+            let defaults = urls::form_defaults(engine);
+            target = target.child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_start()
+                    .child(field(
+                        k,
+                        "Host",
+                        &f.host,
+                        "localhost",
+                        |s| &mut s.home.form.host,
+                        err(Field::Host),
+                        None,
+                    ))
+                    .child(field(
+                        k,
+                        "Port",
+                        &f.port,
+                        &defaults.port.map(|p| p.to_string()).unwrap_or_default(),
+                        |s| &mut s.home.form.port,
+                        err(Field::Port),
+                        Some(110.0),
+                    )),
+            );
+            target = target.child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_start()
+                    .child(field(
+                        k,
+                        "User",
+                        &f.user,
+                        defaults.user,
+                        |s| &mut s.home.form.user,
+                        None,
+                        None,
+                    ))
+                    .child(secret_field(k, urls::secret_label(engine), f)),
+            );
+            if let Some(hint) = defaults.database_hint {
+                target = target.child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(field(
+                            k,
+                            "Database",
+                            &f.database,
+                            "",
+                            |s| &mut s.home.form.database,
+                            None,
+                            None,
+                        ))
+                        .child(text(hint).font(k.ty.text_small).color(c.text_faint).wrap()),
+                );
             }
-            Kind::Docker => {
-                form = form
+        }
+        Kind::Docker => {
+            target = target
+                .child(field(k, "Container", &f.container, "my-postgres", |s| &mut s.home.form.container, err(Field::Container), None))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_start()
+                        .child(field(k, "User", &f.user, "from the container", |s| &mut s.home.form.user, None, None))
+                        .child(secret_field(k, "Password", f))
+                        .child(field(k, "Database", &f.database, "from the container", |s| &mut s.home.form.database, None, None)),
+                )
+                .child(text("User, password and database come from the container's environment unless you set them here.").font(k.ty.text_small).color(c.text_faint).wrap());
+        }
+        Kind::Vault => {
+            let role = f
+                .vault
+                .as_ref()
+                .map(urls::build_vault_url)
+                .unwrap_or_else(|| "Not chosen yet".into());
+            target = target.child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .padding(12.0)
+                    .radius(8.0)
+                    .fill(c.layer_01)
                     .child(
-                        field()
-                            .label("Container")
-                            .col_span(6)
-                            .child(self.with_error(
-                                Field::Container,
-                                Input::new(&self.container),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        field()
-                            .label("User")
-                            .col_span(3)
-                            .child(Input::new(&self.user)),
-                    )
-                    .child(
-                        field().label("Password").col_span(3).child(
-                            Input::new(&self.password)
-                                .mask_toggle()
-                                .content_type(InputContentType::Password),
-                        ),
-                    )
-                    .child(
-                        field()
-                            .label("Database")
-                            .col_span(6)
-                            .child(Input::new(&self.database))
-                            .description(
-                                "User, password and database come from the container's \
-                                 environment unless you set them here.",
-                            ),
-                    );
-            }
-            Kind::Vault => {
-                let summary = self
-                    .vault
-                    .as_ref()
-                    .filter(|spec| spec.is_complete())
-                    .map(urls::build_vault_url);
-                form = form.child(
-                    field().label("Role").col_span(6).child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
+                        col()
+                            .grow(1.0)
+                            .gap(2.0)
                             .child(
-                                div().flex_1().min_w_0().child(match summary {
-                                    Some(url) => mono(url, cx).into_any_element(),
-                                    None => div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Not chosen yet")
-                                        .into_any_element(),
-                                }),
+                                text("Role")
+                                    .font(k.ty.text_small_medium)
+                                    .color(c.text_muted),
                             )
                             .child(
-                                Button::new("open-vault")
-                                    .outline()
-                                    .label("Choose…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_vault(window, cx)
-                                    })),
+                                text(role)
+                                    .font(rune::TextStyle {
+                                        size: 12.5,
+                                        ..k.ty.mono
+                                    })
+                                    .color(c.text_base),
                             ),
-                    ),
-                );
-            }
-        }
-        form.into_any_element()
-    }
-
-    /// Encryption summary, its disclosure, and the options kept from a URL.
-    fn render_encryption(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        // The TLS control of the kind, and what its settings say
-        let (tls_control, summary) = match &self.kind {
-            Kind::Engine(db) => {
-                let Ok(Target::Database(spec)) = self.target(false, cx) else {
-                    return None;
-                };
-                (urls::tls_setting(db), urls::tls_summary(&spec))
-            }
-            Kind::Docker => (
-                TlsSetting::Flag("ssl"),
-                Some(
-                    if self.tls {
-                        "On · encrypted with TLS"
-                    } else {
-                        "Default · the container's engine decides"
-                    }
-                    .to_string(),
-                ),
-            ),
-            Kind::Vault => return None,
-        };
-        let kept = urls::describe_kept_options(&self.extra_options);
-        if summary.is_none() && kept.is_none() {
-            return None;
-        }
-        let theme = cx.theme();
-        let open = self.advanced_open;
-        let controls = match tls_control {
-            TlsSetting::SslMode => Some(
-                field()
-                    .label("SSL mode")
-                    .col_span(6)
-                    .child(Select::new(&self.ssl_mode).placeholder(SSL_DEFAULT)),
-            ),
-            TlsSetting::Flag(_) => Some(
-                field().label("Encryption").col_span(6).child(
-                    h_flex().h(px(32.)).child(
-                        Switch::new("tls")
-                            .checked(self.tls)
-                            .label("Use TLS")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.tls = *checked;
-                                this.touch(true, cx);
-                                cx.notify();
-                            })),
-                    ),
-                ),
-            ),
-            TlsSetting::None => None,
-        };
-        Some(
-            v_flex()
-                .w_full()
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    h_flex()
-                        .id("encryption-toggle")
-                        .px_3()
-                        .min_h(px(44.))
-                        .gap_3()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.advanced_open = !this.advanced_open;
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(IconName::ShieldCheck)
-                                .size(px(16.))
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().font_medium().child("Encryption"))
-                                .children(summary.map(|summary| {
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(summary)
-                                })),
-                        )
-                        .child(
-                            Icon::new(if open {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .size(px(14.))
-                            .text_color(theme.muted_foreground),
-                        ),
-                )
-                .when(open, |this| {
-                    this.child(
-                        v_flex()
-                            .px_3()
-                            .pb_3()
-                            .gap_2()
-                            .children(controls.map(|control| self.form().child(control)))
-                            .children(kept.map(|kept| {
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(kept)
-                            })),
                     )
-                })
-                .into_any_element(),
-        )
+                    .child(
+                        Button::new("Choose…")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App| super::vault::open(s))
+                            .build(k),
+                    ),
+            );
+            if let Some(e) = err(Field::Vault) {
+                target = target.child(text(e.to_string()).font(k.ty.text_small).color(c.danger.fg));
+            }
+        }
+    }
+    content = content.child(section(k, "Where", target));
+
+    // Encryption
+    if let Kind::Engine(engine) = &f.kind {
+        let mut spec = ConnectionSpec::new(engine.clone());
+        spec.options = f.options.clone();
+        if let Some(summary) = urls::tls_summary(&spec) {
+            content = content.child(tls_card(k, f, engine, &spec, summary, layer));
+        }
     }
 
-    fn render_environment(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (selected_bg, hover_bg) = (theme.secondary, theme.list_hover);
-        let current = self.env.as_ref().map(|tag| tag.label.clone());
-        let pill = |label: &'static str, color: Option<EnvColor>| {
-            let selected = match (&current, color) {
-                (None, None) => true,
-                (Some(current), Some(_)) => current.eq_ignore_ascii_case(label),
-                _ => false,
-            };
-            let tag = color.map(|color| EnvTag {
+    // Environment and access
+    let forced = super::forced_read_only(s);
+    let mut pills = row().gap(6.0).flex_wrap();
+    pills = pills.child(env_pill(k, "None", None, f.env.is_none(), |s| {
+        s.home.form.env = None
+    }));
+    for (label, color) in launcher::ENVIRONMENT_PRESETS {
+        let selected = f.env.as_ref().is_some_and(|t| t.label == label);
+        pills = pills.child(env_pill(k, label, Some(color), selected, move |s| {
+            s.home.form.env = Some(EnvTag {
                 label: label.to_string(),
                 color,
-            });
-            h_flex()
-                .id(SharedString::from(format!("env-{label}")))
-                .h(px(28.))
-                .px_2p5()
-                .gap_1p5()
-                .items_center()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if selected {
-                    theme.ring.opacity(0.6)
-                } else {
-                    theme.border
-                })
-                .text_sm()
-                .cursor_pointer()
-                .when(selected, |this| this.bg(selected_bg).font_medium())
-                .when(!selected, |this| {
-                    this.text_color(theme.muted_foreground)
-                        .hover(move |style| style.bg(hover_bg))
-                })
-                .children(
-                    color.map(|color| div().size(px(8.)).rounded_full().bg(env_swatch(color, cx))),
-                )
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.env = tag.clone();
-                    this.touch(false, cx);
-                    cx.notify();
-                }))
-        };
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(group_label("Environment", cx))
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .child(pill("None", None))
-                    .children(
-                        ENVIRONMENT_PRESETS
-                            .iter()
-                            .map(|(label, color)| pill(label, Some(*color))),
-                    ),
-            )
-            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "Shown next to the connection everywhere, so production never looks like local.",
-            ))
-            .into_any_element()
-    }
-
-    fn render_read_only(&self, cx: &Context<Self>) -> AnyElement {
-        let forced = Self::forced_read_only(cx);
-        v_flex()
-            .gap_1()
-            .child(
-                Switch::new("read-only")
-                    .checked(self.effective_read_only(cx))
-                    .disabled(forced)
-                    .label("Read-only")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.read_only = *checked;
-                        this.touch(true, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if forced {
-                        "Settings make every connection read-only."
-                    } else {
-                        "Blocks writes, and opens the connection read-only where the engine \
-                         supports it."
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let busy = attempts::is_busy(&self.attempt_key(), cx);
-        let saving = self.saving == Some(self.generation);
-        let target = self
-            .target(false, cx)
-            .ok()
-            .filter(|target| match target {
-                Target::Docker(spec) => !spec.container.is_empty(),
-                Target::Vault(spec) => spec.is_complete(),
-                Target::Database(spec) => spec.engine.is_file_based() || !spec.host.is_empty(),
             })
-            .map(|target| urls::build_masked_target_url(&target));
-        let left = match target {
-            Some(text) => h_flex()
-                .gap_2()
-                .items_center()
-                .min_w_0()
+        }));
+    }
+    let access = col()
+        .w_full()
+        .gap(14.0)
+        .child(col().gap(8.0).child(pills).child(text("Shown next to the connection everywhere, so production never looks like local.").font(k.ty.text_small).color(c.text_faint)))
+        .child(
+            row()
+                .gap(12.0)
+                .center_y()
                 .child(
-                    Icon::new(IconName::Link)
-                        .size(px(13.))
-                        .text_color(theme.muted_foreground)
-                        .flex_none(),
+                    Switch::new(f.read_only || forced)
+                        .label("Read-only")
+                        .hide_label()
+                        .disabled(forced)
+                        .on_toggle(|s: &mut App| {
+                            s.home.form.read_only = !s.home.form.read_only;
+                            s.home.form.changed();
+                        })
+                        .build(k),
                 )
                 .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(mono(text, cx).text_color(theme.muted_foreground)),
-                )
-                .into_any_element(),
-            None => div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("The target shows here once the form is filled in.")
-                .into_any_element(),
-        };
-        let editing = matches!(self.mode, FormMode::Edit { .. });
-        let vault_pending =
-            self.kind == Kind::Vault && self.vault.as_ref().is_none_or(|spec| !spec.is_complete());
-        let can_save = self.kind != Kind::Vault;
-        let connect_label = if vault_pending {
-            "Choose Vault role…"
-        } else {
-            "Connect"
-        };
-        let right = h_flex()
-            .gap_2()
-            .child(
-                Button::new("form-test")
-                    .outline()
-                    .label("Test")
-                    .disabled(busy || vault_pending)
-                    .tooltip("Connect and close again: nothing is opened or recorded")
-                    .on_click(cx.listener(|this, _, window, cx| this.test(window, cx))),
+                    col()
+                        .gap(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(text("Read-only").font(k.ty.ui_medium).color(c.text_base))
+                        .child(
+                            text(if forced { "Settings make every connection read-only." } else { "Blocks writes, and opens the connection read-only where the engine supports it." })
+                                .font(k.ty.text_small)
+                                .color(c.text_faint)
+                                .wrap(),
+                        ),
+                ),
+        );
+    content = content.child(section(k, "Environment & access", access));
+    content = content.child(attempts::panels(s, &f.attempt_key(), k, None));
+    content = content.child(
+        row()
+            .gap(16.0)
+            .child(widgets::hint(k, &[widgets::mod_key(), "↵"], "Connect"))
+            .child(widgets::hint(k, &["Esc"], "Close the form")),
+    );
+
+    // Footer
+    let preview = f
+        .target(false)
+        .ok()
+        .map(|t| urls::build_masked_target_url(&t));
+    let busy = s.home.attempts.iter().any(|a| {
+        (a.target == f.attempt_key() || a.target == attempts::test_target(&f.attempt_key()))
+            && a.is_running()
+    });
+    let vault_missing =
+        matches!(f.kind, Kind::Vault) && !f.vault.as_ref().is_some_and(VaultSpec::is_complete);
+    let footer = row()
+        .key("form-footer")
+        .w_full()
+        .h(60.0)
+        .px(28.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            el().key("rule")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(1.0)
+                .fill(c.border_weak),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::LINK, 13.0).color(c.icon_faint))
+                .child(match preview {
+                    Some(url) if !url.is_empty() => text(url)
+                        .font(rune::TextStyle {
+                            size: 12.0,
+                            ..k.ty.mono
+                        })
+                        .color(c.text_muted)
+                        .truncate(),
+                    _ => text("The target shows here once the form is filled in.")
+                        .font(k.ty.text_small)
+                        .color(c.text_faint)
+                        .truncate(),
+                }),
+        )
+        .child(
+            Button::new("Test")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(busy || vault_missing)
+                .on_press(|s: &mut App| test(s))
+                .build(k),
+        )
+        .child(
+            Button::new(if matches!(f.mode, Mode::Edit { .. }) {
+                "Save changes"
+            } else {
+                "Save"
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .disabled(busy || f.saving || matches!(f.kind, Kind::Vault))
+            .help("Keep it in Saved without connecting")
+            .on_press(|s: &mut App| save(s))
+            .build(k),
+        )
+        .child(
+            Button::new(if vault_missing {
+                "Choose Vault role…"
+            } else {
+                "Connect"
+            })
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::PLUG)
+            .disabled(busy)
+            .shortcut(format!("{}↵", widgets::mod_key()))
+            .on_press_tx(|s: &mut App, tx: &mut Tx| connect(s, tx))
+            .build(k),
+        );
+    col()
+        .key("form")
+        .w_full()
+        .h_full()
+        .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.mods.cmd && matches!(ev.key, Key::Enter) {
+                connect(s, tx);
+                return true;
+            }
+            false
+        })
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .px(28.0)
+                        .pt(24.0)
+                        .pb(28.0)
+                        .items_center()
+                        .child(content),
+                ),
+        )
+        .child(footer)
+}
+
+fn source_box(k: &Kit, glyph: &'static rune::Icon, label: &str) -> El {
+    let c = &k.c;
+    col()
+        .w(240.0)
+        .gap(6.0)
+        .child(
+            text("Source")
+                .font(k.ty.text_small_medium)
+                .color(c.text_muted),
+        )
+        .child(
+            row()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .center_y()
+                .fill(c.layer_01)
+                .child(icon(glyph, 14.0).color(c.icon_muted))
+                .child(text(label.to_string()).font(k.ty.ui).color(c.text_base)),
+        )
+}
+
+fn secret_field(k: &Kit, label: &str, f: &Form) -> El {
+    let c = &k.c;
+    let reveal = f.reveal;
+    let input = TextInput::new(&f.password)
+        .width(None)
+        .placeholder(String::new())
+        .label(label.to_string())
+        .secure()
+        .revealed(reveal)
+        .trailing(widgets::icon_button(
+            k,
+            if reveal { &icons::VIEW } else { &icons::LOCK },
+            if reveal { "Hide" } else { "Show" },
+            |s: &mut App, _| s.home.form.reveal = !s.home.form.reveal,
+        ))
+        .on_edit(|s: &mut App| &mut s.home.form.password)
+        .on_change(|s: &mut App, _tx: &mut Tx| form_mut(s).changed())
+        .build(k);
+    col()
+        .gap(6.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(label.to_string())
+                .font(k.ty.text_small_medium)
+                .color(c.text_muted),
+        )
+        .child(input)
+}
+
+fn tls_card(
+    k: &Kit,
+    f: &Form,
+    engine: &DatabaseType,
+    spec: &ConnectionSpec,
+    summary: String,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = &k.c;
+    let open = f.tls_open;
+    let header = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .child(icon(&icons::SHIELD, 15.0).color(c.icon_muted))
+        .child(text("Encryption").font(k.ty.ui_medium).color(c.text_base))
+        .child(
+            text(summary)
+                .font(k.ty.text_small)
+                .color(c.text_muted)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                13.0,
             )
-            .child(
-                Button::new("form-save")
-                    .outline()
-                    .label(if editing { "Save changes" } else { "Save" })
-                    .disabled(busy || saving || !can_save)
-                    .loading(saving)
-                    .tooltip(if can_save {
-                        "Keep it in Saved without connecting"
-                    } else {
-                        "Connect first, then save the session from the workspace"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
-            .child(
-                Button::new("form-connect")
-                    .primary()
-                    .label(connect_label)
-                    .disabled(busy)
-                    .loading(busy)
-                    .tooltip(format!("{}↵", super::ui::modifier_label()))
-                    .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
-            );
-        footer_bar(left, right, cx)
+            .color(c.icon_faint),
+        )
+        .on_press(|s: &mut App| s.home.form.tls_open = !s.home.form.tls_open);
+    let mut card = col()
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(header);
+    if open {
+        match urls::tls_setting(engine) {
+            TlsSetting::SslMode => {
+                let mut options: Vec<&str> = vec!["Default"];
+                options.extend(urls::SSL_MODES);
+                let current = spec.option("sslmode").unwrap_or("Default").to_string();
+                card = card.child(
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            text("SSL mode")
+                                .font(k.ty.text_small_medium)
+                                .color(c.text_muted)
+                                .w(90.0),
+                        )
+                        .child(
+                            Select::new("sslmode", &options)
+                                .appearance(SelectAppearance::Field)
+                                .current(Some(&current))
+                                .open(f.ssl_open)
+                                .width(220.0)
+                                .on_toggle(|s: &mut App| {
+                                    s.home.form.ssl_open = !s.home.form.ssl_open
+                                })
+                                .on_close(|s: &mut App| s.home.form.ssl_open = false)
+                                .on_choose(|s: &mut App, v: &str, _tx: &mut Tx| {
+                                    let f = &mut s.home.form;
+                                    let mut spec = ConnectionSpec::new(
+                                        f.engine().cloned().unwrap_or(DatabaseType::PostgreSQL),
+                                    );
+                                    spec.options = f.options.clone();
+                                    spec.set_option("sslmode", (v != "Default").then_some(v));
+                                    f.options = spec.options;
+                                    f.ssl_open = false;
+                                    f.changed();
+                                })
+                                .build(k, layer),
+                        ),
+                );
+            }
+            TlsSetting::Flag(_) => {
+                card = card.child(
+                    Switch::new(spec.tls_enabled())
+                        .label("Use TLS")
+                        .on_toggle(|s: &mut App| {
+                            let f = &mut s.home.form;
+                            let mut spec = ConnectionSpec::new(
+                                f.engine().cloned().unwrap_or(DatabaseType::MySQL),
+                            );
+                            spec.options = f.options.clone();
+                            let on = spec.tls_enabled();
+                            spec.set_tls(!on);
+                            f.options = spec.options;
+                            f.changed();
+                        })
+                        .build(k),
+                );
+            }
+            TlsSetting::None => {}
+        }
+        if let Some(kept) = urls::describe_kept_options(
+            &spec
+                .options
+                .iter()
+                .filter(|(k, _)| k != "sslmode" && k != "tls" && k != "ssl" && k != "encrypt")
+                .cloned()
+                .collect::<Vec<_>>(),
+        ) {
+            card = card.child(text(kept).font(k.ty.text_small).color(c.text_faint));
+        }
+    }
+    card
+}
+
+fn env_pill(
+    k: &Kit,
+    label: &str,
+    color: Option<EnvColor>,
+    selected: bool,
+    f: impl Fn(&mut App) + 'static,
+) -> El {
+    let c = &k.c;
+    let tint = color.map(|col| crate::theme::env_tint(col, k));
+    let mut p = row()
+        .h(26.0)
+        .px(10.0)
+        .gap(6.0)
+        .radius(13.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .border(
+            1.0,
+            if selected {
+                tint.map_or(c.border_strong, |t| t.solid)
+            } else {
+                c.border_weak
+            },
+        )
+        .child(
+            text(label.to_string())
+                .font(k.ty.text_small_medium)
+                .color(if selected { c.text_base } else { c.text_muted }),
+        );
+    if let Some(t) = tint {
+        p = p.child(el().size(7.0, 7.0).radius(3.5).fill(t.solid));
+        if selected {
+            p = p.fill(t.fill);
+        }
+    } else if selected {
+        p = p.fill(c.layer_02);
+    }
+    p.hover(c.hover).on_press(move |s: &mut App| {
+        f(s);
+        s.home.form.changed();
+    })
+}
+
+fn choose_engine(s: &mut App, label: &str) {
+    let Some(engine) = urls::connectable_engines()
+        .into_iter()
+        .find(|e| engine_label(e) == label)
+    else {
+        return;
+    };
+    let f = &mut s.home.form;
+    let previous = f.engine().cloned();
+    f.kind = Kind::Engine(engine.clone());
+    f.apply_defaults(&engine, previous.as_ref());
+    f.engine_open = false;
+    f.changed();
+}
+
+fn toggle_url(s: &mut App, tx: &mut Tx) {
+    let f = &mut s.home.form;
+    f.url_open = !f.url_open;
+    f.url_error = None;
+    if f.url_open {
+        f.url.focused = true;
+        // Pre-fill from the clipboard when it holds a URL.
+        tx.read_clipboard(
+            |s: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
+                let t = content.text().trim();
+                if t.contains("://")
+                    && urls::parse_target(t).is_some()
+                    && s.home.form.url.text.is_empty()
+                {
+                    s.home.form.url.replace_text(t.to_string());
+                }
+            },
+        );
     }
 }
 
-impl Render for ConnectionForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Both the connect and the test of this subject (and nothing else)
-        let edit: Option<attempts::EditHandler> = None;
-        let panels = attempts::attempt_panels(&self.attempt_key(), edit, cx);
-
-        let body = v_flex()
-            .w_full()
-            .gap_5()
-            .child(self.render_title(cx))
-            .children(self.render_import(cx))
-            .child(self.render_fields(cx))
-            .children(self.render_encryption(cx))
-            .child(self.render_environment(cx))
-            .child(self.render_read_only(cx))
-            .children(panels)
-            .child(
-                h_flex()
-                    .gap_4()
-                    .child(shortcut_hint(
-                        &[&format!("{}↵", super::ui::modifier_label())],
-                        "Connect",
-                        cx,
-                    ))
-                    .child(shortcut_hint(&["Esc"], "Close the form", cx)),
-            );
-
-        v_flex()
-            .id("connection-form")
-            .key_context("ConnectionForm")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .child(scroll_body("form-body", body))
-            .child(self.render_footer(cx))
+fn import_url(s: &mut App) {
+    let home = std::env::var("HOME").ok();
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let input = s.home.form.url.text.clone();
+    match urls::import_target(&input, home.as_deref(), cwd.as_deref()) {
+        Ok(target) => {
+            let f = &mut s.home.form;
+            f.generation = FORM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            f.docker_daemon = None;
+            f.show(target);
+            f.url_open = false;
+            f.url_error = None;
+            f.url.replace_text("");
+            f.changed();
+        }
+        Err(e) => s.home.form.url_error = Some(e),
     }
+}
+
+fn browse(s: &mut App, tx: &mut Tx) {
+    let engine = s.home.form.engine().cloned();
+    let options = FileDialogOptions {
+        title: "Choose a data file".into(),
+        directory: None,
+        file_name: None,
+        filters: Vec::new(),
+    };
+    let options = match engine {
+        Some(DatabaseType::SQLite) => options.filter("SQLite", &["db", "sqlite", "sqlite3"]),
+        Some(DatabaseType::Parquet) => options.filter("Parquet", &["parquet"]),
+        Some(DatabaseType::CSV) => options.filter("CSV", &["csv", "tsv"]),
+        Some(DatabaseType::JSON) => options.filter("JSON", &["json", "jsonl", "ndjson"]),
+        Some(DatabaseType::DuckDB) => options.filter("DuckDB", &["duckdb", "ddb"]),
+        _ => options,
+    };
+    tx.open_file(options, |s: &mut App, result, _tx| {
+        if let Ok(Some(path)) = result {
+            let p = path.display().to_string();
+            let f = &mut s.home.form;
+            if let Some((engine, options)) = urls::detect_file_engine(&p) {
+                f.kind = Kind::Engine(engine);
+                for (k, v) in options {
+                    if k == "delimiter" {
+                        f.delimiter.replace_text(v.to_string());
+                    }
+                }
+            }
+            f.path.replace_text(p);
+            f.changed();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::component::searchable_list::SearchableListDelegate;
-    // `gpui_kit::*` (via `super::*`) exports GPUI's `test` macro
-    use std::prelude::v1::test;
 
     #[test]
-    fn the_picker_groups_servers_before_files_and_lists_every_engine_once() {
-        let list = engine_list();
-        let mut seen = Vec::new();
-        for section in 0..2 {
-            let items = SearchableListDelegate::items_count(&list, section);
-            for row in 0..items {
-                let item = SearchableListDelegate::item(
-                    &list,
-                    IndexPath::default().section(section).row(row),
-                )
-                .expect("item");
-                assert_eq!(
-                    item.engine.is_file_based(),
-                    section == 1,
-                    "{} sits in the wrong group",
-                    item.engine
-                );
-                seen.push(item.engine.clone());
-            }
-        }
-        assert_eq!(seen.len(), urls::connectable_engines().len());
-        for engine in urls::connectable_engines() {
-            assert_eq!(seen.iter().filter(|seen| **seen == engine).count(), 1);
-        }
-        // DuckDB is the opt-in engine: listed when, and only when, it is built in
-        assert_eq!(
-            seen.contains(&DatabaseType::DuckDB),
-            cfg!(feature = "duckdb")
-        );
+    fn a_new_form_fills_the_engine_defaults() {
+        let f = Form::new();
+        assert_eq!(f.host.text, "localhost");
+        assert_eq!(f.port.text, "5432");
     }
 
     #[test]
-    fn engine_indexes_point_at_their_engine() {
-        let list = engine_list();
-        for engine in urls::connectable_engines() {
-            let ix = engine_index(&engine);
-            let item = SearchableListDelegate::item(&list, ix).expect("item");
-            assert_eq!(item.engine, engine);
-        }
+    fn changing_the_engine_replaces_untouched_defaults_only() {
+        let mut f = Form::new();
+        f.host.replace_text("db.internal".to_string());
+        let prev = f.engine().cloned();
+        f.kind = Kind::Engine(DatabaseType::MySQL);
+        f.apply_defaults(&DatabaseType::MySQL, prev.as_ref());
+        assert_eq!(f.host.text, "db.internal");
+        assert_eq!(f.port.text, "3306");
     }
 
     #[test]
-    fn the_picker_searches_names_and_aliases() {
-        let postgres = EngineItem {
-            engine: DatabaseType::PostgreSQL,
-        };
-        assert!(postgres.matches("postg"));
-        assert!(postgres.matches("pg"));
-        assert!(!postgres.matches("sqlite"));
-        let duck = EngineItem {
-            engine: DatabaseType::DuckDB,
-        };
-        assert!(duck.matches("duck"));
-    }
-
-    #[test]
-    fn ssl_choices_start_with_the_default() {
-        let choices = ssl_choices();
-        assert_eq!(choices[0], SSL_DEFAULT);
-        assert_eq!(&choices[1..], SSL_MODES);
-    }
-
-    #[test]
-    fn a_session_is_saved_without_connecting() {
-        let store =
-            ConfigStore::from_config(dbcrust_gui_core::dbcrust_app::config::Config::default());
-        // The config directory of tests is isolated by DBCrust itself
-        let result = save_session(
-            &store,
-            "analytics",
-            "postgres://analyst@warehouse.internal:5432/analytics?sslmode=require",
-            None,
-        );
-        if let Err(error) = result {
-            panic!("save failed: {error}");
-        }
-        let sessions = store.sessions();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].name, "analytics");
-        assert_eq!(sessions[0].user, "analyst");
-        assert!(sessions[0].target.contains("warehouse.internal"));
-        // Renaming replaces the old entry
-        save_session(
-            &store,
-            "analytics-ro",
-            "postgres://analyst@warehouse.internal:5432/analytics",
-            Some("analytics".into()),
-        )
-        .expect("rename");
-        let names: Vec<_> = store.sessions().into_iter().map(|s| s.name).collect();
-        assert_eq!(names, ["analytics-ro"]);
-    }
-
-    #[test]
-    fn saving_refuses_what_dbcrust_cannot_parse() {
-        let store =
-            ConfigStore::from_config(dbcrust_gui_core::dbcrust_app::config::Config::default());
-        assert!(save_session(&store, "x", "not a url", None).is_err());
-        assert!(store.sessions().is_empty());
+    fn a_missing_host_is_refused() {
+        let mut f = Form::new();
+        f.host.replace_text(String::new());
+        assert!(matches!(f.target(true), Err((Field::Host, _))));
     }
 }

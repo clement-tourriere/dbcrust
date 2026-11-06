@@ -20,6 +20,16 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 COOLDOWN = timedelta(days=1)
+# Git sources reviewed by hand. Each entry is one exact source string: the
+# repository *and* the pinned commit, so moving the pin needs a new review
+# (check the commit is on the fast-forward-only branch and at least COOLDOWN
+# old, then replace the entry).
+REVIEWED_GIT_SOURCES = {
+    # Rune, the desktop app's UI framework (gui/): pre-release, published only
+    # as a Git repository. dev @ 2026-12-13 (gui/ARCHITECTURE.md, "Rune").
+    "git+https://github.com/anomalyco/rune?rev=45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a"
+    "#45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a",
+}
 
 
 def changed_packages(before: str, after: str) -> list[dict]:
@@ -83,6 +93,8 @@ def check_packages(packages: list[dict], now: datetime) -> list[str]:
     failures = []
     for package in packages:
         try:
+            if package["source"] in REVIEWED_GIT_SOURCES:
+                continue
             if package["source"] != CRATES_IO:
                 raise ValueError(
                     "new non-crates.io source requires an explicit policy review"

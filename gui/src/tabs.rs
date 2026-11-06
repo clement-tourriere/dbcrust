@@ -1,0 +1,517 @@
+//! The tabs of the main panel: Connections (always first), query tabs,
+//! table inspectors and Settings. Opening, closing, switching, renaming,
+//! drafts that survive a restart, and closed tabs that can come back.
+
+use crate::app::App;
+use crate::inspector::TableTab;
+use crate::query::QueryTab;
+use dbcrust_gui_core::gui_state::Draft;
+use dbcrust_gui_core::types::TableEntry;
+use dbcrust_gui_core::{ConnectionId, TabId};
+use rune::{TextEdit, Tx};
+use std::time::Duration;
+
+pub enum TabKind {
+    Home,
+    Query(Box<QueryTab>),
+    Table(Box<TableTab>),
+    Settings,
+}
+
+pub struct Tab {
+    pub id: TabId,
+    pub kind: TabKind,
+}
+
+/// A query tab that was closed, kept in memory so ⇧⌘T can bring it back.
+pub struct ClosedTab {
+    pub title: String,
+    pub sql: String,
+    pub conn: Option<ConnectionId>,
+    pub conn_key: Option<String>,
+    pub index: usize,
+}
+
+const CLOSED_TABS_KEPT: usize = 20;
+pub const MAX_TITLE_CHARS: usize = 80;
+const AUTOSAVE_EVERY: f64 = 3.0;
+
+impl Tab {
+    pub fn title(&self) -> String {
+        match &self.kind {
+            TabKind::Home => "Connections".into(),
+            TabKind::Query(q) => q.title.clone(),
+            TabKind::Table(t) => t.table.name.clone(),
+            TabKind::Settings => "Settings".into(),
+        }
+    }
+
+    pub fn conn(&self) -> Option<ConnectionId> {
+        match &self.kind {
+            TabKind::Query(q) => q.conn,
+            TabKind::Table(t) => Some(t.conn),
+            _ => None,
+        }
+    }
+
+    pub fn closable(&self) -> bool {
+        !matches!(self.kind, TabKind::Home)
+    }
+}
+
+pub fn activate(s: &mut App, id: TabId) {
+    if s.tab(id).is_none() {
+        return;
+    }
+    s.active_tab = id;
+    s.tab_mru.retain(|t| *t != id);
+    s.tab_mru.insert(0, id);
+    if let Some(conn) = s.tab(id).and_then(Tab::conn) {
+        crate::conns::set_active(s, conn);
+    }
+    s.menu = None;
+    if let Some(q) = s.query_mut(id) {
+        q.editor.focused = true;
+    }
+}
+
+fn push(s: &mut App, kind: TabKind) -> TabId {
+    let id = TabId::next();
+    // New tabs open after the one in front.
+    let at = s
+        .tabs
+        .iter()
+        .position(|t| t.id == s.active_tab)
+        .map_or(s.tabs.len(), |i| i + 1);
+    s.tabs.insert(at, Tab { id, kind });
+    activate(s, id);
+    id
+}
+
+fn next_title(s: &mut App) -> String {
+    let n = s.next_query_number;
+    s.next_query_number += 1;
+    format!("Query {n}")
+}
+
+/// ⌘T: a blank query tab on the active connection (or the Connections page
+/// when nothing is open).
+pub fn new_query(s: &mut App, _tx: &mut Tx) {
+    let Some(conn) = s.active_conn else {
+        show_home(s);
+        s.notices.info("Connect to a database first", None);
+        return;
+    };
+    let title = next_title(s);
+    open_query(s, Some(conn), Some(title), String::new());
+}
+
+/// A query tab with `sql`, on `conn`.
+pub fn open_query(
+    s: &mut App,
+    conn: Option<ConnectionId>,
+    title: Option<String>,
+    sql: String,
+) -> TabId {
+    let title = title.unwrap_or_else(|| next_title(s));
+    let key = conn
+        .and_then(|c| s.conn(c))
+        .map(|c| c.summary.display_url.clone());
+    let q = QueryTab::new(title, conn, key, sql, &s.prefs);
+    push(s, TabKind::Query(Box::new(q)))
+}
+
+/// A query tab that runs `sql` right away.
+pub fn open_and_run(s: &mut App, conn: ConnectionId, title: String, sql: String, tx: &mut Tx) {
+    let id = open_query(s, Some(conn), Some(title), sql);
+    crate::query::run::run_all(s, id, tx);
+}
+
+/// The table inspector of `table` (reusing an open one).
+pub fn open_table(s: &mut App, conn: ConnectionId, table: TableEntry) {
+    let existing = s.tabs.iter().find_map(|t| match &t.kind {
+        TabKind::Table(tt) if tt.conn == conn && tt.table == table => Some(t.id),
+        _ => None,
+    });
+    if let Some(id) = existing {
+        activate(s, id);
+        return;
+    }
+    let tab = TableTab::new(conn, table);
+    let id = push(s, TabKind::Table(Box::new(tab)));
+    crate::inspector::load(s, id);
+}
+
+/// The Settings tab (one), on `page`.
+pub fn open_settings(s: &mut App, page: Option<crate::settings::Page>) {
+    if let Some(page) = page {
+        crate::settings::select(s, page);
+    }
+    crate::settings::ensure_loaded(s);
+    if let Some(id) = s
+        .tabs
+        .iter()
+        .find(|t| matches!(t.kind, TabKind::Settings))
+        .map(|t| t.id)
+    {
+        activate(s, id);
+        return;
+    }
+    s.tabs.push(Tab {
+        id: TabId::next(),
+        kind: TabKind::Settings,
+    });
+    let id = s.tabs.last().map(|t| t.id).unwrap_or(s.active_tab);
+    activate(s, id);
+}
+
+pub fn show_home(s: &mut App) {
+    if let Some(id) = s
+        .tabs
+        .iter()
+        .find(|t| matches!(t.kind, TabKind::Home))
+        .map(|t| t.id)
+    {
+        activate(s, id);
+    }
+    crate::home::refresh(s);
+}
+
+/// The query tab of `conn` used last, or a new one.
+pub fn open_workspace(s: &mut App, conn: ConnectionId) {
+    crate::conns::set_active(s, conn);
+    let recent = s
+        .tab_mru
+        .iter()
+        .copied()
+        .find(|id| s.query(*id).is_some_and(|q| q.conn == Some(conn)));
+    match recent {
+        Some(id) => activate(s, id),
+        None => {
+            open_query(s, Some(conn), None, String::new());
+        }
+    }
+}
+
+pub fn close(s: &mut App, id: TabId, _tx: &mut Tx) {
+    let Some(pos) = s.tabs.iter().position(|t| t.id == id) else {
+        return;
+    };
+    if !s.tabs[pos].closable() {
+        return;
+    }
+    let tab = s.tabs.remove(pos);
+    match tab.kind {
+        TabKind::Query(q) => {
+            crate::query::run::cancel_quietly(s, &q);
+            if !q.text().trim().is_empty() {
+                let title = q.title.clone();
+                s.closed_tabs.push(ClosedTab {
+                    title: q.title.clone(),
+                    sql: q.text().to_string(),
+                    conn: q.conn,
+                    conn_key: q.conn_key.clone(),
+                    index: pos,
+                });
+                if s.closed_tabs.len() > CLOSED_TABS_KEPT {
+                    s.closed_tabs.remove(0);
+                }
+                let shortcut = crate::commands::Command::ReopenClosedTab
+                    .shortcut()
+                    .unwrap_or_default();
+                s.notices.dismiss_titled("Closed tab");
+                s.notices.info(
+                    format!("Closed “{title}”"),
+                    Some(format!("{shortcut} reopens it")),
+                );
+                let n = s.notices.latest();
+                s.notices
+                    .with_action(n, "Reopen", crate::notices::NoticeAction::ReopenClosedTab);
+            }
+        }
+        TabKind::Table(t) => crate::inspector::cancel_all(&t),
+        _ => {}
+    }
+    s.tab_mru.retain(|t| *t != id);
+    if s.active_tab == id {
+        let next = s
+            .tab_mru
+            .first()
+            .copied()
+            .or_else(|| s.tabs.first().map(|t| t.id));
+        if let Some(next) = next {
+            activate(s, next);
+        }
+    }
+}
+
+pub fn close_others(s: &mut App, keep: TabId, tx: &mut Tx) {
+    let ids: Vec<_> = s
+        .tabs
+        .iter()
+        .filter(|t| t.id != keep && t.closable())
+        .map(|t| t.id)
+        .collect();
+    for id in ids {
+        close(s, id, tx);
+    }
+    activate(s, keep);
+}
+
+pub fn close_to_the_right(s: &mut App, of: TabId, tx: &mut Tx) {
+    let Some(pos) = s.tabs.iter().position(|t| t.id == of) else {
+        return;
+    };
+    let ids: Vec<_> = s.tabs[pos + 1..]
+        .iter()
+        .filter(|t| t.closable())
+        .map(|t| t.id)
+        .collect();
+    for id in ids {
+        close(s, id, tx);
+    }
+}
+
+pub fn reopen_closed(s: &mut App, _tx: &mut Tx) {
+    let Some(closed) = s.closed_tabs.pop() else {
+        s.notices.info("No closed tab to reopen", None);
+        return;
+    };
+    let conn = closed.conn.filter(|c| s.conn(*c).is_some()).or_else(|| {
+        closed.conn_key.as_ref().and_then(|k| {
+            s.conns
+                .iter()
+                .find(|c| &c.summary.display_url == k)
+                .map(|c| c.id)
+        })
+    });
+    let mut q = QueryTab::new(closed.title, conn, closed.conn_key, closed.sql, &s.prefs);
+    q.editor.focused = true;
+    let id = TabId::next();
+    let at = closed.index.clamp(1, s.tabs.len());
+    s.tabs.insert(
+        at,
+        Tab {
+            id,
+            kind: TabKind::Query(Box::new(q)),
+        },
+    );
+    activate(s, id);
+}
+
+/// Next or previous tab, wrapping around.
+pub fn cycle(s: &mut App, delta: isize) {
+    let n = s.tabs.len() as isize;
+    if n == 0 {
+        return;
+    }
+    let pos = s
+        .tabs
+        .iter()
+        .position(|t| t.id == s.active_tab)
+        .unwrap_or(0) as isize;
+    let next = (pos + delta).rem_euclid(n) as usize;
+    let id = s.tabs[next].id;
+    activate(s, id);
+}
+
+/// ⌘1…⌘8 go to that tab, ⌘9 to the last one.
+pub fn go_to(s: &mut App, number: usize) {
+    let index = if number == 9 {
+        s.tabs.len().saturating_sub(1)
+    } else {
+        number - 1
+    };
+    if let Some(id) = s.tabs.get(index).map(|t| t.id) {
+        activate(s, id);
+    }
+}
+
+pub fn start_rename(s: &mut App, id: TabId) {
+    if let Some(q) = s.query_mut(id) {
+        let mut edit = TextEdit::new(q.title.clone());
+        edit.set_selection(0, q.title.len());
+        edit.focused = true;
+        // One field asks for focus: the rename, not the editor.
+        q.editor.focused = false;
+        q.renaming = Some(edit);
+    }
+}
+
+pub fn commit_rename(s: &mut App, id: TabId) {
+    if let Some(q) = s.query_mut(id) {
+        if let Some(edit) = q.renaming.take() {
+            let title: String = edit.text.trim().chars().take(MAX_TITLE_CHARS).collect();
+            if !title.is_empty() {
+                q.title = title;
+            }
+            q.editor.focused = true;
+        }
+    }
+}
+
+/// A rename whose field lost focus is done (from `poll`).
+pub fn commit_blurred_renames(s: &mut App) -> bool {
+    let blurred: Vec<TabId> = s
+        .tabs
+        .iter()
+        .filter(|t| matches!(&t.kind, TabKind::Query(q) if q.renaming.as_ref().is_some_and(|e| !e.focused)))
+        .map(|t| t.id)
+        .collect();
+    for id in &blurred {
+        commit_rename(s, *id);
+    }
+    !blurred.is_empty()
+}
+
+pub fn cancel_rename(s: &mut App, id: TabId) {
+    if let Some(q) = s.query_mut(id) {
+        q.renaming = None;
+        q.editor.focused = true;
+    }
+}
+
+/// A connection opened: drafts that belonged to it bind again; a connection
+/// without any query tab gets a blank one.
+pub fn on_connected(s: &mut App, id: ConnectionId) {
+    let Some(key) = s.conn(id).map(|c| c.summary.display_url.clone()) else {
+        return;
+    };
+    let mut first = None;
+    for tab in &mut s.tabs {
+        if let TabKind::Query(q) = &mut tab.kind {
+            if q.conn.is_none() && q.conn_key.as_deref() == Some(key.as_str()) {
+                q.conn = Some(id);
+                first.get_or_insert(tab.id);
+            }
+        }
+    }
+    if let Some(tab) = first {
+        activate(s, tab);
+        return;
+    }
+    let has_tab = s
+        .tabs
+        .iter()
+        .any(|t| matches!(&t.kind, TabKind::Query(q) if q.conn == Some(id)));
+    if !has_tab {
+        open_query(s, Some(id), None, String::new());
+    } else {
+        open_workspace(s, id);
+    }
+}
+
+/// A connection closed: its inspectors close; its query tabs keep their
+/// text and wait, unbound, for it to come back.
+pub fn on_disconnected(s: &mut App, id: ConnectionId) {
+    let inspectors: Vec<_> = s
+        .tabs
+        .iter()
+        .filter(|t| matches!(&t.kind, TabKind::Table(tt) if tt.conn == id))
+        .map(|t| t.id)
+        .collect();
+    for tab in &mut s.tabs {
+        if let TabKind::Query(q) = &mut tab.kind {
+            if q.conn == Some(id) {
+                q.conn = None;
+                q.on_disconnected();
+            }
+        }
+    }
+    s.tabs.retain(|t| !inspectors.contains(&t.id));
+    s.tab_mru.retain(|t| !inspectors.contains(t));
+    if s.tab(s.active_tab).is_none() {
+        let next = s
+            .tab_mru
+            .first()
+            .copied()
+            .or_else(|| s.tabs.first().map(|t| t.id));
+        if let Some(next) = next {
+            activate(s, next);
+        }
+    }
+}
+
+/// At launch: reopen the drafts of the last session, unbound.
+pub fn restore_drafts(s: &mut App) {
+    if !s.prefs.state.restore_drafts {
+        return;
+    }
+    let drafts = s.prefs.state.drafts.clone();
+    let mut highest = 0;
+    for d in drafts {
+        if d.sql.trim().is_empty() {
+            continue;
+        }
+        if let Some(n) = d
+            .title
+            .strip_prefix("Query ")
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            highest = highest.max(n);
+        }
+        let mut q = QueryTab::new(
+            d.title.clone(),
+            None,
+            d.connection_key.clone(),
+            d.sql.clone(),
+            &s.prefs,
+        );
+        if let Some(target) = d.target {
+            q.restore_target(target);
+        }
+        s.tabs.push(Tab {
+            id: TabId::next(),
+            kind: TabKind::Query(Box::new(q)),
+        });
+    }
+    s.next_query_number = highest + 1;
+}
+
+/// The drafts the file should hold now.
+pub fn drafts(s: &App) -> Vec<Draft> {
+    if !s.prefs.state.restore_drafts {
+        return Vec::new();
+    }
+    s.tabs
+        .iter()
+        .filter_map(|t| match &t.kind {
+            TabKind::Query(q) if !q.text().trim().is_empty() => Some(Draft {
+                title: q.title.clone(),
+                sql: q.text().to_string(),
+                connection_key: q.conn_key.clone(),
+                target: q.draft_target(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every few seconds: drafts and the sidebar layout go to `gui_state.toml`.
+pub fn autosave_tick(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    if s.demo {
+        return false;
+    }
+    if clock - s.settings.last_autosave < AUTOSAVE_EVERY {
+        tx.wake_after(Duration::from_secs_f64(
+            AUTOSAVE_EVERY - (clock - s.settings.last_autosave),
+        ));
+        return false;
+    }
+    s.settings.last_autosave = clock;
+    snapshot(s);
+    tx.wake_after(Duration::from_secs_f64(AUTOSAVE_EVERY));
+    false
+}
+
+/// Copy drafts and layout into the preferences (written shortly after).
+pub fn snapshot(s: &mut App) {
+    let drafts = drafts(s);
+    let width = s.sidebar.width();
+    let visible = s.sidebar.is_open();
+    s.prefs.change(|g| {
+        g.drafts = drafts;
+        g.sidebar_width = width;
+        g.sidebar_visible = visible;
+    });
+}

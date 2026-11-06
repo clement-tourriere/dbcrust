@@ -88,7 +88,7 @@ With mise, Cargo builds go through [Mr Boxington](https://mr-boxington.jdx.dev/)
 
 ### Building the desktop app
 
-The desktop app is pure Rust ([GPUI Kit](https://gpui-kit.com)), so only a Rust toolchain is required. On Linux, install the GPUI system libraries first, for example on Debian/Ubuntu: `sudo apt install libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libvulkan1`.
+The desktop app is pure Rust, built with [Rune](https://github.com/anomalyco/rune), so on macOS only a Rust toolchain is required. On Linux, install Rune's system libraries first, for example on Debian/Ubuntu: `sudo apt install libxkbcommon-dev libwayland-dev` to build, plus `libxkbcommon-x11-0` and a Vulkan driver to run the window.
 
 ```bash
 mise run gui:dev          # run the app (dev build, optimised dependencies)
@@ -273,5 +273,5 @@ dbcrust postgres://user:pass@localhost/db?sslmode=disable
 :::
 
 :::danger[Desktop app won't build]
-Update Rust (`mise upgrade rust` or `rustup update`; 1.85 or newer). On Linux, install the GPUI system libraries listed in [Building the desktop app](#building-the-desktop-app). The backend alone builds without them: `cargo test -p dbcrust-gui-core`.
+Update Rust (`rustup update`; the workspace needs 1.91 or newer). On Linux, install the system libraries listed in [Building the desktop app](#building-the-desktop-app) (`libxkbcommon-dev libwayland-dev`). The backend alone builds without them: `cargo test -p dbcrust-gui-core`. On a Linux machine without a GPU (a VM, a container), install Mesa's lavapipe (`mesa-vulkan-drivers`) and set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` so the app has a Vulkan driver.
 :::

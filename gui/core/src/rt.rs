@@ -1,6 +1,6 @@
 //! Running DBCrust's async (tokio, often `!Send`) code from the UI.
 //!
-//! GPUI's executors are not tokio runtimes. Discovery work that never
+//! The UI's executor is not a tokio runtime. Discovery work that never
 //! touches a connection (Docker, Vault) runs on a short-lived thread with
 //! its own current-thread runtime; the UI awaits a oneshot receiver, which
 //! works on any executor.

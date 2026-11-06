@@ -1,438 +1,427 @@
-//! The left pane: title and New button, search, the All / Saved / Recent /
-//! Docker filters, one virtualized list, and the fixed Vault action.
+//! The left pane of the Connections page: search, the All / Saved / Recent
+//! / Docker filter, and one list of saved sessions, recent connections and
+//! containers.
 
-use super::details::entry_menu;
-use super::ui::{ROW_HEIGHT, state_dot};
-use super::{HomeView, Pane, vault};
-use crate::app_state::AppState;
-use crate::widgets::{engine_badge, env_tag};
-use dbcrust_gui_core::launcher::{Entry, Filter, ListRow, Section, Source};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::Input,
-    menu::ContextMenuExt as _,
-    scroll::ScrollableElement as _,
-    spinner::Spinner,
-    v_flex,
+use super::{Pane, attempts};
+use crate::app::App;
+use crate::icons;
+use crate::widgets;
+use dbcrust_gui_core::launcher::{
+    DockerListState, DockerNote, Filter, ListRow, Listing, Section, Source,
 };
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rune::{Color, Cursor, El, PointerPress, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-impl HomeView {
-    pub(super) fn render_left(
-        &mut self,
-        narrow: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let width = if narrow { 280. } else { 320. };
-        let list_focused = self.list_focus.contains_focused(window, cx)
-            || self.search.focus_handle(cx).is_focused(window);
-
-        let body = match &self.listing.docker_block {
-            Some(note) if self.listing.rows.is_empty() => self.render_docker_block(note, cx),
-            _ if self.listing.rows.is_empty() => self.render_nothing_found(cx),
-            _ => div()
-                .id("connection-list")
-                .size_full()
-                .relative()
-                .child(
-                    list(
-                        self.list.clone(),
-                        cx.processor(move |this, ix, window, cx| {
-                            this.render_row(ix, list_focused, window, cx)
-                        }),
-                    )
-                    .size_full(),
-                )
-                .vertical_scrollbar(&self.list)
-                .into_any_element(),
+pub fn view(s: &App, k: &Kit, narrow: bool, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let listing = s.home.listing();
+    let header = row()
+        .w_full()
+        .h(40.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text("Connections")
+                .font(crate::theme::ty::HEADING)
+                .color(c.text_base)
+                .grow(1.0),
+        )
+        .child(
+            Button::new("New")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .icon(&icons::PLUS)
+                .help(format!(
+                    "New connection ({})",
+                    crate::commands::Command::NewConnection
+                        .shortcut()
+                        .unwrap_or_default()
+                ))
+                .on_press(|s: &mut App| super::open_new_form(s))
+                .build(k),
+        );
+    let mut search = TextInput::new(&s.home.search)
+        .width(None)
+        .placeholder("Search connections…")
+        .leading_icon(&icons::SEARCH)
+        .label("Search connections")
+        .on_edit(|s: &mut App| &mut s.home.search)
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            matches!(
+                ev.key,
+                rune::Key::Up | rune::Key::Down | rune::Key::Enter | rune::Key::Escape
+            ) && super::key(s, ev, tx)
+        });
+    if !s.home.search.text.is_empty() {
+        search = search.clear_button();
+    }
+    let search = search.build(k);
+    let mut chips = row().w_full().gap(4.0).center_y();
+    for f in Filter::ALL {
+        let count = match f {
+            Filter::All => None,
+            Filter::Saved => Some(listing.saved_count),
+            Filter::Recent => Some(listing.recent_count),
+            Filter::Docker => Some(listing.docker_count),
         };
-
-        // Nothing saved or opened yet: say where connections will live
-        let first_run_hint = (self.sessions.is_empty()
-            && self.recents.is_empty()
-            && self.search.read(cx).value().is_empty()
-            && self.filter == Filter::All)
-            .then(|| {
-                h_flex()
-                    .mx_4()
-                    .mt_3()
-                    .mb_1()
-                    .p_3()
-                    .gap_3()
-                    .items_start()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.sidebar_border)
-                    .bg(theme.muted.opacity(0.3))
-                    .child(
-                        Icon::new(IconName::Bookmark)
-                            .size(px(16.))
-                            .text_color(theme.muted_foreground)
-                            .flex_none(),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child("Saved connections appear here"),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                "Connect once and it shows up under Recent. Save it \
-                                         to keep it.",
-                            )),
-                    )
-            });
-
-        v_flex()
-            .w(px(width))
-            .flex_none()
-            .h_full()
-            .bg(theme.sidebar)
-            .text_color(theme.sidebar_foreground)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .child(self.render_list_header(cx))
+        let active = s.home.filter == f;
+        let mut chip = row()
+            .key(format!("filter-{}", f.label()))
+            .role("tab")
+            .checked(active)
+            .h(26.0)
+            .px(9.0)
+            .gap(5.0)
+            .radius(13.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
             .child(
-                div().flex_none().px_3().child(
-                    Input::new(&self.search)
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).size(px(14.))),
-                ),
-            )
-            .child(self.render_filters(cx))
-            .child(
-                v_flex()
-                    .id("connection-list-area")
-                    .track_focus(&self.list_focus)
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(theme.sidebar_border)
-                    .children(first_run_hint)
-                    .child(div().flex_1().min_h_0().child(body)),
-            )
-            .child(self.render_vault_action(cx))
-            .into_any_element()
-    }
-
-    fn render_list_header(&self, cx: &Context<Self>) -> impl IntoElement {
-        h_flex()
-            .flex_none()
-            .h(px(56.))
-            .px_4()
-            .items_center()
-            .justify_between()
-            .child(div().text_base().font_semibold().child("Connections"))
-            .child(
-                Button::new("new-connection")
-                    .small()
-                    .outline()
-                    .icon(IconName::Plus)
-                    .label("New")
-                    .tooltip(format!("New connection ({}N)", super::ui::modifier_label()))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_new_form(window, cx))),
-            )
-    }
-
-    fn render_filters(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (selected_bg, hover_bg) = (theme.secondary, theme.list_hover);
-        let (strong, quiet) = (theme.foreground, theme.muted_foreground);
-        h_flex()
-            .flex_none()
-            .h(px(44.))
-            .px_3()
-            .gap_1()
-            .items_center()
-            .children(Filter::ALL.into_iter().map(|filter| {
-                let selected = self.filter == filter;
-                div()
-                    .id(SharedString::from(format!("filter-{}", filter.label())))
-                    .flex_none()
-                    .h(px(26.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(selected, |this| {
-                        this.bg(selected_bg).text_color(strong).font_semibold()
-                    })
-                    .when(!selected, |this| {
-                        this.text_color(quiet)
-                            .hover(move |style| style.bg(hover_bg).text_color(strong))
-                    })
-                    .child(filter.label())
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
-            }))
-    }
-
-    fn render_vault_action(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        h_flex()
-            .flex_none()
-            .h(px(52.))
-            .px_3()
-            .items_center()
-            .border_t_1()
-            .border_color(theme.sidebar_border)
-            .child(
-                Button::new("connect-vault")
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .icon(IconName::KeyRound)
-                    .label("Connect with Vault…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let read_only = this
-                            .selected
-                            .as_deref()
-                            .map(|key| this.meta(key).read_only)
-                            .unwrap_or(false);
-                        vault::open_wizard(Default::default(), read_only, window, cx);
-                    })),
-            )
-    }
-
-    /// The list when a search or a filter matches nothing.
-    fn render_nothing_found(&self, cx: &Context<Self>) -> AnyElement {
-        let query = self.search.read(cx).value().trim().to_string();
-        let (title, body) = if !query.is_empty() {
-            (
-                format!("Nothing matches “{query}”"),
-                "Try a name, a host, an engine or an image.".to_string(),
-            )
+                text(f.label())
+                    .font(k.ty.text_small_medium)
+                    .color(if active { c.text_base } else { c.text_muted }),
+            );
+        if let Some(n) = count.filter(|n| *n > 0) {
+            chip = chip.child(
+                text(n.to_string())
+                    .font(k.ty.text_xsmall)
+                    .color(c.text_faint),
+            );
+        }
+        chip = if active {
+            chip.fill(c.layer_02).border(1.0, c.border_weak)
         } else {
-            match self.filter {
-                Filter::Saved => (
-                    "No saved connections".to_string(),
-                    "Fill in the form and choose Save.".to_string(),
-                ),
-                Filter::Recent => (
-                    "No recent connections".to_string(),
-                    "Connections you open appear here, newest first.".to_string(),
-                ),
-                _ => (
-                    "Nothing here yet".to_string(),
-                    "Create a connection to get started.".to_string(),
-                ),
-            }
+            chip.hover(c.hover)
         };
-        super::ui::state_block(IconName::Inbox, title, body, Vec::new(), cx).into_any_element()
+        chips = chips.child(chip.on_press(move |s: &mut App| s.home.filter = f));
     }
 
-    /// One row of the list.
-    pub(super) fn render_row(
-        &mut self,
-        ix: usize,
-        list_focused: bool,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(row) = self.listing.rows.get(ix).cloned() else {
-            return div().into_any_element();
-        };
-        // The list lays rows out at their content width: pin them to the pane's
-        let content = match row {
-            ListRow::Header { section, count } => self.render_section_header(section, count, cx),
-            ListRow::Note(note) => self.render_docker_note(&note, cx),
-            ListRow::Entry(entry_ix) => match self.listing.entries.get(entry_ix).cloned() {
-                Some(entry) => self.render_entry(&entry, list_focused, cx),
-                None => div().into_any_element(),
-            },
-        };
-        div().w_full().child(content).into_any_element()
-    }
+    let body = if let Some(note) = &listing.docker_block {
+        docker_block(s, note, k)
+    } else if listing.entries.is_empty() {
+        empty(s, k)
+    } else {
+        rows(s, &listing, k, layer)
+    };
+    let vault = row().w_full().pt(8.0).child(
+        Button::new("Connect with Vault…")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::KEY)
+            .on_press(|s: &mut App| super::vault::open(s))
+            .build(k),
+    );
+    col()
+        .key("home-list")
+        .w(if narrow { 280.0 } else { 320.0 })
+        .h_full()
+        .px(14.0)
+        .pt(10.0)
+        .pb(12.0)
+        .gap(10.0)
+        .child(header)
+        .child(search)
+        .child(chips)
+        .child(col().w_full().grow(1.0).min_h(0.0).child(body))
+        .child(vault)
+}
 
-    fn render_section_header(
-        &self,
-        section: Section,
-        count: usize,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        h_flex()
-            .h(px(32.))
-            .px_4()
-            .pt_1()
-            .items_center()
-            .justify_between()
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(section.label().to_uppercase())
-                    .when(count > 0, |this| {
-                        this.child(
-                            div()
-                                .font_normal()
-                                .text_color(theme.muted_foreground.opacity(0.7))
-                                .child(count.to_string()),
+fn section_label(section: Section) -> &'static str {
+    section.label()
+}
+
+fn rows(s: &App, listing: &Listing, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let mut list = col().key("home-rows").w_full().gap(2.0).pb(8.0);
+    for r in &listing.rows {
+        match r {
+            ListRow::Header { section, count } => {
+                let mut h =
+                    row().w_full().h(28.0).px(6.0).mt(6.0).center_y().child(
+                        widgets::eyebrow(k, section_label(*section), Some(*count)).grow(1.0),
+                    );
+                if *section == Section::Docker {
+                    let spinning = s.home.discovering;
+                    h = h.child(if spinning {
+                        rune_kit::Spinner::new().size(12.0).build(k)
+                    } else {
+                        widgets::icon_button(
+                            k,
+                            &icons::REFRESH,
+                            "Look for containers again",
+                            |s: &mut App, _| super::discover(s),
                         )
-                    }),
-            )
-            .when(section == Section::Docker, |this| {
-                this.child(
-                    Button::new("docker-refresh")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .tooltip("Refresh containers")
-                        .loading(self.docker_in_flight)
-                        .on_click(cx.listener(|this, _, _, cx| this.discover_docker(cx))),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_entry(&self, entry: &Entry, list_focused: bool, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let selected = self.pane == Pane::Details && self.selected.as_deref() == Some(&entry.key);
-        let live = self.live_for(entry, None, cx).is_some();
-        let attempt_running = {
-            let state = AppState::global(cx);
-            state
-                .read(cx)
-                .attempt_for(&entry.key)
-                .is_some_and(|attempt| attempt.is_running())
-        };
-        let stopped = matches!(entry.source, Source::Docker(_)) && entry.trailing == "Stopped";
-        let tag = self.env_tag(&entry.key);
-
-        let badge = match (&entry.db_type, entry.source) {
-            (Some(db), _) => engine_badge(db, 32., cx),
-            (None, _) => super::ui::docker_badge(32., cx),
-        };
-        let badge = div()
-            .relative()
-            .flex_none()
-            .when(stopped, |this| this.opacity(0.55))
-            .child(badge)
-            .when(live, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .right(px(-3.))
-                        .bottom(px(-3.))
-                        .p(px(2.))
-                        .rounded_full()
-                        .bg(if selected {
-                            theme.list_active
-                        } else {
-                            theme.sidebar
-                        })
-                        .child(state_dot(theme.success)),
-                )
-            });
-
-        let trailing = if attempt_running {
-            h_flex()
-                .flex_none()
-                .gap_1p5()
-                .items_center()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(Spinner::new().small())
-                .into_any_element()
-        } else if live {
-            div()
-                .flex_none()
-                .text_xs()
-                .font_medium()
-                .text_color(theme.success)
-                .child("Connected")
-                .into_any_element()
-        } else if !entry.trailing.is_empty() {
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(entry.trailing.clone())
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
-
-        let key = entry.key.clone();
-        let (ring, active, hover) = (theme.ring, theme.list_active, theme.list_hover);
-        let row = h_flex()
-            .id(SharedString::from(format!("entry-{}", entry.key)))
-            .w_full()
-            .px_2()
-            .min_h(px(ROW_HEIGHT))
-            .gap_3()
-            .items_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(gpui_kit::transparent_black())
-            .cursor_pointer()
-            .when(selected, |this| {
-                this.bg(active)
-                    .when(list_focused, |this| this.border_color(ring.opacity(0.7)))
-            })
-            .when(!selected, |this| this.hover(move |style| style.bg(hover)))
-            .child(badge)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .when(stopped, |this| this.opacity(0.65))
-                                    .child(entry.title.clone()),
-                            )
-                            .children(tag.as_ref().map(|tag| env_tag(tag, cx))),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(entry.subtitle.clone()),
-                    ),
-            )
-            .child(trailing)
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                window.focus(&this.list_focus, cx);
-                this.select(&key, cx);
-                if event.click_count() >= 2 {
-                    this.connect_key(&key, None, cx);
+                    });
                 }
-            }));
-        let view = cx.entity();
-        let menu_entry = entry.clone();
-        let select_key = entry.key.clone();
-        let row = row
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| this.select(&select_key, cx)),
-            )
-            .context_menu(move |menu, window, _| {
-                entry_menu(&view, &menu_entry, stopped, true, menu, window)
-            });
-        div().w_full().px_2().child(row).into_any_element()
+                list = list.child(h);
+            }
+            ListRow::Entry(i) => {
+                if let Some(e) = listing.entries.get(*i) {
+                    list = list.child(entry_row(s, e, k));
+                    super::details::entry_menu(s, e, k, layer);
+                }
+            }
+            ListRow::Note(note) => list = list.child(note_row(note, k)),
+        }
     }
+    let _ = c;
+    col()
+        .key("home-scroll")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(10.0)
+        .child(list)
+}
+
+fn entry_row(s: &App, e: &dbcrust_gui_core::launcher::Entry, k: &Kit) -> El {
+    let c = &k.c;
+    let key = e.key.clone();
+    let selected =
+        s.home.selected.as_deref() == Some(e.key.as_str()) && s.home.pane == Pane::Details;
+    let stopped = matches!(e.source, Source::Docker(_)) && e.trailing == "Stopped";
+    let badge = match (&e.db_type, e.source) {
+        (Some(db), _) => widgets::engine_badge(k, db, 32.0),
+        (None, Source::Docker(_)) => widgets::source_badge(k, &icons::CONTAINER, 220.0, 32.0),
+        (None, _) => widgets::source_badge(k, &icons::DATABASE, 250.0, 32.0),
+    };
+    let live = super::details::live_for(s, &e.key).is_some();
+    let mut badge = el().child(badge.opacity(if stopped { 0.5 } else { 1.0 }));
+    if live {
+        badge = badge.child(
+            el().absolute(25.0, 25.0)
+                .size(9.0, 9.0)
+                .radius(4.5)
+                .fill(c.success.icon)
+                .border(2.0, c.bg_base),
+        );
+    }
+    let meta = s.home.meta(&e.key);
+    let mut title = row().gap(6.0).center_y().min_w(0.0).child(
+        text(e.title.clone())
+            .font(k.ty.ui_medium)
+            .color(if stopped { c.text_muted } else { c.text_base })
+            .truncate()
+            .shrink()
+            .min_w(0.0),
+    );
+    if let Some(tag) = meta.env_tag() {
+        title = title.child(widgets::env_tag(k, &tag));
+    }
+    if meta.read_only {
+        title = title.child(icon(&icons::LOCK, 11.0).color(c.warning.icon));
+    }
+    let trailing: El = if s
+        .home
+        .attempt(&e.key)
+        .is_some_and(attempts::Attempt::is_running)
+    {
+        rune_kit::Spinner::new().size(13.0).build(k)
+    } else if live {
+        text("Connected")
+            .font(k.ty.text_xsmall_medium)
+            .color(c.success.fg)
+    } else {
+        text(e.trailing.clone())
+            .font(k.ty.text_xsmall)
+            .color(c.text_faint)
+    };
+    let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
+    let mut r = row()
+        .key(format!("entry-{key}"))
+        .role("option")
+        .checked(selected)
+        .w_full()
+        .h(52.0)
+        .px(8.0)
+        .gap(10.0)
+        .radius(9.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .child(badge)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(title)
+                .child(
+                    text(e.subtitle.clone())
+                        .font(k.ty.text_small)
+                        .color(c.text_faint)
+                        .truncate(),
+                ),
+        )
+        .child(trailing)
+        .on_press(move |s: &mut App| super::select(s, k1.clone()))
+        .on_double_press(move |s: &mut App| super::connect_key(s, &k2, None))
+        .on_secondary_press(move |s: &mut App, at: PointerPress, _tx: &mut Tx| {
+            super::select(s, k3.clone());
+            s.context_menu(format!("entry:{k3}"), at);
+        });
+    r = if selected {
+        r.fill(c.layer_02)
+    } else {
+        r.hover(c.hover)
+    };
+    r
+}
+
+fn note_row(note: &DockerNote, k: &Kit) -> El {
+    let c = &k.c;
+    match note {
+        DockerNote::Loading => {
+            let skeleton = |w: f32| {
+                row()
+                    .w_full()
+                    .h(52.0)
+                    .px(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(el().size(32.0, 32.0).radius(9.0).fill(c.layer_01))
+                    .child(
+                        col()
+                            .gap(6.0)
+                            .child(el().w(w).h(10.0).radius(5.0).fill(c.layer_01))
+                            .child(el().w(w * 0.6).h(8.0).radius(4.0).fill(c.layer_01)),
+                    )
+            };
+            col()
+                .w_full()
+                .child(skeleton(150.0))
+                .child(skeleton(120.0))
+                .child(skeleton(170.0))
+        }
+        DockerNote::Empty { context } => {
+            let text_ = match context {
+                Some(ctx) => format!("No containers in “{ctx}”"),
+                None => "No database containers found".into(),
+            };
+            row()
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(text_)
+                        .font(k.ty.text_small)
+                        .color(c.text_faint)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Refresh")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut App| super::discover(s))
+                        .build(k),
+                )
+        }
+        DockerNote::Problem { kind, context } => {
+            let title = match context {
+                Some(ctx) => format!("{} · “{ctx}”", kind.title()),
+                None => kind.title().to_string(),
+            };
+            row()
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::ALERT, 13.0).color(c.warning.icon))
+                .child(
+                    text(title)
+                        .font(k.ty.text_small)
+                        .color(c.text_muted)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut App| super::discover(s))
+                        .build(k),
+                )
+        }
+    }
+}
+
+fn docker_block(s: &App, note: &DockerNote, k: &Kit) -> El {
+    match note {
+        DockerNote::Loading => note_row(note, k),
+        DockerNote::Empty { .. } => widgets::empty_state(
+            k,
+            &icons::CONTAINER,
+            "No database containers",
+            "PostgreSQL, MySQL, MongoDB, ClickHouse and Elasticsearch containers show up here, running or stopped.",
+            Some(
+                Button::new("Refresh")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::REFRESH)
+                    .on_press(|s: &mut App| super::discover(s))
+                    .build(k),
+            ),
+        ),
+        DockerNote::Problem { kind, context } => {
+            let message = match &s.home.docker {
+                DockerListState::Problem { message, .. } => message.clone(),
+                _ => String::new(),
+            };
+            let glyph = match kind {
+                dbcrust_gui_core::launcher::DockerProblemKind::PermissionDenied => &icons::LOCK,
+                dbcrust_gui_core::launcher::DockerProblemKind::Unsupported => &icons::UNPLUG,
+                _ => &icons::CONTAINER,
+            };
+            let body = format!("{} {}", kind.advice(context.as_deref()), message);
+            widgets::empty_state(
+                k,
+                glyph,
+                kind.title(),
+                &body,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::REFRESH)
+                        .on_press(|s: &mut App| super::discover(s))
+                        .build(k),
+                ),
+            )
+        }
+    }
+}
+
+fn empty(s: &App, k: &Kit) -> El {
+    let q = s.home.search.text.trim();
+    let (title, body) = if !q.is_empty() {
+        (
+            format!("Nothing matches “{q}”"),
+            "Try a name, a host, an engine or an image.".to_string(),
+        )
+    } else {
+        match s.home.filter {
+            Filter::Saved => (
+                "No saved connections".into(),
+                "Fill in the form and choose Save.".into(),
+            ),
+            Filter::Recent => (
+                "No recent connections".into(),
+                "Connections you open appear here, newest first.".into(),
+            ),
+            _ if s.home.sessions.is_empty() && s.home.recents.is_empty() => (
+                "Saved connections appear here".into(),
+                "Connect once and it shows up under Recent. Save it to keep it.".into(),
+            ),
+            _ => (
+                "Nothing here yet".into(),
+                "Create a connection to get started.".into(),
+            ),
+        }
+    };
+    let _ = Color::TRANSPARENT;
+    widgets::empty_state(k, &icons::DATABASE, &title, &body, None)
 }

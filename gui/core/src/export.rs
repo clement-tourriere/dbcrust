@@ -1,5 +1,5 @@
 //! Rendering of result sets as CSV, TSV, JSON and Markdown, for the clipboard
-//! and for files. Pure functions over [`ResultSet`]: no I/O, no GPUI.
+//! and for files. Pure functions over [`ResultSet`]: no I/O, no UI.
 //!
 //! Every renderer takes an optional row order (indices into
 //! [`ResultSet::rows`]) so that "what you see" — the grid sorted by a column,
