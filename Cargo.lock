@@ -3725,6 +3725,7 @@ dependencies = [
  "dbcrust-core",
  "hex",
  "percent-encoding",
+ "rstest",
  "serde_json",
  "sqlx",
  "tokio",

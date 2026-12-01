@@ -23,6 +23,7 @@ sqlx = { workspace = true, features = ["mysql", "runtime-tokio-rustls", "chrono"
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+rstest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
