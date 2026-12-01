@@ -1,3 +1,9 @@
+## v0.39.3 (2026-12-01)
+
+### Fix
+
+- **mysql**: show _bin-collated names as text instead of hex (#17) (#18)
+
 ## v0.39.2 (2026-11-07)
 
 ### Fix
