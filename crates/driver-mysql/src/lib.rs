@@ -270,7 +270,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             .map_err(db_err)?;
         let functions: Vec<String> = rows
             .iter()
-            .map(|row| row.get::<String, _>("function_name"))
+            .filter_map(|row| mysql_text(row, "function_name"))
             .collect();
 
         debug!(
@@ -1243,7 +1243,9 @@ impl DatabaseClient for MySqlClient {
             .await
             .map_err(|e| DatabaseError::QueryError(format!("Failed to get MySQL version: {e}")))?;
 
-        let version_string: String = version_row.get(0);
+        let version_string = mysql_text(&version_row, 0).ok_or_else(|| {
+            DatabaseError::QueryError("Failed to read the MySQL version string".to_string())
+        })?;
         debug!(
             "[MySqlClient::get_server_info] Raw version string: {}",
             version_string
@@ -1263,7 +1265,7 @@ impl DatabaseClient for MySqlClient {
             .fetch_one(&self.pool)
             .await
         {
-            if let Ok(uptime_seconds) = uptime_row.try_get::<String, _>("Value") {
+            if let Some(uptime_seconds) = mysql_text(&uptime_row, "Value") {
                 if let Ok(uptime) = uptime_seconds.parse::<u64>() {
                     let uptime_days = (uptime / 86400) as i32;
                     server_info
@@ -1277,7 +1279,7 @@ impl DatabaseClient for MySqlClient {
             .fetch_one(&self.pool)
             .await
         {
-            if let Ok(max_connections) = max_conn_row.try_get::<String, _>("Value") {
+            if let Some(max_connections) = mysql_text(&max_conn_row, "Value") {
                 server_info
                     .additional_info
                     .insert("max_connections".to_string(), max_connections);
@@ -1404,6 +1406,35 @@ fn mysql_value_is_null(row: &MySqlRow, column_index: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// MySQL sets BINARY_FLAG for real binary data (charset 63) and for text in a `_bin`
+/// collation (MySQL 8 stores schema/table names as utf8mb3_bin); sqlx 0.8 drops the
+/// collation id, so valid UTF-8 without control characters (other than \t \n \r) is
+/// shown as text and anything else stays `\x<hex>`.
+fn render_mysql_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text)
+            if !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) =>
+        {
+            text.to_string()
+        }
+        _ => format!("\\x{}", hex::encode(bytes)),
+    }
+}
+
+/// Read a text cell that may arrive BINARY-flagged (`_bin` collations): `String` first,
+/// then raw bytes decoded lossily. `None` for NULL or an unreadable cell.
+fn mysql_text<I: sqlx::ColumnIndex<MySqlRow> + Copy>(row: &MySqlRow, index: I) -> Option<String> {
+    if let Ok(value) = row.try_get::<Option<String>, _>(index) {
+        return value;
+    }
+    row.try_get::<Option<Vec<u8>>, _>(index)
+        .ok()
+        .flatten()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Format a MySQL value to string representation
 fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, DatabaseError> {
     use sqlx::TypeInfo;
@@ -1504,25 +1535,17 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
         return Ok(val.format("%H:%M:%S").to_string());
     }
 
-    // Try as bytes for timestamp/date fields (MySQL sometimes returns these as bytes)
+    // Binary-flagged columns: real binary data or `_bin` text (date/time and numeric
+    // columns never get here: sqlx does not accept them as bytes).
     if let Ok(bytes) = row.try_get::<Vec<u8>, _>(column_index) {
-        if let Ok(timestamp_str) = String::from_utf8(bytes.clone()) {
-            // If it looks like a timestamp, return it as-is
-            if timestamp_str.contains("-")
-                && (timestamp_str.contains(":") || timestamp_str.len() == 10)
-            {
-                return Ok(timestamp_str);
-            }
-        }
-        // If it's not a timestamp-like string, treat as binary data
-        return Ok(format!("\\x{}", hex::encode(bytes)));
+        return Ok(render_mysql_bytes(&bytes));
     }
 
     // If all else fails, try to convert via the type system
     match type_info.name() {
         "DECIMAL" | "NUMERIC" => {
             // MySQL DECIMAL types - try as string representation
-            if let Ok(val) = row.try_get::<String, _>(column_index) {
+            if let Ok(val) = row.try_get_unchecked::<String, _>(column_index) {
                 Ok(val)
             } else {
                 Err(DatabaseError::QueryError(format!(
@@ -1531,15 +1554,30 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
             }
         }
         "JSON" => {
-            // MySQL JSON type - try as string representation
-            if let Ok(val) = row.try_get::<String, _>(column_index) {
+            // ColumnType::Json is accepted by neither String nor Vec<u8>: bypass the check.
+            if let Ok(val) = row.try_get_unchecked::<String, _>(column_index) {
                 Ok(val)
+            } else if let Ok(bytes) = row.try_get_unchecked::<Vec<u8>, _>(column_index) {
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
             } else {
                 Err(DatabaseError::QueryError(format!(
                     "Unable to format JSON value at column {column_index}"
                 )))
             }
         }
+        // Servers usually send SET as MYSQL_TYPE_STRING (handled above); this covers 0xf8.
+        "SET" => match row.try_get_unchecked::<Vec<u8>, _>(column_index) {
+            Ok(bytes) => Ok(render_mysql_bytes(&bytes)),
+            Err(_) => Err(DatabaseError::QueryError(format!(
+                "Unable to format SET value at column {column_index}"
+            ))),
+        },
+        "GEOMETRY" => match row.try_get_unchecked::<Vec<u8>, _>(column_index) {
+            Ok(bytes) => Ok(format!("\\x{}", hex::encode(bytes))),
+            Err(_) => Err(DatabaseError::QueryError(format!(
+                "Unable to format GEOMETRY value at column {column_index}"
+            ))),
+        },
         _ => {
             // Final fallback: return a descriptive message for unknown types
             Ok(format!(
@@ -1553,6 +1591,37 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
+    use sqlx::{MySql, Type};
+
+    #[rstest]
+    #[case(b"edge_sys".as_slice(), "edge_sys")]
+    #[case("café 🦀".as_bytes(), "café 🦀")]
+    #[case(b"select 1\n\tfrom t\r\n".as_slice(), "select 1\n\tfrom t\r\n")]
+    #[case(b"2024-01-02 03:04:05".as_slice(), "2024-01-02 03:04:05")]
+    #[case(b"".as_slice(), "")]
+    #[case([0xff, 0xfe].as_slice(), "\\xfffe")]
+    #[case(b"abc\0\0".as_slice(), "\\x6162630000")]
+    #[case(b"\x1b[31m".as_slice(), "\\x1b5b33316d")]
+    #[case("\u{85}".as_bytes(), "\\xc285")]
+    #[case(b"a\x7f".as_slice(), "\\x617f")]
+    #[case(
+        [0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00].as_slice(),
+        "\\x550e8400e29b41d4a716446655440000"
+    )]
+    fn render_mysql_bytes_cases(#[case] input: &[u8], #[case] expected: &str) {
+        assert_eq!(render_mysql_bytes(input), expected);
+    }
+
+    /// Canary: sqlx refuses a BINARY-flagged string-family column as `String` and accepts
+    /// it as `Vec<u8>` (checked on the BINARY-flagged BLOB type info, the only one the
+    /// public API can build). If an sqlx upgrade changes this, revisit `format_mysql_value`.
+    #[test]
+    fn sqlx_binary_flagged_blob_is_bytes_not_string() {
+        let ti = <Vec<u8> as Type<MySql>>::type_info();
+        assert!(!<String as Type<MySql>>::compatible(&ti));
+        assert!(<Vec<u8> as Type<MySql>>::compatible(&ti));
+    }
 
     /// `DatabaseError::SqlxError` used to render `SQLx error: <redacted text>`;
     /// the boxed `Driver` variant must keep that text byte for byte.
