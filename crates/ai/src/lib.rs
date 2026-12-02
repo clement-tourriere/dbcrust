@@ -4,7 +4,8 @@
 //! supports 25+ providers (OpenAI, Anthropic, Gemini, Ollama, Groq, DeepSeek,
 //! xAI, OpenRouter, Z.AI, GitHub Copilot, …) over their native protocols.
 //! dbcrust only supplies a model string, optional custom endpoint, and an
-//! [`key_storage`]-backed credential resolver.
+//! [`key_storage`]-backed credential resolver. [`route::resolve`] is the single
+//! decision of where a request goes; everything else reads its result.
 //!
 //! The [`generate`] / [`generate_stream`] helpers are deliberately task-agnostic
 //! so AI assistance can be reused beyond text-to-SQL (query optimization,
@@ -17,6 +18,7 @@ pub mod conversation;
 pub mod key_storage;
 pub mod model_listing;
 pub mod prompt_templates;
+pub mod route;
 pub mod schema_context;
 pub mod session;
 pub mod streaming;
@@ -103,43 +105,6 @@ pub fn suggested_providers() -> Vec<AdapterKind> {
     .collect()
 }
 
-/// The adapter genai itself picks for a model string (namespace first, then
-/// name prefix). genai maps unrecognized names to Ollama (local); `unwrap_or`
-/// is just a safety net. This is what a request would use if sent as-is.
-fn genai_route(model: &str) -> AdapterKind {
-    AdapterKind::from_model(model).unwrap_or(AdapterKind::Ollama)
-}
-
-/// Provider inferred from the configured model string (e.g. `claude-*` → Anthropic).
-///
-/// One deliberate difference from genai: a bare `gemini-4*` name is the
-/// Gemini provider here, although genai 0.7.6 routes it to the new GeminiIx
-/// (Interactions) adapter. Keys are stored under `ai:gemini` and requests keep
-/// the `generateContent` endpoint ([`qualified_model`] forces that), so
-/// credential lookup and the request cannot disagree. GeminiIx stays reachable
-/// explicitly: `provider = "gemini_ix"` or a `gemini_ix::` namespace.
-pub fn provider_for_model(model: &str) -> AdapterKind {
-    match genai_route(model) {
-        AdapterKind::GeminiIx if !model.contains("::") => AdapterKind::Gemini,
-        adapter => adapter,
-    }
-}
-
-/// Provider forced via `ai.provider`, unless it is `"auto"` (or invalid).
-pub fn explicit_provider(ai_config: &AiConfig) -> Option<AdapterKind> {
-    let provider = ai_config.provider.trim().to_lowercase();
-    if provider.is_empty() || provider == "auto" {
-        return None;
-    }
-    AdapterKind::from_lower_str(&provider)
-}
-
-/// The provider requests actually use: explicit `ai.provider`, else inferred
-/// from the model name (the behavior of configs predating the field).
-pub fn effective_provider(ai_config: &AiConfig) -> AdapterKind {
-    explicit_provider(ai_config).unwrap_or_else(|| provider_for_model(&ai_config.model))
-}
-
 /// Whether two adapters are the same provider for routing purposes. OpenAI and
 /// OpenAIResp are one provider: genai routes `gpt-5*`/`*codex*` models through
 /// the Responses API (OpenAIResp), and forcing them back under an `openai::`
@@ -147,23 +112,6 @@ pub fn effective_provider(ai_config: &AiConfig) -> AdapterKind {
 pub fn same_provider(a: AdapterKind, b: AdapterKind) -> bool {
     let openai_family = |k: AdapterKind| matches!(k, AdapterKind::OpenAI | AdapterKind::OpenAIResp);
     a == b || (openai_family(a) && openai_family(b))
-}
-
-/// Model string handed to genai. When the provider dbcrust resolved (explicit
-/// `ai.provider`, else [`provider_for_model`]) disagrees with what genai would
-/// infer from the bare name, force it with the `provider::model` namespace
-/// genai understands. User-supplied namespaces always win.
-pub fn qualified_model(ai_config: &AiConfig) -> String {
-    let model = ai_config.model.clone();
-    if model.contains("::") {
-        return model;
-    }
-    let chosen = effective_provider(ai_config);
-    if same_provider(chosen, genai_route(&model)) {
-        model
-    } else {
-        format!("{}::{}", chosen.as_lower_str(), model)
-    }
 }
 
 /// Curated default model per provider — a wizard suggestion only, never a
@@ -215,24 +163,6 @@ pub async fn resolve_auth_mode(ai_config: &AiConfig) -> Result<ResolvedAuthMode,
     }
 }
 
-/// Model string handed to genai for this request.
-fn request_model(ai_config: &AiConfig, mode: &ResolvedAuthMode) -> String {
-    match mode {
-        ResolvedAuthMode::ApiKey => qualified_model(ai_config),
-        // The target resolver pins adapter + endpoint; bare names route fine.
-        ResolvedAuthMode::ChatGptSubscription { .. } => ai_config.model.clone(),
-    }
-}
-
-/// The adapter genai will use for this request (what its wire format follows).
-fn request_adapter(ai_config: &AiConfig, mode: &ResolvedAuthMode) -> AdapterKind {
-    match mode {
-        ResolvedAuthMode::ApiKey => genai_route(&qualified_model(ai_config)),
-        // The target resolver pins the Codex backend, which speaks Responses.
-        ResolvedAuthMode::ChatGptSubscription { .. } => AdapterKind::OpenAIResp,
-    }
-}
-
 /// Pin `strict: false` on every tool that leaves it unset, when the adapter is
 /// OpenAI Responses. genai 0.7.6 omits an unset `strict` there (0.7.0-rc.4 sent
 /// `false`), and the API then may normalise the schema to strict mode, which
@@ -249,10 +179,51 @@ fn with_tool_strictness(req: &ChatRequest, adapter: AdapterKind) -> ChatRequest 
     req
 }
 
-/// Build a `genai` client wired to dbcrust's credential chain (env → OS keyring
-/// → encrypted file) and an optional custom endpoint. In ChatGPT-subscription
-/// mode the client instead targets the Codex backend with the OAuth bearer.
-pub fn build_client(ai_config: &AiConfig, mode: &ResolvedAuthMode) -> Result<Client, AiError> {
+/// Process inputs of a request that tests replace: the environment the key
+/// lookup reads and the HTTP client genai sends with.
+pub(crate) struct ClientInputs {
+    pub env: fn(&str) -> Option<String>,
+    pub http: Option<reqwest_genai::Client>,
+}
+
+impl Default for ClientInputs {
+    fn default() -> Self {
+        ClientInputs {
+            env: key_storage::process_env,
+            http: None,
+        }
+    }
+}
+
+/// A genai client together with the route it was built for. The model handed
+/// to genai comes from the same route the credentials were resolved for, so
+/// the two cannot disagree.
+pub struct AiClient {
+    pub client: Client,
+    pub route: route::AiRoute,
+}
+
+impl AiClient {
+    /// The explicit adapter + model of the request: genai never re-infers it.
+    pub fn model_iden(&self) -> ModelIden {
+        ModelIden::new(self.route.adapter, self.route.model.clone())
+    }
+}
+
+/// Build a `genai` client for [`route::resolve`]'s route, wired to dbcrust's
+/// credential chain (env → secret store → legacy, see
+/// [`key_storage::find_key`]) and its endpoint override. In
+/// ChatGPT-subscription mode the client instead targets the Codex backend with
+/// the OAuth bearer. The key is resolved once, here.
+pub fn build_client(ai_config: &AiConfig, mode: &ResolvedAuthMode) -> Result<AiClient, AiError> {
+    build_client_with(ai_config, mode, &ClientInputs::default())
+}
+
+pub(crate) fn build_client_with(
+    ai_config: &AiConfig,
+    mode: &ResolvedAuthMode,
+    inputs: &ClientInputs,
+) -> Result<AiClient, AiError> {
     if !ai_config.enabled {
         return Err(AiError::NotConfigured);
     }
@@ -260,71 +231,88 @@ pub fn build_client(ai_config: &AiConfig, mode: &ResolvedAuthMode) -> Result<Cli
     // genai's reqwest ships without a bundled rustls provider
     dbcrust_core::tls::install_default_crypto_provider();
 
-    if let ResolvedAuthMode::ChatGptSubscription { access_token, .. } = mode {
-        // No API-key preflight: auth is the OAuth bearer, and endpoint + adapter
-        // are forced — the Codex backend only speaks the Responses API.
-        let access = access_token.clone();
-        let target_resolver = ServiceTargetResolver::from_resolver_fn(
-            move |target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
-                Ok(ServiceTarget {
-                    endpoint: Endpoint::from_static(chatgpt_auth::CHATGPT_CODEX_BASE),
-                    auth: AuthData::from_single(access.clone()),
-                    model: ModelIden::new(AdapterKind::OpenAIResp, target.model.model_name.clone()),
-                })
-            },
-        );
-        return Client::builder()
-            .with_service_target_resolver(target_resolver)
-            .build()
-            .map_err(|e| AiError::RequestFailed(e.to_string()));
+    let route = route::resolve(ai_config);
+    let mut builder = Client::builder();
+    if let Some(http) = &inputs.http {
+        builder = builder.with_reqwest(http.clone());
     }
 
-    // Pre-flight the API key: the auth resolver below maps failures to
-    // Ok(None), so without this check a missing key surfaces later as a raw
-    // provider error that never mentions `\ai setup`. Custom endpoints
-    // (self-hosted gateways) may legitimately run keyless — skip for those.
-    let has_custom_endpoint = ai_config
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some();
-    let adapter = effective_provider(ai_config);
-    if !has_custom_endpoint
-        && key_storage::requires_api_key(adapter)
-        && key_storage::resolve_api_key(adapter).is_err()
-    {
-        return Err(AiError::MissingApiKey(adapter.as_str().to_string()));
-    }
+    match (route.source, mode) {
+        (
+            route::RouteSource::Subscription,
+            ResolvedAuthMode::ChatGptSubscription { access_token, .. },
+        ) => {
+            // No API-key preflight: auth is the OAuth bearer, and the endpoint
+            // is forced — the Codex backend only speaks the Responses API.
+            let access = access_token.clone();
+            let endpoint = route
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| chatgpt_auth::CHATGPT_CODEX_BASE.to_string());
+            let target_resolver = ServiceTargetResolver::from_resolver_fn(
+                move |mut target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
+                    target.endpoint = Endpoint::from_owned(endpoint.clone());
+                    target.auth = AuthData::from_single(access.clone());
+                    Ok(target)
+                },
+            );
+            builder = builder.with_service_target_resolver(target_resolver);
+        }
+        (route::RouteSource::Subscription, ResolvedAuthMode::ApiKey)
+        | (_, ResolvedAuthMode::ChatGptSubscription { .. }) => {
+            return Err(AiError::RequestFailed(
+                "the auth mode does not match the configured route".to_string(),
+            ));
+        }
+        _ => {
+            // Pre-flight the API key: without it a missing key surfaces later
+            // as a raw provider error that never mentions `\ai setup`. A
+            // custom endpoint (self-hosted gateway) may legitimately run
+            // keyless, so neither a missing key nor a failing store stops it.
+            let preflight =
+                route.endpoint.is_none() && key_storage::requires_api_key(route.adapter);
+            let key = match key_storage::find_key_with(&route, inputs.env) {
+                Ok(Some(found)) => {
+                    found.note_use();
+                    Some(found.expose().to_string())
+                }
+                Ok(None) if preflight => {
+                    return Err(AiError::MissingApiKey(route.adapter.as_str().to_string()));
+                }
+                Ok(None) => None,
+                Err(e) if preflight => return Err(e),
+                Err(e) => {
+                    tracing::debug!("API key unavailable for {}: {e}", route.adapter);
+                    None
+                }
+            };
 
-    // Resolve API keys through dbcrust's own storage instead of genai's
-    // default env-var lookup. Returning `Ok(None)` lets genai proceed without a
-    // key (local providers like Ollama) or fall back to its own resolution.
-    let auth_resolver = AuthResolver::from_resolver_fn(
-        |model_iden: ModelIden| -> Result<Option<AuthData>, genai::resolver::Error> {
-            match key_storage::resolve_api_key(model_iden.adapter_kind) {
-                Ok(key) => Ok(Some(AuthData::from_single(key))),
-                Err(_) => Ok(None),
+            // `None` lets genai proceed without a key (local providers) or
+            // fall back to its own resolution.
+            builder = builder.with_auth_resolver(AuthResolver::from_resolver_fn(
+                move |_: ModelIden| -> Result<Option<AuthData>, genai::resolver::Error> {
+                    Ok(key.clone().map(AuthData::from_single))
+                },
+            ));
+
+            // Override the endpoint for self-hosted / OpenAI-compatible gateways.
+            if let Some(endpoint) = route.endpoint.clone() {
+                builder = builder.with_service_target_resolver(
+                    ServiceTargetResolver::from_resolver_fn(
+                        move |mut target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
+                            target.endpoint = Endpoint::from_owned(endpoint.clone());
+                            Ok(target)
+                        },
+                    ),
+                );
             }
-        },
-    );
-
-    let mut builder = Client::builder().with_auth_resolver(auth_resolver);
-
-    // Override the endpoint for self-hosted / OpenAI-compatible gateways.
-    if let Some(endpoint) = ai_config.endpoint.clone().filter(|s| !s.trim().is_empty()) {
-        let target_resolver = ServiceTargetResolver::from_resolver_fn(
-            move |mut target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
-                target.endpoint = Endpoint::from_owned(endpoint.clone());
-                Ok(target)
-            },
-        );
-        builder = builder.with_service_target_resolver(target_resolver);
+        }
     }
 
-    builder
+    let client = builder
         .build()
-        .map_err(|e| AiError::RequestFailed(e.to_string()))
+        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+    Ok(AiClient { client, route })
 }
 
 fn build_request(system_prompt: &str, messages: &[(MessageRole, String)]) -> ChatRequest {
@@ -412,14 +400,22 @@ pub struct AgentStep {
 /// `thought_signatures`, so re-appending them preserves Gemini's required
 /// thought-signature ordering.
 pub async fn run_agent_step(ai_config: &AiConfig, req: &ChatRequest) -> Result<AgentStep, AiError> {
-    let mode = resolve_auth_mode(ai_config).await?;
-    let client = build_client(ai_config, &mode)?;
-    let opts = chat_options(ai_config, &mode).with_capture_tool_calls(true);
-    let model = request_model(ai_config, &mode);
-    let req = with_tool_strictness(req, request_adapter(ai_config, &mode));
+    run_agent_step_with(ai_config, req, &ClientInputs::default()).await
+}
 
-    let chat_res = client
-        .exec_chat_stream(model.as_str(), req, Some(&opts))
+pub(crate) async fn run_agent_step_with(
+    ai_config: &AiConfig,
+    req: &ChatRequest,
+    inputs: &ClientInputs,
+) -> Result<AgentStep, AiError> {
+    let mode = resolve_auth_mode(ai_config).await?;
+    let prepared = build_client_with(ai_config, &mode, inputs)?;
+    let opts = chat_options(ai_config, &mode).with_capture_tool_calls(true);
+    let req = with_tool_strictness(req, prepared.route.adapter);
+
+    let chat_res = prepared
+        .client
+        .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
         .map_err(|e| AiError::RequestFailed(e.to_string()))?;
 
@@ -466,13 +462,13 @@ pub async fn generate(
         return generate_via_stream(ai_config, &mode, system_prompt, messages).await;
     }
 
-    let client = build_client(ai_config, &mode)?;
+    let prepared = build_client(ai_config, &mode)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, &mode);
-    let model = request_model(ai_config, &mode);
 
-    let res = client
-        .exec_chat(model.as_str(), req, Some(&opts))
+    let res = prepared
+        .client
+        .exec_chat(prepared.model_iden(), req, Some(&opts))
         .await
         .map_err(|e| AiError::RequestFailed(e.to_string()))?;
 
@@ -490,13 +486,13 @@ async fn generate_via_stream(
     system_prompt: &str,
     messages: &[(MessageRole, String)],
 ) -> Result<AiResponse, AiError> {
-    let client = build_client(ai_config, mode)?;
+    let prepared = build_client(ai_config, mode)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, mode);
-    let model = request_model(ai_config, mode);
 
-    let chat_res = client
-        .exec_chat_stream(model.as_str(), req, Some(&opts))
+    let chat_res = prepared
+        .client
+        .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
         .map_err(|e| AiError::RequestFailed(e.to_string()))?;
 
@@ -528,13 +524,13 @@ pub async fn generate_stream(
     tx: mpsc::Sender<AiStreamEvent>,
 ) -> Result<(), AiError> {
     let mode = resolve_auth_mode(ai_config).await?;
-    let client = build_client(ai_config, &mode)?;
+    let prepared = build_client(ai_config, &mode)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, &mode);
-    let model = request_model(ai_config, &mode);
 
-    let chat_res = client
-        .exec_chat_stream(model.as_str(), req, Some(&opts))
+    let chat_res = prepared
+        .client
+        .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
         .map_err(|e| AiError::RequestFailed(e.to_string()))?;
 
@@ -575,6 +571,11 @@ pub async fn generate_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key_storage::{KeyStorageMethod, store_api_key};
+    use crate::route::{RouteSource, resolve};
+    use dbcrust_secrets::testing::FaultyBackend;
+    use dbcrust_secrets::{MemoryBackend, SecretError, SecretStore, with_store_override};
+    use std::sync::Arc;
 
     #[test]
     fn suggested_providers_match_the_legacy_keychain_probe_list() {
@@ -605,18 +606,6 @@ mod tests {
     }
 
     #[test]
-    fn test_provider_for_model_inference() {
-        assert_eq!(
-            provider_for_model("claude-sonnet-4-6"),
-            AdapterKind::Anthropic
-        );
-        assert_eq!(provider_for_model("gpt-4o"), AdapterKind::OpenAI);
-        // genai treats unrecognized model names as local Ollama models. For a
-        // custom OpenAI-compatible endpoint, use `openai::model` or set `endpoint`.
-        assert_eq!(provider_for_model("some-custom-model"), AdapterKind::Ollama);
-    }
-
-    #[test]
     fn test_build_client_disabled_is_not_configured() {
         let config = AiConfig {
             enabled: false,
@@ -637,174 +626,233 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_effective_provider() {
-        // auto → inferred from model (legacy behavior)
-        let config = config_with("auto", "claude-sonnet-4-6");
-        assert!(explicit_provider(&config).is_none());
-        assert_eq!(effective_provider(&config), AdapterKind::Anthropic);
-
-        // explicit provider wins over the model name
-        let config = config_with("groq", "llama-3.3-70b-versatile");
-        assert_eq!(effective_provider(&config), AdapterKind::Groq);
-
-        // invalid provider value falls back to inference, not a panic
-        let config = config_with("not-a-provider", "gpt-4o");
-        assert!(explicit_provider(&config).is_none());
-        assert_eq!(effective_provider(&config), AdapterKind::OpenAI);
-    }
-
-    #[rstest::rstest]
-    // auto: bare model passes through untouched
-    #[case("auto", "gpt-4o", "gpt-4o")]
-    // provider agrees with inference: no namespace needed
-    #[case("anthropic", "claude-sonnet-4-6", "claude-sonnet-4-6")]
-    // OpenAI family: gpt-5* infers OpenAIResp — must NOT be namespaced back
-    // under openai:: or it loses the Responses API routing
-    #[case("openai", "gpt-5.1", "gpt-5.1")]
-    // provider disagrees with inference: force the namespace
-    #[case("groq", "llama-3.3-70b-versatile", "groq::llama-3.3-70b-versatile")]
-    // a user-supplied namespace always wins, even a conflicting one
-    #[case(
-        "openai",
-        "anthropic::claude-sonnet-4-6",
-        "anthropic::claude-sonnet-4-6"
-    )]
-    // genai 0.7.6 sends bare gemini-4* to the Interactions adapter; dbcrust
-    // keeps it on Gemini (auto and explicit), where the `ai:gemini` key lives
-    #[case("auto", "gemini-4-flash", "gemini::gemini-4-flash")]
-    #[case("gemini", "gemini-4-flash", "gemini::gemini-4-flash")]
-    #[case("auto", "gemini-2.5-pro", "gemini-2.5-pro")]
-    #[case("gemini", "gemini-2.5-pro", "gemini-2.5-pro")]
-    // an explicit gemini_ix provider or namespace still selects Interactions
-    #[case("gemini_ix", "gemini-4-flash", "gemini-4-flash")]
-    #[case("gemini_ix", "gemini-2.5-pro", "gemini_ix::gemini-2.5-pro")]
-    #[case("auto", "gemini_ix::gemini-4-flash", "gemini_ix::gemini-4-flash")]
-    #[case("auto", "gemini::gemini-4-flash", "gemini::gemini-4-flash")]
-    fn test_qualified_model(#[case] provider: &str, #[case] model: &str, #[case] expected: &str) {
-        assert_eq!(qualified_model(&config_with(provider, model)), expected);
-    }
-
-    #[test]
-    fn test_default_model_for_prefix_inference() {
-        // Where the curated default has a recognizable prefix, genai must infer
-        // the same provider back — guards against typos in the curated ids.
-        for adapter in [
-            AdapterKind::Anthropic,
-            AdapterKind::Gemini,
-            AdapterKind::DeepSeek,
-        ] {
-            let model = default_model_for(adapter).unwrap();
-            assert_eq!(provider_for_model(model), adapter, "default for {adapter}");
+    fn subscription_config(model: &str) -> AiConfig {
+        AiConfig {
+            auth_method: AiAuthMethod::ChatgptSubscription,
+            ..config_with("auto", model)
         }
-        // OpenAI's default routes through the Responses API — same family.
-        let model = default_model_for(AdapterKind::OpenAI).unwrap();
-        assert!(same_provider(
-            provider_for_model(model),
-            AdapterKind::OpenAI
-        ));
     }
 
-    #[rstest::rstest]
-    #[case("auto", "gemini-4-flash", AdapterKind::Gemini)]
-    #[case("gemini", "gemini-4-flash", AdapterKind::Gemini)]
-    #[case("auto", "gemini-2.5-pro", AdapterKind::Gemini)]
-    #[case("gemini_ix", "gemini-4-flash", AdapterKind::GeminiIx)]
-    #[case("gemini_ix", "gemini-2.5-pro", AdapterKind::GeminiIx)]
-    #[case("auto", "gemini_ix::gemini-4-flash", AdapterKind::GeminiIx)]
-    fn test_gemini_effective_provider_and_wire_adapter_agree(
-        #[case] provider: &str,
-        #[case] model: &str,
-        #[case] expected: AdapterKind,
-    ) {
-        let config = config_with(provider, model);
-        assert_eq!(effective_provider(&config), expected);
-        // what genai will actually route the request to
-        assert_eq!(
-            request_adapter(&config, &ResolvedAuthMode::ApiKey),
-            expected
-        );
+    fn no_env(_: &str) -> Option<String> {
+        None
     }
 
-    /// With the key stored only under `ai:gemini`, a bare `gemini-4*` model must
-    /// pass the pre-flight and get that key from the auth resolver, and the
-    /// service target genai resolves must be the Gemini adapter.
-    #[test]
-    fn test_gemini_4_uses_the_gemini_key_and_adapter() {
-        // `resolve_api_key` falls back to the legacy `ai_keys.enc`, which
-        // follows DBCRUST_CONFIG_DIR: never let it point at a real file.
-        if std::env::var_os(dbcrust_secrets::paths::CONFIG_DIR_ENV).is_some() {
-            return;
+    /// Inputs that never read the process environment and never go through a
+    /// proxy: a developer's real key or proxy settings cannot reach a test.
+    fn test_inputs() -> ClientInputs {
+        dbcrust_core::tls::install_default_crypto_provider();
+        ClientInputs {
+            env: no_env,
+            http: Some(
+                reqwest_genai::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("test HTTP client"),
+            ),
         }
-        if key_storage::env_var_name(AdapterKind::Gemini)
-            .is_some_and(|name| std::env::var_os(name).is_some())
-            || key_storage::env_var_name(AdapterKind::GeminiIx)
-                .is_some_and(|name| std::env::var_os(name).is_some())
-        {
-            return; // a developer's env var would mask the store lookup
-        }
-        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
-        dbcrust_secrets::with_store_override(store, || {
-            key_storage::store_api_key(
-                AdapterKind::Gemini,
-                "gemini-key",
-                &key_storage::KeyStorageMethod::SecretStore,
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// The service target genai resolves for a built client: what a request
+    /// would be sent to, with which adapter and key.
+    fn target_of(prepared: &AiClient) -> ServiceTarget {
+        runtime()
+            .block_on(
+                prepared
+                    .client
+                    .resolve_service_target(prepared.model_iden()),
             )
-            .unwrap();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
+            .unwrap()
+    }
 
-            for provider in ["auto", "gemini"] {
-                let config = config_with(provider, "gemini-4-flash");
-                let client = build_client(&config, &ResolvedAuthMode::ApiKey)
-                    .expect("pre-flight must find the ai:gemini key");
-                let target = rt
-                    .block_on(client.resolve_service_target(qualified_model(&config).as_str()))
-                    .unwrap();
-                assert_eq!(target.model.adapter_kind, AdapterKind::Gemini);
-                assert_eq!(target.auth.single_key_value().unwrap(), "gemini-key");
+    fn built(config: &AiConfig) -> Result<AiClient, AiError> {
+        build_client_with(config, &ResolvedAuthMode::ApiKey, &test_inputs())
+    }
+
+    fn with_keys<R>(keys: &[(AdapterKind, &str)], f: impl FnOnce() -> R) -> R {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            for (adapter, key) in keys {
+                store_api_key(*adapter, key, &KeyStorageMethod::SecretStore).unwrap();
             }
+            f()
+        })
+    }
 
-            // Explicit Interactions needs its own `ai:gemini_ix` key.
-            let config = config_with("gemini_ix", "gemini-4-flash");
-            assert!(matches!(
-                build_client(&config, &ResolvedAuthMode::ApiKey),
-                Err(AiError::MissingApiKey(_))
-            ));
-            let config = config_with("auto", "gemini_ix::gemini-4-flash");
-            assert!(matches!(
-                build_client(&config, &ResolvedAuthMode::ApiKey),
-                Err(AiError::MissingApiKey(_))
-            ));
-            key_storage::store_api_key(
-                AdapterKind::GeminiIx,
-                "ix-key",
-                &key_storage::KeyStorageMethod::SecretStore,
-            )
-            .unwrap();
-            for (provider, model) in [
-                ("gemini_ix", "gemini-4-flash"),
-                ("auto", "gemini_ix::gemini-4-flash"),
-            ] {
-                let config = config_with(provider, model);
-                let client = build_client(&config, &ResolvedAuthMode::ApiKey).unwrap();
-                let target = rt
-                    .block_on(client.resolve_service_target(qualified_model(&config).as_str()))
-                    .unwrap();
-                assert_eq!(target.model.adapter_kind, AdapterKind::GeminiIx);
-                assert_eq!(target.auth.single_key_value().unwrap(), "ix-key");
+    fn key_of(target: &ServiceTarget) -> String {
+        match &target.auth {
+            AuthData::Key(key) => key.clone(),
+            _ => panic!("no resolved key"),
+        }
+    }
+
+    #[test]
+    fn the_key_setup_stores_for_openai_serves_gpt5_requests() {
+        // `\ai setup` stores `ai:openai`; genai sends gpt-5* to OpenAIResp.
+        // The pre-flight and the request must look in the same place.
+        with_keys(&[(AdapterKind::OpenAI, "k-openai")], || {
+            for (provider, model) in [("openai", "gpt-5.1"), ("auto", "gpt-5.1")] {
+                let prepared = built(&config_with(provider, model)).unwrap();
+                assert_eq!(prepared.route.adapter, AdapterKind::OpenAIResp);
+                let target = target_of(&prepared);
+                assert_eq!(target.model.adapter_kind, AdapterKind::OpenAIResp);
+                assert_eq!(key_of(&target), "k-openai");
             }
         });
     }
 
-    fn subscription_mode() -> ResolvedAuthMode {
-        ResolvedAuthMode::ChatGptSubscription {
-            access_token: "token".to_string(),
-            account_id: "account".to_string(),
-            session_id: "session".to_string(),
-        }
+    #[test]
+    fn the_exact_adapters_key_wins_over_its_sibling() {
+        with_keys(
+            &[
+                (AdapterKind::OpenAI, "k-openai"),
+                (AdapterKind::OpenAIResp, "k-resp"),
+            ],
+            || {
+                let target = target_of(&built(&config_with("openai", "gpt-5.1")).unwrap());
+                assert_eq!(key_of(&target), "k-resp");
+                let target = target_of(&built(&config_with("openai", "gpt-4o")).unwrap());
+                assert_eq!(target.model.adapter_kind, AdapterKind::OpenAI);
+                assert_eq!(key_of(&target), "k-openai");
+            },
+        );
+    }
+
+    #[test]
+    fn a_missing_key_names_the_route_not_the_configured_provider() {
+        with_keys(&[(AdapterKind::Anthropic, "k-anthropic")], || {
+            // the model's namespace decides: a Groq request needs a Groq key
+            let config = config_with("anthropic", "groq::llama-3.3-70b-versatile");
+            match built(&config) {
+                Err(AiError::MissingApiKey(name)) => assert_eq!(name, "Groq"),
+                other => panic!("{:?}", other.map(|c| c.route)),
+            }
+            // and the namespace's own key serves it
+            let target =
+                target_of(&built(&config_with("openai", "anthropic::claude-sonnet-4-6")).unwrap());
+            assert_eq!(target.model.adapter_kind, AdapterKind::Anthropic);
+            assert_eq!(key_of(&target), "k-anthropic");
+        });
+    }
+
+    #[test]
+    fn a_locked_store_is_reported_as_locked() {
+        let faulty = Arc::new(FaultyBackend::new(MemoryBackend::new()));
+        faulty.fail_get_with(SecretError::Locked("passphrase needed".to_string()));
+        let store = Arc::new(SecretStore::with_backend(faulty, None));
+        with_store_override(store, || {
+            match built(&config_with("openai", "gpt-5.1")) {
+                Err(AiError::KeyStorageError(message)) => {
+                    assert!(message.contains("locked"), "{message}")
+                }
+                other => panic!("{:?}", other.map(|c| c.route)),
+            }
+            // a custom endpoint may be keyless: it still builds
+            let mut config = config_with("openai", "gpt-5.1");
+            config.endpoint = Some("http://gw.invalid/v1/".to_string());
+            assert!(built(&config).is_ok());
+        });
+    }
+
+    #[test]
+    fn a_custom_endpoint_does_not_send_a_sibling_key() {
+        with_keys(&[(AdapterKind::OpenAI, "k-openai")], || {
+            let mut config = config_with("openai", "gpt-5.1");
+            config.endpoint = Some("http://gw.invalid/v1/".to_string());
+            let prepared = built(&config).unwrap();
+            let target = target_of(&prepared);
+            assert_eq!(target.endpoint.base_url(), "http://gw.invalid/v1/");
+            assert!(
+                !matches!(&target.auth, AuthData::Key(key) if key == "k-openai"),
+                "the sibling's key must not go to a gateway"
+            );
+        });
+        with_keys(&[(AdapterKind::OpenAIResp, "k-resp")], || {
+            let mut config = config_with("openai", "gpt-5.1");
+            config.endpoint = Some("http://gw.invalid/v1/".to_string());
+            assert_eq!(key_of(&target_of(&built(&config).unwrap())), "k-resp");
+        });
+    }
+
+    #[test]
+    fn typo_namespace_keeps_todays_wire_route() {
+        // genai sends an unknown namespace to Ollama (local). A prompt that
+        // stays local today must not start going to a remote provider because
+        // `ai.provider` is openai.
+        with_keys(&[(AdapterKind::OpenAI, "k-openai")], || {
+            for provider in ["auto", "openai"] {
+                let prepared = built(&config_with(provider, "typo::gpt-5.1")).unwrap();
+                assert_eq!(prepared.route.adapter, AdapterKind::Ollama);
+                let target = target_of(&prepared);
+                assert_eq!(target.model.adapter_kind, AdapterKind::Ollama);
+                assert!(
+                    !matches!(&target.auth, AuthData::Key(key) if key == "k-openai"),
+                    "the OpenAI key must not go to the local route"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn subscription_targets_the_codex_backend_without_any_key() {
+        // an empty store and no env: only the OAuth bearer is used
+        with_keys(&[], || {
+            let mode = ResolvedAuthMode::ChatGptSubscription {
+                access_token: "bearer".to_string(),
+                account_id: "account".to_string(),
+                session_id: "session".to_string(),
+            };
+            let mut config = subscription_config("gpt-5.5");
+            config.provider = "anthropic".to_string();
+            config.endpoint = Some("http://gw.invalid/v1/".to_string());
+            let prepared = build_client_with(&config, &mode, &test_inputs()).unwrap();
+            assert_eq!(prepared.route.source, RouteSource::Subscription);
+            let target = target_of(&prepared);
+            assert_eq!(target.model.adapter_kind, AdapterKind::OpenAIResp);
+            assert_eq!(target.endpoint.base_url(), chatgpt_auth::CHATGPT_CODEX_BASE);
+            assert_eq!(key_of(&target), "bearer");
+
+            // a mode that does not match the config is refused, not guessed
+            assert!(build_client_with(&config, &ResolvedAuthMode::ApiKey, &test_inputs()).is_err());
+            assert!(
+                build_client_with(&config_with("auto", "gpt-4o"), &mode, &test_inputs()).is_err()
+            );
+        });
+    }
+
+    /// With the key stored only under `ai:gemini`, a bare `gemini-4*` model
+    /// must pass the pre-flight and the service target genai resolves must be
+    /// the Gemini adapter with that key; Interactions shares the credential.
+    #[test]
+    fn test_gemini_4_uses_the_gemini_key_and_adapter() {
+        with_keys(&[(AdapterKind::Gemini, "gemini-key")], || {
+            for provider in ["auto", "gemini"] {
+                let prepared = built(&config_with(provider, "gemini-4-flash")).unwrap();
+                let target = target_of(&prepared);
+                assert_eq!(target.model.adapter_kind, AdapterKind::Gemini);
+                assert_eq!(key_of(&target), "gemini-key");
+            }
+            // Interactions is the same Google credential
+            for (provider, model) in [
+                ("gemini_ix", "gemini-4-flash"),
+                ("auto", "gemini_ix::gemini-4-flash"),
+            ] {
+                let prepared = built(&config_with(provider, model)).unwrap();
+                let target = target_of(&prepared);
+                assert_eq!(target.model.adapter_kind, AdapterKind::GeminiIx);
+                assert_eq!(key_of(&target), "gemini-key");
+            }
+        });
+        with_keys(&[(AdapterKind::GeminiIx, "ix-key")], || {
+            let target = target_of(&built(&config_with("gemini_ix", "gemini-4-flash")).unwrap());
+            assert_eq!(key_of(&target), "ix-key");
+        });
     }
 
     fn agent_request() -> ChatRequest {
@@ -816,14 +864,14 @@ mod tests {
     #[test]
     fn test_openai_resp_tools_are_sent_non_strict() {
         // API-key mode, gpt-5* → Responses; ChatGPT subscription → Responses
-        for (config, mode) in [
-            (config_with("auto", "gpt-5.1"), ResolvedAuthMode::ApiKey),
-            (config_with("openai", "gpt-5.1"), ResolvedAuthMode::ApiKey),
-            (config_with("auto", "gpt-5.5"), subscription_mode()),
+        for config in [
+            config_with("auto", "gpt-5.1"),
+            config_with("openai", "gpt-5.1"),
+            subscription_config("gpt-5.5"),
             // the subscription pins Responses whatever the model name says
-            (config_with("auto", "gpt-4o"), subscription_mode()),
+            subscription_config("gpt-4o"),
         ] {
-            let adapter = request_adapter(&config, &mode);
+            let adapter = resolve(&config).adapter;
             assert_eq!(adapter, AdapterKind::OpenAIResp, "{}", config.model);
             let req = with_tool_strictness(&agent_request(), adapter);
             let tools = req.tools.as_ref().unwrap();
@@ -840,8 +888,7 @@ mod tests {
             ("auto", "gemini-2.5-pro"),
             ("groq", "llama-3.3-70b-versatile"),
         ] {
-            let config = config_with(provider, model);
-            let adapter = request_adapter(&config, &ResolvedAuthMode::ApiKey);
+            let adapter = resolve(&config_with(provider, model)).adapter;
             assert_ne!(adapter, AdapterKind::OpenAIResp, "{model}");
             let req = with_tool_strictness(&agent_request(), adapter);
             assert!(req.tools.unwrap().iter().all(|t| t.strict.is_none()));
@@ -856,41 +903,10 @@ mod tests {
         assert_eq!(req.tools.unwrap()[0].strict, Some(true));
     }
 
-    /// Why the wire test cannot run safely here, if it cannot. reqwest honours
-    /// the proxy variables (and, on macOS/Windows, the OS proxy settings, which
-    /// do not always exempt loopback) and a real provider key in the environment
-    /// wins over the in-memory store, so either would let the test's request
-    /// leave loopback. Process env is never modified; the test skips.
-    fn wire_test_skip_reason(adapters: &[AdapterKind]) -> Option<String> {
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
-            return Some("the OS proxy settings could apply".to_string());
-        }
-        const PROXY_VARS: &[&str] = &[
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ];
-        for var in PROXY_VARS {
-            if std::env::var_os(var).is_some() {
-                return Some(format!("{var} is set"));
-            }
-        }
-        for adapter in adapters {
-            if let Some(var) = key_storage::env_var_name(*adapter)
-                && std::env::var_os(var).is_some()
-            {
-                return Some(format!("{var} is set"));
-            }
-        }
-        None
-    }
-
     /// Run `run_agent_step` against a local one-shot HTTP server and return the
     /// JSON body the provider would have received. Loopback only, a fixture key
-    /// only, and every wait is bounded. No external network.
+    /// only, no proxy (the client is built with `no_proxy`) and the process
+    /// environment is never read for a key; every wait is bounded.
     fn captured_agent_body(provider: &str, model: &str) -> serde_json::Value {
         use std::io::{Read, Write};
         use std::time::{Duration, Instant};
@@ -953,23 +969,16 @@ mod tests {
 
         let mut config = config_with(provider, model);
         config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
-        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
-        let body = dbcrust_secrets::with_store_override(store, || {
-            let adapter = request_adapter(&config, &ResolvedAuthMode::ApiKey);
-            key_storage::store_api_key(
-                adapter,
-                "test-key",
-                &key_storage::KeyStorageMethod::SecretStore,
-            )
-            .unwrap();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
+        let body = with_keys(&[(resolve(&config).adapter, "test-key")], || {
+            let rt = runtime();
             // The one-shot server answers 500; only the request matters. The
             // request itself is bounded too, so a failure cannot hang.
             let _ = rt.block_on(async {
-                tokio::time::timeout(LIMIT, run_agent_step(&config, &agent_request())).await
+                tokio::time::timeout(
+                    LIMIT,
+                    run_agent_step_with(&config, &agent_request(), &test_inputs()),
+                )
+                .await
             });
             rx.recv_timeout(LIMIT).expect("provider request body")
         });
@@ -979,12 +988,6 @@ mod tests {
 
     #[test]
     fn test_agent_request_body_strict_flag_on_the_wire() {
-        if let Some(reason) =
-            wire_test_skip_reason(&[AdapterKind::OpenAIResp, AdapterKind::Anthropic])
-        {
-            eprintln!("skipping: {reason}; the test must only reach loopback with a fixture key");
-            return;
-        }
         // gpt-5* → Responses API: every tool carries an explicit strict:false
         let body = captured_agent_body("auto", "gpt-5.1");
         let tools = body["tools"].as_array().expect("tools in the body");

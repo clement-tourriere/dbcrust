@@ -1,4 +1,4 @@
-//! API key and token resolution: env vars -> the secret store.
+//! API key and token resolution: env vars -> the secret store -> legacy.
 //!
 //! Keyed by `genai`'s [`AdapterKind`] (the provider), so dbcrust does not keep
 //! its own provider enum. Env var names come from genai's `default_key_env_name`.
@@ -11,6 +11,7 @@
 //! keep working until `dbcrust secrets migrate` has moved them.
 
 use crate::AiError;
+use crate::route::AiRoute;
 use dbcrust_secrets::legacy::ai_keys as legacy;
 use dbcrust_secrets::{RecordId, SecretError};
 use genai::adapter::AdapterKind;
@@ -56,36 +57,146 @@ fn storage_error(error: SecretError) -> AiError {
     AiError::KeyStorageError(error.to_string())
 }
 
-/// Resolve the API key: env var first, then the secret store, then (read
-/// only, with a migration hint) the legacy locations.
-pub fn resolve_api_key(adapter: AdapterKind) -> Result<String, AiError> {
+/// Where a resolved key came from. Never carries the key itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// An environment variable (by name).
+    Env(&'static str),
+    /// The secret store, by record id (`ai:<provider>`).
+    Store(String),
+    /// The pre-store keychain / `ai_keys.enc` location, by legacy name.
+    Legacy(String),
+}
+
+impl std::fmt::Display for KeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeySource::Env(name) => write!(f, "environment variable {name}"),
+            KeySource::Store(id) => write!(f, "secure store ({id})"),
+            KeySource::Legacy(name) => {
+                write!(f, "legacy store ({name}; run `dbcrust secrets migrate`)")
+            }
+        }
+    }
+}
+
+/// A key and where it was found. `Debug` never prints the key.
+pub struct FoundKey {
+    key: String,
+    pub source: KeySource,
+}
+
+impl FoundKey {
+    pub fn expose(&self) -> &str {
+        &self.key
+    }
+
+    /// Print the one-time migration hint when a legacy key is about to be
+    /// used. Lookups for display (`\ai status`) do not call this.
+    pub fn note_use(&self) {
+        if matches!(self.source, KeySource::Legacy(_)) {
+            dbcrust_secrets::hints::hint_legacy_secret_used();
+        }
+    }
+}
+
+impl std::fmt::Debug for FoundKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FoundKey")
+            .field("key", &"<redacted>")
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// Adapters whose key is the same credential as `adapter`'s: the ones genai
+/// gives the same default key env var. No list of our own — a genai upgrade
+/// that adds or removes a pairing fails `credential_pairs_are_exactly_the_known_ones`.
+pub fn credential_siblings(adapter: AdapterKind) -> Vec<AdapterKind> {
+    let Some(env) = env_var_name(adapter) else {
+        return Vec::new();
+    };
+    AdapterKind::all()
+        .iter()
+        .copied()
+        .filter(|other| *other != adapter && env_var_name(*other) == Some(env))
+        .collect()
+}
+
+pub(crate) fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The one key lookup for a route, shared by the request pre-flight, the
+/// request itself, model listing and `\ai status`.
+///
+/// Order: the environment variable (shared by sibling adapters); then, for
+/// the route's exact adapter first and its same-credential siblings after, the
+/// secret store and then the legacy locations. Siblings are consulted only on
+/// genai's default endpoint — with a custom endpoint a key must not start
+/// going to a gateway it is not sent to today, so only the exact adapter's
+/// records apply. Nothing is written, moved or deleted.
+///
+/// `Ok(None)` means no key anywhere. A locked or failing store is an `Err`
+/// (unless a key was found elsewhere): it is not a missing key.
+pub fn find_key(route: &AiRoute) -> Result<Option<FoundKey>, AiError> {
+    find_key_with(route, process_env)
+}
+
+pub(crate) fn find_key_with(
+    route: &AiRoute,
+    env: fn(&str) -> Option<String>,
+) -> Result<Option<FoundKey>, AiError> {
+    let adapter = route.adapter;
+
     // 1. Environment variable (highest priority)
-    if let Some(env_name) = env_var_name(adapter)
-        && let Ok(key) = std::env::var(env_name)
+    if let Some(name) = env_var_name(adapter)
+        && let Some(value) = env(name)
     {
-        let key = key.trim().to_string();
-        if !key.is_empty() {
-            return Ok(key);
+        let value = value.trim();
+        if !value.is_empty() {
+            return Ok(Some(FoundKey {
+                key: value.to_string(),
+                source: KeySource::Env(name),
+            }));
         }
     }
 
-    // 2. The secret store
-    let store_problem = match dbcrust_secrets::default_store().get_secret(&store_id(adapter)) {
-        Ok(Some(key)) => return Ok(key.to_string()),
-        Ok(None) => None,
-        Err(e) => Some(e),
-    };
-
-    // 3. Legacy keychain entry / ai_keys.enc (read-only migration fallback)
-    if let Some(key) = legacy::read_named(&legacy_key_name(adapter)) {
-        dbcrust_secrets::hints::hint_legacy_secret_used();
-        return Ok(key);
+    // 2./3. The exact adapter, then its siblings: store, then legacy
+    let mut candidates = vec![adapter];
+    if route.endpoint.is_none() {
+        candidates.extend(credential_siblings(adapter));
+    }
+    let mut store_problem = None;
+    for candidate in candidates {
+        // After a store failure (locked, no keychain) do not ask it again for
+        // every sibling — a passphrase prompt would repeat.
+        if store_problem.is_none() {
+            let id = store_id(candidate);
+            match dbcrust_secrets::default_store().get_secret(&id) {
+                Ok(Some(key)) => {
+                    return Ok(Some(FoundKey {
+                        key: key.to_string(),
+                        source: KeySource::Store(id),
+                    }));
+                }
+                Ok(None) => {}
+                Err(e) => store_problem = Some(e),
+            }
+        }
+        let name = legacy_key_name(candidate);
+        if let Some(key) = legacy::read_named(&name) {
+            return Ok(Some(FoundKey {
+                key,
+                source: KeySource::Legacy(name),
+            }));
+        }
     }
 
     match store_problem {
         // A locked store is not a missing key: say what to do.
         Some(e) => Err(storage_error(e)),
-        None => Err(AiError::MissingApiKey(adapter.as_str().to_string())),
+        None => Ok(None),
     }
 }
 
@@ -110,26 +221,6 @@ pub fn store_api_key(
             Ok(())
         }
     }
-}
-
-/// Detect which storage method currently holds the key
-pub fn detect_key_storage(adapter: AdapterKind) -> Option<KeyStorageMethod> {
-    if let Some(env_name) = env_var_name(adapter)
-        && std::env::var(env_name)
-            .ok()
-            .filter(|k| !k.is_empty())
-            .is_some()
-    {
-        return Some(KeyStorageMethod::EnvVarHint);
-    }
-    let in_store = matches!(
-        dbcrust_secrets::default_store().get_secret(&store_id(adapter)),
-        Ok(Some(_))
-    );
-    if in_store || legacy::read_named(&legacy_key_name(adapter)).is_some() {
-        return Some(KeyStorageMethod::SecretStore);
-    }
-    None
 }
 
 // --- Named secrets (generic storage shared by API keys and OAuth tokens) ---
@@ -210,27 +301,273 @@ mod tests {
         }
     }
 
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn route_for(adapter: AdapterKind, endpoint: Option<&str>) -> AiRoute {
+        AiRoute::for_listing(adapter, endpoint)
+    }
+
+    fn found(route: &AiRoute) -> Option<(String, KeySource)> {
+        find_key_with(route, no_env)
+            .unwrap()
+            .map(|f| (f.expose().to_string(), f.source))
+    }
+
     #[test]
     fn api_key_is_stored_under_ai_provider_id() {
         let store = Arc::new(SecretStore::in_memory());
         with_store_override(store.clone(), || {
             let adapter = AdapterKind::Anthropic;
-            // Guard against a developer's real env var changing the outcome
-            if env_var_name(adapter).is_some_and(|name| std::env::var(name).is_ok()) {
-                return;
-            }
             store_api_key(adapter, "sk-ant-test", &KeyStorageMethod::SecretStore).unwrap();
             assert_eq!(store_id(adapter), "ai:anthropic");
             assert_eq!(
                 &*store.get_secret("ai:anthropic").unwrap().unwrap(),
                 "sk-ant-test"
             );
-            assert_eq!(resolve_api_key(adapter).unwrap(), "sk-ant-test");
             assert_eq!(
-                detect_key_storage(adapter),
-                Some(KeyStorageMethod::SecretStore)
+                found(&route_for(adapter, None)),
+                Some((
+                    "sk-ant-test".to_string(),
+                    KeySource::Store("ai:anthropic".to_string())
+                ))
             );
         });
+    }
+
+    #[test]
+    fn env_var_wins_over_every_stored_key() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            store_api_key(
+                AdapterKind::Anthropic,
+                "stored",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            let route = route_for(AdapterKind::Anthropic, None);
+            let env =
+                |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "  from-env \n".to_string());
+            let key = find_key_with(&route, env).unwrap().unwrap();
+            assert_eq!(key.expose(), "from-env");
+            assert_eq!(key.source, KeySource::Env("ANTHROPIC_API_KEY"));
+            // a blank variable is not a key
+            let blank = |_: &str| Some("  ".to_string());
+            let key = find_key_with(&route, blank).unwrap().unwrap();
+            assert_eq!(key.source, KeySource::Store("ai:anthropic".to_string()));
+        });
+    }
+
+    /// The credential pairs `\ai setup` and genai disagree on today: a key
+    /// stored for one adapter must serve its sibling, the exact adapter first.
+    #[test]
+    fn sibling_keys_are_found_exact_adapter_first() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            let resp = route_for(AdapterKind::OpenAIResp, None);
+
+            // nothing stored
+            assert_eq!(found(&resp), None);
+
+            // only the sibling's record (what `\ai setup` writes for openai)
+            store_api_key(
+                AdapterKind::OpenAI,
+                "k-openai",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            assert_eq!(
+                found(&resp),
+                Some((
+                    "k-openai".to_string(),
+                    KeySource::Store("ai:openai".to_string())
+                ))
+            );
+
+            // both: the exact adapter's record wins
+            store_api_key(
+                AdapterKind::OpenAIResp,
+                "k-resp",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            assert_eq!(
+                found(&resp),
+                Some((
+                    "k-resp".to_string(),
+                    KeySource::Store("ai:openai_resp".to_string())
+                ))
+            );
+            // and the other direction
+            assert_eq!(
+                found(&route_for(AdapterKind::OpenAI, None)),
+                Some((
+                    "k-openai".to_string(),
+                    KeySource::Store("ai:openai".to_string())
+                ))
+            );
+
+            // an unrelated provider never borrows it
+            assert_eq!(found(&route_for(AdapterKind::Anthropic, None)), None);
+            assert_eq!(found(&route_for(AdapterKind::Groq, None)), None);
+        });
+    }
+
+    #[test]
+    fn gemini_and_interactions_share_a_key() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            store_api_key(AdapterKind::Gemini, "g", &KeyStorageMethod::SecretStore).unwrap();
+            assert_eq!(
+                found(&route_for(AdapterKind::GeminiIx, None)).map(|k| k.1),
+                Some(KeySource::Store("ai:gemini".to_string()))
+            );
+        });
+    }
+
+    #[test]
+    fn a_custom_endpoint_uses_the_exact_adapters_record_only() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            store_api_key(
+                AdapterKind::OpenAI,
+                "k-openai",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            let gateway = route_for(AdapterKind::OpenAIResp, Some("http://gw.invalid/v1/"));
+            // the sibling's key must not start going to a gateway
+            assert_eq!(found(&gateway), None);
+            store_api_key(
+                AdapterKind::OpenAIResp,
+                "k-resp",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            assert_eq!(found(&gateway).map(|k| k.0), Some("k-resp".to_string()));
+        });
+    }
+
+    #[test]
+    fn a_failing_store_is_reported_not_called_missing() {
+        let faulty = Arc::new(FaultyBackend::new(MemoryBackend::new()));
+        faulty.fail_get_with(SecretError::Locked("passphrase needed".to_string()));
+        let store = Arc::new(SecretStore::with_backend(faulty, None));
+        with_store_override(store, || {
+            let err = find_key_with(&route_for(AdapterKind::OpenAIResp, None), no_env).unwrap_err();
+            assert!(matches!(err, AiError::KeyStorageError(_)), "{err}");
+            assert!(err.to_string().contains("locked"), "{err}");
+            // …but an environment key still works without touching the store
+            let env = |_: &str| Some("env-key".to_string());
+            let key = find_key_with(&route_for(AdapterKind::OpenAIResp, None), env)
+                .unwrap()
+                .unwrap();
+            assert_eq!(key.source, KeySource::Env("OPENAI_API_KEY"));
+        });
+    }
+
+    /// Writes one legacy `ai_keys.enc` line and removes it again. Uses an
+    /// adapter no other test touches (the file is shared by the process).
+    struct LegacyLine(String);
+
+    impl LegacyLine {
+        fn write(adapter: AdapterKind, key: &str) -> Option<Self> {
+            let path = legacy::ai_keys_path()?;
+            let name = legacy_key_name(adapter);
+            let line = format!(
+                "{name}={}\n",
+                dbcrust_secrets::legacy::password_encryption::legacy_encrypt_for_tests(key)
+            );
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+            existing.push_str(&line);
+            std::fs::write(&path, existing).ok()?;
+            Some(LegacyLine(name))
+        }
+    }
+
+    impl Drop for LegacyLine {
+        fn drop(&mut self) {
+            legacy::delete_named(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_legacy_key_is_the_last_resort_and_the_store_wins() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            let adapter = AdapterKind::Cohere;
+            let route = route_for(adapter, None);
+            let Some(_line) = LegacyLine::write(adapter, "legacy-key") else {
+                return; // no config dir in this environment
+            };
+            let (key, source) = found(&route).expect("legacy key");
+            assert_eq!(key, "legacy-key");
+            assert_eq!(source, KeySource::Legacy(legacy_key_name(adapter)));
+            store_api_key(adapter, "store-key", &KeyStorageMethod::SecretStore).unwrap();
+            assert_eq!(found(&route).unwrap().0, "store-key");
+        });
+    }
+
+    #[test]
+    fn credential_pairs_are_exactly_the_known_ones() {
+        // Adapters sharing a default key env var are one credential. This is
+        // what lets a key stored for `openai` serve `openai_resp`. A genai
+        // upgrade that adds a pair, or splits one, must be reviewed here.
+        let mut groups: std::collections::BTreeMap<&str, Vec<AdapterKind>> = Default::default();
+        for adapter in AdapterKind::all() {
+            if let Some(env) = env_var_name(*adapter) {
+                groups.entry(env).or_default().push(*adapter);
+            }
+        }
+        let mut shared: Vec<Vec<AdapterKind>> = groups
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .collect();
+        for group in &mut shared {
+            group.sort_by_key(|a| a.as_lower_str());
+        }
+        shared.sort_by_key(|group| group[0].as_lower_str());
+        assert_eq!(
+            shared,
+            vec![
+                vec![AdapterKind::Gemini, AdapterKind::GeminiIx],
+                vec![AdapterKind::OpenAI, AdapterKind::OpenAIResp],
+            ],
+            "adapters sharing an API key env var changed; review credential_siblings"
+        );
+
+        // …and each pair talks to the same default host, so a shared key
+        // never goes somewhere the exact adapter's key would not.
+        dbcrust_core::tls::install_default_crypto_provider();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = genai::Client::new().unwrap();
+        for group in shared {
+            let mut hosts = Vec::new();
+            for adapter in &group {
+                let target = rt
+                    .block_on(client.resolve_service_target(genai::ModelIden::new(*adapter, "m")))
+                    .unwrap();
+                hosts.push(target.endpoint.base_url().to_string());
+            }
+            assert!(
+                hosts.windows(2).all(|pair| pair[0] == pair[1]),
+                "{group:?} no longer share a default endpoint: {hosts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn found_key_debug_never_prints_the_key() {
+        let key = FoundKey {
+            key: "sk-secret".to_string(),
+            source: KeySource::Env("X"),
+        };
+        assert!(!format!("{key:?}").contains("sk-secret"));
     }
 
     #[test]

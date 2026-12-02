@@ -3009,16 +3009,25 @@ impl CommandExecutor for Command {
             #[cfg(feature = "ai")]
             Command::AiStatus => {
                 let mut output = String::new();
-                let adapter = crate::ai::effective_provider(&config.ai);
+                let route = crate::ai::route::resolve(&config.ai);
                 output.push_str("AI Assistant Status:\n");
                 output.push_str(&format!("  Enabled: {}\n", config.ai.enabled));
                 output.push_str(&format!("  Model: {}\n", config.ai.model));
-                if crate::ai::explicit_provider(&config.ai).is_some() {
-                    output.push_str(&format!("  Provider: {} (from config)\n", adapter.as_str()));
-                } else {
+                output.push_str(&format!(
+                    "  Provider: {} ({}{})\n",
+                    route.adapter.as_str(),
+                    route.source.describe(),
+                    if route.source == crate::ai::route::RouteSource::Inferred {
+                        "; set with \\ai provider"
+                    } else {
+                        ""
+                    }
+                ));
+                if route.has_unknown_namespace() {
                     output.push_str(&format!(
-                        "  Provider: {} (inferred from model; set with \\ai provider)\n",
-                        adapter.as_str()
+                        "  Warning: \"{}::\" is not a known provider prefix; requests go to {} (local)\n",
+                        route.namespace().unwrap_or_default(),
+                        route.adapter.as_str()
                     ));
                 }
                 output.push_str(&format!("  Auth method: {}\n", config.ai.auth_method));
@@ -3051,17 +3060,19 @@ impl CommandExecutor for Command {
                         },
                     }
                 } else {
-                    match crate::ai::key_storage::detect_key_storage(adapter) {
-                        Some(method) => {
-                            output.push_str(&format!("  API key: stored via {method}\n"))
+                    use crate::ai::key_storage::{find_key, requires_api_key};
+                    match find_key(&route) {
+                        Ok(Some(found)) => {
+                            output.push_str(&format!("  API key: {}\n", found.source))
                         }
-                        None => {
-                            if crate::ai::key_storage::requires_api_key(adapter) {
-                                output.push_str("  API key: NOT SET (run \\ai setup)\n");
-                            } else {
-                                output.push_str("  API key: not required (local provider)\n");
-                            }
+                        Ok(None) if !requires_api_key(route.adapter) => {
+                            output.push_str("  API key: not required (local provider)\n");
                         }
+                        Ok(None) if route.endpoint.is_some() => output.push_str(
+                            "  API key: none for this endpoint (sent only if set for this provider)\n",
+                        ),
+                        Ok(None) => output.push_str("  API key: NOT SET (run \\ai setup)\n"),
+                        Err(e) => output.push_str(&format!("  API key: unavailable ({e})\n")),
                     }
                 }
 

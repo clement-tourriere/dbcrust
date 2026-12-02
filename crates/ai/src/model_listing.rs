@@ -1,7 +1,7 @@
 //! Live model listing for the `\ai setup` wizard and `\ai model` picker.
 //!
 //! Uses genai's `Client::all_model_names`, which queries the provider's
-//! live `/models` endpoint with dbcrust's resolved credentials — so the list
+//! live `/models` endpoint with the credentials of the request route — so the list
 //! reflects what the configured API key can actually access. Every failure
 //! (no key, network down, provider without a listing endpoint) falls back to
 //! a small curated suggestion list; free text is always allowed.
@@ -12,26 +12,37 @@ use genai::Client;
 use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint, ProviderConfig};
 
+use crate::route::{AiRoute, RouteSource};
 use crate::{AiError, key_storage};
 
 /// Sentinel entry appended to every picker list — selecting it falls through
 /// to a free-text prompt.
 pub const CUSTOM_MODEL_OPTION: &str = "Enter custom model…";
 
-/// Fetch the live model list for `adapter`, authenticating with dbcrust's
-/// resolved key (env → keyring → encrypted file) and honoring a custom
-/// endpoint when configured. Sorted and deduped.
-pub async fn list_models(
-    adapter: AdapterKind,
-    endpoint: Option<&str>,
-) -> Result<Vec<String>, AiError> {
-    let auth = key_storage::resolve_api_key(adapter)
-        .ok()
-        .map(AuthData::from_single);
-    let endpoint = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| Endpoint::from_owned(s.to_string()));
+/// Fetch the live model list for the route's provider, authenticating with
+/// the key [`key_storage::find_key`] resolves for it and querying the route's
+/// endpoint. Sorted and deduped. A ChatGPT subscription has no listing
+/// endpoint ([`chatgpt_subscription_models`] is its list): that is an error
+/// here, never a request.
+pub async fn list_models(route: &AiRoute) -> Result<Vec<String>, AiError> {
+    if route.source == RouteSource::Subscription {
+        return Err(AiError::RequestFailed(
+            "the ChatGPT subscription has no model listing".to_string(),
+        ));
+    }
+    let adapter = route.adapter;
+    let auth = match key_storage::find_key(route) {
+        Ok(Some(found)) => {
+            found.note_use();
+            Some(AuthData::from_single(found.expose()))
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::debug!("no API key for the model listing: {e}");
+            None
+        }
+    };
+    let endpoint = route.endpoint.clone().map(Endpoint::from_owned);
     let provider_config = ProviderConfig::from((endpoint, auth));
 
     dbcrust_core::tls::install_default_crypto_provider();
@@ -86,20 +97,6 @@ fn is_obviously_non_chat(adapter: AdapterKind, name: &str) -> bool {
                 .any(|p| lower.starts_with(p)))
 }
 
-/// Keep the `gemini_ix::` namespace on a model id listed (or suggested) for
-/// the GeminiIx adapter. genai's listing returns bare ids, and a bare
-/// `gemini-4*` name is routed to the Gemini provider (endpoint and key) —
-/// saving it verbatim would silently switch providers. Ids that already carry
-/// a namespace, and every other adapter's ids, are returned unchanged. Free
-/// text typed by the user never goes through this.
-pub fn namespaced_listed_model(adapter: AdapterKind, id: &str) -> String {
-    if adapter == AdapterKind::GeminiIx && !id.contains("::") {
-        format!("{}::{id}", adapter.as_lower_str())
-    } else {
-        id.to_string()
-    }
-}
-
 /// Curated fallback suggestions when live listing is unavailable.
 /// Non-exhaustive by design — the picker always offers a custom entry.
 pub fn curated_models(adapter: AdapterKind) -> Vec<&'static str> {
@@ -121,6 +118,16 @@ pub fn curated_models(adapter: AdapterKind) -> Vec<&'static str> {
         _ => crate::default_model_for(adapter)
             .map(|m| vec![m])
             .unwrap_or_default(),
+    }
+}
+
+/// The suggestions for a route: the Codex set under a ChatGPT subscription
+/// (no network listing exists there), else the provider's curated list.
+pub fn suggestions(route: &AiRoute) -> Vec<&'static str> {
+    if route.source == RouteSource::Subscription {
+        chatgpt_subscription_models()
+    } else {
+        curated_models(route.adapter)
     }
 }
 
@@ -234,31 +241,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_gemini_ix_listed_ids_keep_their_namespace() {
-        let ix = AdapterKind::GeminiIx;
-        // bare listed/curated ids are namespaced
-        assert_eq!(
-            namespaced_listed_model(ix, "gemini-4-flash"),
-            "gemini_ix::gemini-4-flash"
-        );
-        // already namespaced ids are left alone
-        assert_eq!(
-            namespaced_listed_model(ix, "gemini_ix::gemini-4-flash"),
-            "gemini_ix::gemini-4-flash"
-        );
-        assert_eq!(namespaced_listed_model(ix, "other::model"), "other::model");
-        // other adapters are untouched
-        for adapter in [AdapterKind::Gemini, AdapterKind::OpenAI] {
-            assert_eq!(
-                namespaced_listed_model(adapter, "gemini-4-flash"),
-                "gemini-4-flash"
-            );
-        }
-        // and the result routes back to the GeminiIx provider (key + endpoint)
-        assert_eq!(
-            crate::provider_for_model(&namespaced_listed_model(ix, "gemini-4-flash")),
-            ix
-        );
+    #[tokio::test]
+    async fn test_subscription_has_no_listing_and_uses_the_codex_suggestions() {
+        use crate::config::{AiAuthMethod, AiConfig};
+        let subscription = crate::route::resolve(&AiConfig {
+            auth_method: AiAuthMethod::ChatgptSubscription,
+            ..AiConfig::default()
+        });
+        assert_eq!(suggestions(&subscription), chatgpt_subscription_models());
+        // refused before any request or key lookup
+        assert!(matches!(
+            list_models(&subscription).await,
+            Err(AiError::RequestFailed(m)) if m.contains("no model listing")
+        ));
+        let groq = AiRoute::for_listing(AdapterKind::Groq, None);
+        assert_eq!(suggestions(&groq), curated_models(AdapterKind::Groq));
     }
 }

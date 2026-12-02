@@ -131,13 +131,22 @@ Things to know:
 
 ## Providers and models
 
-Provider handling is delegated to the [genai](https://crates.io/crates/genai) crate (25+ providers over their native protocols). The active provider is whatever `provider` is set to under `[ai]`; with `provider = "auto"` it is inferred from the model name (`claude-*` → Anthropic, `gpt-*` → OpenAI, …). `provider::model` syntax still forces it per-model:
+Provider handling is delegated to the [genai](https://crates.io/crates/genai) crate (25+ providers over their native protocols). One rule decides where a request goes; `\ai status`, the key check, the model list and the request itself all use it. In order:
+
+1. **ChatGPT subscription** (`\ai login`) — requests go to the Codex backend, whatever `provider` and the model say.
+2. **A model with a `provider::` prefix** (`groq::llama-3.1-70b`, `zai_coding::glm-4.6`) — it goes where genai sends that prefix, even if `provider` says otherwise. A prefix genai does not know (a typo such as `typo::gpt-5.1`) is not a provider: genai sends it to Ollama, and `\ai status` warns about it.
+3. **`provider` under `[ai]`** — when it names a valid provider.
+4. **The model name** — with `provider = "auto"`: `claude-*` → Anthropic, `gpt-*` → OpenAI, `gemini-4*` → Gemini, …
 
 ```sql
 \ai model groq::llama-3.1-70b
 ```
 
-`\ai model` without an argument fetches the **live model list** from your provider's `/models` endpoint using your stored key — so restricted keys only show what they can use — and falls back to curated suggestions when the endpoint is unreachable.
+`\ai status` shows the resolved provider, why it was chosen, and which key it will use.
+
+OpenAI and OpenAI Responses (what genai uses for `gpt-5*`) are one credential, as are Gemini and Gemini Interactions: a key saved for `openai` also serves a `gpt-5*` model. This only applies to the provider's default endpoint — with a custom `endpoint`, only the exact provider's own key is used, so a key never starts going to a gateway it was not sent to before.
+
+`\ai model` without an argument fetches the **live model list** from your provider's `/models` endpoint using your stored key — so restricted keys only show what they can use — and falls back to curated suggestions when the endpoint is unreachable. Under a ChatGPT subscription it offers the Codex models instead (that backend has no listing). A pick is saved with its `provider::` prefix when a bare name would route somewhere else, so it keeps going where it was listed.
 
 For self-hosted gateways, Ollama, LM Studio, or any OpenAI-compatible service, set a custom endpoint in the config:
 
@@ -155,7 +164,9 @@ Keys are resolved in order:
 2. **Secret store** — the OS keychain on macOS/Windows, or the Argon2id passphrase-encrypted `secrets.enc` on Linux (see [Secret Storage](secret-storage.md)); stored as `ai:<provider>`
 3. *Legacy locations (read-only)* — the old `dbcrust` keychain entries and the machine-key `ai_keys.enc`. They keep working until you run `dbcrust secrets migrate`.
 
-`\ai setup` stores the key in the secret store (or shows the environment variable to set). There is **no automatic weaker fallback**: if the store is locked, you get an error telling you to run `dbcrust secrets unlock`. Keys never appear in `config.toml`.
+For each of 2 and 3 the request's own provider is tried first, then a provider sharing its credential (see above). Nothing is moved or rewritten.
+
+`\ai setup` stores the key in the secret store (or shows the environment variable to set). There is **no automatic weaker fallback**: if the store is locked, you get an error telling you to run `dbcrust secrets unlock` (not a "missing key" message). Keys never appear in `config.toml`.
 
 ## Configuration reference
 

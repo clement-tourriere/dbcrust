@@ -676,6 +676,16 @@ mod tests {
         assert!(parse_codex_auth("not json").is_err());
     }
 
+    /// The mock endpoint is on loopback: never go through a proxy, whatever
+    /// the environment (or, on macOS/Windows, the OS) says.
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap()
+    }
+
     /// One-shot mock token endpoint: accepts a single connection, ignores the
     /// request body, answers with `body` as JSON.
     async fn spawn_token_endpoint(body: String) -> u16 {
@@ -714,7 +724,7 @@ mod tests {
             r#"{{"access_token":"{access}","refresh_token":"r-1","id_token":"i.d.t","expires_in":3600}}"#
         );
         let port = spawn_token_endpoint(body).await;
-        let http = http_client().unwrap();
+        let http = loopback_client();
 
         let tokens = exchange_code(&test_oauth_config(port), &http, "code-1", "verifier-1")
             .await
@@ -731,7 +741,7 @@ mod tests {
         // endpoint omits refresh_token → rotation keeps the previous one
         let body = format!(r#"{{"access_token":"{access}","expires_in":600}}"#);
         let port = spawn_token_endpoint(body).await;
-        let http = http_client().unwrap();
+        let http = loopback_client();
 
         let previous = ChatGptTokens {
             access_token: "old".to_string(),
@@ -763,7 +773,7 @@ mod tests {
                     .await;
             }
         });
-        let http = http_client().unwrap();
+        let http = loopback_client();
         let result = exchange_code(&test_oauth_config(port), &http, "c", "v").await;
         assert!(matches!(result, Err(AiError::OAuth(msg)) if msg.contains("400")));
     }
