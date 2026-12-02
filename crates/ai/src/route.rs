@@ -10,7 +10,8 @@
 //!
 //! 1. the ChatGPT subscription (the Codex backend, whatever the model says);
 //! 2. a model string containing `::` — genai's own pick for the whole string,
-//!    an unknown namespace included (genai sends it to Ollama; so do we);
+//!    an unknown namespace included (genai then infers from the whole string:
+//!    `typo::gpt-5.1` is Ollama, `gpt-typo::x` is OpenAI; so do we);
 //! 3. a valid `ai.provider`;
 //! 4. inference from the bare model name.
 //!
@@ -49,16 +50,59 @@ impl RouteSource {
 }
 
 /// A resolved request route.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AiRoute {
     /// The genai adapter the request is sent through.
     pub adapter: AdapterKind,
     pub source: RouteSource,
     /// Endpoint override. `None` is genai's default endpoint for the adapter.
+    /// May carry userinfo or a query token: print it only through
+    /// [`display_endpoint`].
     pub endpoint: Option<String>,
     /// Model string handed to genai alongside `adapter`. Namespaces that carry
     /// meaning for genai (`zai_coding::`) are kept.
     pub model: String,
+}
+
+// Manual: the derived `Debug` would print the raw endpoint.
+impl std::fmt::Debug for AiRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiRoute")
+            .field("adapter", &self.adapter)
+            .field("source", &self.source)
+            .field("endpoint", &self.endpoint.as_deref().map(display_endpoint))
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+/// An endpoint reduced to what is safe to print: scheme, host and port. The
+/// userinfo, path and query of a configured endpoint can hold credentials
+/// (`https://user:pass@gw/…`, `?token=…`), so every message, status line and
+/// `Debug` output goes through this and never shows the raw string.
+pub fn display_endpoint(endpoint: &str) -> String {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return "<invalid endpoint>".to_string();
+    };
+    match url.host_str() {
+        Some(host) => match url.port() {
+            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+            None => format!("{}://{host}", url.scheme()),
+        },
+        None => "<invalid endpoint>".to_string(),
+    }
+}
+
+/// Whether genai sends chat requests to a fixed host whatever endpoint
+/// override is set. genai 0.7.6: Z.AI replaces the target's endpoint in
+/// `to_web_request_data` (the `zai_coding::` namespace picks the coding plan's),
+/// and Baidu builds its URL from the model's namespace, ignoring the endpoint
+/// it is given. A custom endpoint therefore never receives these adapters'
+/// chat requests, and nothing keyed for them may be sent there either — model
+/// listing, which does honour the override, must not run against it. The
+/// `endpoint_override_is_ignored_by_genai` test pins this on the wire.
+pub fn ignores_endpoint_override(adapter: AdapterKind) -> bool {
+    matches!(adapter, AdapterKind::Zai | AdapterKind::Baidu)
 }
 
 impl AiRoute {
@@ -73,27 +117,68 @@ impl AiRoute {
         }
     }
 
+    /// The endpoint override is set but genai will not use it for this
+    /// adapter ([`ignores_endpoint_override`]).
+    pub fn endpoint_is_ignored(&self) -> bool {
+        self.endpoint.is_some() && ignores_endpoint_override(self.adapter)
+    }
+
     /// The `provider::` prefix of the model string, if any.
     pub fn namespace(&self) -> Option<&str> {
         namespace_of(&self.model)
     }
 
     /// The namespace listed ids keep when a bare id would route elsewhere: the
-    /// model's own prefix (`zai_coding`), else the adapter's key.
+    /// model's own prefix (`zai_coding`, `genai_1`), else the adapter's key. An
+    /// unknown prefix is no namespace: it is part of the name genai infers from.
     pub fn listing_namespace(&self) -> &str {
-        self.namespace()
-            .unwrap_or_else(|| self.adapter.as_lower_str())
+        match self.namespace() {
+            Some(ns) if !self.has_unknown_namespace() => ns,
+            _ => self.adapter.as_lower_str(),
+        }
     }
 
-    /// A `::` prefix genai does not know. genai sends such a model to Ollama
-    /// (local); it does not "name its own provider".
+    /// A `::` prefix genai gives no meaning to: neither a provider key nor an
+    /// alias such as `zai_coding`. genai then infers the adapter from the whole
+    /// string — `typo::gpt-5.1` is Ollama (local), `gpt-typo::x` is OpenAI. It
+    /// does not "name its own provider". Also true for `provider = "genai_1"`,
+    /// which qualifies the model as `custom::…`.
     pub fn has_unknown_namespace(&self) -> bool {
-        self.source == RouteSource::Namespace
-            && self
-                .namespace()
-                .is_some_and(|ns| AdapterKind::from_lower_str(ns).is_none())
-            && self.adapter == AdapterKind::Ollama
+        self.namespace().is_some_and(|ns| !namespace_is_known(ns))
     }
+
+    /// Why the route is not what the configuration reads like, when that is
+    /// because of an unknown prefix. Pure, shared by `\ai status`, `\ai model`
+    /// and `\ai provider`.
+    pub fn routing_warning(&self) -> Option<String> {
+        let ns = self.namespace().filter(|ns| !namespace_is_known(ns))?;
+        let adapter = self.adapter.as_str();
+        let local = if self.adapter == AdapterKind::Ollama {
+            " (local)"
+        } else {
+            ""
+        };
+        Some(if self.source == RouteSource::Namespace {
+            format!(
+                "\"{ns}::\" is not a known provider prefix; genai picks {adapter}{local} from the whole model name"
+            )
+        } else {
+            // `provider = "genai_N"`: genai reaches a custom provider only
+            // through a `genai_N::` model prefix.
+            format!(
+                "the configured provider cannot be forced onto this model; requests go to {adapter}{local} (a custom provider needs a \"genai_N::model\" name)"
+            )
+        })
+    }
+}
+
+/// Whether genai gives `namespace::` a meaning: a provider key, or an alias it
+/// maps to an adapter itself (`zai_coding`, `baidu-coding-openai`). Detected
+/// from genai: a known namespace changes the pick, an unknown one is just the
+/// start of the name genai infers from.
+fn namespace_is_known(namespace: &str) -> bool {
+    AdapterKind::from_lower_str(namespace).is_some()
+        || genai_adapter(&format!("{namespace}::x")) != genai_adapter(namespace)
 }
 
 fn namespace_of(model: &str) -> Option<&str> {
@@ -117,7 +202,8 @@ fn configured_provider(config: &AiConfig) -> Option<AdapterKind> {
 }
 
 /// What genai itself picks for a model string (namespace first, then name
-/// prefix); unrecognized names are local Ollama models.
+/// prefix); unrecognized names are local Ollama models. An unknown namespace
+/// is not special: genai infers from the whole string.
 fn genai_adapter(model: &str) -> AdapterKind {
     AdapterKind::from_model(model).unwrap_or(AdapterKind::Ollama)
 }
@@ -190,24 +276,16 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
     }
 }
 
-/// Whether `model` belongs to `adapter` when nothing else is configured; the
-/// setup wizard keeps the previous model only if it does.
-pub fn model_belongs_to(model: &str, adapter: AdapterKind) -> bool {
-    let config = AiConfig {
-        provider: "auto".to_string(),
-        model: model.to_string(),
-        ..AiConfig::default()
-    };
-    same_provider(resolve(&config).adapter, adapter)
-}
-
 /// The model string to save when the user picks `id` from the models listed
-/// for `listed`.
+/// for `listed` (the route `config` resolves to, or the one the setup wizard is
+/// about to save).
 ///
 /// Unchanged if it already has a `::`; bare when it resolves back to the same
-/// provider (the OpenAI family counts as one) and endpoint under `config`;
-/// otherwise prefixed with the listing namespace, so the pick keeps routing
-/// where it was listed. Free text typed by the user never goes through this.
+/// provider (the OpenAI family counts as one) under `config`; otherwise
+/// prefixed with the listing namespace, so the pick keeps routing where it was
+/// listed. A prefix genai does not know is dropped, not kept
+/// ([`AiRoute::listing_namespace`]). Free text typed by the user never goes
+/// through this.
 pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> String {
     if id.contains("::") {
         return id.to_string();
@@ -217,15 +295,12 @@ pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> String {
         ..config.clone()
     };
     let route = resolve(&candidate);
-    // A namespace that is an alias (`zai_coding::` → the coding endpoint) is
-    // part of where the id was listed: a bare id would lose it.
-    let alias = listed
-        .namespace()
-        .is_some_and(|ns| ns != listed.adapter.as_lower_str());
+    // A namespace that is an alias (`zai_coding::`, `genai_1::`) is part of
+    // where the id was listed: a bare id would lose it.
+    let alias = listed.listing_namespace() != listed.adapter.as_lower_str();
     if route.source != RouteSource::Subscription
         && !alias
         && same_provider(route.adapter, listed.adapter)
-        && route.endpoint == listed.endpoint
     {
         id.to_string()
     } else {
@@ -237,16 +312,19 @@ pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> String {
 /// route the saved configuration now resolves to. `None` when nothing is
 /// surprising. Pure, so the wording is tested.
 pub fn provider_note(route: &AiRoute, chosen: AdapterKind, model: &str) -> Option<String> {
-    match route.source {
-        RouteSource::Subscription => Some(format!(
+    if route.source == RouteSource::Subscription {
+        return Some(format!(
             "Note: signed in with a ChatGPT subscription — requests go to the Codex backend ({}), whatever the provider. Run \\ai logout to use API keys.",
             route.adapter.as_str()
-        )),
-        RouteSource::Namespace if route.has_unknown_namespace() => Some(format!(
-            "Note: model \"{model}\" has the prefix \"{}::\", which is not a known provider — it is sent to {} (local). Run \\ai model to pick another.",
-            route.namespace().unwrap_or_default(),
-            route.adapter.as_str()
-        )),
+        ));
+    }
+    // An unknown prefix first, whichever way it got there: it decides where
+    // the request goes, not the provider the user just chose.
+    if let Some(warning) = route.routing_warning() {
+        return Some(format!("Note: {warning}. Run \\ai model to pick another."));
+    }
+    match route.source {
+        RouteSource::Subscription => None,
         RouteSource::Namespace if !same_provider(route.adapter, chosen) => Some(format!(
             "Note: model \"{model}\" names its own provider — requests go to {}, not {}. Run \\ai model to pick another.",
             route.adapter.as_str(),
@@ -425,7 +503,8 @@ mod tests {
         RouteSource::Namespace,
         "zai_coding::glm-4.6"
     )]
-    // an unknown namespace stays on today's wire route (Ollama), with any provider
+    // an unknown namespace keeps today's wire route (genai's whole-string
+    // inference: Ollama here), with any provider
     #[case(
         "auto",
         "typo::gpt-5.1",
@@ -529,15 +608,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zai_coding_keeps_its_own_endpoint() {
+    async fn zai_coding_route_keeps_the_raw_model_for_genai() {
+        // The service target still carries Z.AI's default endpoint: genai
+        // swaps in the coding plan's when it builds the request URL, from the
+        // `zai_coding::` namespace. So the route must keep the raw string.
         let route = resolve(&config("auto", "zai_coding::glm-4.6"));
         let target = genai_target(&route, Some("k")).await;
         assert_eq!(target.model.adapter_kind, AdapterKind::Zai);
-        assert_eq!(
-            target.endpoint.base_url(),
-            "https://api.z.ai/api/paas/v4/",
-            "genai applies the coding endpoint itself when it builds the URL"
-        );
+        assert_eq!(target.endpoint.base_url(), "https://api.z.ai/api/paas/v4/");
         assert_eq!(route.model, "zai_coding::glm-4.6");
     }
 
@@ -594,20 +672,59 @@ mod tests {
 
     #[test]
     fn unknown_namespace_is_detected_only_when_genai_does_not_know_it() {
-        assert!(resolve(&config("auto", "typo::gpt-5.1")).has_unknown_namespace());
-        assert!(resolve(&config("openai", "typo::gpt-5.1")).has_unknown_namespace());
+        // unknown: genai infers from the whole string — Ollama for the first
+        // two, OpenAI for `gpt-typo::x`
+        for (provider, model, adapter) in [
+            ("auto", "typo::gpt-5.1", AdapterKind::Ollama),
+            ("openai", "typo::gpt-5.1", AdapterKind::Ollama),
+            ("auto", "gpt-typo::x", AdapterKind::OpenAI),
+            // `provider = "genai_1"` qualifies as `custom::…`, unknown to genai
+            ("genai_1", "gemma", AdapterKind::Ollama),
+        ] {
+            let route = resolve(&config(provider, model));
+            assert!(route.has_unknown_namespace(), "{provider} / {model}");
+            assert_eq!(route.adapter, adapter, "{provider} / {model}");
+            // an unknown prefix is no namespace to keep when listing
+            assert_eq!(
+                route.listing_namespace(),
+                adapter.as_lower_str(),
+                "{provider} / {model}"
+            );
+        }
         for model in [
             "ollama::llama3.1",
             "groq::x",
             "zai_coding::glm-4.6",
+            "baidu-coding-openai::x",
             "genai_1::x",
+            "gemini_ix::gemini-4-flash",
         ] {
-            assert!(
-                !resolve(&config("auto", model)).has_unknown_namespace(),
-                "{model}"
-            );
+            let route = resolve(&config("auto", model));
+            assert!(!route.has_unknown_namespace(), "{model}");
+            assert_eq!(route.routing_warning(), None, "{model}");
         }
         assert!(!resolve(&config("auto", "llama3.1")).has_unknown_namespace());
+    }
+
+    #[test]
+    fn the_unknown_namespace_warning_names_the_real_destination() {
+        let warning = |provider: &str, model: &str| {
+            resolve(&config(provider, model)).routing_warning().unwrap()
+        };
+        let text = warning("auto", "typo::gpt-5.1");
+        assert!(
+            text.contains("\"typo::\" is not a known provider prefix"),
+            "{text}"
+        );
+        assert!(text.contains("Ollama (local)"), "{text}");
+        // not Ollama: the whole string says OpenAI, and the note must not claim local
+        let text = warning("auto", "gpt-typo::x");
+        assert!(text.contains("picks OpenAI from the whole"), "{text}");
+        assert!(!text.contains("local"), "{text}");
+        let text = warning("genai_1", "gemma");
+        assert!(text.contains("go to Ollama (local)"), "{text}");
+        assert!(text.contains("genai_N::"), "{text}");
+        assert!(!text.contains("custom::"), "{text}");
     }
 
     #[test]
@@ -636,12 +753,11 @@ mod tests {
         }
         let model = crate::default_model_for(AdapterKind::OpenAI).unwrap();
         assert!(same_provider(inferred_adapter(model), AdapterKind::OpenAI));
-        assert!(model_belongs_to(
-            "claude-sonnet-4-6",
+        assert!(!same_provider(
+            inferred_adapter("gpt-4o"),
             AdapterKind::Anthropic
         ));
-        assert!(model_belongs_to("groq::x", AdapterKind::Groq));
-        assert!(!model_belongs_to("gpt-4o", AdapterKind::Anthropic));
+        assert_eq!(inferred_adapter("groq::x"), AdapterKind::Groq);
     }
 
     // --- picks: what gets saved must route where it was listed ---
@@ -711,15 +827,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn model_to_save_prefixes_when_the_endpoint_would_change() {
-        // listing a custom endpoint's models while saving under a config that
-        // has no endpoint (or another one) must not silently change the route
-        let listed = AiRoute::for_listing(AdapterKind::OpenAI, Some("http://gw/v1/"));
-        let cfg = config("openai", "gpt-4o");
-        assert_eq!(model_to_save(&cfg, &listed, "llama"), "openai::llama");
-        let cfg = with_endpoint(config("openai", "gpt-4o"), "http://gw/v1/");
-        assert_eq!(model_to_save(&cfg, &listed, "gpt-4o-mini"), "gpt-4o-mini");
+    #[rstest]
+    // an unknown prefix is no namespace: the pick is saved without it
+    #[case("auto", "typo::x", "llama3.1", "llama3.1")]
+    // …and under another provider it is prefixed with where it was listed
+    #[case("openai", "typo::x", "llama3.1", "ollama::llama3.1")]
+    #[case("genai_1", "gemma", "llama3.1", "llama3.1")]
+    // genai's own namespaces (adapter keys and aliases) are kept
+    #[case("auto", "genai_1::g", "llama3.1", "genai_1::llama3.1")]
+    #[case("auto", "zai_coding::g", "llama3.1", "zai_coding::llama3.1")]
+    #[case(
+        "auto",
+        "baidu-coding-openai::g",
+        "ernie",
+        "baidu-coding-openai::ernie"
+    )]
+    fn model_to_save_handles_unknown_and_alias_prefixes(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] picked: &str,
+        #[case] saved: &str,
+    ) {
+        let cfg = config(provider, current);
+        let listed = resolve(&cfg);
+        assert_eq!(model_to_save(&cfg, &listed, picked), saved);
+        // what is saved goes where the list came from
+        let back = resolve(&AiConfig {
+            model: saved.to_string(),
+            ..cfg
+        });
+        assert_eq!(back.adapter, listed.adapter, "{current} -> {saved}");
     }
 
     #[test]
@@ -765,12 +902,22 @@ mod tests {
         assert!(text.contains("names its own provider"), "{text}");
         assert!(text.contains("go to Anthropic, not OpenAI"), "{text}");
 
-        // an unknown namespace does not name a provider: it goes to Ollama
+        // an unknown namespace does not name a provider: genai picks from the
+        // whole string (Ollama here)
         let text = note("openai", "typo::gpt-5.1", AdapterKind::OpenAI, false).unwrap();
         assert!(!text.contains("names its own provider"), "{text}");
         assert!(text.contains("\"typo::\""), "{text}");
         assert!(text.contains("not a known provider"), "{text}");
         assert!(text.contains("Ollama (local)"), "{text}");
+        // …and OpenAI for `gpt-typo::x`, which is not local
+        let text = note("openai", "gpt-typo::x", AdapterKind::OpenAI, false).unwrap();
+        assert!(text.contains("picks OpenAI"), "{text}");
+        assert!(!text.contains("local"), "{text}");
+
+        // `genai_1` is not forced to Custom: the request goes to Ollama
+        let text = note("genai_1", "gemma", AdapterKind::Custom(1), false).unwrap();
+        assert!(!text.contains("forced to"), "{text}");
+        assert!(text.contains("go to Ollama (local)"), "{text}");
 
         // under subscription the provider is irrelevant, and the note says so
         let text = note(
@@ -783,5 +930,57 @@ mod tests {
         assert!(text.contains("ChatGPT subscription"), "{text}");
         assert!(text.contains("Codex backend"), "{text}");
         assert!(!text.contains("forced to"), "{text}");
+    }
+
+    // --- endpoint exposure ---
+
+    #[rstest]
+    #[case("https://gw.example.com/v1/", "https://gw.example.com")]
+    #[case("  http://127.0.0.1:8080/v1/ ", "http://127.0.0.1:8080")]
+    #[case(
+        "https://user:s3cret@gw.example.com:8443/v1/?token=abc#frag",
+        "https://gw.example.com:8443"
+    )]
+    #[case("https://gw.example.com/path?api_key=abc", "https://gw.example.com")]
+    #[case("http://[::1]:11434/", "http://[::1]:11434")]
+    #[case("not a url s3cret", "<invalid endpoint>")]
+    #[case("s3cret-token", "<invalid endpoint>")]
+    fn display_endpoint_shows_scheme_host_and_port_only(
+        #[case] endpoint: &str,
+        #[case] shown: &str,
+    ) {
+        let text = display_endpoint(endpoint);
+        assert_eq!(text, shown);
+        assert!(!text.contains("s3cret") && !text.contains("abc"), "{text}");
+    }
+
+    #[test]
+    fn route_debug_never_prints_the_raw_endpoint() {
+        let route = resolve(&with_endpoint(
+            config("openai", "gpt-4o"),
+            "https://user:s3cret@gw.example.com/v1/?token=abc",
+        ));
+        let debug = format!("{route:?}");
+        assert!(debug.contains("gw.example.com"), "{debug}");
+        assert!(
+            !debug.contains("s3cret") && !debug.contains("token"),
+            "{debug}"
+        );
+        let route = AiRoute::for_listing(AdapterKind::Groq, None);
+        assert!(format!("{route:?}").contains("endpoint: None"));
+    }
+
+    #[test]
+    fn the_adapters_that_ignore_the_override_are_flagged() {
+        for adapter in [AdapterKind::Zai, AdapterKind::Baidu] {
+            assert!(ignores_endpoint_override(adapter));
+            let route = AiRoute::for_listing(adapter, Some("http://gw/v1/"));
+            assert!(route.endpoint_is_ignored());
+            // no override, nothing to ignore
+            assert!(!AiRoute::for_listing(adapter, None).endpoint_is_ignored());
+        }
+        for adapter in [AdapterKind::OpenAI, AdapterKind::Ollama, AdapterKind::Groq] {
+            assert!(!ignores_endpoint_override(adapter));
+        }
     }
 }

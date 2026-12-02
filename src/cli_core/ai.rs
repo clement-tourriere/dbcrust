@@ -418,7 +418,7 @@ impl CliCore {
                 "\x1b[2mCould not fetch the live model list ({e}); showing suggestions.\x1b[0m"
             );
         }
-        let curated: Vec<String> = model_listing::suggestions(listed)
+        let curated: Vec<String> = model_listing::curated_models(listed.adapter)
             .iter()
             .map(|m| save(m))
             .collect();
@@ -540,7 +540,10 @@ impl CliCore {
                 let config = config_arc.lock().unwrap();
                 (config.ai.model.clone(), config.ai.clone())
             };
-            let suggested_model = if crate::ai::route::model_belongs_to(&current_model, adapter) {
+            let suggested_model = if crate::ai::same_provider(
+                crate::ai::route::inferred_adapter(&current_model),
+                adapter,
+            ) {
                 current_model.clone()
             } else {
                 crate::ai::default_model_for(adapter)
@@ -558,7 +561,7 @@ impl CliCore {
             (endpoint, model)
         };
 
-        {
+        let route = {
             let mut config = config_arc.lock().unwrap();
             config.ai.enabled = true;
             config.ai.provider = adapter.as_lower_str().to_string();
@@ -566,12 +569,18 @@ impl CliCore {
             config.ai.endpoint = endpoint;
             config.ai.auth_method = auth_method;
             config.save_with_documentation().ok();
-        }
+            crate::ai::route::resolve(&config.ai)
+        };
 
         println!(
             "\nAI assistant configured (provider: {}, model: {model}). Use ?? to generate SQL from natural language.",
             adapter.as_str()
         );
+        // The key just stored is for `adapter`; with a custom endpoint a
+        // `gpt-5*` model is another adapter that does not read it.
+        if let Some(note) = crate::ai::key_storage::setup_key_note(&route, adapter) {
+            println!("{note}");
+        }
         Ok(())
     }
 
@@ -718,7 +727,7 @@ impl CliCore {
         };
 
         // Mutate + save without holding the lock across the prompts below.
-        let (model, route, endpoint) = {
+        let (model, route) = {
             let mut config = config_arc.lock().unwrap();
             config.ai.provider = adapter
                 .map(|a| a.as_lower_str().to_string())
@@ -737,44 +746,37 @@ impl CliCore {
             (
                 config.ai.model.clone(),
                 crate::ai::route::resolve(&config.ai),
-                config.ai.endpoint.clone(),
             )
         };
 
         match adapter {
-            Some(a) => {
-                println!("Provider set to {}.", a.as_str());
-                // Under a subscription no key is used: nothing to prompt for.
-                // Otherwise prompt only for a key the route would actually use.
-                if route.source != crate::ai::route::RouteSource::Subscription
-                    && crate::ai::key_storage::requires_api_key(a)
-                    && crate::ai::same_provider(route.adapter, a)
-                {
-                    match crate::ai::key_storage::find_key(&route) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            if let Err(WizardCancelled) = Self::configure_provider_key(a) {
-                                cancel_ai_wizard();
-                                return;
-                            }
+            Some(a) => println!("Provider set to {}.", a.as_str()),
+            None => println!("Provider set to auto (inferred from the model name)."),
+        }
+        // Before any key prompt: a custom endpoint receives the requests and
+        // any key the route sends (shown as scheme, host and port only).
+        if let Some(warning) = crate::ai::key_storage::custom_endpoint_warning(&route) {
+            println!("{warning}");
+        }
+        if let Some(a) = adapter {
+            // Offer a key only when the route reads one stored for `a`: not
+            // under a subscription, and not an `openai` key for an
+            // `openai_resp` route on a custom endpoint.
+            if crate::ai::key_storage::should_prompt_for_key(&route, a) {
+                match crate::ai::key_storage::find_key(&route) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        if let Err(WizardCancelled) = Self::configure_provider_key(a) {
+                            cancel_ai_wizard();
+                            return;
                         }
-                        Err(e) => eprintln!("Could not check the stored API key: {e}"),
                     }
-                }
-                if let Some(note) = crate::ai::route::provider_note(&route, a, &model) {
-                    println!("{note}");
-                }
-                if route.source != crate::ai::route::RouteSource::Subscription
-                    && let Some(endpoint) = endpoint.as_deref().map(str::trim)
-                    && !endpoint.is_empty()
-                {
-                    println!(
-                        "Warning: a custom endpoint is still set ({endpoint}); the {} API key will be sent there. Run \\ai setup to change it.",
-                        route.adapter.as_str()
-                    );
+                    Err(e) => eprintln!("Could not check the stored API key: {e}"),
                 }
             }
-            None => println!("Provider set to auto (inferred from the model name)."),
+            if let Some(note) = crate::ai::route::provider_note(&route, a, &model) {
+                println!("{note}");
+            }
         }
     }
 
@@ -811,12 +813,8 @@ impl CliCore {
             route.adapter.as_str(),
             route.source.describe()
         );
-        if route.has_unknown_namespace() {
-            println!(
-                "Warning: \"{}::\" is not a known provider prefix; requests go to {} (local).",
-                route.namespace().unwrap_or_default(),
-                route.adapter.as_str()
-            );
+        if let Some(warning) = route.routing_warning() {
+            println!("Warning: {warning}.");
         }
     }
 

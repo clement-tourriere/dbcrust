@@ -13,7 +13,7 @@ use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint, ProviderConfig};
 
 use crate::route::{AiRoute, RouteSource};
-use crate::{AiError, key_storage};
+use crate::{AiError, ClientInputs, key_storage};
 
 /// Sentinel entry appended to every picker list — selecting it falls through
 /// to a free-text prompt.
@@ -23,20 +23,41 @@ pub const CUSTOM_MODEL_OPTION: &str = "Enter custom model…";
 /// the key [`key_storage::find_key`] resolves for it and querying the route's
 /// endpoint. Sorted and deduped. A ChatGPT subscription has no listing
 /// endpoint ([`chatgpt_subscription_models`] is its list): that is an error
-/// here, never a request.
+/// here, never a request. So is an endpoint override that genai ignores for the
+/// provider's chat requests ([`AiRoute::endpoint_is_ignored`]: Z.AI, Baidu):
+/// the listing would honour it and send the provider's key to a gateway the
+/// requests never reach; the caller shows the suggestions instead. A failing
+/// store is an error too when the provider needs a key and the endpoint is the
+/// default one ([`key_storage::preflight_requires_key`]).
 pub async fn list_models(route: &AiRoute) -> Result<Vec<String>, AiError> {
+    list_models_with(route, &ClientInputs::default()).await
+}
+
+pub(crate) async fn list_models_with(
+    route: &AiRoute,
+    inputs: &ClientInputs,
+) -> Result<Vec<String>, AiError> {
     if route.source == RouteSource::Subscription {
         return Err(AiError::RequestFailed(
             "the ChatGPT subscription has no model listing".to_string(),
         ));
     }
     let adapter = route.adapter;
-    let auth = match key_storage::find_key(route) {
+    if route.endpoint_is_ignored() {
+        return Err(AiError::RequestFailed(format!(
+            "{} always uses its own endpoint, so a custom endpoint has no model list to query",
+            adapter.as_str()
+        )));
+    }
+    let auth = match key_storage::find_key_with(route, &inputs.keys) {
         Ok(Some(found)) => {
             found.note_use();
             Some(AuthData::from_single(found.expose()))
         }
         Ok(None) => None,
+        // On the default endpoint a locked store is the reason there is no
+        // list: say so instead of failing at the provider with no key.
+        Err(e) if key_storage::preflight_requires_key(route) => return Err(e),
         Err(e) => {
             tracing::debug!("no API key for the model listing: {e}");
             None
@@ -47,7 +68,13 @@ pub async fn list_models(route: &AiRoute) -> Result<Vec<String>, AiError> {
 
     dbcrust_core::tls::install_default_crypto_provider();
 
-    let client = Client::new().map_err(|e| AiError::RequestFailed(e.to_string()))?;
+    let mut builder = Client::builder();
+    if let Some(http) = &inputs.http {
+        builder = builder.with_reqwest(http.clone());
+    }
+    let client = builder
+        .build()
+        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
     let names = tokio::time::timeout(
         Duration::from_secs(10),
         client.all_model_names(adapter, provider_config),
@@ -118,16 +145,6 @@ pub fn curated_models(adapter: AdapterKind) -> Vec<&'static str> {
         _ => crate::default_model_for(adapter)
             .map(|m| vec![m])
             .unwrap_or_default(),
-    }
-}
-
-/// The suggestions for a route: the Codex set under a ChatGPT subscription
-/// (no network listing exists there), else the provider's curated list.
-pub fn suggestions(route: &AiRoute) -> Vec<&'static str> {
-    if route.source == RouteSource::Subscription {
-        chatgpt_subscription_models()
-    } else {
-        curated_models(route.adapter)
     }
 }
 
@@ -242,19 +259,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_subscription_has_no_listing_and_uses_the_codex_suggestions() {
+    async fn test_subscription_has_no_listing() {
         use crate::config::{AiAuthMethod, AiConfig};
         let subscription = crate::route::resolve(&AiConfig {
             auth_method: AiAuthMethod::ChatgptSubscription,
             ..AiConfig::default()
         });
-        assert_eq!(suggestions(&subscription), chatgpt_subscription_models());
         // refused before any request or key lookup
         assert!(matches!(
             list_models(&subscription).await,
             Err(AiError::RequestFailed(m)) if m.contains("no model listing")
         ));
-        let groq = AiRoute::for_listing(AdapterKind::Groq, None);
-        assert_eq!(suggestions(&groq), curated_models(AdapterKind::Groq));
     }
 }

@@ -179,20 +179,12 @@ fn with_tool_strictness(req: &ChatRequest, adapter: AdapterKind) -> ChatRequest 
     req
 }
 
-/// Process inputs of a request that tests replace: the environment the key
-/// lookup reads and the HTTP client genai sends with.
+/// Process inputs of a request that tests replace: the environment and legacy
+/// files the key lookup reads, and the HTTP client genai sends with.
+#[derive(Default)]
 pub(crate) struct ClientInputs {
-    pub env: fn(&str) -> Option<String>,
+    pub keys: key_storage::KeySources,
     pub http: Option<reqwest_genai::Client>,
-}
-
-impl Default for ClientInputs {
-    fn default() -> Self {
-        ClientInputs {
-            env: key_storage::process_env,
-            http: None,
-        }
-    }
 }
 
 /// A genai client together with the route it was built for. The model handed
@@ -268,10 +260,11 @@ pub(crate) fn build_client_with(
             // Pre-flight the API key: without it a missing key surfaces later
             // as a raw provider error that never mentions `\ai setup`. A
             // custom endpoint (self-hosted gateway) may legitimately run
-            // keyless, so neither a missing key nor a failing store stops it.
-            let preflight =
-                route.endpoint.is_none() && key_storage::requires_api_key(route.adapter);
-            let key = match key_storage::find_key_with(&route, inputs.env) {
+            // keyless, and some adapters authenticate another way (oMLX,
+            // Bedrock's own token variable): there neither a missing key nor a
+            // failing store stops the request, genai decides.
+            let preflight = key_storage::preflight_requires_key(&route);
+            let key = match key_storage::find_key_with(&route, &inputs.keys) {
                 Ok(Some(found)) => {
                     found.note_use();
                     Some(found.expose().to_string())
@@ -637,12 +630,23 @@ mod tests {
         None
     }
 
+    fn no_legacy(_: &str) -> Option<String> {
+        None
+    }
+
+    /// Key sources that read neither the process environment nor the shared
+    /// legacy `ai_keys.enc`: a developer's real key cannot reach a test.
+    pub(crate) const NO_KEY_SOURCES: key_storage::KeySources = key_storage::KeySources {
+        env: no_env,
+        legacy: no_legacy,
+    };
+
     /// Inputs that never read the process environment and never go through a
     /// proxy: a developer's real key or proxy settings cannot reach a test.
     fn test_inputs() -> ClientInputs {
         dbcrust_core::tls::install_default_crypto_provider();
         ClientInputs {
-            env: no_env,
+            keys: NO_KEY_SOURCES,
             http: Some(
                 reqwest_genai::Client::builder()
                     .no_proxy()
@@ -1003,5 +1007,206 @@ mod tests {
         for tool in tools {
             assert!(tool.get("strict").is_none(), "{tool}");
         }
+    }
+
+    /// A loopback server that answers one request with `reply` and returns the
+    /// head of what it received (`None` if nothing arrived before `stop` was
+    /// set or the limit passed). Bounded: it never waits more than ten seconds.
+    fn serve_one(
+        reply: Vec<u8>,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<Option<String>>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(_) if flag.load(Ordering::SeqCst) || Instant::now() >= deadline => {
+                        return None;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            conn.set_nonblocking(false).ok()?;
+            conn.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            let _ = conn.write_all(&reply);
+            Some(String::from_utf8_lossy(&data).to_string())
+        });
+        (port, stop, handle)
+    }
+
+    /// genai 0.7.6 ignores an endpoint override when it builds a Z.AI or Baidu
+    /// chat request (Z.AI replaces the target's endpoint, Baidu builds the URL
+    /// from the model's namespace) — but model listing would honour it. With a
+    /// custom endpoint set on such a route, listing must therefore send
+    /// nothing (the provider's key would otherwise go to a gateway the
+    /// requests never reach), and the chat request must still go to the
+    /// provider's own host. The second half is what a genai upgrade can change:
+    /// if genai starts honouring the override, this fails and
+    /// `ignores_endpoint_override` must be revisited.
+    ///
+    /// Loopback only, fixture keys, no proxy from the environment. The chat
+    /// request goes through an explicit loopback "proxy" that records the
+    /// `CONNECT host:port` line and refuses it, so nothing leaves the machine.
+    #[test]
+    fn endpoint_override_is_ignored_by_genai() {
+        use std::sync::atomic::Ordering;
+        const REFUSE: &[u8] =
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        for (model, adapter, host) in [
+            ("zai_coding::glm-4.6", AdapterKind::Zai, "api.z.ai:443"),
+            (
+                "baidu::ernie-4.5-8k",
+                AdapterKind::Baidu,
+                "qianfan.baidubce.com:443",
+            ),
+        ] {
+            let (gateway_port, gateway_stop, gateway) = serve_one(REFUSE.to_vec());
+            let (proxy_port, proxy_stop, proxy) = serve_one(REFUSE.to_vec());
+
+            // `provider = "anthropic"` and a custom endpoint, as in the report
+            let mut config = config_with("anthropic", model);
+            config.endpoint = Some(format!("http://127.0.0.1:{gateway_port}/v1/"));
+            let route = resolve(&config);
+            assert_eq!(route.adapter, adapter, "{model}");
+            assert!(route.endpoint_is_ignored(), "{model}");
+
+            let inputs = ClientInputs {
+                keys: NO_KEY_SOURCES,
+                http: Some(
+                    reqwest_genai::Client::builder()
+                        .no_proxy()
+                        .proxy(
+                            reqwest_genai::Proxy::https(format!("http://127.0.0.1:{proxy_port}"))
+                                .unwrap(),
+                        )
+                        .build()
+                        .expect("test HTTP client"),
+                ),
+            };
+
+            with_keys(&[(adapter, "fixture-key")], || {
+                let rt = runtime();
+                // 1. listing sends nothing and says why (suggestions follow)
+                let err = rt
+                    .block_on(model_listing::list_models_with(&route, &inputs))
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("always uses its own endpoint"),
+                    "{err}"
+                );
+                // 2. the chat request still goes to the provider's own host
+                let prepared =
+                    build_client_with(&config, &ResolvedAuthMode::ApiKey, &inputs).unwrap();
+                let chat = rt.block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        prepared
+                            .client
+                            .exec_chat(prepared.model_iden(), agent_request(), None),
+                    )
+                    .await
+                });
+                assert!(matches!(chat, Ok(Err(_))), "{model}: {chat:?}");
+            });
+
+            proxy_stop.store(true, Ordering::SeqCst);
+            gateway_stop.store(true, Ordering::SeqCst);
+            let proxied = proxy.join().unwrap();
+            let at_gateway = gateway.join().unwrap();
+            assert_eq!(at_gateway, None, "{model}: the gateway must see nothing");
+            let head = proxied.unwrap_or_else(|| panic!("{model}: no chat request was made"));
+            assert!(
+                head.starts_with(&format!("CONNECT {host} HTTP/1.1")),
+                "{model}: {head}"
+            );
+        }
+    }
+
+    /// The control for the test above: on an adapter that does honour the
+    /// override, listing reaches the gateway, with the stored key.
+    #[test]
+    fn listing_reaches_the_gateway_for_adapters_that_honour_the_override() {
+        use std::sync::atomic::Ordering;
+        let json = br#"{"data":[{"id":"gateway-model"}]}"#;
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            json.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(json);
+        let (port, stop, gateway) = serve_one(reply);
+
+        let mut config = config_with("openai", "gpt-4o");
+        config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
+        let route = resolve(&config);
+        assert!(!route.endpoint_is_ignored());
+        let names = with_keys(&[(route.adapter, "fixture-key")], || {
+            runtime()
+                .block_on(model_listing::list_models_with(&route, &test_inputs()))
+                .unwrap()
+        });
+        assert_eq!(names, vec!["gateway-model".to_string()]);
+        stop.store(true, Ordering::SeqCst);
+        let head = gateway.join().unwrap().expect("the gateway got a request");
+        assert!(head.starts_with("GET /v1/models "), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer fixture-key"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn preflight_does_not_stop_adapters_genai_can_authenticate() {
+        // oMLX works without a key; Bedrock can use AWS_BEARER_TOKEN_BEDROCK
+        // alone. With nothing stored (and no environment), genai decides.
+        with_keys(&[], || {
+            for model in ["omlx::x", "bedrock_api::x"] {
+                let prepared = built(&config_with("auto", model)).unwrap();
+                assert!(matches!(
+                    prepared.route.adapter,
+                    AdapterKind::Omlx | AdapterKind::BedrockApi
+                ));
+            }
+            // an ordinary keyed provider still fails early
+            assert!(matches!(
+                built(&config_with("auto", "groq::x")),
+                Err(AiError::MissingApiKey(_))
+            ));
+            // and a keyed adapter with a locked store is still reported
+            let faulty = Arc::new(FaultyBackend::new(MemoryBackend::new()));
+            faulty.fail_get_with(SecretError::Locked("passphrase needed".to_string()));
+            let store = Arc::new(SecretStore::with_backend(faulty, None));
+            with_store_override(store, || {
+                assert!(built(&config_with("auto", "omlx::x")).is_ok());
+                assert!(matches!(
+                    built(&config_with("auto", "groq::x")),
+                    Err(AiError::KeyStorageError(_))
+                ));
+            });
+        });
     }
 }

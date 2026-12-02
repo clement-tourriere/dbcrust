@@ -10,8 +10,8 @@
 //! the machine-key `ai_keys.enc` file — are read only so existing users
 //! keep working until `dbcrust secrets migrate` has moved them.
 
-use crate::AiError;
-use crate::route::AiRoute;
+use crate::route::{AiRoute, RouteSource};
+use crate::{AiError, same_provider};
 use dbcrust_secrets::legacy::ai_keys as legacy;
 use dbcrust_secrets::{RecordId, SecretError};
 use genai::adapter::AdapterKind;
@@ -41,6 +41,108 @@ pub fn env_var_name(adapter: AdapterKind) -> Option<&'static str> {
 /// Whether this provider needs an API key at all (local providers don't).
 pub fn requires_api_key(adapter: AdapterKind) -> bool {
     env_var_name(adapter).is_some()
+}
+
+/// Adapters genai can authenticate without a key dbcrust found: oMLX runs
+/// keyless (its `OMLX_API_KEY` is optional), and Bedrock's API adapter also
+/// reads AWS's own `AWS_BEARER_TOKEN_BEDROCK`, which is not the env var
+/// [`env_var_name`] reports. For these a missing key is not an error here:
+/// the request goes to genai, which decides.
+pub fn genai_authenticates_itself(adapter: AdapterKind) -> bool {
+    matches!(adapter, AdapterKind::Omlx | AdapterKind::BedrockApi)
+}
+
+/// Whether a request or listing for `route` must fail early, with a message
+/// naming `\ai setup`, when no key is found (or the store fails). Not under a
+/// subscription (OAuth), not for keyless or self-authenticating adapters, and
+/// not with a custom endpoint a gateway may serve keyless — unless genai
+/// ignores that endpoint for the adapter, so the request goes to the real
+/// provider after all.
+pub fn preflight_requires_key(route: &AiRoute) -> bool {
+    route.source != RouteSource::Subscription
+        && requires_api_key(route.adapter)
+        && !genai_authenticates_itself(route.adapter)
+        && (route.endpoint.is_none() || route.endpoint_is_ignored())
+}
+
+/// Whether `\ai provider <chosen>` should offer to store a key (when none is
+/// found): only for a key the resolved route would actually read. Not under a
+/// subscription, not when the model's own prefix sends the request to another
+/// provider, and — with a custom endpoint — only when the route's adapter is
+/// the chosen one: a key stored for `openai` is never read by an
+/// `openai_resp` route on a custom endpoint, so prompting would just overwrite
+/// `ai:openai` every time.
+pub fn should_prompt_for_key(route: &AiRoute, chosen: AdapterKind) -> bool {
+    route.source != RouteSource::Subscription
+        && requires_api_key(chosen)
+        && same_provider(route.adapter, chosen)
+        && (route.endpoint.is_none() || route.adapter == chosen)
+}
+
+/// After `\ai setup` stored a key for `stored_for`: a note when the final
+/// route would not find it. With a custom endpoint a `gpt-5*` model is the
+/// `openai_resp` adapter, which reads the `OPENAI_API_KEY` environment
+/// variable or an `ai:openai_resp` record, not `ai:openai`. The key is not
+/// stored under the route's adapter: a gateway key saved as `ai:openai_resp`
+/// would later win on api.openai.com.
+pub fn setup_key_note(route: &AiRoute, stored_for: AdapterKind) -> Option<String> {
+    if route.source == RouteSource::Subscription
+        || route.endpoint.is_none()
+        || route.adapter == stored_for
+        || !same_provider(route.adapter, stored_for)
+    {
+        return None;
+    }
+    let env = env_var_name(route.adapter)?;
+    Some(format!(
+        "Note: with a custom endpoint, model \"{}\" goes through the {} adapter, which reads the {env} environment variable (or an {} record) — not the key just stored as {}. Set {env} to the endpoint's key.",
+        route.model,
+        route.adapter.as_str(),
+        store_id(route.adapter),
+        store_id(stored_for),
+    ))
+}
+
+/// The warning `\ai provider` prints, before it asks for a key, when a custom
+/// endpoint is configured: that endpoint receives the requests and any API key
+/// the route sends. `None` when it does not apply — under a subscription,
+/// without an endpoint, for a keyless provider (nothing secret goes there), or
+/// when genai ignores the override for the adapter. The endpoint is shown as
+/// scheme, host and port only.
+pub fn custom_endpoint_warning(route: &AiRoute) -> Option<String> {
+    let endpoint = route.endpoint.as_deref()?;
+    if route.source == RouteSource::Subscription
+        || route.endpoint_is_ignored()
+        || !requires_api_key(route.adapter)
+    {
+        return None;
+    }
+    Some(format!(
+        "Warning: a custom endpoint is configured ({}); requests and any API key are configured to go there. Run \\ai setup to change it.",
+        crate::route::display_endpoint(endpoint)
+    ))
+}
+
+/// The `API key:` line of `\ai status`, from the resolved route and its key
+/// lookup. Pure, so the wording is tested.
+pub fn key_status_line(route: &AiRoute, lookup: &Result<Option<FoundKey>, AiError>) -> String {
+    match lookup {
+        Ok(Some(found)) => format!("API key: {}", found.source),
+        Ok(None) if !requires_api_key(route.adapter) => {
+            "API key: not required (local provider)".to_string()
+        }
+        Ok(None) if genai_authenticates_itself(route.adapter) => {
+            "API key: none stored (optional: genai may authenticate another way)".to_string()
+        }
+        Ok(None) if route.endpoint.is_some() && !route.endpoint_is_ignored() => {
+            "API key: none for this endpoint (sent only if set for this provider)".to_string()
+        }
+        Ok(None) => "API key: NOT SET (run \\ai setup)".to_string(),
+        Err(e) if !requires_api_key(route.adapter) => format!(
+            "API key: not required (local provider); an optional stored key could not be read: {e}"
+        ),
+        Err(e) => format!("API key: unavailable ({e})"),
+    }
 }
 
 /// Store id of a provider's API key: `ai:<provider>`.
@@ -127,6 +229,26 @@ pub(crate) fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// The places a key lookup reads besides the secret store (which tests
+/// replace with `with_store_override`): the process environment and the
+/// legacy keychain / `ai_keys.enc`. Both are function pointers so a test can
+/// give a lookup a fixed answer instead of touching the real environment or
+/// the shared legacy file.
+#[derive(Clone, Copy)]
+pub(crate) struct KeySources {
+    pub env: fn(&str) -> Option<String>,
+    pub legacy: fn(&str) -> Option<String>,
+}
+
+impl Default for KeySources {
+    fn default() -> Self {
+        KeySources {
+            env: process_env,
+            legacy: legacy::read_named,
+        }
+    }
+}
+
 /// The one key lookup for a route, shared by the request pre-flight, the
 /// request itself, model listing and `\ai status`.
 ///
@@ -140,13 +262,14 @@ pub(crate) fn process_env(name: &str) -> Option<String> {
 /// `Ok(None)` means no key anywhere. A locked or failing store is an `Err`
 /// (unless a key was found elsewhere): it is not a missing key.
 pub fn find_key(route: &AiRoute) -> Result<Option<FoundKey>, AiError> {
-    find_key_with(route, process_env)
+    find_key_with(route, &KeySources::default())
 }
 
 pub(crate) fn find_key_with(
     route: &AiRoute,
-    env: fn(&str) -> Option<String>,
+    sources: &KeySources,
 ) -> Result<Option<FoundKey>, AiError> {
+    let env = sources.env;
     let adapter = route.adapter;
 
     // 1. Environment variable (highest priority)
@@ -185,7 +308,7 @@ pub(crate) fn find_key_with(
             }
         }
         let name = legacy_key_name(candidate);
-        if let Some(key) = legacy::read_named(&name) {
+        if let Some(key) = (sources.legacy)(&name) {
             return Ok(Some(FoundKey {
                 key,
                 source: KeySource::Legacy(name),
@@ -305,12 +428,23 @@ mod tests {
         None
     }
 
+    fn no_legacy(_: &str) -> Option<String> {
+        None
+    }
+
+    /// Neither the process environment nor the shared legacy `ai_keys.enc`:
+    /// the lookup sees only the injected store.
+    const NO_SOURCES: KeySources = KeySources {
+        env: no_env,
+        legacy: no_legacy,
+    };
+
     fn route_for(adapter: AdapterKind, endpoint: Option<&str>) -> AiRoute {
         AiRoute::for_listing(adapter, endpoint)
     }
 
     fn found(route: &AiRoute) -> Option<(String, KeySource)> {
-        find_key_with(route, no_env)
+        find_key_with(route, &NO_SOURCES)
             .unwrap()
             .map(|f| (f.expose().to_string(), f.source))
     }
@@ -347,14 +481,19 @@ mod tests {
             )
             .unwrap();
             let route = route_for(AdapterKind::Anthropic, None);
-            let env =
-                |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "  from-env \n".to_string());
-            let key = find_key_with(&route, env).unwrap().unwrap();
+            let env = KeySources {
+                env: |name| (name == "ANTHROPIC_API_KEY").then(|| "  from-env \n".to_string()),
+                ..NO_SOURCES
+            };
+            let key = find_key_with(&route, &env).unwrap().unwrap();
             assert_eq!(key.expose(), "from-env");
             assert_eq!(key.source, KeySource::Env("ANTHROPIC_API_KEY"));
             // a blank variable is not a key
-            let blank = |_: &str| Some("  ".to_string());
-            let key = find_key_with(&route, blank).unwrap().unwrap();
+            let blank = KeySources {
+                env: |_| Some("  ".to_string()),
+                ..NO_SOURCES
+            };
+            let key = find_key_with(&route, &blank).unwrap().unwrap();
             assert_eq!(key.source, KeySource::Store("ai:anthropic".to_string()));
         });
     }
@@ -455,43 +594,36 @@ mod tests {
         faulty.fail_get_with(SecretError::Locked("passphrase needed".to_string()));
         let store = Arc::new(SecretStore::with_backend(faulty, None));
         with_store_override(store, || {
-            let err = find_key_with(&route_for(AdapterKind::OpenAIResp, None), no_env).unwrap_err();
+            let err =
+                find_key_with(&route_for(AdapterKind::OpenAIResp, None), &NO_SOURCES).unwrap_err();
             assert!(matches!(err, AiError::KeyStorageError(_)), "{err}");
             assert!(err.to_string().contains("locked"), "{err}");
             // …but an environment key still works without touching the store
-            let env = |_: &str| Some("env-key".to_string());
-            let key = find_key_with(&route_for(AdapterKind::OpenAIResp, None), env)
+            let env = KeySources {
+                env: |_| Some("env-key".to_string()),
+                ..NO_SOURCES
+            };
+            let key = find_key_with(&route_for(AdapterKind::OpenAIResp, None), &env)
                 .unwrap()
                 .unwrap();
             assert_eq!(key.source, KeySource::Env("OPENAI_API_KEY"));
         });
     }
 
-    /// Writes one legacy `ai_keys.enc` line and removes it again. Uses an
-    /// adapter no other test touches (the file is shared by the process).
-    struct LegacyLine(String);
-
-    impl LegacyLine {
-        fn write(adapter: AdapterKind, key: &str) -> Option<Self> {
-            let path = legacy::ai_keys_path()?;
-            let name = legacy_key_name(adapter);
-            let line = format!(
-                "{name}={}\n",
-                dbcrust_secrets::legacy::password_encryption::legacy_encrypt_for_tests(key)
-            );
-            std::fs::create_dir_all(path.parent()?).ok()?;
-            let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-            existing.push_str(&line);
-            std::fs::write(&path, existing).ok()?;
-            Some(LegacyLine(name))
+    /// Legacy records by name, standing in for the keychain and the shared
+    /// `ai_keys.enc` (which other tests in the process also use).
+    fn legacy_cohere_and_resp(name: &str) -> Option<String> {
+        match name {
+            "cohere_api_key" => Some("legacy-cohere".to_string()),
+            "openai_resp_api_key" => Some("legacy-resp".to_string()),
+            _ => None,
         }
     }
 
-    impl Drop for LegacyLine {
-        fn drop(&mut self) {
-            legacy::delete_named(&self.0);
-        }
-    }
+    const LEGACY: KeySources = KeySources {
+        env: no_env,
+        legacy: legacy_cohere_and_resp,
+    };
 
     #[test]
     fn a_legacy_key_is_the_last_resort_and_the_store_wins() {
@@ -499,14 +631,43 @@ mod tests {
         with_store_override(store, || {
             let adapter = AdapterKind::Cohere;
             let route = route_for(adapter, None);
-            let Some(_line) = LegacyLine::write(adapter, "legacy-key") else {
-                return; // no config dir in this environment
-            };
-            let (key, source) = found(&route).expect("legacy key");
-            assert_eq!(key, "legacy-key");
-            assert_eq!(source, KeySource::Legacy(legacy_key_name(adapter)));
+            assert_eq!(legacy_key_name(adapter), "cohere_api_key");
+            let key = find_key_with(&route, &LEGACY).unwrap().unwrap();
+            assert_eq!(key.expose(), "legacy-cohere");
+            assert_eq!(key.source, KeySource::Legacy("cohere_api_key".to_string()));
+            // a provider with no legacy record has nothing
+            assert!(
+                find_key_with(&route_for(AdapterKind::Groq, None), &LEGACY)
+                    .unwrap()
+                    .is_none()
+            );
             store_api_key(adapter, "store-key", &KeyStorageMethod::SecretStore).unwrap();
-            assert_eq!(found(&route).unwrap().0, "store-key");
+            let key = find_key_with(&route, &LEGACY).unwrap().unwrap();
+            assert_eq!(key.expose(), "store-key");
+            assert_eq!(key.source, KeySource::Store("ai:cohere".to_string()));
+        });
+    }
+
+    #[test]
+    fn the_exact_adapters_legacy_key_beats_a_sibling_store_record() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            store_api_key(
+                AdapterKind::OpenAI,
+                "k-openai",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            let route = route_for(AdapterKind::OpenAIResp, None);
+            let key = find_key_with(&route, &LEGACY).unwrap().unwrap();
+            assert_eq!(key.expose(), "legacy-resp");
+            // with a custom endpoint the legacy record of the exact adapter is
+            // still the only candidate
+            let gateway = route_for(AdapterKind::OpenAIResp, Some("http://gw.invalid/v1/"));
+            assert_eq!(
+                find_key_with(&gateway, &LEGACY).unwrap().unwrap().expose(),
+                "legacy-resp"
+            );
         });
     }
 
@@ -559,6 +720,176 @@ mod tests {
                 "{group:?} no longer share a default endpoint: {hosts:?}"
             );
         }
+    }
+
+    #[test]
+    fn preflight_is_skipped_where_genai_can_authenticate_another_way() {
+        let route = |adapter, endpoint| route_for(adapter, endpoint);
+        // an ordinary keyed provider on its default endpoint: required
+        assert!(preflight_requires_key(&route(AdapterKind::Anthropic, None)));
+        assert!(preflight_requires_key(&route(
+            AdapterKind::OpenAIResp,
+            None
+        )));
+        // a gateway may be keyless
+        assert!(!preflight_requires_key(&route(
+            AdapterKind::Anthropic,
+            Some("http://gw.invalid/")
+        )));
+        // …unless genai ignores the endpoint: the real provider gets the request
+        assert!(preflight_requires_key(&route(
+            AdapterKind::Zai,
+            Some("http://gw.invalid/")
+        )));
+        // keyless adapters
+        assert!(!preflight_requires_key(&route(AdapterKind::Ollama, None)));
+        // oMLX works without a key; Bedrock can use AWS_BEARER_TOKEN_BEDROCK alone
+        for adapter in [AdapterKind::Omlx, AdapterKind::BedrockApi] {
+            assert!(genai_authenticates_itself(adapter), "{adapter}");
+            assert!(!preflight_requires_key(&route(adapter, None)), "{adapter}");
+        }
+    }
+
+    #[test]
+    fn should_prompt_only_for_a_key_the_route_reads() {
+        use crate::config::AiConfig;
+        let cfg = |provider: &str, model: &str, endpoint: Option<&str>| AiConfig {
+            enabled: true,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            ..AiConfig::default()
+        };
+        let route = |c: &AiConfig| crate::route::resolve(c);
+        let gateway = Some("http://gw.invalid/v1/");
+
+        // default endpoint: the sibling serves the route, so prompt
+        let c = cfg("openai", "gpt-5.1", None);
+        assert!(should_prompt_for_key(&route(&c), AdapterKind::OpenAI));
+        // custom endpoint + gpt-5*: the route reads `openai_resp`, not `ai:openai`
+        let c = cfg("openai", "gpt-5.1", gateway);
+        assert_eq!(route(&c).adapter, AdapterKind::OpenAIResp);
+        assert!(!should_prompt_for_key(&route(&c), AdapterKind::OpenAI));
+        // custom endpoint + a chat model: the route is `openai`, so prompt
+        let c = cfg("openai", "gpt-4o", gateway);
+        assert!(should_prompt_for_key(&route(&c), AdapterKind::OpenAI));
+        // the model's own prefix sends the request elsewhere
+        let c = cfg("openai", "anthropic::claude-sonnet-4-6", None);
+        assert!(!should_prompt_for_key(&route(&c), AdapterKind::OpenAI));
+        // keyless provider
+        let c = cfg("ollama", "llama3.1", None);
+        assert!(!should_prompt_for_key(&route(&c), AdapterKind::Ollama));
+        // a subscription uses no key
+        let c = AiConfig {
+            auth_method: crate::config::AiAuthMethod::ChatgptSubscription,
+            ..cfg("openai", "gpt-5.5", None)
+        };
+        assert!(!should_prompt_for_key(&route(&c), AdapterKind::OpenAI));
+    }
+
+    #[test]
+    fn setup_names_the_variable_a_route_reads_when_it_cannot_see_the_stored_key() {
+        use crate::config::AiConfig;
+        let cfg = |model: &str, endpoint: Option<&str>| AiConfig {
+            enabled: true,
+            provider: "openai".to_string(),
+            model: model.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            ..AiConfig::default()
+        };
+        let note = |c: &AiConfig| setup_key_note(&crate::route::resolve(c), AdapterKind::OpenAI);
+
+        let text = note(&cfg("gpt-5.1", Some("http://gw.invalid/v1/"))).unwrap();
+        assert!(text.contains("OPENAI_API_KEY"), "{text}");
+        assert!(text.contains("ai:openai_resp"), "{text}");
+        assert!(text.contains("ai:openai"), "{text}");
+        assert!(!text.contains("gw.invalid"), "{text}");
+        // nothing to say when the route finds the key
+        assert_eq!(note(&cfg("gpt-5.1", None)), None);
+        assert_eq!(note(&cfg("gpt-4o", Some("http://gw.invalid/v1/"))), None);
+    }
+
+    #[test]
+    fn the_endpoint_warning_applies_only_where_a_key_could_go() {
+        use crate::config::{AiAuthMethod, AiConfig};
+        let cfg = |provider: &str, model: &str, endpoint: Option<&str>| AiConfig {
+            enabled: true,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            ..AiConfig::default()
+        };
+        let warn = |c: &AiConfig| custom_endpoint_warning(&crate::route::resolve(c));
+        let gateway = Some("https://user:s3cret@gw.example.com:8443/v1/?token=abc");
+
+        let text = warn(&cfg("openai", "gpt-5.1", gateway)).unwrap();
+        assert!(text.contains("https://gw.example.com:8443"), "{text}");
+        assert!(
+            text.contains("requests and any API key are configured to go there"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("s3cret") && !text.contains("token"),
+            "{text}"
+        );
+        // also under `auto`: the route's adapter decides, not the argument
+        assert!(warn(&cfg("auto", "claude-sonnet-4-6", gateway)).is_some());
+        // none: no endpoint, keyless adapter, an adapter that ignores it, a subscription
+        assert_eq!(warn(&cfg("openai", "gpt-5.1", None)), None);
+        assert_eq!(warn(&cfg("ollama", "llama3.1", gateway)), None);
+        assert_eq!(
+            warn(&cfg("anthropic", "zai_coding::glm-4.6", gateway)),
+            None
+        );
+        let subscription = AiConfig {
+            auth_method: AiAuthMethod::ChatgptSubscription,
+            ..cfg("openai", "gpt-5.5", gateway)
+        };
+        assert_eq!(warn(&subscription), None);
+    }
+
+    #[test]
+    fn the_status_line_is_a_function_of_the_lookup() {
+        let locked = || {
+            Err(AiError::KeyStorageError(
+                "the secure store is locked".to_string(),
+            ))
+        };
+        let line = |adapter, endpoint: Option<&str>, lookup: Result<Option<FoundKey>, AiError>| {
+            key_status_line(&route_for(adapter, endpoint), &lookup)
+        };
+
+        let found = Ok(Some(FoundKey {
+            key: "k".to_string(),
+            source: KeySource::Store("ai:anthropic".to_string()),
+        }));
+        assert_eq!(
+            line(AdapterKind::Anthropic, None, found),
+            "API key: secure store (ai:anthropic)"
+        );
+        assert!(line(AdapterKind::Anthropic, None, Ok(None)).contains("NOT SET"));
+        assert!(
+            line(AdapterKind::Anthropic, Some("http://gw/"), Ok(None))
+                .contains("none for this endpoint")
+        );
+        // the endpoint is ignored: the real provider gets the request
+        assert!(line(AdapterKind::Zai, Some("http://gw/"), Ok(None)).contains("NOT SET"));
+        assert!(line(AdapterKind::Omlx, None, Ok(None)).contains("genai may authenticate"));
+
+        // a locked store is shown, never "NOT SET"
+        let text = line(AdapterKind::Anthropic, None, locked());
+        assert!(
+            text.contains("unavailable") && text.contains("locked"),
+            "{text}"
+        );
+        // a keyless provider needs no key; the lock is mentioned, not an error
+        let text = line(AdapterKind::Ollama, None, locked());
+        assert!(text.starts_with("API key: not required"), "{text}");
+        assert!(text.contains("locked"), "{text}");
+        assert_eq!(
+            line(AdapterKind::Ollama, None, Ok(None)),
+            "API key: not required (local provider)"
+        );
     }
 
     #[test]

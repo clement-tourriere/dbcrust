@@ -134,7 +134,7 @@ Things to know:
 Provider handling is delegated to the [genai](https://crates.io/crates/genai) crate (25+ providers over their native protocols). One rule decides where a request goes; `\ai status`, the key check, the model list and the request itself all use it. In order:
 
 1. **ChatGPT subscription** (`\ai login`) — requests go to the Codex backend, whatever `provider` and the model say.
-2. **A model with a `provider::` prefix** (`groq::llama-3.1-70b`, `zai_coding::glm-4.6`) — it goes where genai sends that prefix, even if `provider` says otherwise. A prefix genai does not know (a typo such as `typo::gpt-5.1`) is not a provider: genai sends it to Ollama, and `\ai status` warns about it.
+2. **A model with a `provider::` prefix** (`groq::llama-3.1-70b`, `zai_coding::glm-4.6`) — it goes where genai sends that prefix, even if `provider` says otherwise. A prefix genai does not know (a typo such as `typo::gpt-5.1`) is not a provider: genai infers the provider from the *whole* model string instead — `typo::gpt-5.1` goes to Ollama (local), but `gpt-typo::x` goes to OpenAI because the whole string starts with `gpt`. `\ai status` and `\ai model` warn about an unknown prefix and name where the request really goes. A pick from the model list never keeps an unknown prefix.
 3. **`provider` under `[ai]`** — when it names a valid provider.
 4. **The model name** — with `provider = "auto"`: `claude-*` → Anthropic, `gpt-*` → OpenAI, `gemini-4*` → Gemini, …
 
@@ -145,6 +145,8 @@ Provider handling is delegated to the [genai](https://crates.io/crates/genai) cr
 `\ai status` shows the resolved provider, why it was chosen, and which key it will use.
 
 OpenAI and OpenAI Responses (what genai uses for `gpt-5*`) are one credential, as are Gemini and Gemini Interactions: a key saved for `openai` also serves a `gpt-5*` model. This only applies to the provider's default endpoint — with a custom `endpoint`, only the exact provider's own key is used, so a key never starts going to a gateway it was not sent to before.
+
+A few providers can authenticate without a stored key (oMLX runs keyless; Bedrock's API adapter also reads `AWS_BEARER_TOKEN_BEDROCK`): for them a missing key is not an error, genai decides. Z.AI and Baidu always use their own endpoints for requests, so a custom `endpoint` is ignored for them: `\ai model` then shows suggestions instead of querying the endpoint (it would otherwise send the provider's key there), and `\ai status` says the endpoint is ignored. The endpoint is printed as scheme, host and port only; credentials or a token in its URL are never shown.
 
 `\ai model` without an argument fetches the **live model list** from your provider's `/models` endpoint using your stored key — so restricted keys only show what they can use — and falls back to curated suggestions when the endpoint is unreachable. Under a ChatGPT subscription it offers the Codex models instead (that backend has no listing). A pick is saved with its `provider::` prefix when a bare name would route somewhere else, so it keeps going where it was listed.
 

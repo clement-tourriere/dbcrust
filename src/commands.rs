@@ -3023,18 +3023,25 @@ impl CommandExecutor for Command {
                         ""
                     }
                 ));
-                if route.has_unknown_namespace() {
-                    output.push_str(&format!(
-                        "  Warning: \"{}::\" is not a known provider prefix; requests go to {} (local)\n",
-                        route.namespace().unwrap_or_default(),
-                        route.adapter.as_str()
-                    ));
+                if let Some(warning) = route.routing_warning() {
+                    output.push_str(&format!("  Warning: {warning}\n"));
                 }
                 output.push_str(&format!("  Auth method: {}\n", config.ai.auth_method));
-                if let Some(ref endpoint) = config.ai.endpoint
-                    && !endpoint.is_empty()
-                {
-                    output.push_str(&format!("  Endpoint: {endpoint}\n"));
+                // The resolved route's endpoint (the Codex backend under a
+                // subscription), as scheme, host and port: the configured
+                // string may hold credentials.
+                if let Some(ref endpoint) = route.endpoint {
+                    let shown = crate::ai::route::display_endpoint(endpoint);
+                    if route.endpoint_is_ignored() {
+                        output.push_str(&format!(
+                            "  Endpoint: {shown} (ignored: {} always uses its own endpoint)\n",
+                            route.adapter.as_str()
+                        ));
+                    } else if route.source == crate::ai::route::RouteSource::Subscription {
+                        output.push_str(&format!("  Endpoint: {shown} (Codex backend)\n"));
+                    } else {
+                        output.push_str(&format!("  Endpoint: {shown}\n"));
+                    }
                 }
                 output.push_str(&format!("  Execution mode: {}\n", config.ai.execution_mode));
                 output.push_str(&format!("  Streaming: {}\n", config.ai.streaming));
@@ -3060,20 +3067,11 @@ impl CommandExecutor for Command {
                         },
                     }
                 } else {
-                    use crate::ai::key_storage::{find_key, requires_api_key};
-                    match find_key(&route) {
-                        Ok(Some(found)) => {
-                            output.push_str(&format!("  API key: {}\n", found.source))
-                        }
-                        Ok(None) if !requires_api_key(route.adapter) => {
-                            output.push_str("  API key: not required (local provider)\n");
-                        }
-                        Ok(None) if route.endpoint.is_some() => output.push_str(
-                            "  API key: none for this endpoint (sent only if set for this provider)\n",
-                        ),
-                        Ok(None) => output.push_str("  API key: NOT SET (run \\ai setup)\n"),
-                        Err(e) => output.push_str(&format!("  API key: unavailable ({e})\n")),
-                    }
+                    let lookup = crate::ai::key_storage::find_key(&route);
+                    output.push_str(&format!(
+                        "  {}\n",
+                        crate::ai::key_storage::key_status_line(&route, &lookup)
+                    ));
                 }
 
                 output.push_str(
