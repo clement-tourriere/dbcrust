@@ -23,10 +23,11 @@ pub const CUSTOM_MODEL_OPTION: &str = "Enter custom model…";
 /// the key [`key_storage::find_key`] resolves for it and querying the route's
 /// endpoint. Sorted and deduped. A ChatGPT subscription has no listing
 /// endpoint ([`chatgpt_subscription_models`] is its list): that is an error
-/// here, never a request. So is an endpoint override that genai ignores for the
-/// provider's chat requests ([`AiRoute::endpoint_is_ignored`]: Z.AI, Baidu):
-/// the listing would honour it and send the provider's key to a gateway the
-/// requests never reach; the caller shows the suggestions instead. A failing
+/// here, never a request. So is an endpoint override on Z.AI
+/// ([`AiRoute::listing_endpoint_is_ignored`]): genai ignores it for Z.AI's chat
+/// requests but its listing would honour it and send the provider's key to a
+/// gateway the requests never reach; the caller shows the suggestions instead.
+/// (Baidu's list is static and sends nothing.) A failing
 /// store is an error too when the provider needs a key and the endpoint is the
 /// default one ([`key_storage::preflight_requires_key`]).
 pub async fn list_models(route: &AiRoute) -> Result<Vec<String>, AiError> {
@@ -43,7 +44,7 @@ pub(crate) async fn list_models_with(
         ));
     }
     let adapter = route.adapter;
-    if route.endpoint_is_ignored() {
+    if route.listing_endpoint_is_ignored() {
         return Err(AiError::RequestFailed(format!(
             "{} always uses its own endpoint, so a custom endpoint has no model list to query",
             adapter.as_str()

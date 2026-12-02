@@ -76,10 +76,11 @@ impl std::fmt::Debug for AiRoute {
     }
 }
 
-/// An endpoint reduced to what is safe to print: scheme, host and port. The
-/// userinfo, path and query of a configured endpoint can hold credentials
-/// (`https://user:pass@gw/…`, `?token=…`), so every message, status line and
-/// `Debug` output goes through this and never shows the raw string.
+/// An endpoint reduced to scheme, host and port. The userinfo, path and query
+/// of a configured endpoint can hold credentials (`https://user:pass@gw/…`,
+/// `?token=…`), so `\ai provider`, `\ai status` and `Debug` go through this
+/// and never show the raw string. Error text from a provider can still contain
+/// parts of the URL: redacting that is a separate follow-up.
 pub fn display_endpoint(endpoint: &str) -> String {
     let Ok(url) = url::Url::parse(endpoint.trim()) else {
         return "<invalid endpoint>".to_string();
@@ -93,16 +94,24 @@ pub fn display_endpoint(endpoint: &str) -> String {
     }
 }
 
+/// Namespace under which genai sends Baidu chat requests through the Anthropic
+/// adapter, which takes the endpoint it is given.
+const BAIDU_CODING_ANTHROPIC: &str = "baidu-coding-anthropic";
+
 /// Whether genai sends chat requests to a fixed host whatever endpoint
 /// override is set. genai 0.7.6: Z.AI replaces the target's endpoint in
 /// `to_web_request_data` (the `zai_coding::` namespace picks the coding plan's),
-/// and Baidu builds its URL from the model's namespace, ignoring the endpoint
-/// it is given. A custom endpoint therefore never receives these adapters'
-/// chat requests, and nothing keyed for them may be sent there either — model
-/// listing, which does honour the override, must not run against it. The
+/// and Baidu builds its URL from the model's namespace — except
+/// `baidu-coding-anthropic`, which goes through `AnthropicAdapter` and uses the
+/// endpoint it is given. A custom endpoint therefore never receives Z.AI's or
+/// Baidu's (other than `baidu-coding-anthropic`) chat requests. The
 /// `endpoint_override_is_ignored_by_genai` test pins this on the wire.
-pub fn ignores_endpoint_override(adapter: AdapterKind) -> bool {
-    matches!(adapter, AdapterKind::Zai | AdapterKind::Baidu)
+fn chat_ignores_endpoint_override(adapter: AdapterKind, namespace: Option<&str>) -> bool {
+    match adapter {
+        AdapterKind::Zai => true,
+        AdapterKind::Baidu => namespace != Some(BAIDU_CODING_ANTHROPIC),
+        _ => false,
+    }
 }
 
 impl AiRoute {
@@ -118,9 +127,16 @@ impl AiRoute {
     }
 
     /// The endpoint override is set but genai will not use it for this
-    /// adapter ([`ignores_endpoint_override`]).
+    /// route's chat requests ([`chat_ignores_endpoint_override`]).
     pub fn endpoint_is_ignored(&self) -> bool {
-        self.endpoint.is_some() && ignores_endpoint_override(self.adapter)
+        self.endpoint.is_some() && chat_ignores_endpoint_override(self.adapter, self.namespace())
+    }
+
+    /// Model listing would send a request to the endpoint override although
+    /// the chat requests never reach it. Only Z.AI: genai's Baidu list is
+    /// static and sends nothing (checked against genai 0.7.6).
+    pub fn listing_endpoint_is_ignored(&self) -> bool {
+        self.endpoint.is_some() && self.adapter == AdapterKind::Zai
     }
 
     /// The `provider::` prefix of the model string, if any.
@@ -153,7 +169,9 @@ impl AiRoute {
     pub fn routing_warning(&self) -> Option<String> {
         let ns = self.namespace().filter(|ns| !namespace_is_known(ns))?;
         let adapter = self.adapter.as_str();
-        let local = if self.adapter == AdapterKind::Ollama {
+        // Ollama is local only on its own endpoint: with a custom one the
+        // request goes wherever that points.
+        let local = if self.adapter == AdapterKind::Ollama && self.endpoint.is_none() {
             " (local)"
         } else {
             ""
@@ -971,16 +989,58 @@ mod tests {
     }
 
     #[test]
-    fn the_adapters_that_ignore_the_override_are_flagged() {
-        for adapter in [AdapterKind::Zai, AdapterKind::Baidu] {
-            assert!(ignores_endpoint_override(adapter));
-            let route = AiRoute::for_listing(adapter, Some("http://gw/v1/"));
-            assert!(route.endpoint_is_ignored());
+    fn the_routes_that_ignore_the_override_are_flagged() {
+        let endpoint = "http://gw/v1/";
+        let ignored = |model: &str, endpoint: Option<&str>| {
+            resolve(&with_endpoint(
+                config("auto", model),
+                endpoint.unwrap_or(""),
+            ))
+            .endpoint_is_ignored()
+        };
+        // Z.AI always, Baidu except the Anthropic-protocol coding namespace
+        for model in [
+            "glm-4.6",
+            "zai_coding::glm-4.6",
+            "baidu::ernie-4.5-8k",
+            "baidu-coding-openai::x",
+        ] {
+            assert!(ignored(model, Some(endpoint)), "{model}");
             // no override, nothing to ignore
-            assert!(!AiRoute::for_listing(adapter, None).endpoint_is_ignored());
+            assert!(!ignored(model, None), "{model}");
         }
-        for adapter in [AdapterKind::OpenAI, AdapterKind::Ollama, AdapterKind::Groq] {
-            assert!(!ignores_endpoint_override(adapter));
+        for model in [
+            "baidu-coding-anthropic::x",
+            "gpt-4o",
+            "claude-sonnet-4-6",
+            "llama3.1",
+        ] {
+            assert!(!ignored(model, Some(endpoint)), "{model}");
         }
+        // listing: only Z.AI would send anything (Baidu's list is static)
+        assert!(
+            AiRoute::for_listing(AdapterKind::Zai, Some(endpoint)).listing_endpoint_is_ignored()
+        );
+        for adapter in [AdapterKind::Baidu, AdapterKind::OpenAI, AdapterKind::Groq] {
+            assert!(!AiRoute::for_listing(adapter, Some(endpoint)).listing_endpoint_is_ignored());
+        }
+        assert!(!AiRoute::for_listing(AdapterKind::Zai, None).listing_endpoint_is_ignored());
+    }
+
+    #[test]
+    fn local_is_not_claimed_for_ollama_on_a_custom_endpoint() {
+        let text = resolve(&config("auto", "typo::gpt-5.1"))
+            .routing_warning()
+            .unwrap();
+        assert!(text.contains("Ollama (local)"), "{text}");
+        let route = resolve(&with_endpoint(
+            config("auto", "typo::gpt-5.1"),
+            "http://gw/v1/",
+        ));
+        let text = route.routing_warning().unwrap();
+        assert!(text.contains("Ollama"), "{text}");
+        assert!(!text.contains("local"), "{text}");
+        let route = resolve(&with_endpoint(config("genai_1", "gemma"), "http://gw/v1/"));
+        assert!(!route.routing_warning().unwrap().contains("local"));
     }
 }

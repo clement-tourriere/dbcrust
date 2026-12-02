@@ -79,12 +79,13 @@ pub fn should_prompt_for_key(route: &AiRoute, chosen: AdapterKind) -> bool {
         && (route.endpoint.is_none() || route.adapter == chosen)
 }
 
-/// After `\ai setup` stored a key for `stored_for`: a note when the final
-/// route would not find it. With a custom endpoint a `gpt-5*` model is the
-/// `openai_resp` adapter, which reads the `OPENAI_API_KEY` environment
-/// variable or an `ai:openai_resp` record, not `ai:openai`. The key is not
-/// stored under the route's adapter: a gateway key saved as `ai:openai_resp`
-/// would later win on api.openai.com.
+/// After `\ai setup` stored a key for `stored_for`: a diagnostic when the
+/// final route would not read it. With a custom endpoint a `gpt-5*` model is
+/// the `openai_resp` adapter, which does not read the key stored for `openai`.
+/// It says what the route does, not where a key should go: the same records
+/// serve api.openai.com, so a gateway key must not end up there by advice. The
+/// one hint offered is safe: `openai::<model>` routes through the `openai`
+/// adapter, which reads that key, for a gateway that speaks Chat Completions.
 pub fn setup_key_note(route: &AiRoute, stored_for: AdapterKind) -> Option<String> {
     if route.source == RouteSource::Subscription
         || route.endpoint.is_none()
@@ -93,27 +94,37 @@ pub fn setup_key_note(route: &AiRoute, stored_for: AdapterKind) -> Option<String
     {
         return None;
     }
-    let env = env_var_name(route.adapter)?;
-    Some(format!(
-        "Note: with a custom endpoint, model \"{}\" goes through the {} adapter, which reads the {env} environment variable (or an {} record) — not the key just stored as {}. Set {env} to the endpoint's key.",
+    let mut note = format!(
+        "Note: with a custom endpoint, model \"{}\" uses the {} adapter, which does not read the {} key.",
         route.model,
         route.adapter.as_str(),
-        store_id(route.adapter),
-        store_id(stored_for),
-    ))
+        stored_for.as_lower_str(),
+    );
+    if stored_for == AdapterKind::OpenAI {
+        let name = route
+            .model
+            .split_once("::")
+            .map_or(route.model.as_str(), |(_, name)| name);
+        note.push_str(&format!(
+            " If the endpoint speaks Chat Completions, \\ai model openai::{name} uses the {} adapter, which does.",
+            stored_for.as_str()
+        ));
+    }
+    Some(note)
 }
 
 /// The warning `\ai provider` prints, before it asks for a key, when a custom
 /// endpoint is configured: that endpoint receives the requests and any API key
 /// the route sends. `None` when it does not apply — under a subscription,
-/// without an endpoint, for a keyless provider (nothing secret goes there), or
-/// when genai ignores the override for the adapter. The endpoint is shown as
+/// without an endpoint, for a provider that has no key to send (a custom
+/// `genai_N` provider can still authenticate from `GENAI_<N>_API_KEY`), or when
+/// genai ignores the override for the route. The endpoint is shown as
 /// scheme, host and port only.
 pub fn custom_endpoint_warning(route: &AiRoute) -> Option<String> {
     let endpoint = route.endpoint.as_deref()?;
     if route.source == RouteSource::Subscription
         || route.endpoint_is_ignored()
-        || !requires_api_key(route.adapter)
+        || !(requires_api_key(route.adapter) || matches!(route.adapter, AdapterKind::Custom(_)))
     {
         return None;
     }
@@ -788,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_names_the_variable_a_route_reads_when_it_cannot_see_the_stored_key() {
+    fn setup_says_what_the_route_reads_and_gives_no_advice_on_where_to_put_a_key() {
         use crate::config::AiConfig;
         let cfg = |model: &str, endpoint: Option<&str>| AiConfig {
             enabled: true,
@@ -800,13 +811,52 @@ mod tests {
         let note = |c: &AiConfig| setup_key_note(&crate::route::resolve(c), AdapterKind::OpenAI);
 
         let text = note(&cfg("gpt-5.1", Some("http://gw.invalid/v1/"))).unwrap();
-        assert!(text.contains("OPENAI_API_KEY"), "{text}");
-        assert!(text.contains("ai:openai_resp"), "{text}");
-        assert!(text.contains("ai:openai"), "{text}");
+        // diagnostic: what the route does, and the one safe way out
+        assert!(text.contains("OpenAIResp adapter"), "{text}");
+        assert!(text.contains("does not read the openai key"), "{text}");
+        assert!(text.contains("\\ai model openai::gpt-5.1"), "{text}");
+        // no advice on where to put a key, no claim about what was stored,
+        // and the endpoint is not repeated
+        assert!(!text.contains("OPENAI_API_KEY"), "{text}");
+        assert!(!text.contains("ai:openai_resp"), "{text}");
+        assert!(!text.contains("openai_resp record"), "{text}");
+        assert!(!text.contains("just stored"), "{text}");
         assert!(!text.contains("gw.invalid"), "{text}");
         // nothing to say when the route finds the key
         assert_eq!(note(&cfg("gpt-5.1", None)), None);
         assert_eq!(note(&cfg("gpt-4o", Some("http://gw.invalid/v1/"))), None);
+    }
+
+    #[test]
+    fn the_openai_namespace_hint_reads_the_stored_openai_key() {
+        use crate::config::AiConfig;
+        let config = AiConfig {
+            enabled: true,
+            provider: "openai".to_string(),
+            model: "openai::gpt-5.1".to_string(),
+            endpoint: Some("http://gw.invalid/v1/".to_string()),
+            ..AiConfig::default()
+        };
+        let route = crate::route::resolve(&config);
+        assert_eq!(route.adapter, AdapterKind::OpenAI);
+        // the route the hint points at needs no note, and finds `ai:openai`
+        assert_eq!(setup_key_note(&route, AdapterKind::OpenAI), None);
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            store_api_key(
+                AdapterKind::OpenAI,
+                "k-openai",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            const NONE: KeySources = KeySources {
+                env: |_| None,
+                legacy: |_| None,
+            };
+            let found = find_key_with(&route, &NONE).unwrap().unwrap();
+            assert_eq!(found.expose(), "k-openai");
+            assert_eq!(found.source, KeySource::Store("ai:openai".to_string()));
+        });
     }
 
     #[test]
@@ -837,10 +887,19 @@ mod tests {
         // none: no endpoint, keyless adapter, an adapter that ignores it, a subscription
         assert_eq!(warn(&cfg("openai", "gpt-5.1", None)), None);
         assert_eq!(warn(&cfg("ollama", "llama3.1", gateway)), None);
+        // genai can authenticate a `genai_N` provider from GENAI_<N>_API_KEY,
+        // and the endpoint override applies to it
+        assert!(warn(&cfg("auto", "genai_1::gemma", gateway)).is_some());
         assert_eq!(
             warn(&cfg("anthropic", "zai_coding::glm-4.6", gateway)),
             None
         );
+        assert_eq!(
+            warn(&cfg("anthropic", "baidu-coding-openai::x", gateway)),
+            None
+        );
+        // `baidu-coding-anthropic` does reach the gateway
+        assert!(warn(&cfg("anthropic", "baidu-coding-anthropic::x", gateway)).is_some());
         let subscription = AiConfig {
             auth_method: AiAuthMethod::ChatgptSubscription,
             ..cfg("openai", "gpt-5.5", gateway)

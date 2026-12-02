@@ -1056,32 +1056,44 @@ mod tests {
         (port, stop, handle)
     }
 
-    /// genai 0.7.6 ignores an endpoint override when it builds a Z.AI or Baidu
-    /// chat request (Z.AI replaces the target's endpoint, Baidu builds the URL
-    /// from the model's namespace) — but model listing would honour it. With a
-    /// custom endpoint set on such a route, listing must therefore send
-    /// nothing (the provider's key would otherwise go to a gateway the
-    /// requests never reach), and the chat request must still go to the
-    /// provider's own host. The second half is what a genai upgrade can change:
-    /// if genai starts honouring the override, this fails and
-    /// `ignores_endpoint_override` must be revisited.
+    /// genai 0.7.6 ignores an endpoint override when it builds a Z.AI chat
+    /// request (it replaces the target's endpoint) and a Baidu one, except
+    /// `baidu-coding-anthropic`, which goes through `AnthropicAdapter` and uses
+    /// the endpoint it is given. Z.AI's model listing would honour the override
+    /// (so it sends nothing here); Baidu's list is static and sends nothing.
+    /// The wire rows are what a genai upgrade can change: if one fails,
+    /// `chat_ignores_endpoint_override` must be revisited.
     ///
-    /// Loopback only, fixture keys, no proxy from the environment. The chat
-    /// request goes through an explicit loopback "proxy" that records the
-    /// `CONNECT host:port` line and refuses it, so nothing leaves the machine.
+    /// Loopback only, fixture keys, no proxy from the environment. Requests
+    /// for any non-loopback host go through an explicit loopback "proxy" that
+    /// records the request line (`CONNECT host:port`) and refuses it, whatever
+    /// the scheme, so nothing leaves the machine.
     #[test]
     fn endpoint_override_is_ignored_by_genai() {
         use std::sync::atomic::Ordering;
         const REFUSE: &[u8] =
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        dbcrust_core::tls::install_default_crypto_provider();
 
-        for (model, adapter, host) in [
-            ("zai_coding::glm-4.6", AdapterKind::Zai, "api.z.ai:443"),
+        // (model, adapter, the chat request goes to the provider's own host)
+        for (model, adapter, own_host) in [
+            (
+                "zai_coding::glm-4.6",
+                AdapterKind::Zai,
+                Some("api.z.ai:443"),
+            ),
             (
                 "baidu::ernie-4.5-8k",
                 AdapterKind::Baidu,
-                "qianfan.baidubce.com:443",
+                Some("qianfan.baidubce.com:443"),
             ),
+            (
+                "baidu-coding-openai::x",
+                AdapterKind::Baidu,
+                Some("qianfan.baidubce.com:443"),
+            ),
+            // the one Baidu namespace that reaches the gateway
+            ("baidu-coding-anthropic::x", AdapterKind::Baidu, None),
         ] {
             let (gateway_port, gateway_stop, gateway) = serve_one(REFUSE.to_vec());
             let (proxy_port, proxy_stop, proxy) = serve_one(REFUSE.to_vec());
@@ -1091,7 +1103,7 @@ mod tests {
             config.endpoint = Some(format!("http://127.0.0.1:{gateway_port}/v1/"));
             let route = resolve(&config);
             assert_eq!(route.adapter, adapter, "{model}");
-            assert!(route.endpoint_is_ignored(), "{model}");
+            assert_eq!(route.endpoint_is_ignored(), own_host.is_some(), "{model}");
 
             let inputs = ClientInputs {
                 keys: NO_KEY_SOURCES,
@@ -1099,8 +1111,9 @@ mod tests {
                     reqwest_genai::Client::builder()
                         .no_proxy()
                         .proxy(
-                            reqwest_genai::Proxy::https(format!("http://127.0.0.1:{proxy_port}"))
-                                .unwrap(),
+                            reqwest_genai::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
+                                .unwrap()
+                                .no_proxy(reqwest_genai::NoProxy::from_string("127.0.0.1")),
                         )
                         .build()
                         .expect("test HTTP client"),
@@ -1109,15 +1122,19 @@ mod tests {
 
             with_keys(&[(adapter, "fixture-key")], || {
                 let rt = runtime();
-                // 1. listing sends nothing and says why (suggestions follow)
-                let err = rt
-                    .block_on(model_listing::list_models_with(&route, &inputs))
-                    .unwrap_err();
-                assert!(
-                    err.to_string().contains("always uses its own endpoint"),
-                    "{err}"
-                );
-                // 2. the chat request still goes to the provider's own host
+                // 1. listing: Z.AI is refused before any request, Baidu's
+                // static list answers without one
+                let listing = rt.block_on(model_listing::list_models_with(&route, &inputs));
+                if adapter == AdapterKind::Zai {
+                    let err = listing.unwrap_err();
+                    assert!(
+                        err.to_string().contains("always uses its own endpoint"),
+                        "{err}"
+                    );
+                } else {
+                    assert!(!listing.expect("static list").is_empty(), "{model}");
+                }
+                // 2. the chat request goes where genai sends it
                 let prepared =
                     build_client_with(&config, &ResolvedAuthMode::ApiKey, &inputs).unwrap();
                 let chat = rt.block_on(async {
@@ -1136,12 +1153,27 @@ mod tests {
             gateway_stop.store(true, Ordering::SeqCst);
             let proxied = proxy.join().unwrap();
             let at_gateway = gateway.join().unwrap();
-            assert_eq!(at_gateway, None, "{model}: the gateway must see nothing");
-            let head = proxied.unwrap_or_else(|| panic!("{model}: no chat request was made"));
-            assert!(
-                head.starts_with(&format!("CONNECT {host} HTTP/1.1")),
-                "{model}: {head}"
-            );
+            match own_host {
+                Some(host) => {
+                    assert_eq!(at_gateway, None, "{model}: the gateway must see nothing");
+                    let head =
+                        proxied.unwrap_or_else(|| panic!("{model}: no chat request was made"));
+                    assert!(
+                        head.starts_with(&format!("CONNECT {host} HTTP/1.1")),
+                        "{model}: {head}"
+                    );
+                }
+                None => {
+                    assert_eq!(proxied, None, "{model}: nothing may leave the machine");
+                    let head =
+                        at_gateway.unwrap_or_else(|| panic!("{model}: the gateway got nothing"));
+                    assert!(head.starts_with("POST /v1/messages "), "{model}: {head}");
+                    assert!(
+                        head.to_ascii_lowercase().contains("x-api-key: fixture-key"),
+                        "{model}: {head}"
+                    );
+                }
+            }
         }
     }
 
