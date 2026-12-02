@@ -3388,7 +3388,6 @@ dependencies = [
  "nu-ansi-term",
  "percent-encoding",
  "pyo3",
- "rand 0.10.4",
  "ratatui",
  "reedline",
  "regex",
