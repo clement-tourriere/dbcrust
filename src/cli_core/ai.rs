@@ -724,7 +724,12 @@ impl CliCore {
                     return;
                 }
                 let inferred = crate::ai::provider_for_model(&model);
-                if !model.contains("::") && !crate::ai::same_provider(inferred, a) {
+                if model.contains("::") && !crate::ai::same_provider(inferred, a) {
+                    println!(
+                        "Note: model \"{model}\" names its own provider — requests still go to {}. Run \\ai model to pick another.",
+                        inferred.as_str()
+                    );
+                } else if !crate::ai::same_provider(inferred, a) {
                     println!(
                         "Note: model \"{model}\" looks like a {} model — requests will be forced to {}. Run \\ai model to pick another.",
                         inferred.as_str(),

@@ -857,10 +857,14 @@ mod tests {
     }
 
     /// Why the wire test cannot run safely here, if it cannot. reqwest honours
-    /// the proxy variables and a real provider key in the environment wins over
-    /// the in-memory store, so either would let the test's request (and a real
-    /// key) leave loopback. Process env is never modified; the test skips.
+    /// the proxy variables (and, on macOS/Windows, the OS proxy settings, which
+    /// do not always exempt loopback) and a real provider key in the environment
+    /// wins over the in-memory store, so either would let the test's request
+    /// leave loopback. Process env is never modified; the test skips.
     fn wire_test_skip_reason(adapters: &[AdapterKind]) -> Option<String> {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            return Some("the OS proxy settings could apply".to_string());
+        }
         const PROXY_VARS: &[&str] = &[
             "HTTP_PROXY",
             "http_proxy",
@@ -912,10 +916,15 @@ mod tests {
                 }
             };
             conn.set_nonblocking(false).unwrap();
-            conn.set_read_timeout(Some(LIMIT)).unwrap();
+            conn.set_write_timeout(Some(LIMIT)).unwrap();
             let mut data = Vec::new();
             let mut buf = [0u8; 8192];
             let body = loop {
+                // One deadline for the whole exchange, not one per read.
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || conn.set_read_timeout(Some(left)).is_err() {
+                    return;
+                }
                 let Ok(n) = conn.read(&mut buf) else { return };
                 if n == 0 {
                     return; // closed before the body arrived
