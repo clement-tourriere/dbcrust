@@ -18,6 +18,7 @@ pub mod conversation;
 pub mod key_storage;
 pub mod model_listing;
 pub mod prompt_templates;
+pub mod provider_text;
 pub mod route;
 pub mod schema_context;
 pub mod session;
@@ -63,23 +64,23 @@ pub enum AiError {
 }
 
 impl AiError {
-    /// A failure reported by genai or reqwest. `err` is rendered, every URL in
-    /// it is reduced to scheme, host and port and the configured `endpoint` is
-    /// replaced even when it is not a URL ([`route::redact_provider_text`]),
-    /// then the generic redaction runs. The variant therefore only ever holds
-    /// the cleaned text: `Debug`, logs and every other path that prints it
-    /// see no more than `Display` does.
+    /// A failure reported by genai or reqwest. `err` is rendered, the secrets
+    /// of the configured `endpoint` and every URL in it are removed
+    /// ([`provider_text::redact_provider_text`]), the generic redaction runs
+    /// and the result is capped. The variant therefore only ever holds the
+    /// cleaned text: `Debug`, logs and every other path that prints it see no
+    /// more than `Display` does.
     pub(crate) fn from_provider(err: &dyn std::fmt::Display, endpoint: Option<&str>) -> Self {
         AiError::RequestFailed(provider_text(err, endpoint))
     }
 }
 
 /// The text of a genai or reqwest error as it may be shown or logged: see
-/// [`AiError::from_provider`].
+/// [`AiError::from_provider`]. The cap comes last: cutting before the
+/// redaction could split a secret in two.
 fn provider_text(err: &dyn std::fmt::Display, endpoint: Option<&str>) -> String {
-    dbcrust_core::password_sanitizer::redact_text(&route::redact_provider_text(
-        &err.to_string(),
-        endpoint,
+    provider_text::cap(dbcrust_core::password_sanitizer::redact_text(
+        &provider_text::redact_provider_text(&err.to_string(), endpoint),
     ))
 }
 
@@ -1113,6 +1114,7 @@ mod tests {
             };
             conn.set_nonblocking(false).ok()?;
             conn.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            conn.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
             let mut data = Vec::new();
             let mut buf = [0u8; 4096];
             while !data.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1394,13 +1396,22 @@ mod tests {
         }
     }
 
+    /// The `AiStreamEvent::Error` texts of `events` hold none of the secrets.
+    fn assert_stream_errors_are_clean(events: &[AiStreamEvent]) {
+        for event in events {
+            if let AiStreamEvent::Error(text) = event {
+                assert!(ENDPOINT_SECRETS.iter().all(|s| !text.contains(s)), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn a_refused_connection_does_not_show_the_endpoint_secrets() {
-        // a port that was free a moment ago and has no listener now
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        // bound but never listening: connecting is refused, and the port stays
+        // ours until the end of the test (a released port could be reused)
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
         let host = format!("http://127.0.0.1:{port}");
         for entry in ENTRIES {
             let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
@@ -1413,31 +1424,56 @@ mod tests {
                 &[&host, "error sending request"],
                 &format!("{entry:?}"),
             );
-            for event in events {
-                let AiStreamEvent::Error(text) = &event else {
-                    continue;
-                };
-                assert!(ENDPOINT_SECRETS.iter().all(|s| !text.contains(s)), "{text}");
-            }
+            assert_stream_errors_are_clean(&events);
         }
+        drop(socket);
     }
 
-    #[test]
-    fn a_failed_response_that_echoes_the_url_does_not_show_the_endpoint_secrets() {
+    /// A gateway answers with an error whose body echoes the URL it was
+    /// called on, the way different servers write it.
+    #[rstest::rstest]
+    #[case::plain_404("404 Not Found", "/FIXTUREPATH/v1/", "{url}", "")]
+    // Go escapes `&` as &, PHP escapes `/` as \/
+    #[case::go_ampersand("502 Bad Gateway", "/FIXTUREPATH/v1/", "{url}", "go")]
+    #[case::php_slashes("502 Bad Gateway", "/FIXTUREPATH/v1/", "{url}", "php")]
+    #[case::ampersand_in_html("502 Bad Gateway", "/FIXTUREPATH/v1/", "{url}", "html")]
+    // an apostrophe, a backtick and a backslash in the path
+    #[case::apostrophe("404 Not Found", "/it's-FIXTUREPATH/v1/", "{url}", "")]
+    #[case::backtick("404 Not Found", "/a`b-FIXTUREPATH/v1/", "{url}", "")]
+    // the path alone, as a router prints it
+    #[case::path_alone("404 Not Found", "/FIXTUREPATH/v1/", "{base} Cannot POST {path}", "")]
+    fn a_failed_response_that_echoes_the_url_does_not_show_the_endpoint_secrets(
+        #[case] status: &'static str,
+        #[case] path: &'static str,
+        #[case] echo: &'static str,
+        #[case] escape: &'static str,
+    ) {
         use std::sync::atomic::Ordering;
         for entry in ENTRIES {
-            let (port, stop, server) = serve_one_with(|port| {
-                let body = format!(
-                    r#"{{"error":{{"message":"no route to {} for model gpt-4o"}}}}"#,
-                    endpoint_with_secrets(port).replace("/v1/", "/v1/chat/completions")
+            let (port, stop, server) = serve_one_with(move |port| {
+                let url = format!(
+                    "http://user:FIXTUREPW@127.0.0.1:{port}{path}chat/completions?a=1&key=FIXTUREKEY#FIXTUREFRAG"
                 );
+                let message = echo
+                    .replace("{url}", &url)
+                    .replace("{base}", &format!("http://127.0.0.1:{port}"))
+                    .replace("{path}", path);
+                let message = match escape {
+                    "go" => message.replace('&', "\\u0026"),
+                    "php" => message.replace('/', "\\/"),
+                    "html" => message.replace('&', "&amp;"),
+                    _ => message,
+                };
+                let body = format!(r#"{{"error":{{"message":"{message} for model gpt-4o"}}}}"#);
                 format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .into_bytes()
             });
-            let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
+            let endpoint =
+                format!("http://user:FIXTUREPW@127.0.0.1:{port}{path}?key=FIXTUREKEY#FIXTUREFRAG");
+            let (err, events) = failure_of(entry, &endpoint);
             stop.store(true, Ordering::SeqCst);
             let head = server.join().unwrap().expect("the server got a request");
             assert!(
@@ -1447,17 +1483,13 @@ mod tests {
 
             // the status, the provider's message, the model and the host stay
             let host = format!("http://127.0.0.1:{port}");
+            let code = &status[..3];
             assert_only_the_host_is_shown(
                 &err,
-                &[&host, "404", "no route to", "for model gpt-4o"],
+                &[&host, code, "for model gpt-4o"],
                 &format!("{entry:?}"),
             );
-            for event in events {
-                let AiStreamEvent::Error(text) = &event else {
-                    continue;
-                };
-                assert!(ENDPOINT_SECRETS.iter().all(|s| !text.contains(s)), "{text}");
-            }
+            assert_stream_errors_are_clean(&events);
         }
     }
 
@@ -1466,12 +1498,14 @@ mod tests {
         use std::sync::atomic::Ordering;
         for entry in [Entry::AgentStep, Entry::Generate, Entry::GenerateStream] {
             let (port, stop, server) = serve_one_with(|port| {
-                let event = format!(
+                // a valid chunk first, then the provider fails
+                let chunk = r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}"#;
+                let error = format!(
                     r#"data: {{"error":{{"message":"upstream at {} failed","type":"server_error"}}}}"#,
                     endpoint_with_secrets(port)
                 );
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{event}\n\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}\n\n{error}\n\n"
                 )
                 .into_bytes()
             });
@@ -1481,6 +1515,10 @@ mod tests {
             let host = format!("http://127.0.0.1:{port}");
             assert_only_the_host_is_shown(&err, &[&host, "failed"], &format!("{entry:?}"));
             if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    matches!(events.first(), Some(AiStreamEvent::TextDelta(t)) if t == "partial"),
+                    "the chunk before the failure reached the consumer: {events:?}"
+                );
                 let sent: Vec<&String> = events
                     .iter()
                     .filter_map(|e| match e {
@@ -1513,6 +1551,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_provider_error_text_is_capped_after_the_redaction() {
+        // longer than the cap with the secret URL, shorter without it: cutting
+        // first would drop the tail, redacting first keeps all of it
+        let secret = "https://u:FIXTUREPW@gw/FIXTUREPATH?key=FIXTUREKEY";
+        let text = format!("{}{secret} tail", "é".repeat(8180));
+        let err = AiError::from_provider(&text, None);
+        let AiError::RequestFailed(shown) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            !shown.contains("FIXTURE") && shown.contains("https://gw tail"),
+            "{shown}"
+        );
+        let long = AiError::from_provider(&"é".repeat(100_000), None);
+        let AiError::RequestFailed(shown) = &long else {
+            panic!("{long:?}")
+        };
+        assert!(
+            shown.len() < 17 * 1024 && shown.ends_with("[truncated]"),
+            "{}",
+            shown.len()
+        );
     }
 
     #[test]

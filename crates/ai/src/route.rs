@@ -80,8 +80,7 @@ impl std::fmt::Debug for AiRoute {
 /// of a configured endpoint can hold credentials (`https://user:pass@gw/…`,
 /// `?token=…`), so `\ai provider`, `\ai status` and `Debug` go through this
 /// and never show the raw string. Text from genai or reqwest goes through
-/// [`redact_provider_text`], which applies this to every URL in it (and to the
-/// configured endpoint itself) before the generic redaction.
+/// [`crate::provider_text`], which applies this to every URL in it.
 pub fn display_endpoint(endpoint: &str) -> String {
     let Ok(url) = url::Url::parse(endpoint.trim()) else {
         return INVALID_ENDPOINT.to_string();
@@ -95,91 +94,7 @@ pub fn display_endpoint(endpoint: &str) -> String {
     }
 }
 
-const INVALID_ENDPOINT: &str = "<invalid endpoint>";
-
-/// Characters that end a URL inside running text: whitespace, quotes, angle
-/// brackets, backticks and backslashes (the escape of a JSON or Debug dump).
-/// None of them occurs in a URL a client sends.
-fn ends_url(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
-}
-
-/// Where the URL-looking token that contains the `://` at `sep` starts: the
-/// run of scheme characters before it, beginning with a letter.
-fn scheme_start(text: &str, sep: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut start = sep;
-    while start > 0
-        && (bytes[start - 1].is_ascii_alphanumeric() || b"+-.".contains(&bytes[start - 1]))
-    {
-        start -= 1;
-    }
-    // a scheme starts with a letter: drop leading digits and `+-.`
-    while start < sep && !bytes[start].is_ascii_alphabetic() {
-        start += 1;
-    }
-    (start < sep).then_some(start)
-}
-
-/// The next thing in `text` to reduce: `(start, matched, raw)` — the byte
-/// offset, how many bytes belong to it whatever follows (`scheme://`, or the
-/// whole configured endpoint) and whether it is the configured endpoint. The
-/// configured endpoint wins a tie: it is replaced even when it is not a URL.
-fn next_hit(text: &str, endpoint: Option<&str>) -> Option<(usize, usize, bool)> {
-    let raw = endpoint.and_then(|e| text.find(e).map(|i| (i, e.len(), true)));
-    let url = text.match_indices("://").find_map(|(sep, _)| {
-        scheme_start(text, sep).map(|start| (start, sep + "://".len() - start, false))
-    });
-    match (raw, url) {
-        (Some(r), Some(u)) => Some(if r.0 <= u.0 { r } else { u }),
-        (r, u) => r.or(u),
-    }
-}
-
-/// Text that came from genai or reqwest (error messages, the body of a failed
-/// response) with every URL reduced to scheme, host and port through
-/// [`display_endpoint`], and `endpoint` — the configured override, as it was
-/// typed — replaced the same way **even when it is not a valid URL** (genai
-/// prints an endpoint it cannot parse, and reqwest prints the URL it failed to
-/// reach, userinfo and query included).
-///
-/// A URL is a `scheme://` token up to the next whitespace, quote, angle
-/// bracket, backtick or backslash, minus trailing punctuation, so a URL in
-/// quotes or parentheses is found and the text around it stays. What follows a
-/// configured endpoint up to the same end (the path genai appends) goes with
-/// it. The status code, the provider's message, the model name and the error
-/// kind are untouched. The result is meant to go through
-/// [`redact_text`](dbcrust_core::password_sanitizer::redact_text) next.
-///
-/// Not covered: a secret that appears in the text on its own, outside any URL
-/// and different from the endpoint (a provider echoing back a key it was sent
-/// in a header, say) — that is `redact_text`'s job — and a path or query of
-/// the endpoint quoted without its scheme and host.
-pub fn redact_provider_text(text: &str, endpoint: Option<&str>) -> String {
-    let endpoint = endpoint.map(str::trim).filter(|e| !e.is_empty());
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    while let Some((start, matched, raw)) = next_hit(&text[pos..], endpoint) {
-        let start = pos + start;
-        let floor = start + matched;
-        let end = text[floor..]
-            .find(ends_url)
-            .map_or(text.len(), |i| floor + i);
-        let url_end = text[..end]
-            .trim_end_matches([')', ']', '}', ',', '.', ';', ':', '!', '?'])
-            .len()
-            .max(floor);
-        let shown = match endpoint {
-            Some(e) if raw => display_endpoint(e),
-            _ => display_endpoint(&text[start..url_end]),
-        };
-        out.push_str(&text[pos..start]);
-        out.push_str(&shown);
-        pos = url_end;
-    }
-    out.push_str(&text[pos..]);
-    out
-}
+pub(crate) const INVALID_ENDPOINT: &str = "<invalid endpoint>";
 
 /// Namespace under which genai sends Baidu chat requests through the Anthropic
 /// adapter, which takes the endpoint it is given.
@@ -1057,106 +972,6 @@ mod tests {
         let text = display_endpoint(endpoint);
         assert_eq!(text, shown);
         assert!(!text.contains("s3cret") && !text.contains("abc"), "{text}");
-    }
-
-    #[rstest]
-    // userinfo, query key, path secret, fragment, percent-encoding
-    #[case(
-        "error sending request for url (https://user:FIXTUREPW@gw.example.com:8443/v1/chat?key=FIXTUREKEY#FIXTUREFRAG)",
-        None,
-        "error sending request for url (https://gw.example.com:8443)"
-    )]
-    #[case(
-        "HTTP 404 at https://gw.example.com/FIXTUREPATH/v1/chat/completions",
-        None,
-        "HTTP 404 at https://gw.example.com"
-    )]
-    #[case(
-        "bad https://us%65r:FIXTURE%50W@gw%2Eexample.com/%46IXTURE?k=%41",
-        None,
-        "bad https://gw.example.com"
-    )]
-    // the scheme is case-insensitive and shown in lower case
-    #[case("HTTPS://GW.Example.com/FIXTUREPATH", None, "https://gw.example.com")]
-    // several URLs, and the text between them kept
-    #[case(
-        "from http://a:FIXTUREPW@one/x?key=FIXTUREKEY to https://two:9/y, then http://[::1]:11434/FIXTUREPATH.",
-        None,
-        "from http://one to https://two:9, then http://[::1]:11434."
-    )]
-    // URL in quotes, parentheses, brackets, JSON, Debug escapes
-    #[case(
-        r#"{"error":{"message":"no route for 'http://gw/FIXTUREPATH?key=FIXTUREKEY' (model gpt-4o)"}}"#,
-        None,
-        r#"{"error":{"message":"no route for 'http://gw' (model gpt-4o)"}}"#
-    )]
-    #[case(
-        r#"Body: "see <http://gw/FIXTUREPATH> and [https://gw2/FIXTUREPATH?key=FIXTUREKEY]""#,
-        None,
-        r#"Body: "see <http://gw> and [https://gw2]""#
-    )]
-    #[case(
-        r#"Err(\"http://gw/FIXTUREPATH?key=FIXTUREKEY\")"#,
-        None,
-        r#"Err(\"http://gw\")"#
-    )]
-    // IPv6 and a port
-    #[case(
-        "connect http://[2001:db8::1]:8080/FIXTUREPATH failed",
-        None,
-        "connect http://[2001:db8::1]:8080 failed"
-    )]
-    // an endpoint that is not a URL, however it is printed
-    #[case(
-        "Cannot parse url: not a url FIXTUREKEY. Cause:\nrelative URL without a base",
-        Some("not a url FIXTUREKEY"),
-        "Cannot parse url: <invalid endpoint>. Cause:\nrelative URL without a base"
-    )]
-    #[case(
-        "failed for gw.example.com/FIXTUREPATH?key=FIXTUREKEY (status 502)",
-        Some("gw.example.com/FIXTUREPATH?key=FIXTUREKEY"),
-        "failed for <invalid endpoint> (status 502)"
-    )]
-    // a URL-looking endpoint that does not parse, with a space in it
-    #[case(
-        "Cannot parse url: http://[::1 key=FIXTUREKEY. Cause:\ninvalid IPv6 address",
-        Some("http://[::1 key=FIXTUREKEY"),
-        "Cannot parse url: <invalid endpoint>. Cause:\ninvalid IPv6 address"
-    )]
-    // the endpoint with what genai appends, and padding around the setting
-    #[case(
-        "bad: https://gw/v1?key=FIXTUREKEY/chat/completions",
-        Some("  https://gw/v1?key=FIXTUREKEY\t"),
-        "bad: https://gw"
-    )]
-    // text without a URL is unchanged, so is the endpoint when it is absent
-    #[case(
-        "HTTP 429 Too Many Requests: slow down (gpt-4o)",
-        None,
-        "HTTP 429 Too Many Requests: slow down (gpt-4o)"
-    )]
-    #[case(
-        "HTTP 429 slow down",
-        Some("https://gw/FIXTUREPATH"),
-        "HTTP 429 slow down"
-    )]
-    #[case("a :// b, 1://x, ://y", None, "a :// b, 1://x, ://y")]
-    #[case("", Some("https://gw/FIXTUREPATH"), "")]
-    #[case(
-        "naïve → https://gw/é?k=FIXTUREKEY — ok",
-        None,
-        "naïve → https://gw — ok"
-    )]
-    fn provider_text_keeps_scheme_host_and_port_only(
-        #[case] text: &str,
-        #[case] endpoint: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let cleaned = redact_provider_text(text, endpoint);
-        assert_eq!(cleaned, expected);
-        assert!(!cleaned.contains("FIXTURE"), "{cleaned}");
-        // a second pass changes nothing
-        assert_eq!(redact_provider_text(&cleaned, endpoint), cleaned);
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod drivers; // Driver registry: engine -> client factory, compiled-in conne
 pub mod explain_tui;
 pub mod highlighter;
 pub mod history_manager; // Per-session command history management
+pub mod log_filter; // `tracing` filter strings (genai always off)
 pub mod logging;
 pub mod named_queries;
 pub mod pager;

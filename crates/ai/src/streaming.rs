@@ -14,8 +14,15 @@ pub async fn stream_to_terminal(
     interrupt_flag: &Arc<AtomicBool>,
 ) -> Result<String, AiError> {
     let mut full_response = String::new();
-    let stdout = std::io::stdout();
-    let mut handle = stdout.lock();
+    // Not `stdout().lock()`: a lock held across the awaits below blocks every
+    // other writer for the whole response, and the console `tracing` layer
+    // writes to stdout from the request task. genai's error event (see
+    // `dbcrust::log_filter`, which switches that target off) and, at debug or
+    // trace level, reqwest's and hyper's connection events then waited for a
+    // lock that is only released when the request finishes — which it never
+    // does, as it is stuck on that event: `??` hung on a failed request.
+    // `Stdout` locks per write.
+    let mut handle = std::io::stdout();
 
     // Start dim coloring
     let _ = write!(handle, "\x1b[2m");
