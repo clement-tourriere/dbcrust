@@ -184,10 +184,10 @@ async fn load_mysql_relationships(database: &mut Database) -> Vec<Relationship> 
         SELECT
             kcu.TABLE_SCHEMA AS source_schema,
             kcu.TABLE_NAME AS source_table,
-            GROUP_CONCAT(kcu.COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) AS source_columns,
+            CAST(GROUP_CONCAT(kcu.COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) AS CHAR) AS source_columns,
             kcu.REFERENCED_TABLE_SCHEMA AS target_schema,
             kcu.REFERENCED_TABLE_NAME AS target_table,
-            GROUP_CONCAT(kcu.REFERENCED_COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) AS target_columns,
+            CAST(GROUP_CONCAT(kcu.REFERENCED_COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) AS CHAR) AS target_columns,
             kcu.CONSTRAINT_NAME AS constraint_name
         FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
         WHERE kcu.REFERENCED_TABLE_NAME IS NOT NULL
