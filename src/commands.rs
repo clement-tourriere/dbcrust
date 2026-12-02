@@ -3034,7 +3034,7 @@ impl CommandExecutor for Command {
                     let shown = crate::ai::route::display_endpoint(endpoint);
                     if route.endpoint_is_ignored() {
                         output.push_str(&format!(
-                            "  Endpoint: {shown} (ignored: {} always uses its own endpoint)\n",
+                            "  Endpoint: {shown} (ignored: {} requests for this model use the provider's own endpoint)\n",
                             route.adapter.as_str()
                         ));
                     } else if route.source == crate::ai::route::RouteSource::Subscription {

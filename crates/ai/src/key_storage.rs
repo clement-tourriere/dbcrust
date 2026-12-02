@@ -95,7 +95,7 @@ pub fn setup_key_note(route: &AiRoute, stored_for: AdapterKind) -> Option<String
         return None;
     }
     let mut note = format!(
-        "Note: with a custom endpoint, model \"{}\" uses the {} adapter, which does not read the {} key.",
+        "Note: with a custom endpoint, model \"{}\" uses the {} adapter, which does not read a key saved in the secure store for {}.",
         route.model,
         route.adapter.as_str(),
         stored_for.as_lower_str(),
@@ -140,7 +140,7 @@ pub fn key_status_line(route: &AiRoute, lookup: &Result<Option<FoundKey>, AiErro
     match lookup {
         Ok(Some(found)) => format!("API key: {}", found.source),
         Ok(None) if !requires_api_key(route.adapter) => {
-            "API key: not required (local provider)".to_string()
+            "API key: not required (keyless provider)".to_string()
         }
         Ok(None) if genai_authenticates_itself(route.adapter) => {
             "API key: none stored (optional: genai may authenticate another way)".to_string()
@@ -150,7 +150,7 @@ pub fn key_status_line(route: &AiRoute, lookup: &Result<Option<FoundKey>, AiErro
         }
         Ok(None) => "API key: NOT SET (run \\ai setup)".to_string(),
         Err(e) if !requires_api_key(route.adapter) => format!(
-            "API key: not required (local provider); an optional stored key could not be read: {e}"
+            "API key: not required (keyless provider); an optional stored key could not be read: {e}"
         ),
         Err(e) => format!("API key: unavailable ({e})"),
     }
@@ -813,7 +813,10 @@ mod tests {
         let text = note(&cfg("gpt-5.1", Some("http://gw.invalid/v1/"))).unwrap();
         // diagnostic: what the route does, and the one safe way out
         assert!(text.contains("OpenAIResp adapter"), "{text}");
-        assert!(text.contains("does not read the openai key"), "{text}");
+        assert!(
+            text.contains("does not read a key saved in the secure store for openai"),
+            "{text}"
+        );
         assert!(text.contains("\\ai model openai::gpt-5.1"), "{text}");
         // no advice on where to put a key, no claim about what was stored,
         // and the endpoint is not repeated
@@ -947,7 +950,7 @@ mod tests {
         assert!(text.contains("locked"), "{text}");
         assert_eq!(
             line(AdapterKind::Ollama, None, Ok(None)),
-            "API key: not required (local provider)"
+            "API key: not required (keyless provider)"
         );
     }
 
