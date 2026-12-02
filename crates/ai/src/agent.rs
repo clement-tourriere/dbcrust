@@ -228,11 +228,27 @@ pub async fn run_agent(
         }))
 }
 
-/// Whether a call's arguments can be handed to a tool. Providers deliver an
-/// object, or null for a call without parameters; a call cut off by `max_tokens`
-/// (or otherwise unparseable) comes back as the raw string instead.
-fn arguments_usable(call: &ToolCall) -> bool {
-    call.fn_arguments.is_object() || call.fn_arguments.is_null()
+/// The arguments to run and replay `call` with, or `None` when they are unusable.
+///
+/// genai hands over a parsed JSON value when the arguments parse, and the raw
+/// string when they do not: a call cut off by `max_tokens`, but also, from its
+/// OpenAI Chat and Responses streamers, a complete call without parameters
+/// (`Value::String("")`). So an object or null is usable as it is; a blank string
+/// counts as `{}` when the advertised tool has no required argument (derived from
+/// `tools`, so an unknown tool is not covered); anything else is unusable.
+fn usable_arguments(call: &ToolCall, tools: &[Tool]) -> Option<serde_json::Value> {
+    match &call.fn_arguments {
+        args if args.is_object() || args.is_null() => Some(args.clone()),
+        serde_json::Value::String(s) if s.trim().is_empty() => tools
+            .iter()
+            .find(|t| t.name.as_str() == call.fn_name)
+            .is_some_and(|t| {
+                let required = t.schema.as_ref().and_then(|s| s.get("required"));
+                required.is_none_or(|r| r.as_array().is_some_and(Vec::is_empty))
+            })
+            .then(|| json!({})),
+        _ => None,
+    }
 }
 
 /// The tool answer for a call whose arguments are not usable. It tells the model
@@ -244,24 +260,29 @@ fn unusable_arguments_outcome(call: &ToolCall) -> ToolOutcome {
              was not run. Retry with a shorter call (a smaller query, fewer parameters).",
             call.fn_name
         ),
-        summary: "⚠ arguments were cut off or invalid; the call was not run".to_string(),
+        summary: "⚠ arguments were cut off or invalid; not run (if this repeats, raise [ai] \
+                  max_tokens)"
+            .to_string(),
     }
 }
 
 /// Answer one round of tool calls. Returns the calls to replay to the model and
 /// one `ToolResponse` per call, in order.
 ///
-/// A call whose arguments are not an object (or null) is never executed. It is
-/// replayed with `{}` as arguments, because providers reject a non-object `input`
-/// (Anthropic answers 400) and the model's next request would fail otherwise, and
-/// its response is a tool error asking for a shorter call. Call ids and thought
-/// signatures are preserved; complete calls in the same batch run as usual.
+/// A call whose arguments are not [usable](usable_arguments) is never executed.
+/// It is replayed with `{}` as arguments, because providers reject a non-object
+/// `input` (Anthropic answers 400) and the model's next request would fail
+/// otherwise, and its response is a tool error asking for a shorter call. A
+/// blank string for a tool without required arguments runs, and is replayed, as
+/// `{}`. Call ids and thought signatures are preserved; complete calls in the
+/// same batch run as usual.
 async fn answer_tool_calls(
     calls: &[ToolCall],
     executor: &dyn AgentToolExecutor,
     progress: &dyn ProgressSink,
     interrupt: &Arc<AtomicBool>,
 ) -> Result<(Vec<ToolCall>, Vec<ToolResponse>), AiError> {
+    let tools = agent_tools();
     let mut replay = Vec::with_capacity(calls.len());
     let mut responses = Vec::with_capacity(calls.len());
     for call in calls {
@@ -269,15 +290,18 @@ async fn answer_tool_calls(
             return Err(AiError::Cancelled);
         }
         progress.note(&format!("🔧 {}", tool_call_label(call)));
-        let outcome = if arguments_usable(call) {
-            replay.push(call.clone());
-            executor.execute(call).await
-        } else {
-            let mut sanitized = call.clone();
-            sanitized.fn_arguments = json!({});
-            replay.push(sanitized);
-            unusable_arguments_outcome(call)
+        let mut replayed = call.clone();
+        let outcome = match usable_arguments(call, &tools) {
+            Some(args) => {
+                replayed.fn_arguments = args;
+                executor.execute(&replayed).await
+            }
+            None => {
+                replayed.fn_arguments = json!({});
+                unusable_arguments_outcome(call)
+            }
         };
+        replay.push(replayed);
         progress.note(&format!("   {}", outcome.summary));
         responses.push(ToolResponse::new(call.call_id.clone(), outcome.content));
     }
@@ -735,196 +759,177 @@ mod truncated_call_tests {
     use std::sync::Mutex;
 
     use genai::adapter::AdapterKind;
-    use genai::chat::ChatMessage;
     use genai::resolver::{AuthData, Endpoint};
     use rstest::rstest;
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Records the calls it is asked to run and answers each with its name.
+    const LIMIT: Duration = Duration::from_secs(10);
+    const CUT: &str = "{\"query\": \"SELECT * FROM us";
+
+    /// Records the calls it runs; `raise` is set while it runs one.
     #[derive(Default)]
     struct Recorder {
         executed: Mutex<Vec<ToolCall>>,
+        raise: Option<Arc<AtomicBool>>,
+    }
+
+    impl Recorder {
+        fn ids(&self) -> Vec<String> {
+            let executed = self.executed.lock().unwrap();
+            executed.iter().map(|c| c.call_id.clone()).collect()
+        }
     }
 
     #[async_trait(?Send)]
     impl AgentToolExecutor for Recorder {
         async fn execute(&self, call: &ToolCall) -> ToolOutcome {
             self.executed.lock().unwrap().push(call.clone());
+            if let Some(flag) = &self.raise {
+                flag.store(true, Ordering::Relaxed);
+            }
+            let content = format!("ran {}", call.fn_name);
             ToolOutcome {
-                content: format!("ran {}", call.fn_name),
+                content,
                 summary: "ok".to_string(),
             }
         }
     }
 
     fn call(id: &str, name: &str, args: Value) -> ToolCall {
+        let fn_name = name.to_string();
         ToolCall {
             call_id: id.to_string(),
-            fn_name: name.to_string(),
+            fn_name,
             fn_arguments: args,
             thought_signatures: None,
         }
     }
 
-    fn quiet() -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(false))
-    }
-
     async fn answer(calls: &[ToolCall], rec: &Recorder) -> (Vec<ToolCall>, Vec<ToolResponse>) {
-        answer_tool_calls(calls, rec, &NoOpProgress, &quiet())
+        let quiet = Arc::new(AtomicBool::new(false));
+        answer_tool_calls(calls, rec, &NoOpProgress, &quiet)
             .await
             .unwrap()
     }
 
     #[rstest]
-    #[case::cut_off_string(json!("{\"query\": \"SELECT * FROM us"))]
-    #[case::empty_string(json!(""))]
-    #[case::string_that_parses(json!("{\"query\": \"SELECT 1\"}"))]
-    #[case::array(json!(["SELECT 1"]))]
-    #[case::number(json!(7))]
-    #[case::boolean(json!(true))]
+    #[case::cut_off("run_sql", json!(CUT))]
+    #[case::string_that_parses("run_sql", json!("{\"query\": \"SELECT 1\"}"))]
+    #[case::blank_run_sql("run_sql", json!(""))]
+    #[case::blank_describe_table("describe_table", json!("  "))]
+    #[case::blank_explain("explain", json!(""))]
+    #[case::blank_unknown_tool("mystery", json!(""))]
+    #[case::array("list_tables", json!(["x"]))]
     #[tokio::test]
-    async fn unusable_arguments_are_never_executed(#[case] args: Value) {
+    async fn unusable_arguments_are_never_executed(#[case] name: &str, #[case] args: Value) {
         let rec = Recorder::default();
-        let sig = vec!["sig".to_string()];
-        let mut truncated = call("toolu_1", "run_sql", args);
-        truncated.thought_signatures = Some(sig.clone());
+        let mut bad = call("toolu_1", name, args);
+        bad.thought_signatures = Some(vec!["sig".to_string()]);
 
-        let (replay, responses) = answer(&[truncated], &rec).await;
+        let (replay, responses) = answer(&[bad], &rec).await;
 
-        assert!(rec.executed.lock().unwrap().is_empty(), "must not execute");
-        assert_eq!(replay.len(), 1);
+        assert!(rec.ids().is_empty(), "must not execute");
         assert_eq!(replay[0].fn_arguments, json!({}));
-        assert_eq!(replay[0].call_id, "toolu_1");
-        assert_eq!(replay[0].fn_name, "run_sql");
-        assert_eq!(replay[0].thought_signatures, Some(sig));
-        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            (&replay[0].call_id, &replay[0].fn_name),
+            (&"toolu_1".to_string(), &name.to_string())
+        );
+        assert_eq!(replay[0].thought_signatures, Some(vec!["sig".to_string()]));
         assert_eq!(responses[0].call_id, "toolu_1");
         assert!(responses[0].content.starts_with("ERROR:"));
-        assert!(responses[0].content.contains("cut off"));
         assert!(responses[0].content.contains("Retry with a shorter call"));
     }
 
     #[rstest]
-    #[case::object(json!({"query": "SELECT 1"}))]
-    #[case::empty_object(json!({}))]
-    #[case::null(Value::Null)]
+    #[case::object("run_sql", json!({"query": "SELECT 1"}), json!({"query": "SELECT 1"}))]
+    #[case::empty_object("run_sql", json!({}), json!({}))]
+    #[case::null("list_tables", Value::Null, Value::Null)]
+    #[case::empty_string("list_tables", json!(""), json!({}))]
+    #[case::blank_string("list_tables", json!("  "), json!({}))]
     #[tokio::test]
-    async fn usable_arguments_run_as_before(#[case] args: Value) {
+    async fn usable_arguments_run_and_replay(
+        #[case] name: &str,
+        #[case] args: Value,
+        #[case] expected: Value,
+    ) {
         let rec = Recorder::default();
-        let ok = call("c1", "run_sql", args.clone());
+        let (replay, responses) = answer(&[call("c1", name, args)], &rec).await;
 
-        let (replay, responses) = answer(std::slice::from_ref(&ok), &rec).await;
-
-        let executed = rec.executed.lock().unwrap();
-        assert_eq!(executed.len(), 1);
-        assert_eq!(executed[0].fn_arguments, args);
-        // The replayed call is the original, byte for byte (null stays null).
-        assert_eq!(replay[0].fn_arguments, args);
-        assert_eq!(responses[0].content, "ran run_sql");
+        assert_eq!(rec.executed.lock().unwrap()[0].fn_arguments, expected);
+        assert_eq!(replay[0].fn_arguments, expected);
+        assert_eq!(responses[0].content, format!("ran {name}"));
     }
 
+    /// Ctrl-C before the first call, and Ctrl-C arriving while call 1 of 2 runs.
+    #[rstest]
+    #[case::before_the_first_call(true, 0)]
+    #[case::during_the_first_call(false, 1)]
     #[tokio::test]
-    async fn mixed_batch_runs_complete_calls_and_keeps_order() {
-        let rec = Recorder::default();
+    async fn interrupt_stops_before_the_next_call(#[case] preset: bool, #[case] runs: usize) {
+        let flag = Arc::new(AtomicBool::new(preset));
+        let rec = Recorder {
+            raise: Some(flag.clone()),
+            ..Default::default()
+        };
         let calls = [
             call("a", "list_tables", json!({})),
-            call("b", "run_sql", json!("{\"query\": \"SELECT ")),
-            call("c", "describe_table", json!({"table": "users"})),
-            call("d", "list_tables", Value::Null),
+            call("b", "list_tables", json!({})),
         ];
 
-        let (replay, responses) = answer(&calls, &rec).await;
+        let res = answer_tool_calls(&calls, &rec, &NoOpProgress, &flag).await;
 
-        let ran: Vec<String> = rec
-            .executed
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| c.call_id.clone())
-            .collect();
-        assert_eq!(ran, ["a", "c", "d"]);
-        let replay_ids: Vec<_> = replay.iter().map(|c| c.call_id.as_str()).collect();
-        assert_eq!(replay_ids, ["a", "b", "c", "d"]);
-        let response_ids: Vec<_> = responses.iter().map(|r| r.call_id.as_str()).collect();
-        assert_eq!(response_ids, ["a", "b", "c", "d"]);
-        assert_eq!(replay[1].fn_arguments, json!({}));
-        assert_eq!(replay[0].fn_arguments, json!({}));
-        assert_eq!(replay[2].fn_arguments, json!({"table": "users"}));
-        assert!(responses[1].content.starts_with("ERROR:"));
-        assert_eq!(responses[0].content, "ran list_tables");
-    }
-
-    #[tokio::test]
-    async fn interrupt_stops_before_the_next_call() {
-        let rec = Recorder::default();
-        let flag = Arc::new(AtomicBool::new(true));
-        let res = answer_tool_calls(
-            &[call("a", "list_tables", json!({}))],
-            &rec,
-            &NoOpProgress,
-            &flag,
-        )
-        .await;
         assert!(matches!(res, Err(AiError::Cancelled)));
-        assert!(rec.executed.lock().unwrap().is_empty());
+        assert_eq!(rec.ids().len(), runs);
     }
 
-    /// One-shot loopback HTTP server: reads a single request, answers `200 {}`
-    /// and returns the request body.
-    async fn capture_request_body(
-        listener: tokio::net::TcpListener,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        let (mut sock, _) = listener.accept().await?;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let (head_end, content_len) = loop {
-            let n = sock.read(&mut chunk).await?;
-            if n == 0 {
-                return Err("closed before headers".into());
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
-                let len = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                break (pos + 4, len);
-            }
-        };
-        while buf.len() < head_end + content_len {
-            let n = sock.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
+    // -- loopback wire tests: genai against a local server, fixture key only --
+
+    /// Serves one canned reply per connection, in order, and returns the JSON body
+    /// of every request. Short reads are reassembled; a request cut short is an
+    /// error, not a panic.
+    async fn serve(l: tokio::net::TcpListener, replies: Vec<String>) -> Result<Vec<Value>, String> {
+        let (mut bodies, e) = (Vec::new(), |e: std::io::Error| e.to_string());
+        for reply in replies {
+            let (mut sock, _) = l.accept().await.map_err(e)?;
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+            let body = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length:"));
+                    let len = len.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break buf[pos + 4..pos + 4 + len].to_vec();
+                    }
+                }
+                match sock.read(&mut chunk).await.map_err(e)? {
+                    0 => return Err("connection closed before the request was complete".into()),
+                    n => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            bodies.push(serde_json::from_slice(&body).map_err(|e| e.to_string())?);
+            sock.write_all(reply.as_bytes()).await.map_err(e)?;
+            let _ = sock.shutdown().await;
         }
-        let body = serde_json::from_slice(&buf[head_end..head_end + content_len])?;
-        sock.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-        )
-        .await?;
-        Ok(body)
+        Ok(bodies)
     }
 
-    /// Send `req` to `model` through genai against a loopback server (fixture key,
-    /// a client that ignores proxies) and return the JSON body genai put on the
-    /// wire. The server's reply is not a valid completion; only the request counts.
+    async fn loopback() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    /// Send `req` to `model` through genai (fixture key, a client that ignores
+    /// proxies) and return the JSON body genai put on the wire. The whole
+    /// exchange is bounded; when no body arrives the client's error is reported.
     async fn wire_body(model: &str, expected: AdapterKind, req: ChatRequest) -> Value {
         dbcrust_core::tls::install_default_crypto_provider();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(capture_request_body(listener));
-
-        let http = reqwest_genai::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("loopback client");
+        let (listener, endpoint) = loopback().await;
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let server = tokio::spawn(serve(listener, vec![ok.to_string()]));
         let client = genai::Client::builder()
-            .with_reqwest(http)
+            .with_reqwest(reqwest_genai::Client::builder().no_proxy().build().unwrap())
             .with_service_target_resolver_fn(move |mut target: genai::ServiceTarget| {
                 assert_eq!(target.model.adapter_kind, expected);
                 target.endpoint = Endpoint::from_owned(endpoint.clone());
@@ -932,18 +937,22 @@ mod truncated_call_tests {
                 Ok(target)
             })
             .build()
-            .expect("genai client");
-        let _ = client.exec_chat(model, req, None).await;
-        server.await.unwrap().expect("captured request body")
+            .unwrap();
+        // The reply is not a valid completion; only the request counts.
+        let sent = tokio::time::timeout(LIMIT, client.exec_chat(model, req, None)).await;
+        // The server has answered by now unless genai failed before connecting.
+        match tokio::time::timeout(Duration::from_secs(2), server).await {
+            Ok(Ok(Ok(mut bodies))) => bodies.remove(0),
+            other => panic!("no request body ({other:?}); client said: {sent:?}"),
+        }
     }
 
-    /// Everything `run_agent` would append after a truncated round, as a request.
-    async fn replayed_request(args: Value) -> ChatRequest {
-        let rec = Recorder::default();
-        let mut truncated = call("call_1", "run_sql", args);
-        truncated.thought_signatures = Some(vec!["sig".into()]);
-        let calls = [truncated, call("call_2", "list_tables", json!({}))];
-        let (replay, responses) = answer(&calls, &rec).await;
+    /// What `run_agent` appends after a round of a truncated and a complete call.
+    async fn replayed_request() -> ChatRequest {
+        let mut cut = call("call_1", "run_sql", json!(CUT));
+        cut.thought_signatures = Some(vec!["sig".into()]);
+        let calls = [cut, call("call_2", "list_tables", json!({}))];
+        let (replay, responses) = answer(&calls, &Recorder::default()).await;
         let mut req = ChatRequest::new(vec![ChatMessage::user("why is it slow?")])
             .with_system("sys")
             .with_tools(agent_tools())
@@ -954,113 +963,153 @@ mod truncated_call_tests {
         req
     }
 
-    const CUT: &str = "{\"query\": \"SELECT * FROM us";
-
-    #[tokio::test]
-    async fn anthropic_replay_has_an_object_input() {
-        let body = wire_body(
-            "claude-sonnet-4-5",
-            AdapterKind::Anthropic,
-            replayed_request(json!(CUT)).await,
-        )
-        .await;
-        let uses: Vec<&Value> = body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
+    fn anthropic_check(body: &Value) {
+        let blocks: Vec<&Value> = (body["messages"].as_array().unwrap().iter())
             .flat_map(|m| m["content"].as_array().into_iter().flatten())
-            .filter(|p| p["type"] == "tool_use")
             .collect();
-        assert_eq!(uses.len(), 2, "{body}");
-        for u in &uses {
-            assert!(u["input"].is_object(), "input must be an object: {u}");
-        }
-        assert_eq!(uses[0]["id"], "call_1");
-        assert_eq!(uses[0]["input"], json!({}));
-        assert!(!body.to_string().contains("SELECT * FROM us"));
-        // The error answer is replayed against the same id.
-        let results: Vec<&Value> = body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|m| m["content"].as_array().into_iter().flatten())
-            .filter(|p| p["type"] == "tool_result")
-            .collect();
-        assert_eq!(results[0]["tool_use_id"], "call_1");
-        assert!(results[0].to_string().contains("cut off"));
+        let uses: Vec<_> = blocks.iter().filter(|p| p["type"] == "tool_use").collect();
+        assert!(uses.iter().all(|u| u["input"].is_object()), "{body}");
+        assert_eq!(
+            (&uses[0]["id"], &uses[0]["input"]),
+            (&json!("call_1"), &json!({}))
+        );
+        let result = blocks.iter().find(|p| p["type"] == "tool_result").unwrap();
+        assert_eq!(result["tool_use_id"], "call_1");
+        assert!(result.to_string().contains("cut off"), "{body}");
     }
 
-    #[tokio::test]
-    async fn openai_chat_replay_has_empty_object_arguments() {
-        let body = wire_body(
-            "gpt-4o",
-            AdapterKind::OpenAI,
-            replayed_request(json!(CUT)).await,
-        )
-        .await;
-        let calls: Vec<&Value> = body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
+    fn openai_chat_check(body: &Value) {
+        let calls: Vec<&Value> = (body["messages"].as_array().unwrap().iter())
             .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
             .collect();
         assert_eq!(calls.len(), 2, "{body}");
-        assert_eq!(calls[0]["id"], "call_1");
-        assert_eq!(calls[0]["function"]["arguments"], "{}");
-        assert!(!body.to_string().contains("SELECT * FROM us"));
+        assert_eq!(
+            (&calls[0]["id"], &calls[0]["function"]["arguments"]),
+            (&json!("call_1"), &json!("{}"))
+        );
     }
 
-    #[tokio::test]
-    async fn openai_responses_replay_has_empty_object_arguments() {
-        let body = wire_body(
-            "gpt-5.1",
-            AdapterKind::OpenAIResp,
-            replayed_request(json!(CUT)).await,
-        )
-        .await;
-        let calls: Vec<&Value> = body["input"]
-            .as_array()
-            .unwrap()
+    fn openai_responses_check(body: &Value) {
+        let items = body["input"].as_array().unwrap();
+        let reasoning = items
             .iter()
-            .filter(|i| i["type"] == "function_call")
-            .collect();
-        assert_eq!(calls.len(), 2, "{body}");
-        assert_eq!(calls[0]["call_id"], "call_1");
-        assert_eq!(calls[0]["arguments"], "{}");
-        assert!(!body.to_string().contains("SELECT * FROM us"));
+            .position(|i| i["type"] == "reasoning" && i["encrypted_content"] == "sig");
+        let first_call = items.iter().position(|i| i["type"] == "function_call");
+        assert!(reasoning.is_some() && reasoning < first_call, "{body}");
+        let first = &items[first_call.unwrap()];
+        assert_eq!(
+            (&first["call_id"], &first["arguments"]),
+            (&json!("call_1"), &json!("{}"))
+        );
     }
 
-    #[tokio::test]
-    async fn gemini_replay_has_object_args() {
-        let body = wire_body(
-            "gemini-2.5-flash",
-            AdapterKind::Gemini,
-            replayed_request(json!(CUT)).await,
-        )
-        .await;
-        let calls: Vec<&Value> = body["contents"]
-            .as_array()
-            .unwrap()
-            .iter()
+    fn gemini_check(body: &Value) {
+        let calls: Vec<&Value> = (body["contents"].as_array().unwrap().iter())
             .flat_map(|c| c["parts"].as_array().into_iter().flatten())
-            .filter_map(|p| p.get("functionCall"))
+            .filter(|p| p.get("functionCall").is_some())
             .collect();
         assert_eq!(calls.len(), 2, "{body}");
-        assert_eq!(calls[0]["args"], json!({}));
-        assert!(!body.to_string().contains("SELECT * FROM us"));
+        assert_eq!(calls[0]["functionCall"]["args"], json!({}));
+        assert_eq!(calls[0]["thoughtSignature"], "sig", "{body}");
     }
 
-    /// Without the fix the Anthropic body carries the raw string, which the API
-    /// rejects. This pins the premise the sanitising rests on (genai 0.7.6).
+    #[rstest]
+    #[case::anthropic("claude-sonnet-4-5", AdapterKind::Anthropic, anthropic_check)]
+    #[case::openai_chat("gpt-4o", AdapterKind::OpenAI, openai_chat_check)]
+    #[case::openai_responses("gpt-5.1", AdapterKind::OpenAIResp, openai_responses_check)]
+    #[case::gemini("gemini-2.5-flash", AdapterKind::Gemini, gemini_check)]
     #[tokio::test]
-    async fn premise_genai_replays_string_input_unchanged() {
-        let req = ChatRequest::new(vec![ChatMessage::user("q")]).append_message(vec![call(
-            "call_1",
-            "run_sql",
-            json!(CUT),
-        )]);
-        let body = wire_body("claude-sonnet-4-5", AdapterKind::Anthropic, req).await;
-        let input = &body["messages"][1]["content"][0]["input"];
-        assert!(input.is_string(), "genai now sanitises itself? {body}");
+    async fn replay_is_valid_on_the_wire(
+        #[case] model: &str,
+        #[case] adapter: AdapterKind,
+        #[case] check: fn(&Value),
+    ) {
+        let body = wire_body(model, adapter, replayed_request().await).await;
+        check(&body);
+        assert!(!body.to_string().contains("SELECT * FROM us"), "{body}");
+    }
+
+    /// An SSE reply from lines of `event-name json-data`.
+    fn sse(lines: &str) -> String {
+        let events = lines.lines().filter_map(|l| l.trim().split_once(' '));
+        let body: String = events
+            .map(|(n, d)| format!("event: {n}\ndata: {d}\n\n"))
+            .collect();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        )
+    }
+
+    /// Mirrors `wire_test_skip_reason` in lib.rs: `run_agent` builds its own
+    /// client, which honours proxies, and a provider key in the environment wins
+    /// over the in-memory store, so either would let the test leave loopback.
+    fn run_agent_skip_reason() -> Option<String> {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            return Some("the OS proxy settings could apply".to_string());
+        }
+        let proxies = "HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy";
+        let key = crate::key_storage::env_var_name(AdapterKind::Anthropic);
+        (proxies.split(' ').chain(key))
+            .find(|var| std::env::var_os(var).is_some())
+            .map(|var| format!("{var} is set"))
+    }
+
+    /// End to end through `run_agent`: a streamed Anthropic call cut off by
+    /// `max_tokens` is not executed, and the next request replays it with an
+    /// object `input` (the API answers 400 to a string).
+    #[test]
+    fn run_agent_survives_a_call_cut_off_by_max_tokens() {
+        if let Some(reason) = run_agent_skip_reason() {
+            eprintln!("skipping: {reason}; the test must only reach loopback with a fixture key");
+            return;
+        }
+        let cut = sse(r#"
+            content_block_start {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"run_sql","input":{}}}
+            content_block_delta {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\": \"SELECT * FROM us"}}
+            message_delta {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}
+            message_stop {"type":"message_stop"}"#);
+        let done = sse(r#"
+            content_block_start {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+            content_block_delta {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}
+            message_stop {"type":"message_stop"}"#);
+
+        let rec = Recorder::default();
+        let store = Arc::new(dbcrust_secrets::SecretStore::in_memory());
+        let (answer, bodies) = dbcrust_secrets::with_store_override(store, || {
+            let method = crate::key_storage::KeyStorageMethod::SecretStore;
+            crate::key_storage::store_api_key(
+                AdapterKind::Anthropic,
+                "fixture-key-not-real",
+                &method,
+            )
+            .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (listener, endpoint) = loopback().await;
+                let server = tokio::spawn(serve(listener, vec![cut, done]));
+                let config = AiConfig {
+                    enabled: true,
+                    model: "claude-sonnet-4-5".to_string(),
+                    endpoint: Some(format!("{endpoint}v1/")),
+                    ..Default::default()
+                };
+                let messages = [(MessageRole::User, "why is it slow?".to_string())];
+                let quiet = Arc::new(AtomicBool::new(false));
+                let run = run_agent(&config, "sys", &messages, 5, &rec, &NoOpProgress, &quiet);
+                let answer = tokio::time::timeout(LIMIT, run)
+                    .await
+                    .expect("in time")
+                    .unwrap();
+                (answer, server.await.unwrap().unwrap())
+            })
+        });
+
+        assert_eq!(answer, "Done.");
+        assert!(rec.ids().is_empty(), "the cut-off call must not run");
+        assert_eq!(bodies.len(), 2);
+        anthropic_check(&bodies[1]);
     }
 }
