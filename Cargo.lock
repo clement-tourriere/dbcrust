@@ -3388,7 +3388,7 @@ dependencies = [
  "nu-ansi-term",
  "percent-encoding",
  "pyo3",
- "rand 0.9.5",
+ "rand 0.10.4",
  "ratatui",
  "reedline",
  "regex",
@@ -3446,7 +3446,7 @@ dependencies = [
  "dirs 6.0.0",
  "futures-util",
  "genai",
- "rand 0.9.5",
+ "rand 0.10.4",
  "reqwest 0.12.28",
  "reqwest 0.13.2",
  "rstest",
@@ -3473,7 +3473,7 @@ dependencies = [
  "dbcrust-secrets",
  "dirs 6.0.0",
  "futures-util",
- "rand 0.9.5",
+ "rand 0.10.4",
  "regex",
  "reqwest 0.12.28",
  "rstest",
@@ -3898,7 +3898,7 @@ dependencies = [
  "keyring",
  "libc",
  "percent-encoding",
- "rand 0.9.5",
+ "rand 0.10.4",
  "rstest",
  "serde",
  "serde_json",
@@ -9004,7 +9004,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.2",
  "lru-slab",
- "rand 0.10.2",
+ "rand 0.10.4",
  "rand_pcg",
  "ring",
  "rustc-hash 2.1.1",
@@ -9081,9 +9081,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20",
  "getrandom 0.4.2",

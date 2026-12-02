@@ -106,7 +106,7 @@ fn now_unix() -> i64 {
 // --- PKCE / URL building ---
 
 fn random_urlsafe(bytes: usize) -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
