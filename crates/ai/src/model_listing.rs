@@ -73,6 +73,9 @@ fn is_obviously_non_chat(name: &str) -> bool {
         "transcribe",
         "image",
         "realtime",
+        // Cohere's live list is unfiltered: embedding and rerank models
+        "embed-",
+        "rerank",
     ];
     let lower = name.to_lowercase();
     NON_CHAT_MARKERS.iter().any(|m| lower.contains(m))
@@ -177,6 +180,13 @@ mod tests {
         assert!(is_obviously_non_chat("text-embedding-3-small"));
         assert!(is_obviously_non_chat("whisper-1"));
         assert!(is_obviously_non_chat("gpt-image-1"));
+        // Cohere lists embedding and rerank models next to the chat ones
+        assert!(is_obviously_non_chat("embed-english-v3.0"));
+        assert!(is_obviously_non_chat("embed-v4.0"));
+        assert!(is_obviously_non_chat("rerank-v3.5"));
+        assert!(is_obviously_non_chat("rerank-multilingual-v3.0"));
+        assert!(!is_obviously_non_chat("command-a-03-2025"));
+        assert!(!is_obviously_non_chat("command-r-plus"));
         assert!(!is_obviously_non_chat("gpt-5.1"));
         assert!(!is_obviously_non_chat("claude-sonnet-4-6"));
     }
