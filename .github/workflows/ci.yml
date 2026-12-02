@@ -29,7 +29,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       - name: rustfmt
         run: cargo fmt --check
       - name: clippy
@@ -81,7 +81,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       - name: check
         # abi3-py310 supplies the ABI for the `python` entry; no interpreter
         # is needed to type-check the extension.
@@ -106,7 +106,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       - name: no aws-lc, no OpenSSL with the AWS SDK in the tree
         run: |
           for crate in aws-lc-rs aws-lc-sys openssl native-tls; do
@@ -136,7 +136,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       - name: heavy dependencies stay out of `standard`
         run: |
           cargo tree --locked -p dbcrust --no-default-features --features standard -e normal --prefix none \
@@ -180,7 +180,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       - name: Install 32-bit C/C++ toolchain
         run: |
           sudo apt-get update
@@ -251,7 +251,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       # dbcrust-gui-core has no GPUI dependency: it builds anywhere
       - name: clippy
         run: mbx clippy --locked -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
@@ -273,7 +273,7 @@ jobs:
       - name: Set up Mr Boxington
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
-          version: "1.4.1"
+          version: "1.24.1"
       - name: Install GPUI system libraries
         if: runner.os == 'Linux'
         run: |
