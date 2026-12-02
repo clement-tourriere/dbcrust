@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use crate::config::SSHTunnelConfig;
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
