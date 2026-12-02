@@ -731,6 +731,11 @@ mod tests {
     /// service target genai resolves must be the Gemini adapter.
     #[test]
     fn test_gemini_4_uses_the_gemini_key_and_adapter() {
+        // `resolve_api_key` falls back to the legacy `ai_keys.enc`, which
+        // follows DBCRUST_CONFIG_DIR: never let it point at a real file.
+        if std::env::var_os(dbcrust_secrets::paths::CONFIG_DIR_ENV).is_some() {
+            return;
+        }
         if key_storage::env_var_name(AdapterKind::Gemini)
             .is_some_and(|name| std::env::var_os(name).is_some())
             || key_storage::env_var_name(AdapterKind::GeminiIx)
@@ -851,21 +856,70 @@ mod tests {
         assert_eq!(req.tools.unwrap()[0].strict, Some(true));
     }
 
+    /// Why the wire test cannot run safely here, if it cannot. reqwest honours
+    /// the proxy variables and a real provider key in the environment wins over
+    /// the in-memory store, so either would let the test's request (and a real
+    /// key) leave loopback. Process env is never modified; the test skips.
+    fn wire_test_skip_reason(adapters: &[AdapterKind]) -> Option<String> {
+        const PROXY_VARS: &[&str] = &[
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        for var in PROXY_VARS {
+            if std::env::var_os(var).is_some() {
+                return Some(format!("{var} is set"));
+            }
+        }
+        for adapter in adapters {
+            if let Some(var) = key_storage::env_var_name(*adapter)
+                && std::env::var_os(var).is_some()
+            {
+                return Some(format!("{var} is set"));
+            }
+        }
+        None
+    }
+
     /// Run `run_agent_step` against a local one-shot HTTP server and return the
-    /// JSON body the provider would have received. No external network.
+    /// JSON body the provider would have received. Loopback only, a fixture key
+    /// only, and every wait is bounded. No external network.
     fn captured_agent_body(provider: &str, model: &str) -> serde_json::Value {
         use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        const LIMIT: Duration = Duration::from_secs(10);
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .unwrap();
+            // Bounded accept: a client that never connects must not hang us.
+            let deadline = Instant::now() + LIMIT;
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return; // tx dropped: the test reports it
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(LIMIT)).unwrap();
             let mut data = Vec::new();
             let mut buf = [0u8; 8192];
             let body = loop {
-                let n = conn.read(&mut buf).unwrap();
+                let Ok(n) = conn.read(&mut buf) else { return };
+                if n == 0 {
+                    return; // closed before the body arrived
+                }
                 data.extend_from_slice(&buf[..n]);
                 let text = String::from_utf8_lossy(&data).to_string();
                 if let Some(split) = text.find("\r\n\r\n") {
@@ -881,9 +935,8 @@ mod tests {
                         break data[split + 4..split + 4 + len].to_vec();
                     }
                 }
-                assert!(n > 0, "connection closed before the body arrived");
             };
-            tx.send(body).unwrap();
+            let _ = tx.send(body);
             let _ = conn.write_all(
                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
             );
@@ -904,10 +957,12 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            // The one-shot server answers 500; only the request matters.
-            let _ = rt.block_on(run_agent_step(&config, &agent_request()));
-            rx.recv_timeout(std::time::Duration::from_secs(10))
-                .expect("provider request body")
+            // The one-shot server answers 500; only the request matters. The
+            // request itself is bounded too, so a failure cannot hang.
+            let _ = rt.block_on(async {
+                tokio::time::timeout(LIMIT, run_agent_step(&config, &agent_request())).await
+            });
+            rx.recv_timeout(LIMIT).expect("provider request body")
         });
         server.join().unwrap();
         serde_json::from_slice(&body).unwrap()
@@ -915,6 +970,12 @@ mod tests {
 
     #[test]
     fn test_agent_request_body_strict_flag_on_the_wire() {
+        if let Some(reason) =
+            wire_test_skip_reason(&[AdapterKind::OpenAIResp, AdapterKind::Anthropic])
+        {
+            eprintln!("skipping: {reason}; the test must only reach loopback with a fixture key");
+            return;
+        }
         // gpt-5* → Responses API: every tool carries an explicit strict:false
         let body = captured_agent_body("auto", "gpt-5.1");
         let tools = body["tools"].as_array().expect("tools in the body");

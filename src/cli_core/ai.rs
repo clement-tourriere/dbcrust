@@ -392,13 +392,22 @@ impl CliCore {
         use crate::ai::model_listing;
 
         println!("Fetching available models from {}…", adapter.as_str());
-        let live = model_listing::list_models(adapter, endpoint).await;
+        // Listed ids are bare; keep the provider namespace where a bare id
+        // would route to a different provider (GeminiIx → Gemini).
+        let ns = |id: &str| model_listing::namespaced_listed_model(adapter, id);
+        let live = model_listing::list_models(adapter, endpoint)
+            .await
+            .map(|models| models.iter().map(|m| ns(m)).collect::<Vec<_>>());
         if let Err(e) = &live {
             println!(
                 "\x1b[2mCould not fetch the live model list ({e}); showing suggestions.\x1b[0m"
             );
         }
-        let curated = model_listing::curated_models(adapter);
+        let curated: Vec<String> = model_listing::curated_models(adapter)
+            .iter()
+            .map(|m| ns(m))
+            .collect();
+        let curated: Vec<&str> = curated.iter().map(String::as_str).collect();
         let (options, _) = model_listing::build_model_options(live, &curated, current);
         Self::pick_model_from(options, current)
     }
