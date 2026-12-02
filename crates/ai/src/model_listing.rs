@@ -75,14 +75,14 @@ pub(crate) async fn list_models_with(
     }
     let client = builder
         .build()
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, route.endpoint.as_deref()))?;
     let names = tokio::time::timeout(
         Duration::from_secs(10),
         client.all_model_names(adapter, provider_config),
     )
     .await
     .map_err(|_| AiError::RequestFailed("model listing timed out".to_string()))?
-    .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+    .map_err(|e| AiError::from_provider(&e, route.endpoint.as_deref()))?;
 
     let mut names: Vec<String> = names
         .into_iter()

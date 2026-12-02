@@ -62,6 +62,27 @@ pub enum AiError {
     TokenRefreshFailed(String),
 }
 
+impl AiError {
+    /// A failure reported by genai or reqwest. `err` is rendered, every URL in
+    /// it is reduced to scheme, host and port and the configured `endpoint` is
+    /// replaced even when it is not a URL ([`route::redact_provider_text`]),
+    /// then the generic redaction runs. The variant therefore only ever holds
+    /// the cleaned text: `Debug`, logs and every other path that prints it
+    /// see no more than `Display` does.
+    pub(crate) fn from_provider(err: &dyn std::fmt::Display, endpoint: Option<&str>) -> Self {
+        AiError::RequestFailed(provider_text(err, endpoint))
+    }
+}
+
+/// The text of a genai or reqwest error as it may be shown or logged: see
+/// [`AiError::from_provider`].
+fn provider_text(err: &dyn std::fmt::Display, endpoint: Option<&str>) -> String {
+    dbcrust_core::password_sanitizer::redact_text(&route::redact_provider_text(
+        &err.to_string(),
+        endpoint,
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub enum AiStreamEvent {
     TextDelta(String),
@@ -304,7 +325,7 @@ pub(crate) fn build_client_with(
 
     let client = builder
         .build()
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, route.endpoint.as_deref()))?;
     Ok(AiClient { client, route })
 }
 
@@ -410,7 +431,7 @@ pub(crate) async fn run_agent_step_with(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
 
     let mut stream = chat_res.stream;
     let mut text = String::new();
@@ -429,7 +450,12 @@ pub(crate) async fn run_agent_step_with(
             // Start / ReasoningChunk / ToolCallChunk / … carry no final text here;
             // the assembled tool calls arrive in End via capture_tool_calls.
             Ok(_) => {}
-            Err(e) => return Err(AiError::RequestFailed(e.to_string())),
+            Err(e) => {
+                return Err(AiError::from_provider(
+                    &e,
+                    prepared.route.endpoint.as_deref(),
+                ));
+            }
         }
     }
 
@@ -447,15 +473,24 @@ pub async fn generate(
     system_prompt: &str,
     messages: &[(MessageRole, String)],
 ) -> Result<AiResponse, AiError> {
+    generate_with(ai_config, system_prompt, messages, &ClientInputs::default()).await
+}
+
+pub(crate) async fn generate_with(
+    ai_config: &AiConfig,
+    system_prompt: &str,
+    messages: &[(MessageRole, String)],
+    inputs: &ClientInputs,
+) -> Result<AiResponse, AiError> {
     let mode = resolve_auth_mode(ai_config).await?;
 
     // The Codex backend is SSE-only — aggregate the stream for callers that
     // asked for a non-streaming completion.
     if matches!(mode, ResolvedAuthMode::ChatGptSubscription { .. }) {
-        return generate_via_stream(ai_config, &mode, system_prompt, messages).await;
+        return generate_via_stream(ai_config, &mode, system_prompt, messages, inputs).await;
     }
 
-    let prepared = build_client(ai_config, &mode)?;
+    let prepared = build_client_with(ai_config, &mode, inputs)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, &mode);
 
@@ -463,7 +498,7 @@ pub async fn generate(
         .client
         .exec_chat(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
 
     Ok(AiResponse {
         content: res.first_text().unwrap_or_default().to_string(),
@@ -478,8 +513,9 @@ async fn generate_via_stream(
     mode: &ResolvedAuthMode,
     system_prompt: &str,
     messages: &[(MessageRole, String)],
+    inputs: &ClientInputs,
 ) -> Result<AiResponse, AiError> {
-    let prepared = build_client(ai_config, mode)?;
+    let prepared = build_client_with(ai_config, mode, inputs)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, mode);
 
@@ -487,7 +523,7 @@ async fn generate_via_stream(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
 
     let mut stream = chat_res.stream;
     let mut content = String::new();
@@ -498,7 +534,12 @@ async fn generate_via_stream(
             Ok(ChatStreamEvent::Chunk(chunk)) => content.push_str(&chunk.content),
             Ok(ChatStreamEvent::End(_)) => break,
             Ok(_) => {}
-            Err(e) => return Err(AiError::RequestFailed(e.to_string())),
+            Err(e) => {
+                return Err(AiError::from_provider(
+                    &e,
+                    prepared.route.endpoint.as_deref(),
+                ));
+            }
         }
     }
 
@@ -516,8 +557,25 @@ pub async fn generate_stream(
     messages: &[(MessageRole, String)],
     tx: mpsc::Sender<AiStreamEvent>,
 ) -> Result<(), AiError> {
+    generate_stream_with(
+        ai_config,
+        system_prompt,
+        messages,
+        tx,
+        &ClientInputs::default(),
+    )
+    .await
+}
+
+pub(crate) async fn generate_stream_with(
+    ai_config: &AiConfig,
+    system_prompt: &str,
+    messages: &[(MessageRole, String)],
+    tx: mpsc::Sender<AiStreamEvent>,
+    inputs: &ClientInputs,
+) -> Result<(), AiError> {
     let mode = resolve_auth_mode(ai_config).await?;
-    let prepared = build_client(ai_config, &mode)?;
+    let prepared = build_client_with(ai_config, &mode, inputs)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, &mode);
 
@@ -525,7 +583,7 @@ pub async fn generate_stream(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
 
     let mut stream = chat_res.stream;
     let mut received_any = false;
@@ -551,8 +609,10 @@ pub async fn generate_stream(
             // Start / ReasoningChunk / other events carry no assistant text.
             Ok(_) => {}
             Err(e) => {
-                let _ = tx.send(AiStreamEvent::Error(e.to_string())).await;
-                return Err(AiError::RequestFailed(e.to_string()));
+                // what the consumer is sent is the cleaned text, never genai's
+                let text = provider_text(&e, prepared.route.endpoint.as_deref());
+                let _ = tx.send(AiStreamEvent::Error(text.clone())).await;
+                return Err(AiError::RequestFailed(text));
             }
         }
     }
@@ -1019,6 +1079,18 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::thread::JoinHandle<Option<String>>,
     ) {
+        serve_one_with(move |_| reply)
+    }
+
+    /// [`serve_one`] with a reply built from the port the server got, for a
+    /// provider that echoes the URL it was called on.
+    fn serve_one_with(
+        reply: impl FnOnce(u16) -> Vec<u8> + Send + 'static,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<Option<String>>,
+    ) {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
@@ -1050,7 +1122,7 @@ mod tests {
                 }
                 data.extend_from_slice(&buf[..n]);
             }
-            let _ = conn.write_all(&reply);
+            let _ = conn.write_all(&reply(port));
             Some(String::from_utf8_lossy(&data).to_string())
         });
         (port, stop, handle)
@@ -1240,5 +1312,221 @@ mod tests {
                 ));
             });
         });
+    }
+
+    // -- provider errors never show more of the endpoint than its host --------
+
+    /// Fixture secrets placed in the configured endpoint: userinfo, a path
+    /// segment, the query and the fragment.
+    const ENDPOINT_SECRETS: [&str; 4] = ["FIXTUREPW", "FIXTUREPATH", "FIXTUREKEY", "FIXTUREFRAG"];
+
+    fn endpoint_with_secrets(port: u16) -> String {
+        format!("http://user:FIXTUREPW@127.0.0.1:{port}/FIXTUREPATH/v1/?key=FIXTUREKEY#FIXTUREFRAG")
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        AgentStep,
+        Generate,
+        GenerateStream,
+        Listing,
+    }
+
+    const ENTRIES: [Entry; 4] = [
+        Entry::AgentStep,
+        Entry::Generate,
+        Entry::GenerateStream,
+        Entry::Listing,
+    ];
+
+    /// Run one entry point against `endpoint` (provider `openai`, model
+    /// `gpt-4o`, a fixture key, the no-proxy client) and return its error,
+    /// together with what the stream consumer was sent. Every wait is bounded.
+    fn failure_of(entry: Entry, endpoint: &str) -> (AiError, Vec<AiStreamEvent>) {
+        let mut config = config_with("openai", "gpt-4o");
+        config.endpoint = Some(endpoint.to_string());
+        let route = resolve(&config);
+        let inputs = test_inputs();
+        let messages = [(MessageRole::User, "hi".to_string())];
+        let limit = std::time::Duration::from_secs(10);
+        with_keys(&[(route.adapter, "fixture-key")], || {
+            runtime().block_on(async {
+                let mut events = Vec::new();
+                let result = tokio::time::timeout(limit, async {
+                    match entry {
+                        Entry::AgentStep => run_agent_step_with(&config, &agent_request(), &inputs)
+                            .await
+                            .map(|_| ()),
+                        Entry::Generate => generate_with(&config, "sys", &messages, &inputs)
+                            .await
+                            .map(|_| ()),
+                        Entry::GenerateStream => {
+                            let (tx, mut rx) = mpsc::channel(16);
+                            let result =
+                                generate_stream_with(&config, "sys", &messages, tx, &inputs).await;
+                            while let Ok(event) = rx.try_recv() {
+                                events.push(event);
+                            }
+                            result
+                        }
+                        Entry::Listing => model_listing::list_models_with(&route, &inputs)
+                            .await
+                            .map(|_| ()),
+                    }
+                })
+                .await
+                .expect("the request must not hang");
+                (result.expect_err("the request must fail"), events)
+            })
+        })
+    }
+
+    /// `err` as shown (`Display`) and as logged (`Debug`) holds none of the
+    /// fixture secrets, and `shown` — the useful parts — all of it.
+    fn assert_only_the_host_is_shown(err: &AiError, shown: &[&str], context: &str) {
+        for text in [err.to_string(), format!("{err:?}")] {
+            for secret in ENDPOINT_SECRETS {
+                assert!(!text.contains(secret), "{context}: {secret} in {text}");
+            }
+            for part in shown {
+                assert!(text.contains(part), "{context}: no {part:?} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_does_not_show_the_endpoint_secrets() {
+        // a port that was free a moment ago and has no listener now
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let host = format!("http://127.0.0.1:{port}");
+        for entry in ENTRIES {
+            let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
+            assert!(
+                matches!(err, AiError::RequestFailed(_)),
+                "{entry:?}: {err:?}"
+            );
+            assert_only_the_host_is_shown(
+                &err,
+                &[&host, "error sending request"],
+                &format!("{entry:?}"),
+            );
+            for event in events {
+                let AiStreamEvent::Error(text) = &event else {
+                    continue;
+                };
+                assert!(ENDPOINT_SECRETS.iter().all(|s| !text.contains(s)), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_response_that_echoes_the_url_does_not_show_the_endpoint_secrets() {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|port| {
+                let body = format!(
+                    r#"{{"error":{{"message":"no route to {} for model gpt-4o"}}}}"#,
+                    endpoint_with_secrets(port).replace("/v1/", "/v1/chat/completions")
+                );
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            });
+            let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
+            stop.store(true, Ordering::SeqCst);
+            let head = server.join().unwrap().expect("the server got a request");
+            assert!(
+                head.contains("FIXTUREPATH"),
+                "{entry:?}: the request went to the endpoint: {head}"
+            );
+
+            // the status, the provider's message, the model and the host stay
+            let host = format!("http://127.0.0.1:{port}");
+            assert_only_the_host_is_shown(
+                &err,
+                &[&host, "404", "no route to", "for model gpt-4o"],
+                &format!("{entry:?}"),
+            );
+            for event in events {
+                let AiStreamEvent::Error(text) = &event else {
+                    continue;
+                };
+                assert!(ENDPOINT_SECRETS.iter().all(|s| !text.contains(s)), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_in_the_middle_of_a_stream_does_not_show_the_endpoint_secrets() {
+        use std::sync::atomic::Ordering;
+        for entry in [Entry::AgentStep, Entry::Generate, Entry::GenerateStream] {
+            let (port, stop, server) = serve_one_with(|port| {
+                let event = format!(
+                    r#"data: {{"error":{{"message":"upstream at {} failed","type":"server_error"}}}}"#,
+                    endpoint_with_secrets(port)
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{event}\n\n"
+                )
+                .into_bytes()
+            });
+            let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let host = format!("http://127.0.0.1:{port}");
+            assert_only_the_host_is_shown(&err, &[&host, "failed"], &format!("{entry:?}"));
+            if matches!(entry, Entry::GenerateStream) {
+                let sent: Vec<&String> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        AiStreamEvent::Error(text) => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(sent.len(), 1, "{events:?}");
+                assert!(sent[0].contains(&host), "{}", sent[0]);
+                assert!(
+                    ENDPOINT_SECRETS.iter().all(|s| !sent[0].contains(s)),
+                    "{}",
+                    sent[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_endpoint_that_is_not_a_url_is_not_printed() {
+        // genai prints the base URL it cannot parse ("Cannot parse url: …")
+        let endpoint = "not a url FIXTUREPW FIXTUREPATH FIXTUREKEY FIXTUREFRAG";
+        for entry in ENTRIES {
+            let (err, _) = failure_of(entry, endpoint);
+            assert_only_the_host_is_shown(&err, &[], &format!("{entry:?}"));
+            if !matches!(entry, Entry::Listing) {
+                assert!(
+                    err.to_string().contains("<invalid endpoint>"),
+                    "{entry:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_provider_error_text_holds_no_raw_url_in_the_variant() {
+        // the variant is cleaned where it is built, so a path that prints it
+        // some other way (Debug, a log line) shows nothing more
+        let err = AiError::from_provider(
+            &"error sending request for url (https://u:FIXTUREPW@gw/FIXTUREPATH?key=FIXTUREKEY)",
+            Some("https://u:FIXTUREPW@gw/FIXTUREPATH?key=FIXTUREKEY"),
+        );
+        let AiError::RequestFailed(text) = &err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(text, "error sending request for url (https://gw)");
+        assert!(!format!("{err:?}").contains("FIXTURE"));
     }
 }
