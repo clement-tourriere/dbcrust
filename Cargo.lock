@@ -839,7 +839,7 @@ dependencies = [
  "log",
  "num-rational",
  "num-traits",
- "pastey",
+ "pastey 0.1.1",
  "rayon",
  "thiserror 2.0.20",
  "v_frame",
@@ -4832,25 +4832,22 @@ dependencies = [
 
 [[package]]
 name = "genai"
-version = "0.7.0-rc.4"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "550847e05ab6661f2a407cdf201d8e14890f00a1ded8efbed738762ab5c1258e"
+checksum = "801ee54c9d1f5bb59576c9b9e883a86d37b38026a4ce75dd5ae2c08b18561296"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "derive_more",
  "futures",
- "macro_rules_attribute",
  "mime_guess",
- "paste",
+ "pastey 0.2.3",
  "regex",
  "reqwest 0.13.2",
  "serde",
  "serde_json",
  "serde_with",
- "strum 0.28.0",
  "tokio",
- "tokio-stream",
  "tracing",
  "uuid",
  "value-ext",
@@ -8341,6 +8338,12 @@ name = "pastey"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
+
+[[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pathdiff"

@@ -47,7 +47,7 @@ pub async fn list_models(
 
     let mut names: Vec<String> = names
         .into_iter()
-        .filter(|n| !is_obviously_non_chat(n))
+        .filter(|n| !is_obviously_non_chat(adapter, n))
         .collect();
     names.sort();
     names.dedup();
@@ -62,7 +62,7 @@ pub async fn list_models(
 /// Drop ids that clearly aren't chat models (OpenAI's /models mixes in
 /// embeddings, audio, image and moderation endpoints). Conservative on
 /// purpose: when in doubt, keep the id.
-fn is_obviously_non_chat(name: &str) -> bool {
+fn is_obviously_non_chat(adapter: AdapterKind, name: &str) -> bool {
     const NON_CHAT_MARKERS: &[&str] = &[
         "embedding",
         "whisper",
@@ -74,8 +74,30 @@ fn is_obviously_non_chat(name: &str) -> bool {
         "image",
         "realtime",
     ];
+    // Cohere's live list is unfiltered: embedding and rerank models sit next
+    // to the chat ones. Prefixes, and Cohere only — `rerank`/`embed-` are
+    // ordinary substrings of ids on gateways (OpenRouter, Together, …).
+    const COHERE_NON_CHAT_PREFIXES: &[&str] = &["embed-", "rerank"];
     let lower = name.to_lowercase();
     NON_CHAT_MARKERS.iter().any(|m| lower.contains(m))
+        || (adapter == AdapterKind::Cohere
+            && COHERE_NON_CHAT_PREFIXES
+                .iter()
+                .any(|p| lower.starts_with(p)))
+}
+
+/// Keep the `gemini_ix::` namespace on a model id listed (or suggested) for
+/// the GeminiIx adapter. genai's listing returns bare ids, and a bare
+/// `gemini-4*` name is routed to the Gemini provider (endpoint and key) —
+/// saving it verbatim would silently switch providers. Ids that already carry
+/// a namespace, and every other adapter's ids, are returned unchanged. Free
+/// text typed by the user never goes through this.
+pub fn namespaced_listed_model(adapter: AdapterKind, id: &str) -> String {
+    if adapter == AdapterKind::GeminiIx && !id.contains("::") {
+        format!("{}::{id}", adapter.as_lower_str())
+    } else {
+        id.to_string()
+    }
 }
 
 /// Curated fallback suggestions when live listing is unavailable.
@@ -174,10 +196,69 @@ mod tests {
 
     #[test]
     fn test_non_chat_filter() {
-        assert!(is_obviously_non_chat("text-embedding-3-small"));
-        assert!(is_obviously_non_chat("whisper-1"));
-        assert!(is_obviously_non_chat("gpt-image-1"));
-        assert!(!is_obviously_non_chat("gpt-5.1"));
-        assert!(!is_obviously_non_chat("claude-sonnet-4-6"));
+        for adapter in [AdapterKind::OpenAI, AdapterKind::Cohere] {
+            assert!(is_obviously_non_chat(adapter, "text-embedding-3-small"));
+            assert!(is_obviously_non_chat(adapter, "whisper-1"));
+            assert!(is_obviously_non_chat(adapter, "gpt-image-1"));
+            assert!(!is_obviously_non_chat(adapter, "command-a-03-2025"));
+            assert!(!is_obviously_non_chat(adapter, "command-r-plus"));
+            assert!(!is_obviously_non_chat(adapter, "gpt-5.1"));
+            assert!(!is_obviously_non_chat(adapter, "claude-sonnet-4-6"));
+        }
+    }
+
+    #[test]
+    fn test_cohere_filter_drops_embed_and_rerank_prefixes() {
+        let cohere = AdapterKind::Cohere;
+        assert!(is_obviously_non_chat(cohere, "embed-english-v3.0"));
+        assert!(is_obviously_non_chat(cohere, "embed-v4.0"));
+        assert!(is_obviously_non_chat(cohere, "rerank-v3.5"));
+        assert!(is_obviously_non_chat(cohere, "rerank-multilingual-v3.0"));
+        // prefixes only: a marker in the middle of an id is not enough
+        assert!(!is_obviously_non_chat(cohere, "command-rerank-assistant"));
+    }
+
+    #[test]
+    fn test_embed_and_rerank_markers_are_cohere_only() {
+        for adapter in [
+            AdapterKind::OpenRouter,
+            AdapterKind::Together,
+            AdapterKind::Ollama,
+            AdapterKind::OpenAI,
+        ] {
+            assert!(!is_obviously_non_chat(adapter, "embed-english-v3.0"));
+            assert!(!is_obviously_non_chat(adapter, "rerank-v3.5"));
+            assert!(!is_obviously_non_chat(adapter, "my-rerank-chat-model"));
+            // the generic markers still apply everywhere
+            assert!(is_obviously_non_chat(adapter, "text-embedding-3-small"));
+        }
+    }
+
+    #[test]
+    fn test_gemini_ix_listed_ids_keep_their_namespace() {
+        let ix = AdapterKind::GeminiIx;
+        // bare listed/curated ids are namespaced
+        assert_eq!(
+            namespaced_listed_model(ix, "gemini-4-flash"),
+            "gemini_ix::gemini-4-flash"
+        );
+        // already namespaced ids are left alone
+        assert_eq!(
+            namespaced_listed_model(ix, "gemini_ix::gemini-4-flash"),
+            "gemini_ix::gemini-4-flash"
+        );
+        assert_eq!(namespaced_listed_model(ix, "other::model"), "other::model");
+        // other adapters are untouched
+        for adapter in [AdapterKind::Gemini, AdapterKind::OpenAI] {
+            assert_eq!(
+                namespaced_listed_model(adapter, "gemini-4-flash"),
+                "gemini-4-flash"
+            );
+        }
+        // and the result routes back to the GeminiIx provider (key + endpoint)
+        assert_eq!(
+            crate::provider_for_model(&namespaced_listed_model(ix, "gemini-4-flash")),
+            ix
+        );
     }
 }
