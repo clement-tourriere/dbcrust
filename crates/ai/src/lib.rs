@@ -1390,7 +1390,7 @@ mod tests {
 
     /// Endpoints that are not plain, each spelling a reviewer used: `{p}` is
     /// the port, every secret contains `FIXTURE`.
-    const SECRET_ENDPOINTS: [&str; 15] = [
+    const SECRET_ENDPOINTS: [&str; 16] = [
         "http://user:FIXTUREPW@127.0.0.1:{p}/v1/",
         "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY",
         "http://127.0.0.1:{p}/v1/?api-version=x&key=FIXTUREKEY",
@@ -1404,6 +1404,7 @@ mod tests {
         "http://127.0.0.1:{p}/FIXTURE\tPATH/v1/",
         "gw.example.invalid:{p}/FIXTUREPATH/v1",
         "Localhost:{p}/FIXTUREPATH/v1",
+        "http:127.0.0.1:{p}/FIXTUREPATH1234567890/https://public",
         "not a url FIXTUREPW FIXTUREPATH FIXTUREKEY FIXTUREFRAG",
         "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY#FIXTUREFRAG",
     ];

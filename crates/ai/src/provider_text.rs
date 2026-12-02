@@ -106,6 +106,9 @@ fn typed(err: &genai::Error) -> (Kind, Option<u16>) {
                 if c.is::<genai::webc::StreamTimeout>() {
                     return (Kind::Timeout, None);
                 }
+                if c.is::<std::string::FromUtf8Error>() {
+                    return (Kind::InvalidResponse, None);
+                }
                 if let Some(e) = c.downcast_ref::<reqwest_genai::Error>() {
                     return (classify_reqwest(e), e.status().and_then(status));
                 }
@@ -156,11 +159,11 @@ fn classify_reqwest(err: &reqwest_genai::Error) -> Kind {
 
 // -- plain text ---------------------------------------------------------------
 
-/// `text` cut to [`MAX_LEN`] bytes on a char boundary, with a marker. Meant for
+/// `text` cut to [`MAX_LEN`] bytes, marker included, on a char boundary. Meant for
 /// text that is already redacted: cutting first could split a secret in two.
 fn cap(mut text: String) -> String {
     if text.len() > MAX_LEN {
-        let mut cut = MAX_LEN;
+        let mut cut = MAX_LEN - TRUNCATED.len();
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -444,7 +447,7 @@ mod tests {
             "{}",
             &capped[capped.len() - 20..]
         );
-        assert!(capped.len() <= MAX_LEN + TRUNCATED.len());
+        assert!(capped.len() <= MAX_LEN);
         assert!(capped.starts_with("éé"));
     }
 

@@ -85,12 +85,25 @@ impl std::fmt::Debug for AiRoute {
 /// from genai or reqwest follows [`endpoint_is_plain`] and
 /// [`crate::provider_text`].
 pub fn display_endpoint(endpoint: &str) -> String {
-    let shown = url_origin(endpoint);
-    if shown.starts_with("http://") || shown.starts_with("https://") {
-        shown
-    } else {
-        INVALID_ENDPOINT.to_string()
+    match http_parts(endpoint.trim()) {
+        Some(_) => url_origin(endpoint),
+        None => INVALID_ENDPOINT.to_string(),
     }
+}
+
+/// The authority and the rest of an endpoint **as typed**: `http://` or
+/// `https://` (any case) at the very start, then a host. The URL parser is
+/// laxer: it skips missing and extra slashes, so `https:///SECRET/v1` has the
+/// host `secret` for it, and `http:gw/SECRET/https://x` is a valid URL.
+fn http_parts(endpoint: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = endpoint.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    (!authority.is_empty() && !authority.contains(char::is_control)).then_some((authority, path))
 }
 
 /// Any URL reduced to `scheme://host[:port]`, or `<invalid endpoint>`. For text
@@ -142,22 +155,15 @@ pub fn endpoint_is_plain(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint) else {
         return false;
     };
-    let ok = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
+    let Some((authority, path)) = http_parts(endpoint) else {
+        return false;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
-        && url.query().is_none_or(is_api_version);
-    if !ok {
-        return false;
-    }
-    // the raw text: `scheme://authority[/path][?query]`
-    let Some((_, rest)) = endpoint.split_once("://") else {
-        return false;
-    };
-    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    !authority.is_empty()
+        && url.query().is_none_or(is_api_version)
         && !authority.contains('@')
         && path
             .split('/')
@@ -1056,6 +1062,13 @@ mod tests {
     #[case("ftp://gw.example.com/x", "<invalid endpoint>")]
     #[case("file:///tmp/s3cret", "<invalid endpoint>")]
     #[case("s3cret-token", "<invalid endpoint>")]
+    // the URL parser would take the first path segment for the host
+    #[case("https:///s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https:/s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https:s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https://\\s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https://\t/s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("HTTP://gw.example.com/s3cret", "http://gw.example.com")]
     fn display_endpoint_shows_scheme_host_and_port_only(
         #[case] endpoint: &str,
         #[case] shown: &str,
@@ -1194,6 +1207,10 @@ mod tests {
     #[case("https://gw.example.com\\LONGTOKEN123456789/v1", false)]
     #[case("https://gw.example.com/v1\\x", false)]
     #[case("http:gw.example.com/LONGTOKEN123456789", false)]
+    #[case("http:gw.example.com/LONGTOKEN123456789/https://public", false)]
+    #[case("https:/gw.example.com/LONGTOKEN123456789://a/v1", false)]
+    #[case("https:///gw.example.com/v1", false)]
+    #[case("HTTPS://GW.example.com:8443/v1/", true)]
     #[case("https://gw.example.com/a/../v1", false)]
     #[case("https://gw.example.com//v1", true)]
     // not an http(s) URL with a host
