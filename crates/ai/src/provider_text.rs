@@ -1,83 +1,156 @@
-//! Text that came from genai or reqwest (an error message, the body of a failed
-//! response), cleaned before it is shown, sent to the stream consumer or put in
-//! a `Debug` dump.
+//! How a failure reported by genai or reqwest is shown, sent to the stream
+//! consumer or put in a `Debug` dump.
 //!
 //! Such text can carry the URL a request went to — reqwest prints it in full,
-//! genai prints an endpoint it cannot parse, and a gateway may echo it in its
-//! error body — and a configured `ai.endpoint` may hold credentials in its
-//! userinfo, path, query or fragment. [`redact_provider_text`] removes them in
-//! two linear passes, then [`cap`] bounds the length:
+//! genai prints an endpoint it cannot parse, a gateway may echo it in its error
+//! body — and a configured `ai.endpoint` may hold credentials in its userinfo,
+//! query or path. Instead of hunting for those secrets in the text, the
+//! endpoint is judged once ([`endpoint_is_plain`]) and the error is rendered
+//! one of two ways:
 //!
-//! 1. **The endpoint's own secrets** (`secret_needles`): the userinfo, the
-//!    query values, the fragment and the path segments that look like
-//!    credentials, each in its serialized, percent-decoded and re-encoded form,
-//!    are replaced wherever they occur — also outside any URL (a gateway saying
-//!    `Cannot POST /SECRET/v1/…`) and also when a quote in the endpoint cut a
-//!    URL short.
-//! 2. **Every `scheme://` token** is reduced to scheme, host and port with
-//!    [`display_endpoint`], whatever follows.
+//! - **plain endpoint** (or none): the provider's own text, with every
+//!   `scheme://` token reduced to scheme, host and port, then the generic
+//!   redaction, then a 16 KiB cap. The status, the provider's message and the
+//!   model name stay.
+//! - **anything else**: no provider text at all, only a summary built from typed
+//!   data (the error kind, the HTTP status, the adapter, the model and the
+//!   endpoint's scheme, host and port).
 //!
-//! JSON escapes that only hide a URL (`\/` as PHP writes it, `\u0026` as Go
-//! writes `&`) are undone first, in the text and in the endpoint, so the
-//! scanner sees what a client sent. Every step is a single scan: the cost is
-//! linear in the text, whatever it contains.
-//!
-//! What is **not** covered: a secret that a provider echoes and that is not
-//! part of the configured endpoint (that is the generic
-//! [`redact_text`](dbcrust_core::password_sanitizer::redact_text), which runs
-//! next), a query value or userinfo shorter than [`MIN_SECRET`] characters
-//! outside a URL, and a path segment that looks like an ordinary word.
+//! What is **not** covered: a secret a provider echoes that is not in the
+//! endpoint (the generic redaction handles key-shaped text only), and a
+//! word-like short path segment of a plain endpoint, which a provider message
+//! can repeat.
 //!
 //! Library users of `dbcrust-ai` who install their own `tracing` subscriber
 //! should switch the `genai` target off (`genai=off`): genai logs the raw error
-//! — with the full URL, response bodies and stream frames — at ERROR and WARN
-//! before this module ever sees it. The `dbcrust` binary does that.
+//! — URL, response bodies, stream frames — before this module sees it. The
+//! `dbcrust` binary does that.
 
-use crate::route::{INVALID_ENDPOINT, display_endpoint};
+use crate::route::{AiRoute, INVALID_ENDPOINT, display_endpoint, endpoint_is_plain};
 use std::borrow::Cow;
 
-const REDACTED: &str = "<redacted>";
-/// Stands in for [`REDACTED`] while URLs are reduced: unlike `<`, it does not
-/// end a URL, so a secret found inside a URL cannot split it.
-const SENTINEL: char = '\u{1}';
 /// Longest text kept, in bytes (the bound is on a char boundary).
 const MAX_LEN: usize = 16 * 1024;
 const TRUNCATED: &str = " … [truncated]";
-/// An endpoint that does not parse as a URL is replaced as a whole only when it
-/// is at least this long, so a short one (`a`) cannot match ordinary words.
-const MIN_WHOLE_ENDPOINT: usize = 8;
-/// Shortest userinfo, query value or fragment hunted down outside a URL.
-pub(crate) const MIN_SECRET: usize = 6;
-/// A path segment is taken for a credential when it has at least this many
-/// characters and a digit or an upper-case letter: `v1`, `openai`, `chat`,
-/// `completions`, `v1beta` are API words, `K8x93hQ2pLm` or `PROJECT-KEY` are not.
-pub(crate) const MIN_PATH_SECRET: usize = 8;
-/// Bound on the work spent on the endpoint's needles.
-const MAX_NEEDLES: usize = 96;
 
-/// `text` with the secrets of `endpoint` (the configured override, as typed)
-/// removed and every URL reduced to scheme, host and port: see the module
-/// documentation.
-pub fn redact_provider_text(text: &str, endpoint: Option<&str>) -> String {
-    let endpoint = endpoint
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(undo_json_escapes);
-    let mut text = Cow::Owned(undo_json_escapes(text).replace(SENTINEL, ""));
-    if let Some(endpoint) = &endpoint {
-        text = replace_unparsable_endpoint(text, endpoint);
-        for needle in secret_needles(endpoint) {
-            if text.contains(&needle) {
-                text = Cow::Owned(text.replace(&needle, SENTINEL.encode_utf8(&mut [0; 4])));
-            }
-        }
+/// `err` as it may be shown: see the module documentation.
+pub(crate) fn render(err: &genai::Error, route: &AiRoute) -> String {
+    match route.endpoint.as_deref() {
+        Some(endpoint) if !endpoint_is_plain(endpoint) => summary(err, route, endpoint),
+        _ => cap(dbcrust_core::password_sanitizer::redact_text(&reduce_urls(
+            &undo_json_escapes(&err.to_string()),
+        ))),
     }
-    reduce_urls(&text).replace(SENTINEL, REDACTED)
 }
+
+// -- the summary ------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Kind {
+    CannotConnect,
+    Timeout,
+    HttpStatus,
+    InvalidResponse,
+    InvalidEndpoint,
+    Other,
+}
+
+fn summary(err: &genai::Error, route: &AiRoute, endpoint: &str) -> String {
+    let shown = display_endpoint(endpoint);
+    let kind = if shown == INVALID_ENDPOINT {
+        Kind::InvalidEndpoint
+    } else {
+        classify(err)
+    };
+    let what = match kind {
+        Kind::CannotConnect => "cannot connect",
+        Kind::Timeout => "timed out",
+        Kind::HttpStatus => "HTTP error",
+        Kind::InvalidResponse => "invalid response",
+        Kind::InvalidEndpoint => "invalid endpoint",
+        Kind::Other => "request failed",
+    };
+    let status = match status_of(err) {
+        Some(code) => format!(" {code}"),
+        None => String::new(),
+    };
+    format!(
+        "{what}{status} ({} model {} at {shown}). Details are hidden because ai.endpoint \
+         contains a query, credentials or an unusual path. Keep the API key out of the URL \
+         (\\ai setup) to see them.",
+        route.adapter.as_str(),
+        route.model
+    )
+}
+
+fn status_of(err: &genai::Error) -> Option<u16> {
+    match err {
+        genai::Error::StreamResponseNotSse { status, .. } => Some(status.as_u16()),
+        _ => err.status().map(|s| s.as_u16()),
+    }
+}
+
+/// The kind of a failure from its variants only, never from its text.
+fn classify(err: &genai::Error) -> Kind {
+    use genai::Error as E;
+    match err {
+        E::WebModelCall { webc_error, .. } | E::WebAdapterCall { webc_error, .. } => {
+            classify_webc(webc_error)
+        }
+        E::WebStream { error, .. } => {
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&**error);
+            while let Some(c) = cause {
+                if let Some(e) = c.downcast_ref::<reqwest_genai::Error>() {
+                    return classify_reqwest(e);
+                }
+                cause = c.source();
+            }
+            Kind::Other
+        }
+        E::HttpError { .. } | E::StreamResponseNotSse { .. } => Kind::HttpStatus,
+        E::StreamParse { .. }
+        | E::ChatResponse { .. }
+        | E::ChatResponseGeneration { .. }
+        | E::NoChatResponse { .. }
+        | E::InvalidJsonResponseElement { .. }
+        | E::JsonValueExt(_)
+        | E::SerdeJson(_) => Kind::InvalidResponse,
+        _ => Kind::Other,
+    }
+}
+
+fn classify_webc(err: &genai::webc::Error) -> Kind {
+    use genai::webc::Error as E;
+    match err {
+        E::ResponseFailedStatus { .. } => Kind::HttpStatus,
+        E::ResponseFailedNotJson { .. }
+        | E::ResponseFailedInvalidJson { .. }
+        | E::JsonValueExt(_) => Kind::InvalidResponse,
+        E::Reqwest(e) => classify_reqwest(e),
+    }
+}
+
+fn classify_reqwest(err: &reqwest_genai::Error) -> Kind {
+    if err.is_timeout() {
+        Kind::Timeout
+    } else if err.is_connect() {
+        Kind::CannotConnect
+    } else if err.is_builder() {
+        Kind::InvalidEndpoint
+    } else if err.status().is_some() {
+        Kind::HttpStatus
+    } else if err.is_decode() || err.is_body() {
+        Kind::InvalidResponse
+    } else {
+        Kind::Other
+    }
+}
+
+// -- plain text ---------------------------------------------------------------
 
 /// `text` cut to [`MAX_LEN`] bytes on a char boundary, with a marker. Meant for
 /// text that is already redacted: cutting first could split a secret in two.
-pub(crate) fn cap(mut text: String) -> String {
+fn cap(mut text: String) -> String {
     if text.len() > MAX_LEN {
         let mut cut = MAX_LEN;
         while !text.is_char_boundary(cut) {
@@ -88,8 +161,6 @@ pub(crate) fn cap(mut text: String) -> String {
     }
     text
 }
-
-// -- JSON escapes ----------------------------------------------------------
 
 /// `text` without the JSON escapes that only hide a URL: `\/`, and `\uXXXX`
 /// for `& = / ? # % +` (any hex case). A run of backslashes before one of them
@@ -145,135 +216,6 @@ fn unicode_escape(hex: Option<&str>) -> Option<char> {
     }
 }
 
-/// `s` as it is written inside a JSON or Debug string (`"` and `\` escaped).
-fn json_escaped(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
-// -- the endpoint -----------------------------------------------------------
-
-/// An endpoint that is not a URL is printed verbatim by genai ("Cannot parse
-/// url: …"): replace it as a whole, as typed and as a JSON string would show
-/// it. Not done for a short one, which would match ordinary words.
-fn replace_unparsable_endpoint<'a>(text: Cow<'a, str>, endpoint: &str) -> Cow<'a, str> {
-    if endpoint.len() < MIN_WHOLE_ENDPOINT || display_endpoint(endpoint) != INVALID_ENDPOINT {
-        return text;
-    }
-    let text = text.replace(endpoint, INVALID_ENDPOINT);
-    let escaped = json_escaped(endpoint);
-    Cow::Owned(if escaped == endpoint {
-        text
-    } else {
-        text.replace(&escaped, INVALID_ENDPOINT)
-    })
-}
-
-/// The strings that identify the secrets of a configured URL endpoint: its
-/// userinfo, query values, fragment and credential-looking path segments (see
-/// [`MIN_PATH_SECRET`]), each as serialized, percent-decoded, re-encoded in
-/// both hex cases (and with `+` for a space) and JSON-escaped. Longest first, so a needle never splits a
-/// longer one. Empty when the endpoint does not parse.
-fn secret_needles(endpoint: &str) -> Vec<String> {
-    let Ok(url) = url::Url::parse(endpoint) else {
-        return Vec::new();
-    };
-    let long_enough = |s: &str| s.len() >= MIN_SECRET;
-    let mut found: Vec<(String, bool)> = Vec::new(); // (serialized, `+` is a space)
-    let mut add = |value: &str, plus: bool, keep: &dyn Fn(&str) -> bool| {
-        if keep(&percent_decode(value, plus)) {
-            found.push((value.to_string(), plus));
-        }
-    };
-    add(url.username(), false, &long_enough);
-    add(url.password().unwrap_or(""), false, &long_enough);
-    add(url.fragment().unwrap_or(""), false, &long_enough);
-    for pair in url.query().unwrap_or("").split('&') {
-        // `?SECRET` has no `=`: the whole piece is the value
-        add(
-            pair.split_once('=').map_or(pair, |(_, v)| v),
-            true,
-            &long_enough,
-        );
-    }
-    for segment in url.path_segments().into_iter().flatten() {
-        add(segment, false, &looks_like_credential);
-    }
-
-    let mut needles: Vec<String> = Vec::new();
-    for (value, plus) in found {
-        let decoded = percent_decode(&value, plus);
-        for form in [
-            percent_encode(&decoded, true),
-            percent_encode(&decoded, false),
-            decoded,
-            value,
-        ] {
-            needles.push(form.replace("%20", "+"));
-            needles.push(json_escaped(&form));
-            needles.push(form);
-        }
-    }
-    needles.retain(|n| !n.is_empty());
-    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    needles.dedup();
-    needles.truncate(MAX_NEEDLES);
-    needles
-}
-
-fn looks_like_credential(segment: &str) -> bool {
-    segment.len() >= MIN_PATH_SECRET
-        && segment
-            .chars()
-            .any(|c| c.is_ascii_digit() || c.is_uppercase())
-}
-
-fn percent_decode(s: &str, plus_is_space: bool) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        match bytes[i] {
-            b'%' => match (
-                bytes.get(i + 1).and_then(|&b| hex(b)),
-                bytes.get(i + 2).and_then(|&b| hex(b)),
-            ) {
-                (Some(hi), Some(lo)) => {
-                    out.push((hi * 16 + lo) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => out.push(b'%'),
-            },
-            b'+' if plus_is_space => out.push(b' '),
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Percent-encodes everything but ASCII letters, digits and `-._~`.
-fn percent_encode(s: &str, upper: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char);
-        } else if upper {
-            out.push_str(&format!("%{b:02X}"));
-        } else {
-            out.push_str(&format!("%{b:02x}"));
-        }
-    }
-    out
-}
-
-// -- URLs -------------------------------------------------------------------
-
 /// `text` with every `scheme://…` token reduced to scheme, host and port.
 ///
 /// A token ends at whitespace, `"`, `<` or `>`; an unterminated `'`, backtick
@@ -281,7 +223,7 @@ fn percent_encode(s: &str, upper: bool) -> String {
 /// is given back with the other trailing punctuation instead, as is a closing
 /// bracket that has no opening one in the token. In reqwest's `url (…)` the URL
 /// ends at the closing parenthesis. A token that does not parse is replaced
-/// whole.
+/// whole. One scan: the cost is linear in the text.
 fn reduce_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0; // `text[..pos]` is in `out`
@@ -370,277 +312,99 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    /// One case per reviewer finding. `FIXTURE…` must never survive.
+    /// Every URL in the text is reduced to scheme, host and port, whatever the
+    /// writer did around it. `FIXTURE…` must never survive.
     #[rstest]
-    // -- URLs: userinfo, query key, path secret, fragment, percent-encoding --
     #[case(
         "error sending request for url (https://user:FIXTUREPW@gw.example.com:8443/v1/chat?key=FIXTUREKEY#FIXTUREFRAG)",
-        None,
         "error sending request for url (https://gw.example.com:8443)"
     )]
     #[case(
         "HTTP 404 at https://gw.example.com/FIXTUREPATH/v1/chat/completions",
-        None,
         "HTTP 404 at https://gw.example.com"
     )]
     #[case(
         "bad https://us%65r:FIXTURE%50W@gw%2Eexample.com/%46IXTURE?k=%41",
-        None,
         "bad https://gw.example.com"
     )]
-    #[case("HTTPS://GW.Example.com/FIXTUREPATH", None, "https://gw.example.com")]
+    #[case("HTTPS://GW.Example.com/FIXTUREPATH", "https://gw.example.com")]
     #[case(
         "from http://a:FIXTUREPW@one/x?key=FIXTUREKEY to https://two:9/y, then http://[::1]:11434/FIXTUREPATH.",
-        None,
         "from http://one to https://two:9, then http://[::1]:11434."
     )]
-    // -- quotes, parentheses, brackets, JSON, Debug escapes ------------------
+    // quotes, parentheses, brackets, JSON, Debug escapes
     #[case(
         r#"{"error":{"message":"no route for 'http://gw/FIXTUREPATH?key=FIXTUREKEY' (model gpt-4o)"}}"#,
-        None,
         r#"{"error":{"message":"no route for 'http://gw' (model gpt-4o)"}}"#
     )]
     #[case(
         r#"Body: "see <http://gw/FIXTUREPATH> and [https://gw2/FIXTUREPATH?key=FIXTUREKEY]""#,
-        None,
         r#"Body: "see <http://gw> and [https://gw2]""#
     )]
     #[case(
         r#"Err(\"http://gw/FIXTUREPATH?key=FIXTUREKEY\")"#,
-        None,
         r#"Err(\"http://gw\")"#
     )]
-    // reqwest: the URL ends at the closing parenthesis, even with one inside
     #[case(
         "error sending request for url (http://gw/a)b/FIXTUREPATH?k=FIXTUREKEY): connection refused",
-        None,
         "error sending request for url (http://gw): connection refused"
     )]
-    // -- JSON escapes: Go (`&` as \u0026), PHP (`/` as \/), twice-escaped ----
+    // JSON escapes: Go (`&` as \u0026), PHP (`/` as \/), twice-escaped
     #[case(
         r#"{"error":"no route http://gw/p?a=1\u0026key=FIXTUREKEY done"}"#,
-        None,
         r#"{"error":"no route http://gw done"}"#
     )]
     #[case(
         r#"{"error":"http:\u002f\u002Fgw\u002FFIXTUREPATH\u003fkey\u003DFIXTUREKEY\u0023FIXTUREFRAG ok"}"#,
-        None,
         r#"{"error":"http://gw ok"}"#
     )]
     #[case(
         r#"{"error":"Not Found http:\/\/gw\/FIXTUREPATH\/v1\/chat"}"#,
-        None,
         r#"{"error":"Not Found http://gw"}"#
     )]
     #[case(
         r#"{"message":"{\"url\":\"http:\\/\\/gw\\/FIXTUREPATH?a=1\\u0026key=FIXTUREKEY\"}"}"#,
-        None,
         r#"{"message":"{\"url\":\"http://gw\"}"}"#
     )]
-    // an escape that is not harmless stays
-    #[case(r#"line\nbreak \u00e9 \x"#, None, r#"line\nbreak \u00e9 \x"#)]
-    // -- ' ` \ inside a path or query -----------------------------------------
-    #[case(
-        "see http://gw/it's/FIXTUREPATH?k=FIXTUREKEY end",
-        None,
-        "see http://gw end"
-    )]
-    #[case(
-        "see http://gw/a`b/FIXTUREPATH?k=FIXTUREKEY end",
-        None,
-        "see http://gw end"
-    )]
-    #[case(
-        r"see http://gw/a\b/FIXTUREPATH?k=FIXTUREKEY end",
-        None,
-        "see http://gw end"
-    )]
+    // ' ` \ inside a path or query
+    #[case("see http://gw/it's/FIXTUREPATH?k=FIXTUREKEY end", "see http://gw end")]
+    #[case("see http://gw/a`b/FIXTUREPATH?k=FIXTUREKEY end", "see http://gw end")]
+    #[case(r"see http://gw/a\b/FIXTUREPATH?k=FIXTUREKEY end", "see http://gw end")]
     #[case(
         "see 'http://gw/FIXTUREPATH' and `http://gw2/FIXTUREPATH`.",
-        None,
         "see 'http://gw' and `http://gw2`."
     )]
-    // -- the configured endpoint, as the server normalises it -----------------
-    #[case(
-        "Cannot POST http://gw.example.com/FIXTUREPATH/v1/chat/completions",
-        Some("HTTP://GW.Example.com/a/../FIXTUREPATH/./v1?key=FIXTUREKEY"),
-        "Cannot POST http://gw.example.com"
-    )]
-    #[case(
-        "Cannot POST http://gw.example.com/./FIXTUREPATH",
-        Some("http://gw.example.com/FIXTUREPATH/"),
-        "Cannot POST http://gw.example.com"
-    )]
-    // -- the endpoint's secrets without their URL ------------------------------
-    #[case(
-        "Cannot POST /FIXTUREPATH/v1/chat/completions",
-        Some("http://gw/FIXTUREPATH/v1/"),
-        "Cannot POST /<redacted>/v1/chat/completions"
-    )]
-    #[case(
-        "invalid key FIXTUREKEY for user FIXTUREUSER",
-        Some("http://FIXTUREUSER:FIXTUREPW@gw/v1?key=FIXTUREKEY"),
-        "invalid key <redacted> for user <redacted>"
-    )]
-    #[case(
-        "fragment FIXTUREFRAG, pw FIXTUREPW",
-        Some("http://u:FIXTUREPW@gw/#FIXTUREFRAG"),
-        "fragment <redacted>, pw <redacted>"
-    )]
-    // percent-encoded in the endpoint, decoded or re-encoded in the text
-    #[case(
-        "a ab/cd1234 b ab%2Fcd1234 c ab%2fcd1234",
-        Some("https://gw/ab%2Fcd1234/v1"),
-        "a <redacted> b <redacted> c <redacted>"
-    )]
-    #[case(
-        "token FIXTURE KEY&X and FIXTURE%20KEY%26X and FIXTURE+KEY%26X",
-        Some("https://gw/v1?k=FIXTURE%20KEY%26X"),
-        "token <redacted> and <redacted> and <redacted>"
-    )]
-    // generic API words in the path stay
-    #[case(
-        "POST /v1/chat/completions on /openai/v1beta/models",
-        Some("https://gw/openai/v1beta/models/chat/completions/v1/?x=1"),
-        "POST /v1/chat/completions on /openai/v1beta/models"
-    )]
-    // a quote in the endpoint, echoed escaped in a JSON body
-    #[case(
-        r#"{"error":"bad endpoint http://gw/p\"q?key=FIXTUREKEY"}"#,
-        Some("http://gw/p\"q?key=FIXTUREKEY"),
-        r#"{"error":"bad endpoint http://gw\"q?key=<redacted>"}"#
-    )]
-    #[case(
-        r#"{"error":"bad http://gw/AB\"CD123456/v1"}"#,
-        Some("http://gw/AB\"CD123456/v1"),
-        r#"{"error":"bad http://gw"}"#
-    )]
-    #[case(
-        r#"{"error":"bad endpoint not a \"url\" FIXTUREKEY"}"#,
-        Some("not a \"url\" FIXTUREKEY"),
-        r#"{"error":"bad endpoint <invalid endpoint>"}"#
-    )]
-    // -- an endpoint that is not a URL -----------------------------------------
-    #[case(
-        "Cannot parse url: not a url FIXTUREKEY. Cause:\nrelative URL without a base",
-        Some("not a url FIXTUREKEY"),
-        "Cannot parse url: <invalid endpoint>. Cause:\nrelative URL without a base"
-    )]
-    #[case(
-        "failed for gw.example.com/FIXTUREPATH?key=FIXTUREKEY (status 502)",
-        Some("gw.example.com/FIXTUREPATH?key=FIXTUREKEY"),
-        "failed for <invalid endpoint> (status 502)"
-    )]
-    #[case(
-        "Cannot parse url: http://[::1 key=FIXTUREKEY. Cause:\ninvalid IPv6 address",
-        Some("http://[::1 key=FIXTUREKEY"),
-        "Cannot parse url: <invalid endpoint>. Cause:\ninvalid IPv6 address"
-    )]
-    // a short endpoint cannot match ordinary words
-    #[case(
-        "the database is a good word",
-        Some("a"),
-        "the database is a good word"
-    )]
-    #[case(
-        "go to localhost now",
-        Some("localhost"),
-        "go to <invalid endpoint> now"
-    )]
-    #[case("go to local now", Some("local"), "go to local now")]
-    // with what genai appends, and padding around the setting
-    #[case(
-        "bad: https://gw/v1?key=FIXTUREKEY/chat/completions",
-        Some("  https://gw/v1?key=FIXTUREKEY\t"),
-        "bad: https://gw"
-    )]
-    // -- IPv6 authority ------------------------------------------------------------
-    #[case("end http://[::1]", None, "end http://[::1]")]
+    // IPv6 authority and brackets
+    #[case("end http://[::1]", "end http://[::1]")]
     #[case(
         "end (http://[::1]/x) and [http://[::1]]",
-        None,
         "end (http://[::1]) and [http://[::1]]"
     )]
     #[case(
         "connect http://[2001:db8::1]:8080/FIXTUREPATH failed",
-        None,
         "connect http://[2001:db8::1]:8080 failed"
     )]
-    #[case("see http://[::1]:11434.", None, "see http://[::1]:11434.")]
-    #[case("(https://gw/wiki/Foo_(bar))", None, "(https://gw)")]
-    // -- unchanged text -----------------------------------------------------------------
+    #[case("see http://[::1]:11434.", "see http://[::1]:11434.")]
+    #[case("(https://gw/wiki/Foo_(bar))", "(https://gw)")]
+    // an unparsable token is replaced whole
+    #[case("see http://[::1 FIXTUREKEY", "see <invalid endpoint> FIXTUREKEY")]
+    // unchanged text
     #[case(
         "HTTP 429 Too Many Requests: slow down (gpt-4o)",
-        None,
         "HTTP 429 Too Many Requests: slow down (gpt-4o)"
     )]
     #[case(
-        "HTTP 429 slow down",
-        Some("https://gw/FIXTUREPATH"),
-        "HTTP 429 slow down"
-    )]
-    #[case(
         "a :// b, 1://x, ://y, http:// alone",
-        None,
         "a :// b, 1://x, ://y, http:// alone"
     )]
-    #[case("", Some("https://gw/FIXTUREPATH"), "")]
-    #[case(
-        "naïve → https://gw/é?k=FIXTUREKEY — ok",
-        None,
-        "naïve → https://gw — ok"
-    )]
-    fn provider_text_keeps_only_what_is_safe(
-        #[case] text: &str,
-        #[case] endpoint: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let cleaned = redact_provider_text(text, endpoint);
+    #[case("", "")]
+    #[case("naïve → https://gw/é?k=FIXTUREKEY — ok", "naïve → https://gw — ok")]
+    #[case(r#"line\nbreak \u00e9 \x"#, r#"line\nbreak \u00e9 \x"#)]
+    fn urls_in_text_are_reduced(#[case] text: &str, #[case] expected: &str) {
+        let cleaned = reduce_urls(&undo_json_escapes(text));
         assert_eq!(cleaned, expected);
-        assert!(!cleaned.contains("FIXTURE"), "{cleaned}");
         // a second pass changes nothing
-        assert_eq!(redact_provider_text(&cleaned, endpoint), cleaned);
-    }
-
-    #[rstest]
-    #[case("v1", false)]
-    #[case("openai", false)]
-    #[case("completions", false)]
-    #[case("v1beta", false)]
-    #[case("chat-completions", false)]
-    #[case("abc1234", false)] // too short
-    #[case("abc12345", true)]
-    #[case("FIXTUREPATH", true)]
-    #[case("Mixedcase", true)]
-    fn path_segments_are_credentials_by_shape(#[case] segment: &str, #[case] secret: bool) {
-        assert_eq!(looks_like_credential(segment), secret);
-    }
-
-    #[test]
-    fn needles_cover_each_form_and_skip_api_words() {
-        let needles = secret_needles("https://gw/openai/v1/FIXTUREPATH?key=a%2Fb%2Fc%2Fd#frag");
-        for expected in ["FIXTUREPATH", "a%2Fb%2Fc%2Fd", "a/b/c/d", "a%2fb%2fc%2fd"] {
-            assert!(
-                needles.iter().any(|n| n == expected),
-                "{expected}: {needles:?}"
-            );
-        }
-        for generic in ["openai", "v1", "frag", "key"] {
-            assert!(
-                !needles.iter().any(|n| n == generic),
-                "{generic}: {needles:?}"
-            );
-        }
-        assert!(secret_needles("not a url").is_empty());
-    }
-
-    #[test]
-    fn the_stand_in_character_in_the_text_cannot_fake_a_redaction() {
-        let text = "a\u{1}b http://gw/\u{1}x";
-        assert_eq!(
-            redact_provider_text(text, Some("http://gw/FIXTUREPATH")),
-            "ab http://gw"
-        );
+        assert_eq!(reduce_urls(&undo_json_escapes(&cleaned)), cleaned);
     }
 
     #[test]
@@ -660,12 +424,11 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_cuts_on_a_char_boundary_after_redaction() {
+    fn the_cap_cuts_on_a_char_boundary() {
         let short = "x".repeat(MAX_LEN);
         assert_eq!(cap(short.clone()), short);
         // 'é' is two bytes: an odd limit would fall inside one
-        let long = "é".repeat(MAX_LEN);
-        let capped = cap(long);
+        let capped = cap("é".repeat(MAX_LEN));
         assert!(
             capped.ends_with(TRUNCATED),
             "{}",
@@ -675,21 +438,11 @@ mod tests {
         assert!(capped.starts_with("éé"));
     }
 
-    /// Run `f` on a worker thread and give it a generous bound: a
-    /// super-linear scan on the inputs below takes minutes, a linear one a few
-    /// milliseconds, so the bound only has to tell those apart.
-    fn within_bound<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(60))
-            .expect("redaction is not linear in the length of the text")
-    }
-
+    /// Large inputs of every shape that could make a scan super-linear. No
+    /// clock is read: a quadratic scan would take minutes here, so a regression
+    /// shows up as a test that does not finish.
     #[test]
-    fn the_cost_is_linear_whatever_the_text_holds() {
-        const ENDPOINT: &str = "https://u:FIXTUREPW@gw.example.com/FIXTUREPATH/v1/?key=FIXTUREKEY";
+    fn large_texts_of_every_shape_are_reduced() {
         let shapes: Vec<(&str, String)> = vec![
             (
                 "many urls",
@@ -707,21 +460,116 @@ mod tests {
             ),
             ("backslashes", format!("{}/x u", "\\".repeat(1_000_000))),
             ("escapes", r"\/\u0026 ".repeat(100_000)),
-            ("the endpoint", format!("{ENDPOINT} ").repeat(15_000)),
-            ("needles", "FIXTUREKEY FIXTUREPATH ".repeat(50_000)),
-            (
-                "unparsable endpoint",
-                "not a url FIXTUREKEY ".repeat(50_000),
-            ),
         ];
         for (name, text) in shapes {
-            let endpoint = if name == "unparsable endpoint" {
-                "not a url FIXTUREKEY"
-            } else {
-                ENDPOINT
-            };
-            let cleaned = within_bound(move || redact_provider_text(&text, Some(endpoint)));
+            let cleaned = reduce_urls(&undo_json_escapes(&text));
             assert!(!cleaned.contains("FIXTURE"), "{name}");
+        }
+    }
+
+    fn route_to(endpoint: &str) -> AiRoute {
+        AiRoute {
+            adapter: genai::adapter::AdapterKind::OpenAI,
+            source: crate::route::RouteSource::Config,
+            endpoint: Some(endpoint.to_string()),
+            model: "gpt-4o".to_string(),
+        }
+    }
+
+    fn model_iden() -> genai::ModelIden {
+        genai::ModelIden::new(genai::adapter::AdapterKind::OpenAI, "gpt-4o")
+    }
+
+    /// The summary is built from the variant and the route only: nothing of the
+    /// error's text (here a body that repeats the secrets) is in it.
+    #[rstest]
+    #[case(
+        genai::Error::HttpError {
+            status: reqwest_genai::StatusCode::BAD_GATEWAY,
+            canonical_reason: "Bad Gateway".into(),
+            body: "SECRETBODY".into(),
+            headers: Default::default(),
+        },
+        "HTTP error 502 (OpenAI model gpt-4o at https://gw.example.com:8443). Details are hidden"
+    )]
+    #[case(
+        genai::Error::WebModelCall {
+            model_iden: model_iden(),
+            webc_error: genai::webc::Error::ResponseFailedStatus {
+                status: reqwest_genai::StatusCode::TOO_MANY_REQUESTS,
+                body: "SECRETBODY".into(),
+                headers: Default::default(),
+            },
+        },
+        "HTTP error 429 ("
+    )]
+    #[case(
+        genai::Error::WebAdapterCall {
+            adapter_kind: genai::adapter::AdapterKind::OpenAI,
+            webc_error: genai::webc::Error::ResponseFailedNotJson {
+                content_type: "text/html".into(),
+                body: "SECRETBODY".into(),
+            },
+        },
+        "invalid response ("
+    )]
+    #[case(
+        genai::Error::StreamResponseNotSse {
+            status: reqwest_genai::StatusCode::OK,
+            content_type: "text/html".into(),
+            body: "SECRETBODY".into(),
+        },
+        "HTTP error 200 ("
+    )]
+    #[case(
+        genai::Error::ChatResponse { model_iden: model_iden(), body: serde_json::json!("SECRETBODY") },
+        "invalid response ("
+    )]
+    #[case(genai::Error::Internal("SECRETBODY".into()), "request failed (")]
+    #[case(
+        genai::Error::WebStream {
+            model_iden: model_iden(),
+            cause: "SECRETBODY".into(),
+            error: "SECRETBODY".into(),
+        },
+        "request failed ("
+    )]
+    fn the_summary_is_built_from_typed_data(#[case] err: genai::Error, #[case] expected: &str) {
+        let route = route_to("https://user:SECRETPW@gw.example.com:8443/SECRETPATH?key=SECRETKEY");
+        let text = render(&err, &route);
+        assert!(text.starts_with(expected), "{text}");
+        assert!(
+            text.contains("OpenAI model gpt-4o at https://gw.example.com:8443"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Details are hidden because ai.endpoint contains"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    #[test]
+    fn an_endpoint_that_is_not_a_url_is_an_invalid_endpoint() {
+        let err = genai::Error::Internal("Cannot parse url: not a url SECRETKEY".into());
+        let text = render(&err, &route_to("not a url SECRETKEY"));
+        assert!(
+            text.starts_with("invalid endpoint (OpenAI model gpt-4o at <invalid endpoint>)"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    #[test]
+    fn a_plain_endpoint_or_none_keeps_the_provider_text() {
+        let err = genai::Error::Internal("boom at https://gw.example.com/x?k=1 for gpt-4o".into());
+        for endpoint in ["https://gw.example.com/v1", ""] {
+            let mut route = route_to(endpoint);
+            route.endpoint = (!endpoint.is_empty()).then(|| endpoint.to_string());
+            assert_eq!(
+                render(&err, &route),
+                "Internal error: boom at https://gw.example.com for gpt-4o"
+            );
         }
     }
 }

@@ -18,7 +18,7 @@ pub mod conversation;
 pub mod key_storage;
 pub mod model_listing;
 pub mod prompt_templates;
-pub mod provider_text;
+mod provider_text;
 pub mod route;
 pub mod schema_context;
 pub mod session;
@@ -64,24 +64,13 @@ pub enum AiError {
 }
 
 impl AiError {
-    /// A failure reported by genai or reqwest. `err` is rendered, the secrets
-    /// of the configured `endpoint` and every URL in it are removed
-    /// ([`provider_text::redact_provider_text`]), the generic redaction runs
-    /// and the result is capped. The variant therefore only ever holds the
-    /// cleaned text: `Debug`, logs and every other path that prints it see no
-    /// more than `Display` does.
-    pub(crate) fn from_provider(err: &dyn std::fmt::Display, endpoint: Option<&str>) -> Self {
-        AiError::RequestFailed(provider_text(err, endpoint))
+    /// A failure reported by genai or reqwest on `route`. The variant holds
+    /// only what [`provider_text::render`] makes of it (the provider's text with
+    /// its URLs reduced, or for an endpoint that may hold credentials a summary
+    /// of typed data), so `Display`, `Debug` and logs show no more than that.
+    pub(crate) fn from_provider(err: &genai::Error, route: &route::AiRoute) -> Self {
+        AiError::RequestFailed(provider_text::render(err, route))
     }
-}
-
-/// The text of a genai or reqwest error as it may be shown or logged: see
-/// [`AiError::from_provider`]. The cap comes last: cutting before the
-/// redaction could split a secret in two.
-fn provider_text(err: &dyn std::fmt::Display, endpoint: Option<&str>) -> String {
-    provider_text::cap(dbcrust_core::password_sanitizer::redact_text(
-        &provider_text::redact_provider_text(&err.to_string(), endpoint),
-    ))
 }
 
 #[derive(Debug, Clone)]
@@ -326,7 +315,7 @@ pub(crate) fn build_client_with(
 
     let client = builder
         .build()
-        .map_err(|e| AiError::from_provider(&e, route.endpoint.as_deref()))?;
+        .map_err(|e| AiError::from_provider(&e, &route))?;
     Ok(AiClient { client, route })
 }
 
@@ -432,7 +421,7 @@ pub(crate) async fn run_agent_step_with(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     let mut stream = chat_res.stream;
     let mut text = String::new();
@@ -451,12 +440,7 @@ pub(crate) async fn run_agent_step_with(
             // Start / ReasoningChunk / ToolCallChunk / … carry no final text here;
             // the assembled tool calls arrive in End via capture_tool_calls.
             Ok(_) => {}
-            Err(e) => {
-                return Err(AiError::from_provider(
-                    &e,
-                    prepared.route.endpoint.as_deref(),
-                ));
-            }
+            Err(e) => return Err(AiError::from_provider(&e, &prepared.route)),
         }
     }
 
@@ -499,7 +483,7 @@ pub(crate) async fn generate_with(
         .client
         .exec_chat(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     Ok(AiResponse {
         content: res.first_text().unwrap_or_default().to_string(),
@@ -524,7 +508,7 @@ async fn generate_via_stream(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     let mut stream = chat_res.stream;
     let mut content = String::new();
@@ -535,12 +519,7 @@ async fn generate_via_stream(
             Ok(ChatStreamEvent::Chunk(chunk)) => content.push_str(&chunk.content),
             Ok(ChatStreamEvent::End(_)) => break,
             Ok(_) => {}
-            Err(e) => {
-                return Err(AiError::from_provider(
-                    &e,
-                    prepared.route.endpoint.as_deref(),
-                ));
-            }
+            Err(e) => return Err(AiError::from_provider(&e, &prepared.route)),
         }
     }
 
@@ -584,7 +563,7 @@ pub(crate) async fn generate_stream_with(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::from_provider(&e, prepared.route.endpoint.as_deref()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     let mut stream = chat_res.stream;
     let mut received_any = false;
@@ -610,8 +589,8 @@ pub(crate) async fn generate_stream_with(
             // Start / ReasoningChunk / other events carry no assistant text.
             Ok(_) => {}
             Err(e) => {
-                // what the consumer is sent is the cleaned text, never genai's
-                let text = provider_text(&e, prepared.route.endpoint.as_deref());
+                // what the consumer is sent is the rendered text, never genai's
+                let text = provider_text::render(&e, &prepared.route);
                 let _ = tx.send(AiStreamEvent::Error(text.clone())).await;
                 return Err(AiError::RequestFailed(text));
             }
@@ -1316,15 +1295,7 @@ mod tests {
         });
     }
 
-    // -- provider errors never show more of the endpoint than its host --------
-
-    /// Fixture secrets placed in the configured endpoint: userinfo, a path
-    /// segment, the query and the fragment.
-    const ENDPOINT_SECRETS: [&str; 4] = ["FIXTUREPW", "FIXTUREPATH", "FIXTUREKEY", "FIXTUREFRAG"];
-
-    fn endpoint_with_secrets(port: u16) -> String {
-        format!("http://user:FIXTUREPW@127.0.0.1:{port}/FIXTUREPATH/v1/?key=FIXTUREKEY#FIXTUREFRAG")
-    }
+    // -- error text and the configured endpoint --------------------------------
 
     #[derive(Clone, Copy, Debug)]
     enum Entry {
@@ -1383,213 +1354,219 @@ mod tests {
         })
     }
 
-    /// `err` as shown (`Display`) and as logged (`Debug`) holds none of the
-    /// fixture secrets, and `shown` — the useful parts — all of it.
-    fn assert_only_the_host_is_shown(err: &AiError, shown: &[&str], context: &str) {
-        for text in [err.to_string(), format!("{err:?}")] {
-            for secret in ENDPOINT_SECRETS {
-                assert!(!text.contains(secret), "{context}: {secret} in {text}");
-            }
-            for part in shown {
-                assert!(text.contains(part), "{context}: no {part:?} in {text}");
-            }
-        }
-    }
-
-    /// The `AiStreamEvent::Error` texts of `events` hold none of the secrets.
-    fn assert_stream_errors_are_clean(events: &[AiStreamEvent]) {
+    /// The text of `err` (`Display` and `Debug`) and of every error event sent
+    /// to a stream consumer.
+    fn shown_texts(err: &AiError, events: &[AiStreamEvent]) -> Vec<String> {
+        let mut texts = vec![err.to_string(), format!("{err:?}")];
         for event in events {
             if let AiStreamEvent::Error(text) = event {
-                assert!(ENDPOINT_SECRETS.iter().all(|s| !text.contains(s)), "{text}");
+                texts.push(text.clone());
+            }
+        }
+        texts
+    }
+
+    /// The port a connection to `127.0.0.1` is refused on at once on every
+    /// platform (a bound but non-listening socket is not: macOS drops the SYN).
+    const REFUSED_PORT: u16 = 1;
+
+    /// Endpoints that are not plain, each spelling a reviewer used: `{p}` is
+    /// the port, every secret contains `FIXTURE`.
+    const SECRET_ENDPOINTS: [&str; 15] = [
+        "http://user:FIXTUREPW@127.0.0.1:{p}/v1/",
+        "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY",
+        "http://127.0.0.1:{p}/v1/?api-version=x&key=FIXTUREKEY",
+        "http://127.0.0.1:{p}/v1/#FIXTUREFRAG",
+        "http://127.0.0.1:{p}/sk-FIXTUREPATH/v1/",
+        "http://127.0.0.1:{p}/FIXTUREPATH1234567890/v1/",
+        "http://127.0.0.1:{p}/FIXTURE%50ATH/v1/",
+        "http://us%65r:FIXTURE%50W@127.0.0.1:{p}/v1/",
+        "http://127.0.0.1:{p}/it's-FIXTUREPATH/v1/",
+        "http://127.0.0.1:{p}/a`b-FIXTUREPATH/v1/",
+        "http://127.0.0.1:{p}/FIXTURE\tPATH/v1/",
+        "gw.example.invalid:{p}/FIXTUREPATH/v1",
+        "Localhost:{p}/FIXTUREPATH/v1",
+        "not a url FIXTUREPW FIXTUREPATH FIXTUREKEY FIXTUREFRAG",
+        "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY#FIXTUREFRAG",
+    ];
+
+    /// What a gateway puts in an error body: the endpoint raw, JSON-escaped
+    /// (`\/` as PHP writes it, `&` as Go does), percent-encoded and its
+    /// path alone.
+    fn echoes(endpoint: &str) -> Vec<String> {
+        let path = endpoint.splitn(4, '/').nth(3).unwrap_or(endpoint);
+        let percent = endpoint
+            .bytes()
+            .map(|b| match b {
+                b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+                b => format!("%{b:02X}"),
+            })
+            .collect::<String>();
+        vec![
+            endpoint.to_string(),
+            endpoint.replace('/', "\\/").replace('&', "\\u0026"),
+            percent,
+            format!("Cannot POST /{path}"),
+        ]
+    }
+
+    fn error_body(status: &str, message: &str) -> Vec<u8> {
+        let body = serde_json::json!({"error": {"message": message}}).to_string();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// For an endpoint that is not plain no provider text is shown at all: only
+    /// the summary, with the host.
+    fn assert_summary_only(err: &AiError, events: &[AiStreamEvent], endpoint: &str, ctx: &str) {
+        let shown = route::display_endpoint(endpoint);
+        for text in shown_texts(err, events) {
+            assert!(!text.contains("FIXTURE"), "{ctx}: {text}");
+            assert!(!text.contains("ECHOMARK"), "{ctx}: {text}");
+            assert!(text.contains("Details are hidden"), "{ctx}: {text}");
+            assert!(text.contains(&shown), "{ctx}: no {shown} in {text}");
+            assert!(text.contains("gpt-4o"), "{ctx}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_with_a_secret_endpoint_shows_only_the_host() {
+        // one endpoint per kind of secret: Windows takes about two seconds to
+        // report each refusal, and the rest of the table goes through the
+        // gateway test below
+        for template in [
+            "http://user:FIXTUREPW@127.0.0.1:{p}/v1/",
+            "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY",
+            "http://127.0.0.1:{p}/v1/#FIXTUREFRAG",
+            "http://127.0.0.1:{p}/sk-FIXTUREPATH/v1/",
+        ] {
+            let endpoint = template.replace("{p}", &REFUSED_PORT.to_string());
+            for entry in ENTRIES {
+                let (err, events) = failure_of(entry, &endpoint);
+                let ctx = format!("{entry:?} {template:?}");
+                assert!(matches!(err, AiError::RequestFailed(_)), "{ctx}: {err:?}");
+                assert_summary_only(&err, &events, &endpoint, &ctx);
+                assert!(
+                    err.to_string().contains("cannot connect (OpenAI"),
+                    "{ctx}: {err}"
+                );
             }
         }
     }
 
     #[test]
-    fn a_refused_connection_does_not_show_the_endpoint_secrets() {
-        // bound but never listening: connecting is refused, and the port stays
-        // ours until the end of the test (a released port could be reused)
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let host = format!("http://127.0.0.1:{port}");
-        for entry in ENTRIES {
-            let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
-            assert!(
-                matches!(err, AiError::RequestFailed(_)),
-                "{entry:?}: {err:?}"
-            );
-            assert_only_the_host_is_shown(
-                &err,
-                &[&host, "error sending request"],
-                &format!("{entry:?}"),
-            );
-            assert_stream_errors_are_clean(&events);
-        }
-        drop(socket);
-    }
-
-    /// A gateway answers with an error whose body echoes the URL it was
-    /// called on, the way different servers write it.
-    #[rstest::rstest]
-    #[case::plain_404("404 Not Found", "/FIXTUREPATH/v1/", "{url}", "")]
-    // Go escapes `&` as &, PHP escapes `/` as \/
-    #[case::go_ampersand("502 Bad Gateway", "/FIXTUREPATH/v1/", "{url}", "go")]
-    #[case::php_slashes("502 Bad Gateway", "/FIXTUREPATH/v1/", "{url}", "php")]
-    #[case::ampersand_in_html("502 Bad Gateway", "/FIXTUREPATH/v1/", "{url}", "html")]
-    // an apostrophe, a backtick and a backslash in the path
-    #[case::apostrophe("404 Not Found", "/it's-FIXTUREPATH/v1/", "{url}", "")]
-    #[case::backtick("404 Not Found", "/a`b-FIXTUREPATH/v1/", "{url}", "")]
-    // the path alone, as a router prints it
-    #[case::path_alone("404 Not Found", "/FIXTUREPATH/v1/", "{base} Cannot POST {path}", "")]
-    fn a_failed_response_that_echoes_the_url_does_not_show_the_endpoint_secrets(
-        #[case] status: &'static str,
-        #[case] path: &'static str,
-        #[case] echo: &'static str,
-        #[case] escape: &'static str,
-    ) {
+    fn a_gateway_echoing_a_secret_endpoint_is_never_quoted() {
         use std::sync::atomic::Ordering;
-        for entry in ENTRIES {
-            let (port, stop, server) = serve_one_with(move |port| {
-                let url = format!(
-                    "http://user:FIXTUREPW@127.0.0.1:{port}{path}chat/completions?a=1&key=FIXTUREKEY#FIXTUREFRAG"
-                );
-                let message = echo
-                    .replace("{url}", &url)
-                    .replace("{base}", &format!("http://127.0.0.1:{port}"))
-                    .replace("{path}", path);
-                let message = match escape {
-                    "go" => message.replace('&', "\\u0026"),
-                    "php" => message.replace('/', "\\/"),
-                    "html" => message.replace('&', "&amp;"),
-                    _ => message,
-                };
-                let body = format!(r#"{{"error":{{"message":"{message} for model gpt-4o"}}}}"#);
-                format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .into_bytes()
-            });
-            let endpoint =
-                format!("http://user:FIXTUREPW@127.0.0.1:{port}{path}?key=FIXTUREKEY#FIXTUREFRAG");
-            let (err, events) = failure_of(entry, &endpoint);
-            stop.store(true, Ordering::SeqCst);
-            let head = server.join().unwrap().expect("the server got a request");
-            assert!(
-                head.contains("FIXTUREPATH"),
-                "{entry:?}: the request went to the endpoint: {head}"
-            );
-
-            // the status, the provider's message, the model and the host stay
-            let host = format!("http://127.0.0.1:{port}");
-            let code = &status[..3];
-            assert_only_the_host_is_shown(
-                &err,
-                &[&host, code, "for model gpt-4o"],
-                &format!("{entry:?}"),
-            );
-            assert_stream_errors_are_clean(&events);
+        for template in SECRET_ENDPOINTS {
+            for entry in ENTRIES {
+                for echo in 0..4 {
+                    let t = template.to_string();
+                    let (port, stop, server) = serve_one_with(move |port| {
+                        let endpoint = t.replace("{p}", &port.to_string());
+                        error_body(
+                            "502 Bad Gateway",
+                            &format!("ECHOMARK {}", echoes(&endpoint)[echo]),
+                        )
+                    });
+                    let endpoint = template.replace("{p}", &port.to_string());
+                    let (err, events) = failure_of(entry, &endpoint);
+                    stop.store(true, Ordering::SeqCst);
+                    server.join().unwrap();
+                    let ctx = format!("{entry:?} {template:?} echo {echo}");
+                    assert_summary_only(&err, &events, &endpoint, &ctx);
+                }
+            }
         }
     }
 
     #[test]
-    fn an_error_in_the_middle_of_a_stream_does_not_show_the_endpoint_secrets() {
+    fn a_failed_stream_with_a_secret_endpoint_shows_only_the_host() {
         use std::sync::atomic::Ordering;
         for entry in [Entry::AgentStep, Entry::Generate, Entry::GenerateStream] {
             let (port, stop, server) = serve_one_with(|port| {
-                // a valid chunk first, then the provider fails
+                // a valid chunk first, then the provider fails and quotes the URL
                 let chunk = r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}"#;
                 let error = format!(
-                    r#"data: {{"error":{{"message":"upstream at {} failed","type":"server_error"}}}}"#,
-                    endpoint_with_secrets(port)
+                    r#"data: {{"error":{{"message":"ECHOMARK upstream at http://user:FIXTUREPW@127.0.0.1:{port}/FIXTUREPATH?key=FIXTUREKEY failed","type":"server_error"}}}}"#
                 );
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}\n\n{error}\n\n"
                 )
                 .into_bytes()
             });
-            let (err, events) = failure_of(entry, &endpoint_with_secrets(port));
+            let endpoint = format!("http://user:FIXTUREPW@127.0.0.1:{port}/v1/?key=FIXTUREKEY");
+            let (err, events) = failure_of(entry, &endpoint);
             stop.store(true, Ordering::SeqCst);
             server.join().unwrap();
-            let host = format!("http://127.0.0.1:{port}");
-            assert_only_the_host_is_shown(&err, &[&host, "failed"], &format!("{entry:?}"));
+            assert_summary_only(&err, &events, &endpoint, &format!("{entry:?}"));
             if matches!(entry, Entry::GenerateStream) {
                 assert!(
                     matches!(events.first(), Some(AiStreamEvent::TextDelta(t)) if t == "partial"),
                     "the chunk before the failure reached the consumer: {events:?}"
                 );
-                let sent: Vec<&String> = events
+                let errors = events
                     .iter()
-                    .filter_map(|e| match e {
-                        AiStreamEvent::Error(text) => Some(text),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(sent.len(), 1, "{events:?}");
-                assert!(sent[0].contains(&host), "{}", sent[0]);
-                assert!(
-                    ENDPOINT_SECRETS.iter().all(|s| !sent[0].contains(s)),
-                    "{}",
-                    sent[0]
-                );
+                    .filter(|e| matches!(e, AiStreamEvent::Error(_)))
+                    .count();
+                assert_eq!(errors, 1, "{events:?}");
             }
         }
     }
 
-    #[test]
-    fn an_endpoint_that_is_not_a_url_is_not_printed() {
-        // genai prints the base URL it cannot parse ("Cannot parse url: …")
-        let endpoint = "not a url FIXTUREPW FIXTUREPATH FIXTUREKEY FIXTUREFRAG";
+    /// Plain endpoints: the provider's text is shown, its URLs reduced.
+    #[rstest::rstest]
+    #[case::openai_like("/v1/")]
+    #[case::azure_deployment("/openai/deployments/my-gpt4o-prod?api-version=2024-02-01")]
+    #[case::project_path("/api/projects/my-project/openai/v1/")]
+    fn a_plain_endpoint_keeps_the_provider_message(#[case] path: &'static str) {
+        use std::sync::atomic::Ordering;
         for entry in ENTRIES {
-            let (err, _) = failure_of(entry, endpoint);
-            assert_only_the_host_is_shown(&err, &[], &format!("{entry:?}"));
-            if !matches!(entry, Entry::Listing) {
+            let (port, stop, server) = serve_one_with(move |port| {
+                error_body(
+                    "404 Not Found",
+                    &format!(
+                        "The API deployment my-gpt4o-prod (api-version 2024-02-01) for model gpt-4o does not exist, see http://127.0.0.1:{port}/openai/docs?key=ECHOKEY"
+                    ),
+                )
+            });
+            let endpoint = format!("http://127.0.0.1:{port}{path}");
+            assert!(route::endpoint_is_plain(&endpoint), "{endpoint}");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            for text in shown_texts(&err, &events) {
+                let ctx = format!("{entry:?} {path}: {text}");
+                assert!(text.contains("404"), "{ctx}");
+                assert!(text.contains("The API deployment my-gpt4o-prod"), "{ctx}");
+                assert!(text.contains("api-version 2024-02-01"), "{ctx}");
+                assert!(text.contains("for model gpt-4o"), "{ctx}");
+                // the URL the provider quoted is cut to its host
+                assert!(text.contains(&format!("http://127.0.0.1:{port}")), "{ctx}");
                 assert!(
-                    err.to_string().contains("<invalid endpoint>"),
-                    "{entry:?}: {err}"
+                    !text.contains("ECHOKEY") && !text.contains("/openai/docs"),
+                    "{ctx}"
                 );
+                assert!(!text.contains("Details are hidden"), "{ctx}");
             }
         }
     }
 
     #[test]
-    fn the_provider_error_text_is_capped_after_the_redaction() {
-        // longer than the cap with the secret URL, shorter without it: cutting
-        // first would drop the tail, redacting first keeps all of it
-        let secret = "https://u:FIXTUREPW@gw/FIXTUREPATH?key=FIXTUREKEY";
-        let text = format!("{}{secret} tail", "é".repeat(8180));
-        let err = AiError::from_provider(&text, None);
-        let AiError::RequestFailed(shown) = &err else {
-            panic!("{err:?}")
-        };
-        assert!(
-            !shown.contains("FIXTURE") && shown.contains("https://gw tail"),
-            "{shown}"
-        );
-        let long = AiError::from_provider(&"é".repeat(100_000), None);
-        let AiError::RequestFailed(shown) = &long else {
-            panic!("{long:?}")
-        };
-        assert!(
-            shown.len() < 17 * 1024 && shown.ends_with("[truncated]"),
-            "{}",
-            shown.len()
-        );
-    }
-
-    #[test]
-    fn the_provider_error_text_holds_no_raw_url_in_the_variant() {
-        // the variant is cleaned where it is built, so a path that prints it
-        // some other way (Debug, a log line) shows nothing more
-        let err = AiError::from_provider(
-            &"error sending request for url (https://u:FIXTUREPW@gw/FIXTUREPATH?key=FIXTUREKEY)",
-            Some("https://u:FIXTUREPW@gw/FIXTUREPATH?key=FIXTUREKEY"),
-        );
-        let AiError::RequestFailed(text) = &err else {
-            panic!("{err:?}")
-        };
-        assert_eq!(text, "error sending request for url (https://gw)");
-        assert!(!format!("{err:?}").contains("FIXTURE"));
+    fn a_plain_endpoint_that_refuses_the_connection_names_the_host() {
+        let endpoint = format!("http://127.0.0.1:{REFUSED_PORT}/v1/");
+        for entry in ENTRIES {
+            let (err, events) = failure_of(entry, &endpoint);
+            for text in shown_texts(&err, &events) {
+                assert!(
+                    text.contains(&format!("http://127.0.0.1:{REFUSED_PORT}")),
+                    "{text}"
+                );
+                assert!(!text.contains("invalid endpoint"), "{text}");
+                assert!(!text.contains("Details are hidden"), "{text}");
+            }
+        }
     }
 }

@@ -165,10 +165,9 @@ fn init_logging() {
     // stderr only: the service manager captures it. No SQL text and no
     // secrets are logged by default: sqlx's own statement logging (slow
     // statement warnings carry the SQL) is switched off unless RUST_LOG
-    // says otherwise. genai stays off whatever RUST_LOG says (`log_filter`).
-    let filter = tracing_subscriber::EnvFilter::new(crate::log_filter::broker_directives(
-        std::env::var("RUST_LOG").ok().as_deref(),
-    ));
+    // says otherwise.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,sqlx=off"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
