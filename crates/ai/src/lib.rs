@@ -1096,7 +1096,25 @@ mod tests {
             conn.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
             let mut data = Vec::new();
             let mut buf = [0u8; 4096];
-            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+            // the head, then the body its Content-Length announces: replying
+            // (and closing) with request bytes unread resets the connection on
+            // Windows and macOS before the client has read the answer
+            let mut total = None;
+            loop {
+                if total.is_none()
+                    && let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    total = Some(end + 4 + length);
+                }
+                if total.is_some_and(|t| data.len() >= t) {
+                    break;
+                }
                 let n = conn.read(&mut buf).ok()?;
                 if n == 0 {
                     break;
@@ -1428,7 +1446,8 @@ mod tests {
             assert!(!text.contains("ECHOMARK"), "{ctx}: {text}");
             assert!(text.contains("Details are hidden"), "{ctx}: {text}");
             assert!(text.contains(&shown), "{ctx}: no {shown} in {text}");
-            assert!(text.contains("gpt-4o"), "{ctx}: {text}");
+            // the model can equal a deployment id or come from a listing
+            assert!(!text.contains("gpt-4o"), "{ctx}: {text}");
         }
     }
 
@@ -1477,6 +1496,79 @@ mod tests {
                     server.join().unwrap();
                     let ctx = format!("{entry:?} {template:?} echo {echo}");
                     assert_summary_only(&err, &events, &endpoint, &ctx);
+                    // the status comes from the typed error, wherever genai
+                    // wrapped it
+                    if route::display_endpoint(&endpoint) != route::INVALID_ENDPOINT {
+                        for text in shown_texts(&err, &events) {
+                            assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kind and status of a failure come from the typed error through all four
+    /// entry points, however genai wrapped it (the streaming ones box it).
+    #[rstest::rstest]
+    #[case::unauthorized("401 Unauthorized", "application/json", "HTTP error 401 (")]
+    #[case::rate_limited("429 Too Many Requests", "application/json", "HTTP error 429 (")]
+    #[case::bad_gateway("502 Bad Gateway", "application/json", "HTTP error 502 (")]
+    fn a_failure_status_survives_in_the_summary(
+        #[case] status: &'static str,
+        #[case] content_type: &'static str,
+        #[case] expected: &'static str,
+    ) {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(move |_| {
+                let body = r#"{"error":{"message":"ECHOMARK"}}"#;
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/v1/?key=FIXTUREKEY");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?} {status}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            for text in shown_texts(&err, &events) {
+                assert!(text.contains(expected), "{ctx}: {text}");
+            }
+        }
+    }
+
+    /// A 200 that is not what the client asked for is an invalid response, not
+    /// an HTTP error. Streaming reports the status (genai keeps it); the
+    /// non-streaming call has none to report.
+    #[test]
+    fn an_html_page_with_status_200_is_an_invalid_response() {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|_| {
+                let body = "<html>FIXTUREPATH ECHOMARK</html>";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/v1/?key=FIXTUREKEY");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            for text in shown_texts(&err, &events) {
+                assert!(!text.contains("HTTP error"), "{ctx}: {text}");
+                assert!(text.contains("invalid response"), "{ctx}: {text}");
+            }
+            if matches!(entry, Entry::AgentStep | Entry::GenerateStream) {
+                for text in shown_texts(&err, &events) {
+                    assert!(text.contains("invalid response 200 ("), "{ctx}: {text}");
                 }
             }
         }

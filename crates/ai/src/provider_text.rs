@@ -13,20 +13,25 @@
 //!   redaction, then a 16 KiB cap. The status, the provider's message and the
 //!   model name stay.
 //! - **anything else**: no provider text at all, only a summary built from typed
-//!   data (the error kind, the HTTP status, the adapter, the model and the
-//!   endpoint's scheme, host and port).
+//!   data (the error kind, the HTTP status, the adapter and the endpoint's
+//!   scheme, host and port; not the model, which can equal a deployment id or
+//!   come from the gateway's own listing).
 //!
-//! What is **not** covered: a secret a provider echoes that is not in the
-//! endpoint (the generic redaction handles key-shaped text only), and a
-//! word-like short path segment of a plain endpoint, which a provider message
-//! can repeat.
+//! An endpoint genai ignores for the route ([`AiRoute::endpoint_is_ignored`])
+//! is never contacted: its errors take the plain path.
+//!
+//! What is **not** covered: a secret a provider echoes that is not in
+//! `ai.endpoint` (the generic redaction handles key-shaped text only; this
+//! includes endpoints genai reads from `OMLX_ENDPOINT` or `GENAI_<N>_ENDPOINT`),
+//! and a word-like short path segment of a plain endpoint, which a provider
+//! message can repeat.
 //!
 //! Library users of `dbcrust-ai` who install their own `tracing` subscriber
 //! should switch the `genai` target off (`genai=off`): genai logs the raw error
 //! — URL, response bodies, stream frames — before this module sees it. The
 //! `dbcrust` binary does that.
 
-use crate::route::{AiRoute, INVALID_ENDPOINT, display_endpoint, endpoint_is_plain};
+use crate::route::{AiRoute, INVALID_ENDPOINT, display_endpoint, endpoint_is_plain, url_origin};
 use std::borrow::Cow;
 
 /// Longest text kept, in bytes (the bound is on a char boundary).
@@ -36,7 +41,9 @@ const TRUNCATED: &str = " … [truncated]";
 /// `err` as it may be shown: see the module documentation.
 pub(crate) fn render(err: &genai::Error, route: &AiRoute) -> String {
     match route.endpoint.as_deref() {
-        Some(endpoint) if !endpoint_is_plain(endpoint) => summary(err, route, endpoint),
+        Some(endpoint) if !endpoint_is_plain(endpoint) && !route.endpoint_is_ignored() => {
+            summary(err, route, endpoint)
+        }
         _ => cap(dbcrust_core::password_sanitizer::redact_text(&reduce_urls(
             &undo_json_escapes(&err.to_string()),
         ))),
@@ -57,10 +64,10 @@ enum Kind {
 
 fn summary(err: &genai::Error, route: &AiRoute, endpoint: &str) -> String {
     let shown = display_endpoint(endpoint);
-    let kind = if shown == INVALID_ENDPOINT {
-        Kind::InvalidEndpoint
+    let (kind, status) = if shown == INVALID_ENDPOINT {
+        (Kind::InvalidEndpoint, None)
     } else {
-        classify(err)
+        typed(err)
     };
     let what = match kind {
         Kind::CannotConnect => "cannot connect",
@@ -70,52 +77,53 @@ fn summary(err: &genai::Error, route: &AiRoute, endpoint: &str) -> String {
         Kind::InvalidEndpoint => "invalid endpoint",
         Kind::Other => "request failed",
     };
-    let status = match status_of(err) {
-        Some(code) => format!(" {code}"),
-        None => String::new(),
-    };
+    let status = status.map(|code| format!(" {code}")).unwrap_or_default();
     format!(
-        "{what}{status} ({} model {} at {shown}). Details are hidden because ai.endpoint \
-         contains a query, credentials or an unusual path. Keep the API key out of the URL \
-         (\\ai setup) to see them.",
-        route.adapter.as_str(),
-        route.model
+        "{what}{status} ({} at {shown}). Details are hidden because ai.endpoint contains a \
+         query, credentials or an unusual path. Keep the API key out of the URL (\\ai setup) \
+         to see them.",
+        route.adapter.as_str()
     )
 }
 
-fn status_of(err: &genai::Error) -> Option<u16> {
-    match err {
-        genai::Error::StreamResponseNotSse { status, .. } => Some(status.as_u16()),
-        _ => err.status().map(|s| s.as_u16()),
-    }
-}
-
-/// The kind of a failure from its variants only, never from its text.
-fn classify(err: &genai::Error) -> Kind {
+/// The kind of a failure and its HTTP status, from its variants only, never
+/// from its text. genai boxes what went wrong while streaming (its own
+/// `HttpError`/`StreamResponseNotSse`, its `StreamTimeout`, a reqwest error)
+/// inside `WebStream`, so the cause chain is walked for those.
+fn typed(err: &genai::Error) -> (Kind, Option<u16>) {
     use genai::Error as E;
+    let status = |s: reqwest_genai::StatusCode| Some(s.as_u16());
     match err {
         E::WebModelCall { webc_error, .. } | E::WebAdapterCall { webc_error, .. } => {
-            classify_webc(webc_error)
+            (classify_webc(webc_error), err.status().and_then(status))
         }
         E::WebStream { error, .. } => {
             let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&**error);
             while let Some(c) = cause {
+                if let Some(e) = c.downcast_ref::<E>() {
+                    return typed(e);
+                }
+                if c.is::<genai::webc::StreamTimeout>() {
+                    return (Kind::Timeout, None);
+                }
                 if let Some(e) = c.downcast_ref::<reqwest_genai::Error>() {
-                    return classify_reqwest(e);
+                    return (classify_reqwest(e), e.status().and_then(status));
                 }
                 cause = c.source();
             }
-            Kind::Other
+            (Kind::Other, None)
         }
-        E::HttpError { .. } | E::StreamResponseNotSse { .. } => Kind::HttpStatus,
+        E::HttpError { status: code, .. } => (Kind::HttpStatus, status(*code)),
+        // a success status with a body that is not an event stream
+        E::StreamResponseNotSse { status: code, .. } => (Kind::InvalidResponse, status(*code)),
         E::StreamParse { .. }
         | E::ChatResponse { .. }
         | E::ChatResponseGeneration { .. }
         | E::NoChatResponse { .. }
         | E::InvalidJsonResponseElement { .. }
         | E::JsonValueExt(_)
-        | E::SerdeJson(_) => Kind::InvalidResponse,
-        _ => Kind::Other,
+        | E::SerdeJson(_) => (Kind::InvalidResponse, None),
+        _ => (Kind::Other, None),
     }
 }
 
@@ -240,7 +248,7 @@ fn reduce_urls(text: &str) -> String {
             continue; // "http://" alone: prose, not a URL
         }
         out.push_str(&text[pos..start]);
-        out.push_str(&display_endpoint(&text[start..end]));
+        out.push_str(&url_origin(&text[start..end]));
         pos = end;
         from = end;
     }
@@ -388,6 +396,8 @@ mod tests {
     #[case("(https://gw/wiki/Foo_(bar))", "(https://gw)")]
     // an unparsable token is replaced whole
     #[case("see http://[::1 FIXTUREKEY", "see <invalid endpoint> FIXTUREKEY")]
+    // another scheme in a provider's text stays readable
+    #[case("model hf://org/FIXTUREPATH not found", "model hf://org not found")]
     // unchanged text
     #[case(
         "HTTP 429 Too Many Requests: slow down (gpt-4o)",
@@ -490,7 +500,7 @@ mod tests {
             body: "SECRETBODY".into(),
             headers: Default::default(),
         },
-        "HTTP error 502 (OpenAI model gpt-4o at https://gw.example.com:8443). Details are hidden"
+        "HTTP error 502 (OpenAI at https://gw.example.com:8443). Details are hidden"
     )]
     #[case(
         genai::Error::WebModelCall {
@@ -519,7 +529,49 @@ mod tests {
             content_type: "text/html".into(),
             body: "SECRETBODY".into(),
         },
-        "HTTP error 200 ("
+        "invalid response 200 ("
+    )]
+    // what genai boxes inside WebStream
+    #[case(
+        genai::Error::WebStream {
+            model_iden: model_iden(),
+            cause: "SECRETBODY".into(),
+            error: Box::new(genai::Error::HttpError {
+                status: reqwest_genai::StatusCode::UNAUTHORIZED,
+                canonical_reason: "Unauthorized".into(),
+                body: "SECRETBODY".into(),
+                headers: Default::default(),
+            }),
+        },
+        "HTTP error 401 ("
+    )]
+    #[case(
+        genai::Error::WebStream {
+            model_iden: model_iden(),
+            cause: "SECRETBODY".into(),
+            error: Box::new(genai::Error::StreamResponseNotSse {
+                status: reqwest_genai::StatusCode::OK,
+                content_type: "text/html".into(),
+                body: "SECRETBODY".into(),
+            }),
+        },
+        "invalid response 200 ("
+    )]
+    #[case(
+        genai::Error::WebStream {
+            model_iden: model_iden(),
+            cause: "SECRETBODY".into(),
+            error: Box::new(genai::webc::StreamTimeout::Read),
+        },
+        "timed out ("
+    )]
+    #[case(
+        genai::Error::WebStream {
+            model_iden: model_iden(),
+            cause: "SECRETBODY".into(),
+            error: Box::new(genai::webc::StreamTimeout::Headers),
+        },
+        "timed out ("
     )]
     #[case(
         genai::Error::ChatResponse { model_iden: model_iden(), body: serde_json::json!("SECRETBODY") },
@@ -539,7 +591,12 @@ mod tests {
         let text = render(&err, &route);
         assert!(text.starts_with(expected), "{text}");
         assert!(
-            text.contains("OpenAI model gpt-4o at https://gw.example.com:8443"),
+            text.contains("(OpenAI at https://gw.example.com:8443)"),
+            "{text}"
+        );
+        // the model can equal a deployment id or come from the gateway's list
+        assert!(
+            !text.contains("gpt-4o") && !text.contains("model"),
             "{text}"
         );
         assert!(
@@ -554,7 +611,7 @@ mod tests {
         let err = genai::Error::Internal("Cannot parse url: not a url SECRETKEY".into());
         let text = render(&err, &route_to("not a url SECRETKEY"));
         assert!(
-            text.starts_with("invalid endpoint (OpenAI model gpt-4o at <invalid endpoint>)"),
+            text.starts_with("invalid endpoint (OpenAI at <invalid endpoint>)"),
             "{text}"
         );
         assert!(!text.contains("SECRET"), "{text}");
@@ -571,5 +628,19 @@ mod tests {
                 "Internal error: boom at https://gw.example.com for gpt-4o"
             );
         }
+    }
+
+    #[test]
+    fn an_endpoint_genai_ignores_is_never_summarised() {
+        // Z.AI's chat requests go to its own host: the configured endpoint was
+        // never contacted, so the summary would name a host that was not
+        let mut route = route_to("https://user:SECRETPW@gw.example.com/SECRETPATH");
+        route.adapter = genai::adapter::AdapterKind::Zai;
+        assert!(route.endpoint_is_ignored());
+        let err = genai::Error::Internal("boom at https://api.z.ai/x".into());
+        assert_eq!(
+            render(&err, &route),
+            "Internal error: boom at https://api.z.ai"
+        );
     }
 }

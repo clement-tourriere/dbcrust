@@ -76,13 +76,28 @@ impl std::fmt::Debug for AiRoute {
     }
 }
 
-/// An endpoint reduced to scheme, host and port. The userinfo, path and query
-/// of a configured endpoint can hold credentials (`https://user:pass@gw/…`,
-/// `?token=…`), so `\ai provider`, `\ai status` and `Debug` go through this
-/// and never show the raw string. Error text from genai or reqwest follows
-/// [`endpoint_is_plain`] and [`crate::provider_text`].
+/// An `http(s)` endpoint reduced to scheme, host and port. The userinfo, path
+/// and query of a configured endpoint can hold credentials
+/// (`https://user:pass@gw/…`, `?token=…`), so `\ai provider`, `\ai status`,
+/// warnings, `Debug` and the error summary go through this and never show the
+/// raw string. Anything that is not an `http(s)` URL with a host (another
+/// scheme's "host" could be a secret) shows as `<invalid endpoint>`. Error text
+/// from genai or reqwest follows [`endpoint_is_plain`] and
+/// [`crate::provider_text`].
 pub fn display_endpoint(endpoint: &str) -> String {
-    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+    let shown = url_origin(endpoint);
+    if shown.starts_with("http://") || shown.starts_with("https://") {
+        shown
+    } else {
+        INVALID_ENDPOINT.to_string()
+    }
+}
+
+/// Any URL reduced to `scheme://host[:port]`, or `<invalid endpoint>`. For text
+/// a provider wrote (`hf://org/model` stays readable there); an endpoint the
+/// user configured goes through [`display_endpoint`].
+pub(crate) fn url_origin(url: &str) -> String {
+    let Ok(url) = url::Url::parse(url.trim()) else {
         return INVALID_ENDPOINT.to_string();
     };
     match url.host_str() {
@@ -104,36 +119,50 @@ const KEY_PREFIXES: [&str; 9] = [
 
 /// Whether the configured `endpoint` is one whose error text may be shown
 /// (see [`crate::provider_text`]): only then does a provider's own message,
-/// with its URLs reduced, reach the user. True only for an `http(s)` URL with a
-/// host and
-/// - no userinfo and no fragment;
+/// with its URLs reduced, reach the user. It is judged as typed, not as the URL
+/// parser normalises it (a gateway can echo the text it was given): true only
+/// for an `http(s)` URL with a host and
+/// - no `@` in the authority (an empty userinfo included), no backslash, no
+///   fragment;
 /// - no query, except Azure's single `api-version=<[0-9A-Za-z.-], at most 32>`;
-/// - no path segment that could be a credential: one with a character outside
-///   `[A-Za-z0-9._~-]` (a percent-escape included), a known key prefix such as
-///   `sk-`, or at least 16 characters and a digit.
+/// - no path segment, as typed, that could be a credential: one with a
+///   character outside `[A-Za-z0-9._~-]` (a percent-escape included), a known
+///   key prefix such as `sk-`, at least 16 characters and a digit, or `.`/`..`.
 ///
 /// A scheme-less `host:8443/SECRET/v1` is not a URL with a host, so it fails.
 pub fn endpoint_is_plain(endpoint: &str) -> bool {
-    // the URL parser silently drops tabs and newlines: refuse them up front
+    // the URL parser silently drops tabs and newlines and reads `\` as `/`
     if endpoint.is_empty()
         || endpoint
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
         return false;
     }
     let Ok(url) = url::Url::parse(endpoint) else {
         return false;
     };
-    matches!(url.scheme(), "http" | "https")
+    let ok = matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
-        && url.query().is_none_or(is_api_version)
-        && url
-            .path_segments()
-            .is_some_and(|mut segments| segments.all(|s| !could_be_credential(s)))
+        && url.query().is_none_or(is_api_version);
+    if !ok {
+        return false;
+    }
+    // the raw text: `scheme://authority[/path][?query]`
+    let Some((_, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && path
+            .split('/')
+            .skip(1)
+            .all(|s| s != "." && s != ".." && !could_be_credential(s))
 }
 
 fn is_api_version(query: &str) -> bool {
@@ -1022,6 +1051,10 @@ mod tests {
     #[case("https://gw.example.com/path?api_key=abc", "https://gw.example.com")]
     #[case("http://[::1]:11434/", "http://[::1]:11434")]
     #[case("not a url s3cret", "<invalid endpoint>")]
+    // a scheme other than http(s) may carry a secret as its "host"
+    #[case("hf://s3cret/model", "<invalid endpoint>")]
+    #[case("ftp://gw.example.com/x", "<invalid endpoint>")]
+    #[case("file:///tmp/s3cret", "<invalid endpoint>")]
     #[case("s3cret-token", "<invalid endpoint>")]
     fn display_endpoint_shows_scheme_host_and_port_only(
         #[case] endpoint: &str,
@@ -1150,6 +1183,19 @@ mod tests {
     #[case("https://gw.example.com/it's/v1", false)]
     #[case("https://gw.example.com/a,b/v1", false)]
     #[case("https://gw.example.com/a@b/v1", false)]
+    // judged as typed, not as the parser normalises it
+    #[case("https://gw/LONGTOKEN123456789/../v1", false)]
+    #[case("https://gw/LONGTOKEN123456789/./v1", false)]
+    #[case("https://gw/v1/..", false)]
+    #[case("https://gw/%2e%2E/v1", false)]
+    #[case("https://gw/%2e/v1", false)]
+    #[case("https://@gw.example.com/v1", false)]
+    #[case("https://:@gw.example.com/v1", false)]
+    #[case("https://gw.example.com\\LONGTOKEN123456789/v1", false)]
+    #[case("https://gw.example.com/v1\\x", false)]
+    #[case("http:gw.example.com/LONGTOKEN123456789", false)]
+    #[case("https://gw.example.com/a/../v1", false)]
+    #[case("https://gw.example.com//v1", true)]
     // not an http(s) URL with a host
     #[case("GW.Example.com:8443/SECRET/v1", false)]
     #[case("Localhost:8443/x", false)]
