@@ -256,8 +256,9 @@ fn usable_arguments(call: &ToolCall, tools: &[Tool]) -> Option<serde_json::Value
 fn unusable_arguments_outcome(call: &ToolCall) -> ToolOutcome {
     ToolOutcome {
         content: format!(
-            "ERROR: the arguments of this `{}` call were cut off or are not valid JSON, so it \
-             was not run. Retry with a shorter call (a smaller query, fewer parameters).",
+            "ERROR: the arguments of this `{}` call were empty, cut off or are not valid JSON, \
+             so it was not run. Supply every required argument. If they were cut off: Retry with \
+             a shorter call (a smaller query, fewer parameters).",
             call.fn_name
         ),
         summary: "⚠ arguments were cut off or invalid; not run (if this repeats, raise [ai] \
@@ -1040,6 +1041,22 @@ mod truncated_call_tests {
         )
     }
 
+    /// Blank arguments count as `{}` only when nothing is required; an odd
+    /// `required` fails closed.
+    #[rstest]
+    #[case::no_schema(None, true)]
+    #[case::no_required(Some(json!({"type": "object"})), true)]
+    #[case::empty_required(Some(json!({"required": []})), true)]
+    #[case::required(Some(json!({"required": ["query"]})), false)]
+    #[case::null_required(Some(json!({"required": null})), false)]
+    #[case::odd_required(Some(json!({"required": "query"})), false)]
+    fn blank_arguments_follow_the_schema(#[case] schema: Option<Value>, #[case] usable: bool) {
+        let mut tool = Tool::new("t");
+        tool.schema = schema;
+        let args = usable_arguments(&call("c", "t", json!("")), &[tool]);
+        assert_eq!(args, usable.then(|| json!({})));
+    }
+
     /// Mirrors `wire_test_skip_reason` in lib.rs: `run_agent` builds its own
     /// client, which honours proxies, and a provider key in the environment wins
     /// over the in-memory store, so either would let the test leave loopback.
@@ -1103,7 +1120,11 @@ mod truncated_call_tests {
                     .await
                     .expect("in time")
                     .unwrap();
-                (answer, server.await.unwrap().unwrap())
+                // Bounded too: an early answer would leave the server in accept().
+                let bodies = tokio::time::timeout(LIMIT, server)
+                    .await
+                    .expect("the agent sent fewer requests than expected");
+                (answer, bodies.unwrap().unwrap())
             })
         });
 
