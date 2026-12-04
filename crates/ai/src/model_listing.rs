@@ -1,7 +1,7 @@
 //! Live model listing for the `\ai setup` wizard and `\ai model` picker.
 //!
 //! Uses genai's `Client::all_model_names`, which queries the provider's
-//! live `/models` endpoint with dbcrust's resolved credentials — so the list
+//! live `/models` endpoint with the credentials of the request route — so the list
 //! reflects what the configured API key can actually access. Every failure
 //! (no key, network down, provider without a listing endpoint) falls back to
 //! a small curated suggestion list; free text is always allowed.
@@ -12,31 +12,70 @@ use genai::Client;
 use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint, ProviderConfig};
 
-use crate::{AiError, key_storage};
+use crate::route::{AiRoute, RouteSource};
+use crate::{AiError, ClientInputs, key_storage};
 
 /// Sentinel entry appended to every picker list — selecting it falls through
 /// to a free-text prompt.
 pub const CUSTOM_MODEL_OPTION: &str = "Enter custom model…";
 
-/// Fetch the live model list for `adapter`, authenticating with dbcrust's
-/// resolved key (env → keyring → encrypted file) and honoring a custom
-/// endpoint when configured. Sorted and deduped.
-pub async fn list_models(
-    adapter: AdapterKind,
-    endpoint: Option<&str>,
+/// Fetch the live model list for the route's provider, authenticating with
+/// the key [`key_storage::find_key`] resolves for it and querying the route's
+/// endpoint. Sorted and deduped. A ChatGPT subscription has no listing
+/// endpoint ([`chatgpt_subscription_models`] is its list): that is an error
+/// here, never a request. So is an endpoint override on Z.AI
+/// ([`AiRoute::listing_endpoint_is_ignored`]): genai ignores it for Z.AI's chat
+/// requests but its listing would honour it and send the provider's key to a
+/// gateway the requests never reach; the caller shows the suggestions instead.
+/// (Baidu's list is static and sends nothing.) A failing
+/// store is an error too when the provider needs a key and the endpoint is the
+/// default one ([`key_storage::preflight_requires_key`]).
+pub async fn list_models(route: &AiRoute) -> Result<Vec<String>, AiError> {
+    list_models_with(route, &ClientInputs::default()).await
+}
+
+pub(crate) async fn list_models_with(
+    route: &AiRoute,
+    inputs: &ClientInputs,
 ) -> Result<Vec<String>, AiError> {
-    let auth = key_storage::resolve_api_key(adapter)
-        .ok()
-        .map(AuthData::from_single);
-    let endpoint = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| Endpoint::from_owned(s.to_string()));
+    if route.source == RouteSource::Subscription {
+        return Err(AiError::RequestFailed(
+            "the ChatGPT subscription has no model listing".to_string(),
+        ));
+    }
+    let adapter = route.adapter;
+    if route.listing_endpoint_is_ignored() {
+        return Err(AiError::RequestFailed(format!(
+            "{} always uses its own endpoint, so a custom endpoint has no model list to query",
+            adapter.as_str()
+        )));
+    }
+    let auth = match key_storage::find_key_with(route, &inputs.keys) {
+        Ok(Some(found)) => {
+            found.note_use();
+            Some(AuthData::from_single(found.expose()))
+        }
+        Ok(None) => None,
+        // On the default endpoint a locked store is the reason there is no
+        // list: say so instead of failing at the provider with no key.
+        Err(e) if key_storage::preflight_requires_key(route) => return Err(e),
+        Err(e) => {
+            tracing::debug!("no API key for the model listing: {e}");
+            None
+        }
+    };
+    let endpoint = route.endpoint.clone().map(Endpoint::from_owned);
     let provider_config = ProviderConfig::from((endpoint, auth));
 
     dbcrust_core::tls::install_default_crypto_provider();
 
-    let client = Client::new().map_err(|e| AiError::RequestFailed(e.to_string()))?;
+    let mut builder = Client::builder();
+    if let Some(http) = &inputs.http {
+        builder = builder.with_reqwest(http.clone());
+    }
+    let client = builder
+        .build()
+        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
     let names = tokio::time::timeout(
         Duration::from_secs(10),
         client.all_model_names(adapter, provider_config),
@@ -84,20 +123,6 @@ fn is_obviously_non_chat(adapter: AdapterKind, name: &str) -> bool {
             && COHERE_NON_CHAT_PREFIXES
                 .iter()
                 .any(|p| lower.starts_with(p)))
-}
-
-/// Keep the `gemini_ix::` namespace on a model id listed (or suggested) for
-/// the GeminiIx adapter. genai's listing returns bare ids, and a bare
-/// `gemini-4*` name is routed to the Gemini provider (endpoint and key) —
-/// saving it verbatim would silently switch providers. Ids that already carry
-/// a namespace, and every other adapter's ids, are returned unchanged. Free
-/// text typed by the user never goes through this.
-pub fn namespaced_listed_model(adapter: AdapterKind, id: &str) -> String {
-    if adapter == AdapterKind::GeminiIx && !id.contains("::") {
-        format!("{}::{id}", adapter.as_lower_str())
-    } else {
-        id.to_string()
-    }
 }
 
 /// Curated fallback suggestions when live listing is unavailable.
@@ -234,31 +259,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_gemini_ix_listed_ids_keep_their_namespace() {
-        let ix = AdapterKind::GeminiIx;
-        // bare listed/curated ids are namespaced
-        assert_eq!(
-            namespaced_listed_model(ix, "gemini-4-flash"),
-            "gemini_ix::gemini-4-flash"
-        );
-        // already namespaced ids are left alone
-        assert_eq!(
-            namespaced_listed_model(ix, "gemini_ix::gemini-4-flash"),
-            "gemini_ix::gemini-4-flash"
-        );
-        assert_eq!(namespaced_listed_model(ix, "other::model"), "other::model");
-        // other adapters are untouched
-        for adapter in [AdapterKind::Gemini, AdapterKind::OpenAI] {
-            assert_eq!(
-                namespaced_listed_model(adapter, "gemini-4-flash"),
-                "gemini-4-flash"
-            );
-        }
-        // and the result routes back to the GeminiIx provider (key + endpoint)
-        assert_eq!(
-            crate::provider_for_model(&namespaced_listed_model(ix, "gemini-4-flash")),
-            ix
-        );
+    #[tokio::test]
+    async fn test_subscription_has_no_listing() {
+        use crate::config::{AiAuthMethod, AiConfig};
+        let subscription = crate::route::resolve(&AiConfig {
+            auth_method: AiAuthMethod::ChatgptSubscription,
+            ..AiConfig::default()
+        });
+        // refused before any request or key lookup
+        assert!(matches!(
+            list_models(&subscription).await,
+            Err(AiError::RequestFailed(m)) if m.contains("no model listing")
+        ));
     }
 }
