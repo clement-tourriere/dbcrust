@@ -7,25 +7,31 @@
 //! `dbcrust_ai::provider_text` keeps out of the error. A program that embeds
 //! `dbcrust-ai` and installs its own subscriber should add `genai=off` too.
 //!
-//! **So is `hyper_util`**: its connector logs the host it resolves and dials
-//! at DEBUG/TRACE, and the URL parser can promote part of a malformed
-//! endpoint (`https:///SECRET/v1`) to that host.
+//! **The HTTP and TLS stack stops at INFO.** `hyper_util`'s connector and
+//! `reqwest` log the host they dial at DEBUG, and `rustls` the server name on
+//! a session-cache miss; the URL parser can promote part of a malformed AI
+//! endpoint (`https:///SECRET/v1`) to that host. Capping them at INFO (only
+//! needed at the DEBUG and TRACE levels) keeps their warnings.
 
 use crate::config::LogLevel;
 
-/// The filter string for the configured level, with `genai=off,hyper_util=off`
-/// last. At the
+/// Targets that log a dialed host or server name below INFO.
+const CONNECTION_TARGETS: &str = "hyper_util=info,reqwest=info,rustls=info";
+
+/// The filter string for the configured level, with `genai=off` last. At the
 /// default level the AWS SDK crates (opt-in `aws`/`s3` features), which narrate
 /// every credential resolution at INFO, only speak up for warnings.
 pub fn cli_directives(level: LogLevel) -> String {
     let directives = match level {
-        LogLevel::Trace => "trace",
-        LogLevel::Debug => "debug",
-        LogLevel::Info => "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn",
-        LogLevel::Warn => "warn",
-        LogLevel::Error => "error",
+        LogLevel::Trace => format!("trace,{CONNECTION_TARGETS}"),
+        LogLevel::Debug => format!("debug,{CONNECTION_TARGETS}"),
+        LogLevel::Info => {
+            "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn".to_string()
+        }
+        LogLevel::Warn => "warn".to_string(),
+        LogLevel::Error => "error".to_string(),
     };
-    format!("{directives},genai=off,hyper_util=off")
+    format!("{directives},genai=off")
 }
 
 #[cfg(test)]
@@ -36,14 +42,20 @@ mod tests {
     use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 
     #[rstest]
-    #[case(LogLevel::Trace, "trace,genai=off,hyper_util=off")]
-    #[case(LogLevel::Debug, "debug,genai=off,hyper_util=off")]
+    #[case(
+        LogLevel::Trace,
+        "trace,hyper_util=info,reqwest=info,rustls=info,genai=off"
+    )]
+    #[case(
+        LogLevel::Debug,
+        "debug,hyper_util=info,reqwest=info,rustls=info,genai=off"
+    )]
     #[case(
         LogLevel::Info,
-        "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn,genai=off,hyper_util=off"
+        "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn,genai=off"
     )]
-    #[case(LogLevel::Warn, "warn,genai=off,hyper_util=off")]
-    #[case(LogLevel::Error, "error,genai=off,hyper_util=off")]
+    #[case(LogLevel::Warn, "warn,genai=off")]
+    #[case(LogLevel::Error, "error,genai=off")]
     fn the_cli_filter_per_level(#[case] level: LogLevel, #[case] expected: &str) {
         assert_eq!(cli_directives(level), expected);
     }
@@ -81,6 +93,10 @@ mod tests {
             tracing::debug!(target: "genai::webc::web_stream", "GENAI-DEBUG");
             tracing::trace!(target: "genai::webc::web_client", "GENAI-TRACE body");
             tracing::trace!(target: "dbcrust_ai", "OURS-TRACE");
+            tracing::debug!(target: "reqwest::connect", "HOST-DEBUG starting new connection");
+            tracing::debug!(target: "hyper_util::client::legacy::connect::http", "HOST-DEBUG connecting");
+            tracing::debug!(target: "rustls::client::hs", "HOST-DEBUG no cached session");
+            tracing::warn!(target: "rustls::client::hs", "TLS-WARN kept");
         });
         let bytes = buffer.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
@@ -103,6 +119,12 @@ mod tests {
         }
         // the filter is not simply off: the other targets are unaffected
         assert!(logged_with(&cli_directives(LogLevel::Trace)).contains("OURS-TRACE"));
+        // the connection stack never names a host, but keeps its warnings
+        for level in [LogLevel::Trace, LogLevel::Debug] {
+            let logged = logged_with(&cli_directives(level));
+            assert!(!logged.contains("HOST-DEBUG"), "{level:?}: {logged}");
+            assert!(logged.contains("TLS-WARN"), "{level:?}: {logged}");
+        }
         // and without the silencing the same events do come through
         assert!(logged_with("trace").contains("GENAI-ERROR"));
     }
