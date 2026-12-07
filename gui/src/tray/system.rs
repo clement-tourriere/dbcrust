@@ -136,12 +136,14 @@ mod native {
                 TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
             }
 
+            let icon = load_icon()?;
             let builder = TrayIconBuilder::new()
                 .with_tooltip("DBCrust")
-                .with_icon(load_icon()?)
                 .with_menu(Box::new(menu));
             #[cfg(target_os = "macos")]
-            let builder = builder.with_icon_as_template(true);
+            let builder = builder.with_icon_templated(icon);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.with_icon(icon);
             #[cfg(target_os = "windows")]
             let builder = builder.with_menu_on_left_click(false);
 
