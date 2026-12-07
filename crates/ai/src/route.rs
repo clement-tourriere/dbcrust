@@ -345,15 +345,18 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
 /// about to save). Free text typed by the user never goes through this.
 ///
 /// `id` is kept as it is when it already goes to the listed provider: a bare id
-/// that resolves back to it under `config`, or a `provider::` id whose provider
-/// key is that provider. Otherwise it is prefixed with the listing namespace —
+/// that resolves back to it under `config`, or a `provider::` id whose key is
+/// exactly the listed adapter's — a listing cannot name another adapter, not
+/// even the OpenAI sibling, which is another API and possibly another key
+/// record. Otherwise it is prefixed with the listing namespace —
 /// genai splits at the first `::` only, so `openai::zai::glm` is the OpenAI
 /// adapter with the model `zai::glm`. A listing cannot send the next request
 /// elsewhere. `None` when no prefix routes to the listed adapter: the id must
 /// not be offered.
 ///
-/// On the default endpoint the OpenAI family counts as one provider. With a
-/// custom endpoint the adapter must be exactly the listed one:
+/// On the default endpoint the OpenAI family counts as one provider for a bare
+/// id (genai sends `gpt-5*` to the Responses API). With a custom endpoint the
+/// adapter must be exactly the listed one:
 /// [`crate::key_storage::find_key`] reads no sibling's key there, and a gateway
 /// may speak only one of the two APIs.
 pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> Option<String> {
@@ -372,7 +375,7 @@ pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> Option<St
     };
     let as_listed = match namespace_of(id) {
         Some(ns) if alias => ns == namespace,
-        Some(ns) => AdapterKind::from_lower_str(ns).is_some_and(same_route),
+        Some(ns) => AdapterKind::from_lower_str(ns) == Some(listed.adapter),
         None => {
             let route = resolve(&AiConfig {
                 model: id.to_string(),
@@ -388,16 +391,24 @@ pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> Option<St
     (genai_adapter(&prefixed) == listed.adapter).then_some(prefixed)
 }
 
-/// The model `\ai setup` preselects (and keeps on Esc) for the provider of
-/// `listed`: the current model when it belongs to that provider, else the
-/// provider's default. A bare name is saved the way a pick from the list is
-/// ([`model_to_save`]); a `provider::` one is the user's own configured string.
-pub fn setup_default_model(candidate: &AiConfig, listed: &AiRoute, current: &str) -> String {
-    let model = if same_provider(inferred_adapter(current), listed.adapter) {
-        current
-    } else {
-        default_model_for(listed.adapter).unwrap_or(current)
-    };
+/// The model `\ai setup` preselects (and keeps on Esc) when going from the
+/// `saved` configuration to `candidate`, whose provider `listed` lists.
+///
+/// The current model is kept exactly as written when its name belongs to that
+/// provider, or when `saved` already sends it there (same provider and
+/// endpoint): rewriting a working `gpt-5*` into `openai::gpt-5*` would move it
+/// to another API. Only a replacement, the provider's default, is a new choice
+/// and is saved the way a pick from the list is ([`model_to_save`]).
+pub fn setup_default_model(saved: &AiConfig, candidate: &AiConfig, listed: &AiRoute) -> String {
+    let current = saved.model.as_str();
+    let route = resolve(saved);
+    let already_there = route.source != RouteSource::Subscription
+        && route.endpoint == listed.endpoint
+        && same_provider(route.adapter, listed.adapter);
+    if already_there || same_provider(inferred_adapter(current), listed.adapter) {
+        return current.to_string();
+    }
+    let model = default_model_for(listed.adapter).unwrap_or(current);
     if model.contains("::") {
         return model.to_string();
     }
@@ -1042,32 +1053,121 @@ mod tests {
         assert_eq!(model_to_save(&cfg, &listed, "some-model"), None);
     }
 
-    /// The setup wizard preselects (and keeps on Esc) its default: it must
-    /// route where the list and the just-stored key are, and be listed once.
+    /// On the default endpoint too, a listed id cannot name a sibling adapter:
+    /// that is another API and possibly another key record.
     #[rstest]
-    #[case(AdapterKind::OpenAI, "claude-sonnet-4-6", "openai::gpt-5.1")]
-    // a kept current model is saved the same way
-    #[case(AdapterKind::OpenAI, "gpt-5-mini", "openai::gpt-5-mini")]
-    #[case(AdapterKind::OpenAI, "gpt-4o", "gpt-4o")]
-    #[case(AdapterKind::Anthropic, "gpt-4o", "claude-sonnet-4-6")]
-    // the user's own namespaced model is left alone
-    #[case(AdapterKind::OpenAI, "openai::gpt-5.1", "openai::gpt-5.1")]
-    fn the_setup_default_stays_on_the_listed_adapter(
+    #[case("openai", "gpt-4o", "openai_resp::x", "openai::openai_resp::x")]
+    #[case("openai", "gpt-5.1", "openai::x", "openai_resp::openai::x")]
+    #[case("gemini", "gemini-2.5-pro", "gemini_ix::x", "gemini::gemini_ix::x")]
+    // the listed adapter's own prefix is kept
+    #[case("openai", "gpt-4o", "openai::x", "openai::x")]
+    #[case("openai", "gpt-5.1", "openai_resp::x", "openai_resp::x")]
+    fn a_namespaced_listed_id_needs_the_exact_adapter_on_the_default_endpoint(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] listed_id: &str,
+        #[case] saved: &str,
+    ) {
+        let cfg = config(provider, current);
+        let listed = resolve(&cfg);
+        assert_eq!(
+            model_to_save(&cfg, &listed, listed_id).as_deref(),
+            Some(saved)
+        );
+        let back = resolve(&AiConfig {
+            model: saved.to_string(),
+            ..cfg
+        });
+        assert_eq!(back.adapter, listed.adapter, "{listed_id} -> {saved}");
+    }
+
+    const GATEWAY: &str = "http://gw.invalid/v1/";
+
+    /// What `\ai setup` builds after the provider and endpoint prompts.
+    fn setup_choice(
+        saved: &AiConfig,
+        adapter: AdapterKind,
+        endpoint: Option<&str>,
+    ) -> (AiConfig, AiRoute) {
+        let candidate = AiConfig {
+            provider: adapter.as_lower_str().to_string(),
+            endpoint: endpoint.map(str::to_string),
+            ..saved.clone()
+        };
+        (candidate, AiRoute::for_listing(adapter, endpoint))
+    }
+
+    /// Re-running setup and pressing Esc keeps a working model as written,
+    /// on the same API.
+    #[rstest]
+    #[case("openai", "gpt-5.1", AdapterKind::OpenAI, Some(GATEWAY))]
+    #[case("auto", "gpt-5-mini", AdapterKind::OpenAI, Some(GATEWAY))]
+    #[case("openai", "gpt-4o", AdapterKind::OpenAI, Some(GATEWAY))]
+    #[case("openai", "openai::gpt-5.1", AdapterKind::OpenAI, Some(GATEWAY))]
+    // names that do not say which provider serves them
+    #[case("openai", "llama3.1", AdapterKind::OpenAI, Some(GATEWAY))]
+    #[case("groq", "llama-3.3-70b-versatile", AdapterKind::Groq, None)]
+    #[case("auto", "claude-sonnet-4-6", AdapterKind::Anthropic, None)]
+    fn setup_keeps_the_current_model_and_its_route(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] adapter: AdapterKind,
+        #[case] endpoint: Option<&str>,
+    ) {
+        let mut saved = config(provider, current);
+        saved.endpoint = endpoint.map(str::to_string);
+        let (candidate, listed) = setup_choice(&saved, adapter, endpoint);
+        let kept = setup_default_model(&saved, &candidate, &listed);
+        assert_eq!(kept, current);
+        let next = resolve(&AiConfig {
+            model: kept,
+            ..candidate
+        });
+        assert_eq!(next.adapter, resolve(&saved).adapter);
+    }
+
+    #[test]
+    fn setup_keeps_a_name_of_the_provider_when_the_endpoint_changes() {
+        let saved = config("openai", "gpt-5-mini");
+        let (candidate, listed) = setup_choice(&saved, AdapterKind::OpenAI, Some(GATEWAY));
+        assert_eq!(
+            setup_default_model(&saved, &candidate, &listed),
+            "gpt-5-mini"
+        );
+    }
+
+    /// A replacement is a new choice: it routes where the list and the
+    /// just-stored key are, and is listed once.
+    #[rstest]
+    #[case(
+        AdapterKind::OpenAI,
+        "claude-sonnet-4-6",
+        Some(GATEWAY),
+        "openai::gpt-5.1"
+    )]
+    #[case(AdapterKind::OpenAI, "claude-sonnet-4-6", None, "gpt-5.1")]
+    #[case(AdapterKind::Anthropic, "gpt-4o", Some(GATEWAY), "claude-sonnet-4-6")]
+    // a model forced onto another endpoint is not carried over
+    #[case(AdapterKind::OpenAI, "llama3.1", Some(GATEWAY), "openai::gpt-5.1")]
+    fn the_setup_replacement_stays_on_the_listed_adapter(
         #[case] adapter: AdapterKind,
         #[case] current: &str,
+        #[case] endpoint: Option<&str>,
         #[case] default: &str,
     ) {
         use crate::model_listing::build_model_options;
-        let endpoint = "http://gw.invalid/v1/";
-        let candidate = with_endpoint(config(adapter.as_lower_str(), current), endpoint);
-        let listed = AiRoute::for_listing(adapter, Some(endpoint));
-        let suggested = setup_default_model(&candidate, &listed, current);
+        let saved = config("auto", current);
+        let (candidate, listed) = setup_choice(&saved, adapter, endpoint);
+        let suggested = setup_default_model(&saved, &candidate, &listed);
         assert_eq!(suggested, default);
         let back = resolve(&AiConfig {
             model: suggested.clone(),
             ..candidate.clone()
         });
-        assert_eq!(back.adapter, adapter);
+        assert!(same_provider(back.adapter, adapter));
+        if endpoint.is_some() {
+            assert_eq!(back.adapter, adapter);
+        }
 
         let bare = default.rsplit("::").next().unwrap();
         let live = vec![model_to_save(&candidate, &listed, bare).unwrap()];

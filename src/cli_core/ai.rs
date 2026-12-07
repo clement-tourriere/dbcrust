@@ -544,17 +544,15 @@ impl CliCore {
             // Model: live list from the chosen provider (curated fallback),
             // with a provider-appropriate default — keeping the previous model
             // only makes sense if it already belongs to this provider.
-            let (current_model, mut candidate) = {
-                let config = config_arc.lock().unwrap();
-                (config.ai.model.clone(), config.ai.clone())
-            };
+            let saved = config_arc.lock().unwrap().ai.clone();
             // The configuration this wizard is about to save, for the pick.
+            let mut candidate = saved.clone();
             candidate.provider = adapter.as_lower_str().to_string();
             candidate.endpoint = endpoint.clone();
             candidate.auth_method = AiAuthMethod::ApiKey;
             let listed = crate::ai::route::AiRoute::for_listing(adapter, endpoint.as_deref());
             let suggested_model =
-                crate::ai::route::setup_default_model(&candidate, &listed, &current_model);
+                crate::ai::route::setup_default_model(&saved, &candidate, &listed);
             let model = Self::pick_model(&candidate, &listed, &suggested_model)
                 .await?
                 .unwrap_or(suggested_model);
