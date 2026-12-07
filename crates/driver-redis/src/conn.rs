@@ -9,7 +9,7 @@
 use crate::connect::{build_connection_info, connect_timeout};
 use dbcrust_core::database::{ConnectionInfo, DatabaseError, interrupt_flag, query_timeout};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use redis::{Cmd, RedisError, Value};
+use redis::{Cmd, ErrorKind, RedisError, Value};
 use std::time::{Duration, Instant};
 
 /// How often a running command re-checks the interrupt flag and the deadline.
@@ -37,10 +37,37 @@ pub(crate) async fn open(
     ConnectionManager::new_with_config(client, config)
         .await
         .map_err(|error| {
+            let reason = auth_refusal(&error).map_or_else(|| error.to_string(), str::to_string);
             DatabaseError::ConnectionError(format!(
-                "Could not connect to Redis at {target}: {error}"
+                "Could not connect to Redis at {target}: {reason}"
             ))
         })
+}
+
+const AUTH_REQUIRED: &str = "authentication failed: the server requires a password (NOAUTH)";
+
+/// The message for a refused or missing login, `None` for any other error.
+///
+/// Always fixed text: the error carries the server's reply, and a proxy or a
+/// server without `AUTH` can echo the command's arguments (the password) there.
+pub(crate) fn auth_refusal(error: &RedisError) -> Option<&'static str> {
+    match error.code() {
+        Some("WRONGPASS") => Some(
+            "authentication failed: wrong user or password, or the user is disabled (WRONGPASS)",
+        ),
+        Some("NOAUTH") => Some(AUTH_REQUIRED),
+        // A refused RESP2 `AUTH`, whatever the server answered
+        _ if error.kind() == ErrorKind::AuthenticationFailed => {
+            Some("authentication failed: the server refused the credentials")
+        }
+        // `SELECT` refused on a server that wants a password, at connect or on
+        // an automatic reconnect: the crate keeps the reply's text but not its
+        // `NOAUTH` code
+        _ => error
+            .detail()
+            .is_some_and(|detail| detail.starts_with("Authentication required"))
+            .then_some(AUTH_REQUIRED),
+    }
 }
 
 /// `host:port` (or the socket path) for messages. Never includes credentials.
@@ -56,8 +83,12 @@ pub(crate) fn describe_target(info: &ConnectionInfo) -> String {
 }
 
 /// A server or transport error as the right [`DatabaseError`]: a lost
-/// connection is a connection error, everything else a query error.
+/// connection or a refused login (a reconnect after the password changed) is a
+/// connection error, everything else a query error.
 pub(crate) fn error_from(error: RedisError) -> DatabaseError {
+    if let Some(reason) = auth_refusal(&error) {
+        return DatabaseError::ConnectionError(reason.to_string());
+    }
     if error.is_io_error() || error.is_connection_dropped() || error.is_connection_refusal() {
         DatabaseError::ConnectionError(error.to_string())
     } else {
@@ -112,4 +143,66 @@ pub(crate) fn command(parts: &[&str]) -> Cmd {
         cmd.arg(*part);
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    /// A server error as the crate builds it from a plain reply: the shape of a
+    /// refused RESP3 `HELLO` and of a command on an unauthenticated connection.
+    fn reply_error(reply: &str) -> RedisError {
+        redis::parse_redis_value(format!("-{reply}\r\n").as_bytes())
+            .expect("a well formed reply")
+            .extract_error()
+            .expect_err("an error reply")
+    }
+
+    #[rstest]
+    #[case(
+        "WRONGPASS invalid username-password pair or user is disabled.",
+        "(WRONGPASS)"
+    )]
+    #[case("NOAUTH Authentication required.", "(NOAUTH)")]
+    #[case(
+        "NOAUTH HELLO must be called with the client already authenticated",
+        "(NOAUTH)"
+    )]
+    fn refused_logins_are_connection_errors(#[case] reply: &str, #[case] code: &str) {
+        let error = error_from(reply_error(reply));
+        assert!(
+            matches!(error, DatabaseError::ConnectionError(_)),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("authentication failed"), "{text}");
+        assert!(text.contains(code), "{text}");
+    }
+
+    /// The shape `check_db_select` gives a `SELECT` refused for want of a
+    /// password, as a reconnect of the `ConnectionManager` reports it.
+    #[test]
+    fn a_select_refused_on_reconnect_is_an_authentication_failure() {
+        let error = RedisError::from((
+            redis::ServerErrorKind::ResponseError.into(),
+            "Redis server refused to switch database",
+            "Authentication required.".to_string(),
+        ));
+        let error = error_from(error);
+        assert!(
+            matches!(error, DatabaseError::ConnectionError(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("(NOAUTH)"), "{error}");
+    }
+
+    #[rstest]
+    #[case("NOPERM this user has no permissions to run the 'get' command")]
+    #[case("ERR unknown command 'FOO', with args beginning with: ")]
+    #[case("WRONGTYPE Operation against a key holding the wrong kind of value")]
+    fn other_server_errors_stay_query_errors(#[case] reply: &str) {
+        let error = error_from(reply_error(reply));
+        assert!(matches!(error, DatabaseError::QueryError(_)), "{error:?}");
+    }
 }
