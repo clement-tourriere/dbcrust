@@ -704,8 +704,9 @@ impl CliCore {
     }
 
     /// Handle \ai provider [name] — set the active provider in config (and
-    /// offer to store its API key). `auto` returns to inferring the provider
-    /// from the model name.
+    /// offer to store its API key). A model prefixed for another provider is
+    /// rewritten ([`crate::ai::route::switch_provider`]). `auto` returns to
+    /// inferring the provider from the model name.
     pub(super) async fn handle_ai_select_provider(
         &mut self,
         arg: &str,
@@ -737,31 +738,31 @@ impl CliCore {
         };
 
         // Mutate + save without holding the lock across the prompts below.
-        let (model, route) = {
+        let (switch, model, route) = {
             let mut config = config_arc.lock().unwrap();
-            config.ai.provider = adapter
-                .map(|a| a.as_lower_str().to_string())
-                .unwrap_or_else(|| "auto".to_string());
-            // The ChatGPT subscription is OpenAI-only: a provider that is not
-            // (or, under auto, a model that is not) ends it.
-            let effective =
-                adapter.unwrap_or_else(|| crate::ai::route::inferred_adapter(&config.ai.model));
-            if config.ai.auth_method == crate::ai::config::AiAuthMethod::ChatgptSubscription
-                && !crate::ai::same_provider(effective, AdapterKind::OpenAI)
-            {
-                config.ai.auth_method = crate::ai::config::AiAuthMethod::ApiKey;
-                println!("Auth method reset to api_key (ChatGPT subscription is OpenAI-only).");
-            }
+            let switch = crate::ai::route::switch_provider(&mut config.ai, adapter);
             config.save_with_documentation().ok();
             (
+                switch,
                 config.ai.model.clone(),
                 crate::ai::route::resolve(&config.ai),
             )
         };
 
+        if switch.signed_out {
+            println!("Auth method reset to api_key (ChatGPT subscription is OpenAI-only).");
+        }
         match adapter {
             Some(a) => println!("Provider set to {}.", a.as_str()),
             None => println!("Provider set to auto (inferred from the model name)."),
+        }
+        // Said before the key step: the model is already saved if that is
+        // cancelled.
+        if let (Some(a), Some(previous)) = (adapter, &switch.previous_model) {
+            println!(
+                "{}",
+                crate::ai::route::switched_model_note(previous, &model, a)
+            );
         }
         // Before any key prompt: a custom endpoint receives the requests and
         // any key the route sends (shown as scheme, host and port only).
@@ -778,21 +779,24 @@ impl CliCore {
                     Ok(Some(_)) => {}
                     Ok(None) => {
                         if let Err(WizardCancelled) = Self::configure_provider_key(a, &keys) {
-                            cancel_ai_wizard();
+                            drain_stale_terminal_events();
+                            println!("\nCancelled the API key step; the provider change is saved.");
                             return;
                         }
                     }
                     Err(e) => eprintln!("Could not check the stored API key: {e}"),
                 }
             }
-            if let Some(note) = crate::ai::route::provider_note(&route, a, &model) {
+            if switch.previous_model.is_none()
+                && let Some(note) = crate::ai::route::provider_note(&route, a, &model)
+            {
                 println!("{note}");
             }
         }
     }
 
     /// Handle \ai model [name] — set the model. Without a name, pick from the
-    /// models of [`crate::ai::route::picker_route`].
+    /// models of the request route ([`crate::ai::route::resolve`]).
     pub(super) async fn handle_ai_select_model(
         &mut self,
         arg: &str,
@@ -803,7 +807,7 @@ impl CliCore {
             // Clone what the picker needs and drop the guard — it does
             // network I/O and must not hold the config lock across awaits.
             let snapshot = config_arc.lock().unwrap().ai.clone();
-            let listed = crate::ai::route::picker_route(&snapshot);
+            let listed = crate::ai::route::resolve(&snapshot);
             let keys = crate::ai::key_storage::KeyFlow::new();
             match Self::pick_model(&snapshot, &listed, &snapshot.model, &keys).await {
                 Ok(Some(m)) => m,

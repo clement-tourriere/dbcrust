@@ -743,7 +743,7 @@ mod tests {
         #[case] saved: &str,
     ) {
         use crate::config::AiConfig;
-        use crate::route::{model_to_save, picker_route, resolve};
+        use crate::route::{model_to_save, resolve};
         let store = Arc::new(SecretStore::in_memory());
         with_store_override(store, || {
             for (adapter, key) in [
@@ -760,7 +760,7 @@ mod tests {
                 model: current.to_string(),
                 ..AiConfig::default()
             };
-            let listed = picker_route(&config);
+            let listed = resolve(&config);
             let other = KeyFlow::with_sources(NO_SOURCES).sibling_uses_another_key(&listed);
             let model = model_to_save(&config, &listed, picked, other).unwrap();
             assert_eq!(model, saved);
@@ -819,7 +819,7 @@ mod tests {
     #[case::setup_storing_a_key(true)]
     fn a_cancelled_unlock_is_not_asked_again_in_the_same_flow(#[case] stores_a_key: bool) {
         use crate::config::AiConfig;
-        use crate::route::{model_to_save, picker_route, setup_default_model};
+        use crate::route::{model_to_save, resolve, setup_default_model};
         let dir = std::env::temp_dir().join(format!("dbcrust_ai_flow_{}", uuid::Uuid::new_v4()));
         let file = |passphrase| {
             let backend =
@@ -874,7 +874,7 @@ mod tests {
             // …and the pick after it
             let other = flow.sibling_uses_another_key(&listed);
             assert_eq!(
-                model_to_save(&config, &picker_route(&config), "gpt-4o", other).as_deref(),
+                model_to_save(&config, &resolve(&config), "gpt-4o", other).as_deref(),
                 Some("gpt-4o")
             );
             assert!(flow.find_key(&listed).is_err());

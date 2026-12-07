@@ -340,36 +340,64 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
     }
 }
 
-/// The route `\ai model` lists. It is the request route ([`resolve`]) except
-/// when that goes through another adapter than a valid `ai.provider` names,
-/// because of the model's own `provider::` prefix (`openai::` against
-/// `openai_resp` counts), or because `openai_resp` is configured and the bare
-/// model name is a Chat Completions one. Then it is the configured adapter's,
-/// so that a switch made with `\ai provider` can be completed by picking one of
-/// its models. Requests are not affected until a model is picked. `openai`
-/// with a bare name keeps genai's pick (`gpt-5*` is the Responses API), and a
-/// provider no prefix can name (`genai_N`) keeps the request route.
-pub fn picker_route(config: &AiConfig) -> AiRoute {
-    let route = resolve(config);
-    if route.source == RouteSource::Subscription {
-        return route;
+/// What [`switch_provider`] changed besides `ai.provider`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProviderSwitch {
+    /// The ChatGPT subscription was ended: it is OpenAI-only.
+    pub signed_out: bool,
+    /// The model as it was, when its `provider::` prefix had to go.
+    pub previous_model: Option<String>,
+}
+
+/// `\ai provider`: set `ai.provider` (`None` is `auto`) in `config`.
+///
+/// A model's `provider::` prefix wins over `ai.provider`, so a switch to a
+/// provider also rewrites a prefixed model that goes through another adapter
+/// (the other OpenAI one included): the first prefix is dropped, and the name
+/// saved as a pick from `chosen`'s models would be ([`model_to_save`]) — bare
+/// when that resolves under `chosen`, else behind `chosen`'s own prefix
+/// (`openai::zai::glm` must not become a Z.AI request). Kept as written: a
+/// prefix that already goes to `chosen`, one genai gives no meaning to (such a
+/// request must not leave for a remote provider unasked), a bare name, any
+/// model under `auto` or a subscription, and a model no prefix can move
+/// (`genai_N`). This is the one place a provider choice changes a model: the
+/// model list is always the request route's ([`resolve`]).
+pub fn switch_provider(config: &mut AiConfig, chosen: Option<AdapterKind>) -> ProviderSwitch {
+    config.provider = chosen.map_or("auto", |a| a.as_lower_str()).to_string();
+    let mut switch = ProviderSwitch::default();
+    // Under `auto` the model says which provider the subscription would serve.
+    let effective = chosen.unwrap_or_else(|| inferred_adapter(&config.model));
+    if config.auth_method == AiAuthMethod::ChatgptSubscription
+        && !same_provider(effective, AdapterKind::OpenAI)
+    {
+        config.auth_method = AiAuthMethod::ApiKey;
+        switch.signed_out = true;
     }
-    match configured_provider(config) {
-        Some(provider)
-            if provider != route.adapter
-                && (route.source == RouteSource::Namespace
-                    || provider == AdapterKind::OpenAIResp)
-                && genai_adapter(&format!("{}::m", provider.as_lower_str())) == provider =>
-        {
-            AiRoute::for_listing(provider, config.endpoint.as_deref())
-        }
-        _ => route,
+    if let Some(chosen) = chosen
+        && let Some(model) = model_under(config, chosen)
+    {
+        switch.previous_model = Some(std::mem::replace(&mut config.model, model));
     }
+    switch
+}
+
+/// The replacement for the model of `config` after a switch to `chosen`, if its
+/// prefix sends requests elsewhere. See [`switch_provider`].
+fn model_under(config: &AiConfig, chosen: AdapterKind) -> Option<String> {
+    if config.auth_method == AiAuthMethod::ChatgptSubscription {
+        return None;
+    }
+    let (namespace, name) = config.model.split_once("::")?;
+    if name.is_empty() || !namespace_is_known(namespace) || genai_adapter(&config.model) == chosen {
+        return None;
+    }
+    let listed = AiRoute::for_listing(chosen, config.endpoint.as_deref());
+    model_to_save(config, &listed, name, false)
 }
 
 /// The model string to save when the user picks `id` from the models listed
-/// for `listed` ([`picker_route`], or the one the setup wizard is about to
-/// save). Free text typed by the user never goes through this.
+/// for `listed` (the request route, [`resolve`], or the one the setup wizard is
+/// about to save). Free text typed by the user never goes through this.
 ///
 /// `id` is kept as it is when it already goes to the listed provider: a bare id
 /// that resolves back to it under `config`, or a `provider::` id whose key is
@@ -458,9 +486,18 @@ pub fn setup_default_model(
     model_to_save(candidate, listed, model, other_key).unwrap_or_else(|| model.to_string())
 }
 
-/// The note `\ai provider` prints after switching to `chosen`, given the
-/// route the saved configuration now resolves to. `None` when nothing is
-/// surprising. Pure, so the wording is tested.
+/// The note `\ai provider` prints when [`switch_provider`] replaced `previous`
+/// with `model`.
+pub fn switched_model_note(previous: &str, model: &str, chosen: AdapterKind) -> String {
+    format!(
+        "Note: model \"{previous}\" is now \"{model}\" under {}; run \\ai model to pick one.",
+        chosen.as_lower_str()
+    )
+}
+
+/// The note `\ai provider` prints after switching to `chosen` with the model
+/// left as it was, given the route the saved configuration now resolves to.
+/// `None` when nothing is surprising. Pure, so the wording is tested.
 pub fn provider_note(route: &AiRoute, chosen: AdapterKind, model: &str) -> Option<String> {
     if route.source == RouteSource::Subscription {
         return Some(format!(
@@ -471,16 +508,26 @@ pub fn provider_note(route: &AiRoute, chosen: AdapterKind, model: &str) -> Optio
     // An unknown prefix first, whichever way it got there: it decides where
     // the request goes, not the provider the user just chose.
     if let Some(warning) = route.routing_warning() {
-        return Some(format!("Note: {warning}. Run \\ai model to pick another."));
+        return Some(format!("Note: {warning}. \\ai model <name> replaces it."));
     }
     match route.source {
         RouteSource::Subscription => None,
         RouteSource::Namespace if !same_provider(route.adapter, chosen) => Some(format!(
-            "Note: model \"{model}\" names its own provider — requests go to {}, not {}. Run \\ai model to pick another.",
+            "Note: model \"{model}\" names its own provider — requests go to {}, not {}. \\ai model <name> replaces it.",
             route.adapter.as_str(),
             chosen.as_str()
         )),
         RouteSource::Namespace => None,
+        // A bare name keeps genai's pick between the OpenAI APIs.
+        RouteSource::Config | RouteSource::Inferred
+            if chosen == AdapterKind::OpenAIResp && route.adapter == AdapterKind::OpenAI =>
+        {
+            Some(format!(
+                "Note: model \"{model}\" goes to {}, not {}. \\ai model openai_resp::{model} moves it.",
+                route.adapter.as_str(),
+                chosen.as_str()
+            ))
+        }
         RouteSource::Config | RouteSource::Inferred => {
             let inferred = inferred_adapter(model);
             if same_provider(inferred, chosen) {
@@ -1277,173 +1324,125 @@ mod tests {
         assert_eq!(route.genai_endpoint().is_ok(), usable, "{configured}");
     }
 
-    // --- `\ai model` after `\ai provider` ---
+    // --- `\ai provider`, then `\ai model` ---
 
-    /// A namespaced model still wins for requests, but the picker lists the
-    /// configured provider and a pick from it moves the requests there.
+    /// A prefix that would keep requests elsewhere goes with the switch, and
+    /// the model list (the request route) is then the chosen provider's.
     #[rstest]
-    #[case(
-        "anthropic",
-        "openai::gpt-4o",
-        AdapterKind::Anthropic,
-        "claude-haiku-4-5",
-        "claude-haiku-4-5"
-    )]
-    #[case(
-        "openai",
-        "anthropic::claude-sonnet-4-6",
-        AdapterKind::OpenAI,
-        "gpt-5.1",
-        "gpt-5.1"
-    )]
-    #[case(
-        "groq",
-        "openai::gpt-4o",
-        AdapterKind::Groq,
-        "llama-3.1-8b-instant",
-        "llama-3.1-8b-instant"
-    )]
-    #[case(
-        "gemini",
-        "gemini_ix::gemini-4-flash",
-        AdapterKind::Gemini,
-        "gemini-4-pro",
-        "gemini-4-pro"
-    )]
-    // an unknown prefix does not hold the picker either
-    #[case("openai", "typo::x", AdapterKind::OpenAI, "gpt-4o", "gpt-4o")]
-    // an id that cannot be saved bare gets the configured provider's prefix
-    #[case(
-        "anthropic",
-        "openai::gpt-4o",
-        AdapterKind::Anthropic,
-        "x::y",
-        "anthropic::x::y"
-    )]
-    fn the_picker_lists_the_configured_provider_over_a_namespaced_model(
+    #[case("anthropic", "openai::gpt-4o", None, "gpt-4o")]
+    #[case("anthropic", "openai::gpt-4o", Some(GATEWAY), "gpt-4o")]
+    #[case("openai", "anthropic::claude-sonnet-4-6", None, "claude-sonnet-4-6")]
+    #[case("groq", "openai::gpt-4o", None, "gpt-4o")]
+    #[case("gemini", "gemini_ix::gemini-4-flash", None, "gemini-4-flash")]
+    #[case("openai_resp", "openai::gpt-5.1", Some(GATEWAY), "gpt-5.1")]
+    #[case("openai_resp", "openai::gpt-5.1", None, "gpt-5.1")]
+    #[case("openai", "openai_resp::gpt-4o", Some(GATEWAY), "gpt-4o")]
+    // on the default endpoint `openai` leaves the API to the model name
+    #[case("openai", "openai_resp::gpt-5.1", None, "gpt-5.1")]
+    // …where a bare name would not resolve under the choice, it is prefixed
+    #[case("openai_resp", "openai::gpt-4o", None, "openai_resp::gpt-4o")]
+    #[case("openai_resp", "openai::gpt-4o", Some(GATEWAY), "openai_resp::gpt-4o")]
+    #[case("openai", "openai_resp::gpt-5.1", Some(GATEWAY), "openai::gpt-5.1")]
+    // only the first prefix goes, and the rest of the name cannot route
+    #[case("anthropic", "openai::zai::glm-4.6", None, "anthropic::zai::glm-4.6")]
+    #[case("anthropic", "openai::typo::x", None, "anthropic::typo::x")]
+    // an alias belongs to its adapter, and goes when that is not the choice
+    #[case("openai", "zai_coding::glm-4.6", None, "glm-4.6")]
+    fn a_provider_switch_rewrites_a_prefix_for_another_adapter(
         #[case] provider: &str,
         #[case] current: &str,
-        #[case] adapter: AdapterKind,
+        #[case] endpoint: Option<&str>,
+        #[case] model: &str,
+    ) {
+        let adapter = AdapterKind::from_lower_str(provider).unwrap();
+        let mut cfg = config("auto", current);
+        cfg.endpoint = endpoint.map(str::to_string);
+        let switch = switch_provider(&mut cfg, Some(adapter));
+        assert_eq!(switch.previous_model.as_deref(), Some(current));
+        assert_eq!(cfg.provider, provider);
+        assert_eq!(cfg.model, model);
+
+        let listed = resolve(&cfg);
+        if endpoint.is_some() || adapter == AdapterKind::OpenAIResp {
+            assert_eq!(listed.adapter, adapter);
+        } else {
+            assert!(same_provider(listed.adapter, adapter), "{}", listed.adapter);
+        }
+        // switching again changes nothing more
+        let before = cfg.model.clone();
+        if listed.adapter == adapter {
+            assert_eq!(
+                switch_provider(&mut cfg, Some(adapter)),
+                ProviderSwitch::default()
+            );
+            assert_eq!(cfg.model, before);
+        }
+    }
+
+    #[rstest]
+    // the prefix already goes to the choice
+    #[case("openai", "openai::x")]
+    #[case("openai_resp", "openai_resp::gpt-4o")]
+    #[case("zai", "zai_coding::glm-4.6")]
+    #[case("baidu", "baidu-coding-openai::x")]
+    // no prefix to remove
+    #[case("anthropic", "gpt-4o")]
+    #[case("openai_resp", "gpt-4o")]
+    // not a provider prefix: a local request stays local
+    #[case("openai", "typo::gpt-5.1")]
+    // nothing is chosen
+    #[case("auto", "groq::x")]
+    fn a_provider_switch_otherwise_keeps_the_model(#[case] provider: &str, #[case] model: &str) {
+        let mut cfg = config("auto", model);
+        let chosen = AdapterKind::from_lower_str(provider);
+        assert_eq!(switch_provider(&mut cfg, chosen), ProviderSwitch::default());
+        assert_eq!(cfg.provider, provider);
+        assert_eq!(cfg.model, model);
+    }
+
+    #[test]
+    fn a_provider_switch_and_the_subscription() {
+        // staying in the OpenAI family keeps the sign-in and the model
+        let mut cfg = subscription("openai_resp::gpt-5.5");
+        let switch = switch_provider(&mut cfg, Some(AdapterKind::OpenAI));
+        assert_eq!(switch, ProviderSwitch::default());
+        assert_eq!(cfg.model, "openai_resp::gpt-5.5");
+        assert_eq!(resolve(&cfg).source, RouteSource::Subscription);
+        // leaving it ends the sign-in, and the prefix goes too
+        let mut cfg = subscription("openai::gpt-5.5");
+        let switch = switch_provider(&mut cfg, Some(AdapterKind::Anthropic));
+        assert!(switch.signed_out);
+        assert_eq!(cfg.auth_method, AiAuthMethod::ApiKey);
+        assert_eq!(cfg.model, "gpt-5.5");
+        assert_eq!(resolve(&cfg).adapter, AdapterKind::Anthropic);
+    }
+
+    /// The gateway cases: switch, list, pick.
+    #[rstest]
+    #[case("anthropic", "openai::gpt-4o", "claude-haiku-4-5", "claude-haiku-4-5")]
+    #[case("openai_resp", "openai::gpt-5.1", "gpt-4o", "openai_resp::gpt-4o")]
+    #[case("openai_resp", "openai::gpt-5.1", "gpt-5-mini", "gpt-5-mini")]
+    fn a_pick_after_a_switch_stays_on_the_chosen_adapter(
+        #[case] provider: &str,
+        #[case] current: &str,
         #[case] picked: &str,
         #[case] saved: &str,
     ) {
+        let adapter = AdapterKind::from_lower_str(provider).unwrap();
         for endpoint in [None, Some(GATEWAY)] {
-            let mut cfg = config(provider, current);
+            let mut cfg = config("openai", current);
             cfg.endpoint = endpoint.map(str::to_string);
-            // requests still follow the model's prefix
-            assert_eq!(resolve(&cfg).source, RouteSource::Namespace);
-            let listed = picker_route(&cfg);
+            switch_provider(&mut cfg, Some(adapter));
+            let listed = resolve(&cfg);
             assert_eq!(listed.adapter, adapter);
-            assert_eq!(listed.endpoint.as_deref(), endpoint);
-
             let result = model_to_save(&cfg, &listed, picked, false).unwrap();
-            // on a gateway a `gpt-5*` pick keeps the listed Chat Completions
-            let expected = if endpoint.is_some() && picked == "gpt-5.1" {
-                "openai::gpt-5.1"
-            } else {
-                saved
-            };
-            assert_eq!(result, expected, "{endpoint:?}");
+            assert_eq!(result, saved);
             let next = resolve(&AiConfig {
                 model: result,
                 ..cfg
             });
-            assert!(same_provider(next.adapter, adapter), "{}", next.adapter);
-        }
-    }
-
-    #[rstest]
-    // the prefix agrees with the provider
-    #[case("openai", "openai::gpt-4o")]
-    #[case("openai_resp", "openai_resp::gpt-4o")]
-    // `openai` with a bare name: genai's pick of API
-    #[case("openai", "gpt-5.1")]
-    #[case("openai", "gpt-4o")]
-    #[case("openai_resp", "gpt-5.1")]
-    #[case("zai", "zai_coding::glm-4.6")]
-    // no explicit provider to switch to
-    #[case("auto", "groq::x")]
-    #[case("not-a-provider", "groq::x")]
-    // no prefix names a custom provider
-    #[case("genai_1", "openai::gpt-4o")]
-    // no namespaced model at all
-    #[case("anthropic", "gpt-4o")]
-    fn the_picker_otherwise_lists_the_request_route(#[case] provider: &str, #[case] model: &str) {
-        let cfg = config(provider, model);
-        assert_eq!(picker_route(&cfg), resolve(&cfg));
-    }
-
-    /// `\ai provider openai_resp` (or back to `openai`) over a model on the
-    /// other OpenAI API: the picker lists the new one, and a pick moves there.
-    #[rstest]
-    #[case("openai_resp", "openai::gpt-5.1", Some(GATEWAY), "gpt-5.1", "gpt-5.1")]
-    #[case(
-        "openai_resp",
-        "openai::gpt-5.1",
-        Some(GATEWAY),
-        "gpt-4o",
-        "openai_resp::gpt-4o"
-    )]
-    #[case("openai_resp", "openai::gpt-5.1", None, "gpt-5.1", "gpt-5.1")]
-    #[case(
-        "openai_resp",
-        "openai::gpt-5.1",
-        None,
-        "gpt-4o",
-        "openai_resp::gpt-4o"
-    )]
-    // a bare Chat Completions name is no different
-    #[case(
-        "openai_resp",
-        "gpt-4o",
-        Some(GATEWAY),
-        "gpt-4o",
-        "openai_resp::gpt-4o"
-    )]
-    #[case("openai_resp", "gpt-4o", None, "gpt-4o", "openai_resp::gpt-4o")]
-    #[case(
-        "openai",
-        "openai_resp::gpt-4o",
-        Some(GATEWAY),
-        "gpt-5.1",
-        "openai::gpt-5.1"
-    )]
-    #[case("openai", "openai_resp::gpt-4o", Some(GATEWAY), "gpt-4o", "gpt-4o")]
-    #[case("openai", "openai_resp::gpt-4o", None, "gpt-4o", "gpt-4o")]
-    // on the default endpoint `openai` leaves the API to the model name
-    #[case("openai", "openai_resp::gpt-4o", None, "gpt-5.1", "gpt-5.1")]
-    fn a_switch_between_the_openai_adapters_can_be_completed(
-        #[case] provider: &str,
-        #[case] current: &str,
-        #[case] endpoint: Option<&str>,
-        #[case] picked: &str,
-        #[case] saved: &str,
-    ) {
-        let mut cfg = config(provider, current);
-        cfg.endpoint = endpoint.map(str::to_string);
-        let adapter = AdapterKind::from_lower_str(provider).unwrap();
-        let listed = picker_route(&cfg);
-        assert_eq!(listed.adapter, adapter);
-        let result = model_to_save(&cfg, &listed, picked, false).unwrap();
-        assert_eq!(result, saved);
-        let next = resolve(&AiConfig {
-            model: result,
-            ..cfg
-        });
-        if endpoint.is_some() || adapter == AdapterKind::OpenAIResp {
             assert_eq!(next.adapter, adapter);
-        } else {
-            assert!(same_provider(next.adapter, adapter));
         }
-    }
-
-    #[test]
-    fn the_picker_keeps_the_subscription_route() {
-        let cfg = AiConfig {
-            provider: "anthropic".to_string(),
-            ..subscription("openai::gpt-5.5")
-        };
-        assert_eq!(picker_route(&cfg).source, RouteSource::Subscription);
     }
 
     // --- the `\ai provider` note ---
@@ -1507,6 +1506,16 @@ mod tests {
         assert!(text.contains("ChatGPT subscription"), "{text}");
         assert!(text.contains("Codex backend"), "{text}");
         assert!(!text.contains("forced to"), "{text}");
+
+        // `openai_resp` over a bare Chat Completions name does not move it
+        let text = note("openai_resp", "gpt-4o", AdapterKind::OpenAIResp, false).unwrap();
+        assert!(text.contains("goes to OpenAI, not OpenAIResp"), "{text}");
+        assert!(text.contains("\\ai model openai_resp::gpt-4o"), "{text}");
+
+        assert_eq!(
+            switched_model_note("openai::gpt-4o", "gpt-4o", AdapterKind::Anthropic),
+            "Note: model \"openai::gpt-4o\" is now \"gpt-4o\" under anthropic; run \\ai model to pick one."
+        );
     }
 
     // --- endpoint exposure ---

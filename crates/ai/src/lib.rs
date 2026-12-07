@@ -1571,6 +1571,53 @@ mod tests {
             .expect("the gateway got the listing");
     }
 
+    /// `provider = "openai"` on a gateway that only speaks the Responses API:
+    /// picking `gpt-4o` saves `openai_resp::gpt-4o`, and the next `\ai model`
+    /// must still list and save for that adapter, not for `openai`.
+    #[test]
+    fn a_saved_pick_prefix_is_not_second_guessed_by_the_next_pick() {
+        use std::sync::atomic::Ordering;
+        let mut config = config_with("openai", "gpt-5.1");
+        with_keys(
+            &[
+                (AdapterKind::OpenAI, "chat-key"),
+                (AdapterKind::OpenAIResp, "resp-key"),
+            ],
+            || {
+                for (picked, saved) in [("gpt-4o", "openai_resp::gpt-4o"), ("gpt-5.1", "gpt-5.1")] {
+                    let json = format!(r#"{{"data":[{{"id":"{picked}"}}]}}"#);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                    .into_bytes();
+                    let (port, stop, gateway) = serve_one(reply);
+                    config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
+
+                    // what `\ai model` lists
+                    let listed = resolve(&config);
+                    assert_eq!(listed.adapter, AdapterKind::OpenAIResp, "{}", config.model);
+                    let names = runtime()
+                        .block_on(model_listing::list_models_with(&listed, &test_inputs()))
+                        .unwrap();
+                    config.model =
+                        route::model_to_save(&config, &listed, &names[0], false).unwrap();
+                    assert_eq!(config.model, saved);
+
+                    let target = target_of(&built(&config).unwrap());
+                    assert_eq!(target.model.adapter_kind, AdapterKind::OpenAIResp);
+                    assert_eq!(key_of(&target), "resp-key");
+                    stop.store(true, Ordering::SeqCst);
+                    let head = gateway
+                        .join()
+                        .unwrap()
+                        .expect("the gateway got the listing");
+                    assert!(head.contains("resp-key"), "{head}");
+                }
+            },
+        );
+    }
+
     #[test]
     fn a_namespaced_listed_id_is_sent_whole_to_the_listed_adapter() {
         // what `model_to_save` stores for a gateway's `zai::glm-4.6`
