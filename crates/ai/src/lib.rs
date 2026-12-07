@@ -1501,9 +1501,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         for entry in ENTRIES {
             let (other_port, other_stop, other) = serve_one(Vec::new());
-            let location = format!(
-                "http://127.0.0.1:{other_port}/FIXTURELOCATION/ECHOMARK?key=FIXTUREKEY"
-            );
+            let location =
+                format!("http://127.0.0.1:{other_port}/FIXTURELOCATION/ECHOMARK?key=FIXTUREKEY");
             let (port, stop, gateway) = serve_one(redirect_reply(status, &location));
             let endpoint = template.replace("{p}", &port.to_string());
             assert_eq!(route::endpoint_is_plain(&endpoint), plain, "{endpoint}");
