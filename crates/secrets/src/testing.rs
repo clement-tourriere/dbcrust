@@ -1,9 +1,32 @@
 //! Test doubles for the secret store (compiled only for tests or with the
 //! `test-support` feature).
 
-use crate::{BackendKind, BackendStatus, MemoryBackend, SecretBackend, SecretError};
+use crate::{
+    BackendKind, BackendStatus, MemoryBackend, PassphraseProvider, SecretBackend, SecretError,
+};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroize::Zeroizing;
+
+/// A passphrase prompt the user always cancels, counting how often it is
+/// shown.
+#[derive(Default)]
+pub struct CancelledPassphrase(AtomicUsize);
+
+impl CancelledPassphrase {
+    pub fn asked(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl PassphraseProvider for CancelledPassphrase {
+    fn passphrase(&self, _confirm: bool) -> Result<Zeroizing<String>, SecretError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(SecretError::Locked(
+            "passphrase entry was cancelled".to_string(),
+        ))
+    }
+}
 
 /// A [`MemoryBackend`] that can be told to fail specific operations, to
 /// simulate a keychain that errors at a chosen migration step.

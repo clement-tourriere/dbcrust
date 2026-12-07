@@ -322,8 +322,11 @@ impl CliCore {
 
     /// Prompt for an API key and persist it for `adapter`. `Ok(false)` means the
     /// key step was skipped (Esc / empty input) — the wizard may continue.
-    fn configure_provider_key(adapter: crate::ai::AdapterKind) -> Result<bool, WizardCancelled> {
-        use crate::ai::key_storage::{self, KeyStorageMethod, store_api_key};
+    fn configure_provider_key(
+        adapter: crate::ai::AdapterKind,
+        keys: &crate::ai::key_storage::KeyFlow,
+    ) -> Result<bool, WizardCancelled> {
+        use crate::ai::key_storage::{self, KeyStorageMethod};
 
         if !key_storage::requires_api_key(adapter) {
             println!(
@@ -368,7 +371,7 @@ impl CliCore {
             }
         };
 
-        match store_api_key(adapter, &api_key, &method) {
+        match keys.store_api_key(adapter, &api_key, &method) {
             Ok(()) => {
                 if method != KeyStorageMethod::EnvVarHint {
                     println!("API key stored successfully via {method}.");
@@ -392,6 +395,7 @@ impl CliCore {
         config: &crate::ai::config::AiConfig,
         listed: &crate::ai::route::AiRoute,
         current: &str,
+        keys: &crate::ai::key_storage::KeyFlow,
     ) -> Result<Option<String>, WizardCancelled> {
         use crate::ai::{model_listing, route};
 
@@ -409,9 +413,8 @@ impl CliCore {
             "Fetching available models from {}…",
             listed.adapter.as_str()
         );
-        let live = model_listing::list_models(listed).await;
-        // After the listing, which has already unlocked the store if it could.
-        let other_key = crate::ai::key_storage::sibling_uses_another_key(listed);
+        let live = model_listing::list_models(listed, keys).await;
+        let other_key = keys.sibling_uses_another_key(listed);
         let save = |id: &str| route::model_to_save(config, listed, id, other_key);
         let live = live.map(|models| {
             let options: Vec<String> = models.iter().filter_map(|m| save(m)).collect();
@@ -499,9 +502,13 @@ impl CliCore {
         // the curated list is a UX convenience — any genai provider works.
         let adapter = Self::select_provider("Select AI provider:")?;
 
+        // One for the whole wizard: it asks to unlock the secure store at most
+        // once, a cancelled unlock included.
+        let keys = crate::ai::key_storage::KeyFlow::new();
+
         // Auth step. OpenAI additionally offers "Sign in with ChatGPT" so the
         // user's subscription pays for requests instead of an API key.
-        let auth_method = Self::configure_auth(adapter).await?;
+        let auth_method = Self::configure_auth(adapter, &keys).await?;
 
         let (endpoint, model) = if auth_method == AiAuthMethod::ChatgptSubscription {
             // Subscription mode: the endpoint is forced to the Codex backend
@@ -554,10 +561,10 @@ impl CliCore {
             candidate.endpoint = endpoint.clone();
             candidate.auth_method = AiAuthMethod::ApiKey;
             let listed = crate::ai::route::AiRoute::for_listing(adapter, endpoint.as_deref());
-            let other_key = crate::ai::key_storage::sibling_uses_another_key(&listed);
+            let other_key = keys.sibling_uses_another_key(&listed);
             let suggested_model =
                 crate::ai::route::setup_default_model(&saved, &candidate, &listed, other_key);
-            let model = Self::pick_model(&candidate, &listed, &suggested_model)
+            let model = Self::pick_model(&candidate, &listed, &suggested_model, &keys)
                 .await?
                 .unwrap_or(suggested_model);
             (endpoint, model)
@@ -591,11 +598,12 @@ impl CliCore {
     /// every other provider goes straight to the API-key flow.
     async fn configure_auth(
         adapter: crate::ai::AdapterKind,
+        keys: &crate::ai::key_storage::KeyFlow,
     ) -> Result<crate::ai::config::AiAuthMethod, WizardCancelled> {
         use crate::ai::config::AiAuthMethod;
 
         if !crate::ai::same_provider(adapter, crate::ai::AdapterKind::OpenAI) {
-            Self::configure_provider_key(adapter)?;
+            Self::configure_provider_key(adapter, keys)?;
             return Ok(AiAuthMethod::ApiKey);
         }
 
@@ -625,7 +633,7 @@ impl CliCore {
                 Err(e) => {
                     eprintln!("ChatGPT sign-in failed: {e}");
                     println!("Falling back to API-key setup.");
-                    Self::configure_provider_key(adapter)?;
+                    Self::configure_provider_key(adapter, keys)?;
                     Ok(AiAuthMethod::ApiKey)
                 }
             },
@@ -637,12 +645,12 @@ impl CliCore {
                 Err(e) => {
                     eprintln!("Codex import failed: {e}");
                     println!("Falling back to API-key setup.");
-                    Self::configure_provider_key(adapter)?;
+                    Self::configure_provider_key(adapter, keys)?;
                     Ok(AiAuthMethod::ApiKey)
                 }
             },
             _ => {
-                Self::configure_provider_key(adapter)?;
+                Self::configure_provider_key(adapter, keys)?;
                 Ok(AiAuthMethod::ApiKey)
             }
         }
@@ -765,10 +773,11 @@ impl CliCore {
             // under a subscription, and not an `openai` key for an
             // `openai_resp` route on a custom endpoint.
             if crate::ai::key_storage::should_prompt_for_key(&route, a) {
-                match crate::ai::key_storage::find_key(&route) {
+                let keys = crate::ai::key_storage::KeyFlow::new();
+                match keys.find_key(&route) {
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        if let Err(WizardCancelled) = Self::configure_provider_key(a) {
+                        if let Err(WizardCancelled) = Self::configure_provider_key(a, &keys) {
                             cancel_ai_wizard();
                             return;
                         }
@@ -795,7 +804,8 @@ impl CliCore {
             // network I/O and must not hold the config lock across awaits.
             let snapshot = config_arc.lock().unwrap().ai.clone();
             let listed = crate::ai::route::picker_route(&snapshot);
-            match Self::pick_model(&snapshot, &listed, &snapshot.model).await {
+            let keys = crate::ai::key_storage::KeyFlow::new();
+            match Self::pick_model(&snapshot, &listed, &snapshot.model, &keys).await {
                 Ok(Some(m)) => m,
                 Ok(None) => return,
                 Err(WizardCancelled) => {

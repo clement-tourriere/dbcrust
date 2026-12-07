@@ -341,19 +341,24 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
 }
 
 /// The route `\ai model` lists. It is the request route ([`resolve`]) except
-/// when the model's own `provider::` prefix overrides a valid `ai.provider`
-/// that names another provider: then it is the configured provider's, so that a
-/// switch made with `\ai provider` can be completed by picking one of its
-/// models. Requests are not affected until a model is picked. A provider no
-/// prefix can name (`genai_N`) keeps the request route.
+/// when that goes through another adapter than a valid `ai.provider` names,
+/// because of the model's own `provider::` prefix (`openai::` against
+/// `openai_resp` counts), or because `openai_resp` is configured and the bare
+/// model name is a Chat Completions one. Then it is the configured adapter's,
+/// so that a switch made with `\ai provider` can be completed by picking one of
+/// its models. Requests are not affected until a model is picked. `openai`
+/// with a bare name keeps genai's pick (`gpt-5*` is the Responses API), and a
+/// provider no prefix can name (`genai_N`) keeps the request route.
 pub fn picker_route(config: &AiConfig) -> AiRoute {
     let route = resolve(config);
-    if route.source != RouteSource::Namespace {
+    if route.source == RouteSource::Subscription {
         return route;
     }
     match configured_provider(config) {
         Some(provider)
-            if !same_provider(provider, route.adapter)
+            if provider != route.adapter
+                && (route.source == RouteSource::Namespace
+                    || provider == AdapterKind::OpenAIResp)
                 && genai_adapter(&format!("{}::m", provider.as_lower_str())) == provider =>
         {
             AiRoute::for_listing(provider, config.endpoint.as_deref())
@@ -379,10 +384,12 @@ pub fn picker_route(config: &AiConfig) -> AiRoute {
 /// On the default endpoint the OpenAI family counts as one provider for a bare
 /// id (genai sends `gpt-5*` to the Responses API), unless `other_key` says the
 /// two adapters would send different keys
-/// ([`crate::key_storage::sibling_uses_another_key`]): the pick must keep the
+/// ([`crate::key_storage::KeyFlow::sibling_uses_another_key`]): the pick must keep the
 /// key the list was fetched with. With a custom endpoint the adapter must
 /// always be exactly the listed one: [`crate::key_storage::find_key`] reads no
-/// sibling's key there, and a gateway may speak only one of the two APIs.
+/// sibling's key there, and a gateway may speak only one of the two APIs. So
+/// must it when the listed adapter is a configured `openai_resp`, which is an
+/// explicit choice of API.
 pub fn model_to_save(
     config: &AiConfig,
     listed: &AiRoute,
@@ -395,8 +402,10 @@ pub fn model_to_save(
     let alias = namespace != listed.adapter.as_lower_str();
     // `endpoint` is what turns the sibling key fallback off in `find_key`.
     let custom_endpoint = clean_endpoint(config.endpoint.as_deref()).is_some();
+    let chose_responses = listed.adapter == AdapterKind::OpenAIResp
+        && configured_provider(config) == Some(AdapterKind::OpenAIResp);
     let same_route = |adapter: AdapterKind| {
-        if custom_endpoint || other_key {
+        if custom_endpoint || other_key || chose_responses {
             adapter == listed.adapter
         } else {
             same_provider(adapter, listed.adapter)
@@ -1344,9 +1353,13 @@ mod tests {
     }
 
     #[rstest]
-    // the prefix agrees with the provider (the OpenAI family included)
+    // the prefix agrees with the provider
     #[case("openai", "openai::gpt-4o")]
-    #[case("openai", "openai_resp::gpt-4o")]
+    #[case("openai_resp", "openai_resp::gpt-4o")]
+    // `openai` with a bare name: genai's pick of API
+    #[case("openai", "gpt-5.1")]
+    #[case("openai", "gpt-4o")]
+    #[case("openai_resp", "gpt-5.1")]
     #[case("zai", "zai_coding::glm-4.6")]
     // no explicit provider to switch to
     #[case("auto", "groq::x")]
@@ -1358,6 +1371,70 @@ mod tests {
     fn the_picker_otherwise_lists_the_request_route(#[case] provider: &str, #[case] model: &str) {
         let cfg = config(provider, model);
         assert_eq!(picker_route(&cfg), resolve(&cfg));
+    }
+
+    /// `\ai provider openai_resp` (or back to `openai`) over a model on the
+    /// other OpenAI API: the picker lists the new one, and a pick moves there.
+    #[rstest]
+    #[case("openai_resp", "openai::gpt-5.1", Some(GATEWAY), "gpt-5.1", "gpt-5.1")]
+    #[case(
+        "openai_resp",
+        "openai::gpt-5.1",
+        Some(GATEWAY),
+        "gpt-4o",
+        "openai_resp::gpt-4o"
+    )]
+    #[case("openai_resp", "openai::gpt-5.1", None, "gpt-5.1", "gpt-5.1")]
+    #[case(
+        "openai_resp",
+        "openai::gpt-5.1",
+        None,
+        "gpt-4o",
+        "openai_resp::gpt-4o"
+    )]
+    // a bare Chat Completions name is no different
+    #[case(
+        "openai_resp",
+        "gpt-4o",
+        Some(GATEWAY),
+        "gpt-4o",
+        "openai_resp::gpt-4o"
+    )]
+    #[case("openai_resp", "gpt-4o", None, "gpt-4o", "openai_resp::gpt-4o")]
+    #[case(
+        "openai",
+        "openai_resp::gpt-4o",
+        Some(GATEWAY),
+        "gpt-5.1",
+        "openai::gpt-5.1"
+    )]
+    #[case("openai", "openai_resp::gpt-4o", Some(GATEWAY), "gpt-4o", "gpt-4o")]
+    #[case("openai", "openai_resp::gpt-4o", None, "gpt-4o", "gpt-4o")]
+    // on the default endpoint `openai` leaves the API to the model name
+    #[case("openai", "openai_resp::gpt-4o", None, "gpt-5.1", "gpt-5.1")]
+    fn a_switch_between_the_openai_adapters_can_be_completed(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] endpoint: Option<&str>,
+        #[case] picked: &str,
+        #[case] saved: &str,
+    ) {
+        let mut cfg = config(provider, current);
+        cfg.endpoint = endpoint.map(str::to_string);
+        let adapter = AdapterKind::from_lower_str(provider).unwrap();
+        let listed = picker_route(&cfg);
+        assert_eq!(listed.adapter, adapter);
+        let result = model_to_save(&cfg, &listed, picked, false).unwrap();
+        assert_eq!(result, saved);
+        let next = resolve(&AiConfig {
+            model: result,
+            ..cfg
+        });
+        if endpoint.is_some() || adapter == AdapterKind::OpenAIResp {
+            assert_eq!(next.adapter, adapter);
+        } else {
+            assert!(same_provider(next.adapter, adapter));
+        }
     }
 
     #[test]
