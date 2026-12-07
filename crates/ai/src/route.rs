@@ -363,6 +363,9 @@ pub struct ProviderSwitch {
 /// (`genai_N`). This is the one place a provider choice changes a model: the
 /// model list is always the request route's ([`resolve`]).
 pub fn switch_provider(config: &mut AiConfig, chosen: Option<AdapterKind>) -> ProviderSwitch {
+    // Choosing the provider already configured is no switch: the model stays
+    // as it is (a prefix the picker saved under it keeps its adapter and key).
+    let unchanged = chosen.is_some() && configured_provider(config) == chosen;
     config.provider = chosen.map_or("auto", |a| a.as_lower_str()).to_string();
     let mut switch = ProviderSwitch::default();
     // Under `auto` the model says which provider the subscription would serve.
@@ -374,6 +377,7 @@ pub fn switch_provider(config: &mut AiConfig, chosen: Option<AdapterKind>) -> Pr
         switch.signed_out = true;
     }
     if let Some(chosen) = chosen
+        && !unchanged
         && let Some(model) = model_under(config, chosen)
     {
         switch.previous_model = Some(std::mem::replace(&mut config.model, model));
@@ -1415,6 +1419,27 @@ mod tests {
         assert_eq!(cfg.auth_method, AiAuthMethod::ApiKey);
         assert_eq!(cfg.model, "gpt-5.5");
         assert_eq!(resolve(&cfg).adapter, AdapterKind::Anthropic);
+    }
+
+    /// Re-selecting the configured provider keeps a prefix the picker saved
+    /// under it: a Responses-only gateway stays on Responses, with its key.
+    #[rstest]
+    #[case("openai", "openai_resp::gpt-4o")]
+    #[case("openai_resp", "openai::gpt-4o")]
+    #[case("anthropic", "openai::gpt-4o")]
+    fn re_selecting_the_configured_provider_keeps_the_model(
+        #[case] provider: &str,
+        #[case] model: &str,
+    ) {
+        for endpoint in [None, Some(GATEWAY)] {
+            let mut cfg = config(provider, model);
+            cfg.endpoint = endpoint.map(str::to_string);
+            let before = resolve(&cfg).adapter;
+            let switch = switch_provider(&mut cfg, AdapterKind::from_lower_str(provider));
+            assert_eq!(switch, ProviderSwitch::default());
+            assert_eq!(cfg.model, model);
+            assert_eq!(resolve(&cfg).adapter, before);
+        }
     }
 
     /// The gateway cases: switch, list, pick.
