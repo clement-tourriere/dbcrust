@@ -61,6 +61,8 @@ enum Kind {
     HttpStatus,
     InvalidResponse,
     InvalidEndpoint,
+    /// A redirect `crate::http`'s policy refused (another origin, or too many).
+    Redirect,
     Other,
 }
 
@@ -78,6 +80,7 @@ fn summary(err: &genai::Error, route: &AiRoute, endpoint: &str) -> String {
         Kind::HttpStatus => "HTTP error",
         Kind::InvalidResponse => "invalid response",
         Kind::InvalidEndpoint => "invalid endpoint",
+        Kind::Redirect => "redirect not followed",
         Kind::Other => "request failed",
     };
     let status = status.map(|code| format!(" {code}")).unwrap_or_default();
@@ -151,6 +154,8 @@ fn classify_reqwest(err: &reqwest_genai::Error) -> Kind {
         Kind::CannotConnect
     } else if err.is_builder() {
         Kind::InvalidEndpoint
+    } else if err.is_redirect() {
+        Kind::Redirect
     } else if err.status().is_some() {
         Kind::HttpStatus
     } else if err.is_decode() || err.is_body() {

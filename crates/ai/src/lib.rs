@@ -1485,6 +1485,65 @@ mod tests {
         assert_eq!(other.join().unwrap(), None, "the redirect was followed");
     }
 
+    /// A refused redirect is rendered like any other failure. The gateway's
+    /// `Location` repeats the endpoint's secrets: with an endpoint that is not
+    /// plain only the summary is shown, with a plain one both URLs are cut to
+    /// their origin. The other origin never gets a request.
+    #[rstest::rstest]
+    #[case::userinfo("http://user:FIXTUREPW@127.0.0.1:{p}/v1/", false)]
+    #[case::path_and_query("http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY", false)]
+    #[case::plain("http://127.0.0.1:{p}/v1/", true)]
+    fn a_refused_redirect_shows_no_more_of_the_endpoint(
+        #[case] template: &str,
+        #[case] plain: bool,
+        #[values("302 Found", "307 Temporary Redirect")] status: &str,
+    ) {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (other_port, other_stop, other) = serve_one(Vec::new());
+            let location = format!(
+                "http://127.0.0.1:{other_port}/FIXTURELOCATION/ECHOMARK?key=FIXTUREKEY"
+            );
+            let (port, stop, gateway) = serve_one(redirect_reply(status, &location));
+            let endpoint = template.replace("{p}", &port.to_string());
+            assert_eq!(route::endpoint_is_plain(&endpoint), plain, "{endpoint}");
+
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            other_stop.store(true, Ordering::SeqCst);
+            gateway.join().unwrap().expect("the gateway got a request");
+            assert_eq!(other.join().unwrap(), None, "the redirect was followed");
+
+            let ctx = format!("{entry:?} {template:?} {status}");
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),
+                    "{ctx}: {events:?}"
+                );
+            }
+            if !plain {
+                assert_summary_only(&err, &events, &endpoint, &ctx);
+                for text in shown_texts(&err, &events) {
+                    assert!(
+                        text.contains("redirect not followed (OpenAI at "),
+                        "{ctx}: {text}"
+                    );
+                    assert!(
+                        !text.contains(&other_port.to_string()),
+                        "{ctx}: the target is hidden too: {text}"
+                    );
+                }
+                continue;
+            }
+            for text in shown_texts(&err, &events) {
+                assert!(text.contains("redirect"), "{ctx}: {text}");
+                for hidden in ["FIXTURE", "ECHOMARK", "/v1", "fixture-key"] {
+                    assert!(!text.contains(hidden), "{ctx}: {text}");
+                }
+            }
+        }
+    }
+
     /// Within one origin a redirect is still followed, with the key.
     #[test]
     fn a_redirect_within_the_origin_is_followed() {
