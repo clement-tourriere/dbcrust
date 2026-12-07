@@ -37,15 +37,7 @@ pub(crate) async fn open(
     ConnectionManager::new_with_config(client, config)
         .await
         .map_err(|error| {
-            // `SELECT` refused on a server that wants a password: the crate
-            // keeps the reply's text but not its `NOAUTH` code
-            let refusal = auth_refusal(&error).or_else(|| {
-                error
-                    .detail()
-                    .is_some_and(|detail| detail.starts_with("Authentication required"))
-                    .then_some(AUTH_REQUIRED)
-            });
-            let reason = refusal.map_or_else(|| error.to_string(), str::to_string);
+            let reason = auth_refusal(&error).map_or_else(|| error.to_string(), str::to_string);
             DatabaseError::ConnectionError(format!(
                 "Could not connect to Redis at {target}: {reason}"
             ))
@@ -65,8 +57,16 @@ pub(crate) fn auth_refusal(error: &RedisError) -> Option<&'static str> {
         ),
         Some("NOAUTH") => Some(AUTH_REQUIRED),
         // A refused RESP2 `AUTH`, whatever the server answered
-        _ => (error.kind() == ErrorKind::AuthenticationFailed)
-            .then_some("authentication failed: the server refused the credentials"),
+        _ if error.kind() == ErrorKind::AuthenticationFailed => {
+            Some("authentication failed: the server refused the credentials")
+        }
+        // `SELECT` refused on a server that wants a password, at connect or on
+        // an automatic reconnect: the crate keeps the reply's text but not its
+        // `NOAUTH` code
+        _ => error
+            .detail()
+            .is_some_and(|detail| detail.starts_with("Authentication required"))
+            .then_some(AUTH_REQUIRED),
     }
 }
 
@@ -178,6 +178,23 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("authentication failed"), "{text}");
         assert!(text.contains(code), "{text}");
+    }
+
+    /// The shape `check_db_select` gives a `SELECT` refused for want of a
+    /// password, as a reconnect of the `ConnectionManager` reports it.
+    #[test]
+    fn a_select_refused_on_reconnect_is_an_authentication_failure() {
+        let error = RedisError::from((
+            redis::ServerErrorKind::ResponseError.into(),
+            "Redis server refused to switch database",
+            "Authentication required.".to_string(),
+        ));
+        let error = error_from(error);
+        assert!(
+            matches!(error, DatabaseError::ConnectionError(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("(NOAUTH)"), "{error}");
     }
 
     #[rstest]
