@@ -371,7 +371,7 @@ elasticsearch = { version = "9.1.0-alpha.1", default-features = false, features 
 # Redis: rustls with no bundled provider (DBCrust installs ring at startup, so
 # neither aws-lc-rs nor OpenSSL is pulled in); tokio runtime; `ConnectionManager`
 # for reconnects. Exact pin: reviewed 1.7.1 (see the dependency policy).
-redis = { version = "=1.7.1", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+redis = { version = "=1.8.3", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
 # SQL Server: the vendored tiberius 0.13.0 (third_party/tiberius/DBCRUST_PATCH.md) —
 # rustls on ring only (no aws-lc-rs, OpenSSL or native-tls); `tds80` implies the
 # modern date/time types, `sql-browser-tokio` resolves named instances. No
