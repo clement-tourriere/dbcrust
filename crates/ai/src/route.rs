@@ -61,8 +61,10 @@ pub struct AiRoute {
     /// unusable one is kept as configured and refused by
     /// [`AiRoute::genai_endpoint`], the only way it reaches genai.
     /// May carry userinfo or a query token: print it only through
-    /// [`AiRoute::shown_endpoint`].
-    pub endpoint: Option<String>,
+    /// [`AiRoute::shown_endpoint`]. Crate-private so it cannot change without
+    /// `typed_endpoint`, which redaction judges: read it with
+    /// [`AiRoute::endpoint`], replace it with [`AiRoute::set_endpoint`].
+    pub(crate) endpoint: Option<String>,
     /// The same override as the user typed it (trimmed). Requests never use
     /// it; what may be shown is judged on it ([`endpoint_is_plain`],
     /// [`display_endpoint`]), because normalizing can move text between parts
@@ -263,6 +265,19 @@ impl AiRoute {
             typed_endpoint: typed_endpoint(endpoint),
             model: String::new(),
         }
+    }
+
+    /// The normalized endpoint override requests use. May carry credentials:
+    /// print [`AiRoute::shown_endpoint`] instead.
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    /// Replaces the endpoint override, keeping the typed copy that redaction
+    /// judges in sync with the normalized one requests use.
+    pub fn set_endpoint(&mut self, endpoint: Option<&str>) {
+        self.endpoint = clean_endpoint(endpoint);
+        self.typed_endpoint = typed_endpoint(endpoint);
     }
 
     /// The endpoint override as it may be printed: the scheme, host and port
@@ -696,6 +711,17 @@ pub fn provider_note(route: &AiRoute, chosen: AdapterKind, model: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_endpoint_keeps_what_is_shown_in_sync() {
+        let mut route =
+            AiRoute::for_listing(AdapterKind::OpenAI, Some("https://gw.example.com/v1"));
+        route.set_endpoint(Some("https:///SECRET/v1"));
+        assert_eq!(route.shown_endpoint().as_deref(), Some(INVALID_ENDPOINT));
+        assert!(!format!("{route:?}").to_lowercase().contains("secret"));
+        route.set_endpoint(None);
+        assert_eq!((route.endpoint(), route.shown_endpoint()), (None, None));
+    }
     use rstest::rstest;
 
     fn config(provider: &str, model: &str) -> AiConfig {

@@ -6,10 +6,15 @@
 //! bodies at TRACE, raw frames at WARN), which would print what
 //! `dbcrust_ai::provider_text` keeps out of the error. A program that embeds
 //! `dbcrust-ai` and installs its own subscriber should add `genai=off` too.
+//!
+//! **So is `hyper_util`**: its connector logs the host it resolves and dials
+//! at DEBUG/TRACE, and the URL parser can promote part of a malformed
+//! endpoint (`https:///SECRET/v1`) to that host.
 
 use crate::config::LogLevel;
 
-/// The filter string for the configured level, with `genai=off` last. At the
+/// The filter string for the configured level, with `genai=off,hyper_util=off`
+/// last. At the
 /// default level the AWS SDK crates (opt-in `aws`/`s3` features), which narrate
 /// every credential resolution at INFO, only speak up for warnings.
 pub fn cli_directives(level: LogLevel) -> String {
@@ -20,7 +25,7 @@ pub fn cli_directives(level: LogLevel) -> String {
         LogLevel::Warn => "warn",
         LogLevel::Error => "error",
     };
-    format!("{directives},genai=off")
+    format!("{directives},genai=off,hyper_util=off")
 }
 
 #[cfg(test)]
@@ -31,14 +36,14 @@ mod tests {
     use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 
     #[rstest]
-    #[case(LogLevel::Trace, "trace,genai=off")]
-    #[case(LogLevel::Debug, "debug,genai=off")]
+    #[case(LogLevel::Trace, "trace,genai=off,hyper_util=off")]
+    #[case(LogLevel::Debug, "debug,genai=off,hyper_util=off")]
     #[case(
         LogLevel::Info,
-        "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn,genai=off"
+        "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn,genai=off,hyper_util=off"
     )]
-    #[case(LogLevel::Warn, "warn,genai=off")]
-    #[case(LogLevel::Error, "error,genai=off")]
+    #[case(LogLevel::Warn, "warn,genai=off,hyper_util=off")]
+    #[case(LogLevel::Error, "error,genai=off,hyper_util=off")]
     fn the_cli_filter_per_level(#[case] level: LogLevel, #[case] expected: &str) {
         assert_eq!(cli_directives(level), expected);
     }

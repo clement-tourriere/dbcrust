@@ -701,8 +701,7 @@ mod tests {
         let err = genai::Error::Internal("boom at https://gw.example.com/x?k=1 for gpt-4o".into());
         for endpoint in ["https://gw.example.com/v1", ""] {
             let mut route = route_to(endpoint);
-            route.endpoint = (!endpoint.is_empty()).then(|| endpoint.to_string());
-            route.typed_endpoint = route.endpoint.clone();
+            route.set_endpoint((!endpoint.is_empty()).then_some(endpoint));
             assert_eq!(
                 render(&err, &route),
                 "Internal error: boom at https://gw.example.com for gpt-4o"
