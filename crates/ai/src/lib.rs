@@ -1544,7 +1544,7 @@ mod tests {
                 .unwrap();
             assert_eq!(names, vec![picked.to_string()]);
 
-            let model = route::model_to_save(&config, &listed, &names[0]).unwrap();
+            let model = route::model_to_save(&config, &listed, &names[0], false).unwrap();
             assert_eq!(model, saved);
             let config = AiConfig {
                 model,

@@ -363,6 +363,40 @@ pub(crate) fn find_key_with(
     }
 }
 
+/// Whether the other adapter of `listed`'s provider (OpenAI and OpenAI
+/// Responses) would send a different key than `listed` does: two different keys
+/// are stored, one under each. A bare pick from `listed`'s models could then
+/// change keys, so [`crate::route::model_to_save`] keeps the listed adapter.
+/// `false` with one key, the same key twice, an environment variable, a custom
+/// endpoint (picks keep the adapter there anyway), or no readable key.
+pub fn sibling_uses_another_key(listed: &AiRoute) -> bool {
+    sibling_uses_another_key_with(listed, &KeySources::default())
+}
+
+pub(crate) fn sibling_uses_another_key_with(listed: &AiRoute, sources: &KeySources) -> bool {
+    if listed.endpoint.is_some() || listed.source == RouteSource::Subscription {
+        return false;
+    }
+    let siblings: Vec<AdapterKind> = credential_siblings(listed.adapter)
+        .into_iter()
+        .filter(|sibling| same_provider(*sibling, listed.adapter))
+        .collect();
+    if siblings.is_empty() {
+        return false;
+    }
+    // No key, or a failing store: nothing to keep, and the store is not asked
+    // a second time.
+    let Ok(Some(used)) = find_key_with(listed, sources) else {
+        return false;
+    };
+    siblings.into_iter().any(|sibling| {
+        matches!(
+            find_key_with(&AiRoute::for_listing(sibling, None), sources),
+            Ok(Some(other)) if other.expose() != used.expose()
+        )
+    })
+}
+
 /// Store an API key with the chosen method.
 pub fn store_api_key(
     adapter: AdapterKind,
@@ -590,6 +624,98 @@ mod tests {
             // an unrelated provider never borrows it
             assert_eq!(found(&route_for(AdapterKind::Anthropic, None)), None);
             assert_eq!(found(&route_for(AdapterKind::Groq, None)), None);
+        });
+    }
+
+    /// A pick from the list keeps the key the list was fetched with. Only two
+    /// different keys under `openai` and `openai_resp` need a prefix for that.
+    #[rstest::rstest]
+    // both stored: the pick that would change adapter keeps the listed one
+    #[case(Some("k1"), Some("k2"), "gpt-5.1", "gpt-4o", "openai_resp::gpt-4o")]
+    #[case(Some("k1"), Some("k2"), "gpt-4o", "gpt-5-mini", "openai::gpt-5-mini")]
+    // …a pick that stays on the adapter is bare
+    #[case(Some("k1"), Some("k2"), "gpt-5.1", "gpt-5-mini", "gpt-5-mini")]
+    #[case(Some("k1"), Some("k2"), "gpt-4o", "gpt-4o-mini", "gpt-4o-mini")]
+    // one record (what `\ai setup` writes), or the same key twice: bare
+    #[case(Some("k1"), None, "gpt-5.1", "gpt-4o", "gpt-4o")]
+    #[case(Some("k1"), None, "gpt-4o", "gpt-5-mini", "gpt-5-mini")]
+    #[case(None, Some("k2"), "gpt-5.1", "gpt-4o", "gpt-4o")]
+    #[case(None, Some("k2"), "gpt-4o", "gpt-5-mini", "gpt-5-mini")]
+    #[case(Some("k1"), Some("k1"), "gpt-5.1", "gpt-4o", "gpt-4o")]
+    #[case(None, None, "gpt-5.1", "gpt-4o", "gpt-4o")]
+    fn a_pick_keeps_the_key_the_list_was_fetched_with(
+        #[case] openai: Option<&str>,
+        #[case] openai_resp: Option<&str>,
+        #[case] current: &str,
+        #[case] picked: &str,
+        #[case] saved: &str,
+    ) {
+        use crate::config::AiConfig;
+        use crate::route::{model_to_save, picker_route, resolve};
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            for (adapter, key) in [
+                (AdapterKind::OpenAI, openai),
+                (AdapterKind::OpenAIResp, openai_resp),
+            ] {
+                if let Some(key) = key {
+                    store_api_key(adapter, key, &KeyStorageMethod::SecretStore).unwrap();
+                }
+            }
+            let config = AiConfig {
+                enabled: true,
+                provider: "openai".to_string(),
+                model: current.to_string(),
+                ..AiConfig::default()
+            };
+            let listed = picker_route(&config);
+            let other = sibling_uses_another_key_with(&listed, &NO_SOURCES);
+            let model = model_to_save(&config, &listed, picked, other).unwrap();
+            assert_eq!(model, saved);
+            let next = resolve(&AiConfig { model, ..config });
+            assert_eq!(found(&next).map(|k| k.0), found(&listed).map(|k| k.0));
+        });
+    }
+
+    #[test]
+    fn a_second_key_matters_only_where_a_pick_could_switch_to_it() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            for (adapter, key) in [
+                (AdapterKind::OpenAI, "k-openai"),
+                (AdapterKind::Gemini, "g"),
+                (AdapterKind::GeminiIx, "g-ix"),
+            ] {
+                store_api_key(adapter, key, &KeyStorageMethod::SecretStore).unwrap();
+            }
+            let differs = |adapter, endpoint, sources| {
+                sibling_uses_another_key_with(&route_for(adapter, endpoint), sources)
+            };
+            // a legacy record of the other adapter is a second key too
+            assert!(differs(AdapterKind::OpenAI, None, &LEGACY));
+            assert!(differs(AdapterKind::OpenAIResp, None, &LEGACY));
+            // the environment variable serves both adapters
+            let env = KeySources {
+                env: |_| Some("env-key".to_string()),
+                ..LEGACY
+            };
+            assert!(!differs(AdapterKind::OpenAI, None, &env));
+            // a custom endpoint keeps the adapter without asking
+            assert!(!differs(
+                AdapterKind::OpenAI,
+                Some("http://gw.invalid/v1/"),
+                &LEGACY
+            ));
+            // Gemini's pair is two providers for a pick: always exact already
+            assert!(!differs(AdapterKind::Gemini, None, &NO_SOURCES));
+            assert!(!differs(AdapterKind::Anthropic, None, &LEGACY));
+        });
+        let faulty = Arc::new(FaultyBackend::new(MemoryBackend::new()));
+        faulty.fail_get_with(SecretError::Locked("passphrase needed".to_string()));
+        let locked = Arc::new(SecretStore::with_backend(faulty, None));
+        with_store_override(locked, || {
+            let route = route_for(AdapterKind::OpenAI, None);
+            assert!(!sibling_uses_another_key_with(&route, &NO_SOURCES));
         });
     }
 

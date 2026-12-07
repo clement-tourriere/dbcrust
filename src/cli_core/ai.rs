@@ -409,8 +409,11 @@ impl CliCore {
             "Fetching available models from {}…",
             listed.adapter.as_str()
         );
-        let save = |id: &str| route::model_to_save(config, listed, id);
-        let live = model_listing::list_models(listed).await.map(|models| {
+        let live = model_listing::list_models(listed).await;
+        // After the listing, which has already unlocked the store if it could.
+        let other_key = crate::ai::key_storage::sibling_uses_another_key(listed);
+        let save = |id: &str| route::model_to_save(config, listed, id, other_key);
+        let live = live.map(|models| {
             let options: Vec<String> = models.iter().filter_map(|m| save(m)).collect();
             let skipped = models.len() - options.len();
             if skipped > 0 {
@@ -551,8 +554,9 @@ impl CliCore {
             candidate.endpoint = endpoint.clone();
             candidate.auth_method = AiAuthMethod::ApiKey;
             let listed = crate::ai::route::AiRoute::for_listing(adapter, endpoint.as_deref());
+            let other_key = crate::ai::key_storage::sibling_uses_another_key(&listed);
             let suggested_model =
-                crate::ai::route::setup_default_model(&saved, &candidate, &listed);
+                crate::ai::route::setup_default_model(&saved, &candidate, &listed, other_key);
             let model = Self::pick_model(&candidate, &listed, &suggested_model)
                 .await?
                 .unwrap_or(suggested_model);
@@ -778,7 +782,8 @@ impl CliCore {
         }
     }
 
-    /// Handle \ai model [name] — set the model (provider is inferred from it).
+    /// Handle \ai model [name] — set the model. Without a name, pick from the
+    /// models of [`crate::ai::route::picker_route`].
     pub(super) async fn handle_ai_select_model(
         &mut self,
         arg: &str,
@@ -789,7 +794,7 @@ impl CliCore {
             // Clone what the picker needs and drop the guard — it does
             // network I/O and must not hold the config lock across awaits.
             let snapshot = config_arc.lock().unwrap().ai.clone();
-            let listed = crate::ai::route::resolve(&snapshot);
+            let listed = crate::ai::route::picker_route(&snapshot);
             match Self::pick_model(&snapshot, &listed, &snapshot.model).await {
                 Ok(Some(m)) => m,
                 Ok(None) => return,
