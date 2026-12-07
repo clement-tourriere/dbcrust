@@ -299,9 +299,11 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
 /// about to save).
 ///
 /// Unchanged if it already has a `::`; bare when it resolves back to the same
-/// provider (the OpenAI family counts as one) under `config`; otherwise
-/// prefixed with the listing namespace, so the pick keeps routing where it was
-/// listed. A prefix genai does not know is dropped, not kept
+/// provider under `config`; otherwise prefixed with the listing namespace, so
+/// the pick keeps routing where it was listed. On the default endpoint the
+/// OpenAI family counts as one provider. With a custom endpoint the adapter
+/// must be exactly the listed one: [`crate::key_storage::find_key`] reads no
+/// sibling's key there, and a gateway may speak only one of the two APIs. A prefix genai does not know is dropped, not kept
 /// ([`AiRoute::listing_namespace`]). Free text typed by the user never goes
 /// through this.
 pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> String {
@@ -316,10 +318,13 @@ pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> String {
     // A namespace that is an alias (`zai_coding::`, `genai_1::`) is part of
     // where the id was listed: a bare id would lose it.
     let alias = listed.listing_namespace() != listed.adapter.as_lower_str();
-    if route.source != RouteSource::Subscription
-        && !alias
-        && same_provider(route.adapter, listed.adapter)
-    {
+    // `endpoint` is what turns the sibling key fallback off in `find_key`.
+    let same_route = if route.endpoint.is_some() {
+        route.adapter == listed.adapter
+    } else {
+        same_provider(route.adapter, listed.adapter)
+    };
+    if route.source != RouteSource::Subscription && !alias && same_route {
         id.to_string()
     } else {
         format!("{}::{id}", listed.listing_namespace())
@@ -872,6 +877,38 @@ mod tests {
         // what is saved goes where the list came from
         let back = resolve(&AiConfig {
             model: saved.to_string(),
+            ..cfg
+        });
+        assert_eq!(back.adapter, listed.adapter, "{current} -> {saved}");
+    }
+
+    #[rstest]
+    // the other OpenAI adapter is somewhere else on a gateway: keep the listed one
+    #[case("openai", "gpt-4o", "gpt-5-mini", "openai::gpt-5-mini")]
+    #[case("auto", "gpt-4o", "gpt-5", "openai::gpt-5")]
+    #[case("openai", "gpt-5.1", "gpt-4o", "openai_resp::gpt-4o")]
+    #[case("auto", "openai::gpt-5.1", "gpt-5-mini", "openai::gpt-5-mini")]
+    // the exact same adapter stays bare
+    #[case("openai", "gpt-4o", "gpt-4o-mini", "gpt-4o-mini")]
+    #[case("openai", "gpt-5.1", "gpt-5-mini", "gpt-5-mini")]
+    #[case(
+        "groq",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "llama-3.1-8b-instant"
+    )]
+    fn model_to_save_keeps_the_exact_adapter_on_a_custom_endpoint(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] picked: &str,
+        #[case] saved: &str,
+    ) {
+        let cfg = with_endpoint(config(provider, current), "http://gw.invalid/v1/");
+        let listed = resolve(&cfg);
+        let result = model_to_save(&cfg, &listed, picked);
+        assert_eq!(result, saved);
+        let back = resolve(&AiConfig {
+            model: result,
             ..cfg
         });
         assert_eq!(back.adapter, listed.adapter, "{current} -> {saved}");

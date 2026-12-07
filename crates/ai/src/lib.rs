@@ -189,10 +189,12 @@ pub(crate) struct ClientInputs {
 
 /// A genai client together with the route it was built for. The model handed
 /// to genai comes from the same route the credentials were resolved for, so
-/// the two cannot disagree.
+/// the two cannot disagree. The fields are private and the client's resolvers
+/// refuse any other adapter ([`ensure_routed_adapter`]): the credential it
+/// holds is for that route only.
 pub struct AiClient {
-    pub client: Client,
-    pub route: route::AiRoute,
+    client: Client,
+    route: route::AiRoute,
 }
 
 impl AiClient {
@@ -200,6 +202,21 @@ impl AiClient {
     pub fn model_iden(&self) -> ModelIden {
         ModelIden::new(self.route.adapter, self.route.model.clone())
     }
+}
+
+/// Refuse to hand the route's credential to a request for another adapter.
+fn ensure_routed_adapter(
+    requested: AdapterKind,
+    routed: AdapterKind,
+) -> Result<(), genai::resolver::Error> {
+    if requested == routed {
+        return Ok(());
+    }
+    Err(genai::resolver::Error::Custom(format!(
+        "this client was built for {}, not {}",
+        routed.as_str(),
+        requested.as_str()
+    )))
 }
 
 /// Build a `genai` client for [`route::resolve`]'s route, wired to dbcrust's
@@ -224,6 +241,7 @@ pub(crate) fn build_client_with(
     dbcrust_core::tls::install_default_crypto_provider();
 
     let route = route::resolve(ai_config);
+    let adapter = route.adapter;
     let mut builder = Client::builder();
     if let Some(http) = &inputs.http {
         builder = builder.with_reqwest(http.clone());
@@ -243,6 +261,7 @@ pub(crate) fn build_client_with(
                 .unwrap_or_else(|| chatgpt_auth::CHATGPT_CODEX_BASE.to_string());
             let target_resolver = ServiceTargetResolver::from_resolver_fn(
                 move |mut target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
+                    ensure_routed_adapter(target.model.adapter_kind, adapter)?;
                     target.endpoint = Endpoint::from_owned(endpoint.clone());
                     target.auth = AuthData::from_single(access.clone());
                     Ok(target)
@@ -283,7 +302,8 @@ pub(crate) fn build_client_with(
             // `None` lets genai proceed without a key (local providers) or
             // fall back to its own resolution.
             builder = builder.with_auth_resolver(AuthResolver::from_resolver_fn(
-                move |_: ModelIden| -> Result<Option<AuthData>, genai::resolver::Error> {
+                move |requested: ModelIden| -> Result<Option<AuthData>, genai::resolver::Error> {
+                    ensure_routed_adapter(requested.adapter_kind, adapter)?;
                     Ok(key.clone().map(AuthData::from_single))
                 },
             ));
@@ -785,6 +805,46 @@ mod tests {
     }
 
     #[test]
+    fn a_client_refuses_to_authenticate_another_adapter() {
+        let resolve_as = |prepared: &AiClient, adapter: AdapterKind| {
+            runtime().block_on(
+                prepared
+                    .client
+                    .resolve_service_target(ModelIden::new(adapter, "some-model")),
+            )
+        };
+        let assert_refused = |prepared: &AiClient, adapter: AdapterKind| {
+            let error = resolve_as(prepared, adapter).expect_err("another adapter");
+            assert!(
+                error.to_string().contains("this client was built for"),
+                "{error}"
+            );
+        };
+        with_keys(&[(AdapterKind::OpenAI, "k-openai")], || {
+            // keyed, and keyless (genai would fall back to its own env lookup)
+            for model in ["gpt-4o", "llama3.1"] {
+                let prepared = built(&config_with("auto", model)).unwrap();
+                assert!(resolve_as(&prepared, prepared.route.adapter).is_ok());
+                // the same family is another adapter too
+                for other in [AdapterKind::Anthropic, AdapterKind::OpenAIResp] {
+                    assert_refused(&prepared, other);
+                }
+            }
+            // the subscription bearer, which Z.AI would send to its own host
+            let mode = ResolvedAuthMode::ChatGptSubscription {
+                access_token: "bearer".to_string(),
+                account_id: "account".to_string(),
+                session_id: "session".to_string(),
+            };
+            let prepared =
+                build_client_with(&subscription_config("gpt-5.5"), &mode, &test_inputs()).unwrap();
+            for other in [AdapterKind::Zai, AdapterKind::OpenAI] {
+                assert_refused(&prepared, other);
+            }
+        });
+    }
+
+    #[test]
     fn typo_namespace_keeps_todays_wire_route() {
         // genai sends an unknown namespace to Ollama (local). A prompt that
         // stays local today must not start going to a remote provider because
@@ -1209,6 +1269,73 @@ mod tests {
                 .contains("authorization: bearer fixture-key"),
             "{head}"
         );
+    }
+
+    /// `\ai model` on a gateway: list, pick a model genai would send to the
+    /// other OpenAI adapter, and the saved model must keep the adapter and the
+    /// key record the listing used.
+    #[rstest::rstest]
+    #[case("gpt-4o", "gpt-5-mini", AdapterKind::OpenAI, "openai::gpt-5-mini")]
+    #[case("gpt-5.1", "gpt-4o", AdapterKind::OpenAIResp, "openai_resp::gpt-4o")]
+    fn a_pick_on_a_custom_endpoint_keeps_the_listings_adapter_and_key(
+        #[case] current: &str,
+        #[case] picked: &str,
+        #[case] adapter: AdapterKind,
+        #[case] saved: &str,
+    ) {
+        use std::sync::atomic::Ordering;
+        let json = format!(r#"{{"data":[{{"id":"{picked}"}}]}}"#);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes();
+        let (port, stop, gateway) = serve_one(reply);
+
+        let mut config = config_with("openai", current);
+        config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
+        let listed = resolve(&config);
+        assert_eq!(listed.adapter, adapter);
+
+        with_keys(&[(adapter, "fixture-key")], || {
+            let names = runtime()
+                .block_on(model_listing::list_models_with(&listed, &test_inputs()))
+                .unwrap();
+            assert_eq!(names, vec![picked.to_string()]);
+
+            let model = route::model_to_save(&config, &listed, &names[0]);
+            assert_eq!(model, saved);
+            let config = AiConfig {
+                model,
+                ..config.clone()
+            };
+            let next = resolve(&config);
+            assert_eq!(next.adapter, adapter);
+            let record = |route: &route::AiRoute| {
+                key_storage::find_key_with(route, &NO_KEY_SOURCES)
+                    .unwrap()
+                    .map(|found| found.source)
+            };
+            let used = key_storage::KeySource::Store(key_storage::store_id(adapter));
+            assert_eq!(record(&listed), Some(used.clone()));
+            assert_eq!(record(&next), Some(used));
+            let target = target_of(&built(&config).unwrap());
+            assert_eq!(target.model.adapter_kind, adapter);
+            assert_eq!(key_of(&target), "fixture-key");
+        });
+        stop.store(true, Ordering::SeqCst);
+        gateway
+            .join()
+            .unwrap()
+            .expect("the gateway got the listing");
+    }
+
+    #[test]
+    fn an_openai_prefixed_gpt5_pick_is_a_chat_completions_request() {
+        let body = captured_agent_body("openai", "openai::gpt-5-mini");
+        assert_eq!(body["model"], "gpt-5-mini", "{body}");
+        assert!(body.get("messages").is_some(), "{body}");
+        assert!(body.get("input").is_none(), "{body}");
     }
 
     #[test]
