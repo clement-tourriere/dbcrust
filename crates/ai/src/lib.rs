@@ -1785,11 +1785,9 @@ mod tests {
                     }
                     assert_summary_only(&err, &events, &endpoint, &ctx);
                     // the status comes from the typed error, wherever genai
-                    // wrapped it
-                    if route::display_endpoint(&endpoint) != route::INVALID_ENDPOINT {
-                        for text in shown_texts(&err, &events) {
-                            assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
-                        }
+                    // wrapped it, also when the origin is not shown
+                    for text in shown_texts(&err, &events) {
+                        assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
                     }
                 }
             }
@@ -1822,6 +1820,34 @@ mod tests {
                 assert!(!text.contains(TOKEN), "{ctx}: {text}");
                 assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
             }
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),
+                    "{ctx}: {events:?}"
+                );
+            }
+        }
+    }
+
+    /// Only Azure's own version formats pass under `api-version`: anything else
+    /// could be a token, and a gateway can echo it on its own.
+    #[test]
+    fn a_gateway_echoing_an_opaque_api_version_is_never_quoted() {
+        use std::sync::atomic::Ordering;
+        const TOKEN: &str = "FIXTUREq7Rk2mZp9Xw4Ln8";
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|_| {
+                error_body(
+                    "502 Bad Gateway",
+                    &format!("ECHOMARK unknown version {TOKEN}"),
+                )
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/v1/?api-version={TOKEN}");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
             if matches!(entry, Entry::GenerateStream) {
                 assert!(
                     events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),

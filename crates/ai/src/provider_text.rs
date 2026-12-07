@@ -32,7 +32,7 @@
 //! — URL, response bodies, stream frames — before this module sees it. The
 //! `dbcrust` binary does that.
 
-use crate::route::{AiRoute, INVALID_ENDPOINT, display_endpoint, endpoint_is_plain, url_origin};
+use crate::route::{AiRoute, display_endpoint, endpoint_is_plain, url_origin};
 use std::borrow::Cow;
 
 /// Longest text kept, in bytes (the bound is on a char boundary).
@@ -65,12 +65,13 @@ enum Kind {
 }
 
 fn summary(err: &genai::Error, route: &AiRoute, endpoint: &str) -> String {
+    // The origin may be withheld although the request was sent (`http:gw` is
+    // accepted): kind and status still come from the error.
     let shown = display_endpoint(endpoint);
-    let (kind, status) = if shown == INVALID_ENDPOINT {
-        (Kind::InvalidEndpoint, None)
-    } else {
-        typed(err)
-    };
+    let (mut kind, status) = typed(err);
+    if matches!(kind, Kind::Other) && status.is_none() && route.genai_endpoint().is_err() {
+        kind = Kind::InvalidEndpoint;
+    }
     let what = match kind {
         Kind::CannotConnect => "cannot connect",
         Kind::Timeout => "timed out",
@@ -231,12 +232,13 @@ fn unicode_escape(hex: Option<&str>) -> Option<char> {
 
 /// `text` with every `scheme://…` token reduced to scheme, host and port.
 ///
-/// A token ends at whitespace, `"`, `<` or `>`; an unterminated `'`, backtick
-/// or `\` inside it does not end it (a path can hold them), so a trailing one
-/// is given back with the other trailing punctuation instead, as is a closing
-/// bracket that has no opening one in the token. In reqwest's `url (…)` the URL
-/// ends at the closing parenthesis. A token that does not parse is replaced
-/// whole. One scan: the cost is linear in the text.
+/// A token ends at whitespace, `"`, `<` or `>`; a `'`, backtick or `\` inside
+/// it does not end it (a path can hold them). A URL that starts right after a
+/// quote ends at the matching closing quote ([`closing_quote`]), punctuation
+/// before it included. Otherwise trailing punctuation is given back to the
+/// prose, as is a closing bracket that has no opening one in the token. In
+/// reqwest's `url (…)` the URL ends at the closing parenthesis. A token that
+/// does not parse is replaced whole. One scan: the cost is linear in the text.
 fn reduce_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0; // `text[..pos]` is in `out`
@@ -277,8 +279,32 @@ fn scheme_start(text: &str, floor: usize, sep: usize) -> Option<usize> {
     (start < sep).then_some(start)
 }
 
+/// What prose puts after a URL, or after the quote that closes it.
+const TRAILING: [char; 9] = ['.', ',', ';', ':', '!', '?', '\'', '`', '\\'];
+
+/// Where the quote that opened before `start` closes the token that runs from
+/// `body` to `run`, if it does. `"` ends the run itself. A `'` or backtick can
+/// also be part of a path (`it's`), so it closes only when nothing but
+/// punctuation and closing brackets follows it.
+fn closing_quote(text: &str, start: usize, body: usize, run: usize) -> Option<usize> {
+    let mut before = text[..start].chars().rev();
+    let quote = before.next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let close = if quote == '"' {
+        text[run..].starts_with('"').then_some(run)?
+    } else {
+        let after_url = |c: char| TRAILING.contains(&c) || matches!(c, ')' | ']' | '}');
+        let tail = body + text[body..run].trim_end_matches(after_url).len();
+        tail + text[tail..run].rfind(quote)?
+    };
+    // an escaped quote (`\"…\"`, as `Debug` writes it) closes with backslashes
+    Some(match before.next() {
+        Some('\\') => body + text[body..close].trim_end_matches('\\').len(),
+        _ => close,
+    })
+}
+
 /// Where the URL of the token that starts at `start` (its `://` ends at
-/// `body`) ends, trailing punctuation excluded.
+/// `body`) ends.
 fn url_end(text: &str, start: usize, body: usize) -> usize {
     let run = text[body..]
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
@@ -287,6 +313,9 @@ fn url_end(text: &str, start: usize, body: usize) -> usize {
         && let Some(close) = text[body..run].rfind(')')
     {
         return body + close;
+    }
+    if let Some(end) = closing_quote(text, start, body, run) {
+        return end;
     }
     // trailing punctuation is not part of the URL; a closing bracket is, as
     // long as the token opened one (`http://[::1]`, `/wiki/Foo_(bar)`)
@@ -306,7 +335,7 @@ fn url_end(text: &str, start: usize, body: usize) -> usize {
             spare
         };
         let trim = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '`' | '\\' => true,
+            c if TRAILING.contains(&c) => true,
             ')' => unmatched(&mut parens),
             ']' => unmatched(&mut squares),
             '}' => unmatched(&mut braces),
@@ -387,6 +416,18 @@ mod tests {
         "see 'http://gw/FIXTUREPATH' and `http://gw2/FIXTUREPATH`.",
         "see 'http://gw' and `http://gw2`."
     )]
+    // between quotes the closing quote ends the URL, so punctuation before it
+    // belongs to the URL (a value made of punctuation) and goes with it
+    #[case(r#"{"url":"http://gw/x?key=!?;:.,"}."#, r#"{"url":"http://gw"}."#)]
+    #[case("see 'http://gw/x?key=!?;:.,', then", "see 'http://gw', then")]
+    #[case("see `http://gw/x?key=;;;`.", "see `http://gw`.")]
+    #[case("(see 'http://gw?key=)]}')", "(see 'http://gw')")]
+    #[case("see 'http://gw?key=''';", "see 'http://gw';")]
+    #[case(r#"Err(\"http://gw?key=!!!\")"#, r#"Err(\"http://gw\")"#)]
+    #[case(r#"Err(\\\"http://gw?key=!!!\\\")"#, r#"Err(\\\"http://gw\\\")"#)]
+    #[case("see 'http://gw/it's?key=;;;' end", "see 'http://gw' end")]
+    // no closing quote: the prose rule applies
+    #[case("see 'http://gw/x. Then", "see 'http://gw. Then")]
     // IPv6 authority and brackets
     #[case("end http://[::1]", "end http://[::1]")]
     #[case(
@@ -474,6 +515,11 @@ mod tests {
                 format!("http://a/x{}", ".".repeat(1_000_000)),
             ),
             ("backslashes", format!("{}/x u", "\\".repeat(1_000_000))),
+            ("quoted urls", "'http://a/x?k=FIXTUREKEY;;'".repeat(30_000)),
+            (
+                "quotes after a url",
+                format!("'http://a/x{}", "'.".repeat(500_000)),
+            ),
             ("escapes", r"\/\u0026 ".repeat(100_000)),
         ];
         for (name, text) in shapes {
@@ -621,6 +667,28 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    /// An endpoint requests accept but whose origin is not shown (it is not
+    /// written as `scheme://host`) still reports what the typed error says.
+    #[test]
+    fn a_withheld_origin_keeps_the_kind_and_status() {
+        let route = route_to("http:gw.example.com/SECRETPATH");
+        assert!(route.genai_endpoint().is_ok());
+        let err = genai::Error::HttpError {
+            status: reqwest_genai::StatusCode::BAD_GATEWAY,
+            canonical_reason: "Bad Gateway".into(),
+            body: "SECRETBODY".into(),
+            headers: Default::default(),
+        };
+        let text = render(&err, &route);
+        assert!(
+            text.starts_with("HTTP error 502 (OpenAI at <invalid endpoint>)"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET"), "{text}");
+        let text = render(&genai::Error::Internal("SECRETBODY".into()), &route);
+        assert!(text.starts_with("request failed ("), "{text}");
     }
 
     #[test]

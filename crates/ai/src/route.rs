@@ -146,7 +146,9 @@ const KEY_PREFIXES: [&str; 9] = [
 /// for an `http(s)` URL with a host and
 /// - no `@` in the authority (an empty userinfo included), no backslash, no
 ///   fragment;
-/// - no query, except Azure's single `api-version=<[0-9A-Za-z.-], at most 32>`;
+/// - no query, except Azure's single `api-version=` with a value in one of its
+///   version formats: `v1`, `latest`, `preview`, or a date `YYYY-MM-DD`,
+///   optionally followed by `-preview` or `-preview.N` (one or two digits);
 /// - no path segment, as typed, that could be a credential: one with a
 ///   character outside `[A-Za-z0-9._~-]` (a percent-escape included), a known
 ///   key prefix such as `sk-`, [`LONG_SEGMENT`] characters or more, or `.`/`..`.
@@ -186,12 +188,27 @@ pub fn endpoint_is_plain(endpoint: &str) -> bool {
             .all(|s| s != "." && s != ".." && !could_be_credential(s))
 }
 
+/// Whether `query` is a lone `api-version` in a format Azure uses. The value is
+/// matched by shape, not just by its characters: a token under that name would
+/// otherwise count as plain, and a gateway can echo it on its own.
 fn is_api_version(query: &str) -> bool {
-    query.strip_prefix("api-version=").is_some_and(|v| {
-        (1..=32).contains(&v.len())
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
-    })
+    let Some(value) = query.strip_prefix("api-version=") else {
+        return false;
+    };
+    if matches!(value, "v1" | "latest" | "preview") {
+        return true;
+    }
+    let Some((date, suffix)) = value.split_at_checked("YYYY-MM-DD".len()) else {
+        return false;
+    };
+    let dated = date.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    let revision = |n: &str| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    dated
+        && (matches!(suffix, "" | "-preview")
+            || suffix.strip_prefix("-preview.").is_some_and(revision))
 }
 
 /// A path segment this long could be a token, whatever it is made of.
@@ -1468,6 +1485,20 @@ mod tests {
         true
     )]
     #[case("https://res.openai.azure.com/openai/v1?api-version=preview", true)]
+    #[case("https://res.openai.azure.com/openai/v1?api-version=latest", true)]
+    #[case("https://res.openai.azure.com/openai/v1?api-version=v1", true)]
+    #[case("https://gw.example.com/v1?api-version=2024-05-01-preview", true)]
+    #[case("https://gw.example.com/v1?api-version=2025-01-01-preview.2", true)]
+    // anything else could be a token under that name
+    #[case("https://gw.example.com/v1?api-version=x", false)]
+    #[case("https://gw.example.com/v1?api-version=q7Rk2mZp9Xw4Ln8Bv3Tc", false)]
+    #[case("https://gw.example.com/v1?api-version=q7Rk-mZ-p9", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-2-1", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-q7Rk2mZp", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01.q7Rk", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-preview.", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-preview.q7", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-preview.123", false)]
     #[case(
         "https://res.services.ai.azure.com/api/projects/my-project/openai/v1/",
         true
