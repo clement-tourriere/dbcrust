@@ -50,10 +50,24 @@ mod native {
         icon: TrayIcon,
     }
 
+    /// tray-icon (0.26+) draws a macOS icon up to 22 pt high (0.24: 18 pt). A
+    /// transparent border keeps the mark (2..29 of the 32 px canvas) near the
+    /// 16 pt Apple recommends for menu-bar glyphs: 27 / 38 * 22 ≈ 15.6 pt.
+    #[cfg(target_os = "macos")]
+    const MACOS_ICON_PADDING: u32 = 3;
+
     fn load_icon() -> Result<Icon, String> {
         let image = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
             .map_err(|error| format!("the tray icon is not a valid PNG: {error}"))?
             .into_rgba8();
+        #[cfg(target_os = "macos")]
+        let image = {
+            let (width, height) = image.dimensions();
+            let pad = MACOS_ICON_PADDING;
+            let mut canvas = image::RgbaImage::new(width + 2 * pad, height + 2 * pad);
+            image::imageops::replace(&mut canvas, &image, i64::from(pad), i64::from(pad));
+            canvas
+        };
         let (width, height) = image.dimensions();
         Icon::from_rgba(image.into_raw(), width, height)
             .map_err(|error| format!("the tray icon is unusable: {error}"))
