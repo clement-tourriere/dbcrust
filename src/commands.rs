@@ -3009,23 +3009,43 @@ impl CommandExecutor for Command {
             #[cfg(feature = "ai")]
             Command::AiStatus => {
                 let mut output = String::new();
-                let adapter = crate::ai::effective_provider(&config.ai);
+                let route = crate::ai::route::resolve(&config.ai);
                 output.push_str("AI Assistant Status:\n");
                 output.push_str(&format!("  Enabled: {}\n", config.ai.enabled));
                 output.push_str(&format!("  Model: {}\n", config.ai.model));
-                if crate::ai::explicit_provider(&config.ai).is_some() {
-                    output.push_str(&format!("  Provider: {} (from config)\n", adapter.as_str()));
-                } else {
-                    output.push_str(&format!(
-                        "  Provider: {} (inferred from model; set with \\ai provider)\n",
-                        adapter.as_str()
-                    ));
+                output.push_str(&format!(
+                    "  Provider: {} ({}{})\n",
+                    route.adapter.as_str(),
+                    route.source.describe(),
+                    if route.source == crate::ai::route::RouteSource::Inferred {
+                        "; set with \\ai provider"
+                    } else {
+                        ""
+                    }
+                ));
+                if let Some(warning) = route.routing_warning() {
+                    output.push_str(&format!("  Warning: {warning}\n"));
                 }
                 output.push_str(&format!("  Auth method: {}\n", config.ai.auth_method));
-                if let Some(ref endpoint) = config.ai.endpoint
-                    && !endpoint.is_empty()
-                {
-                    output.push_str(&format!("  Endpoint: {endpoint}\n"));
+                // The resolved route's endpoint (the Codex backend under a
+                // subscription), as scheme, host and port: the configured
+                // string may hold credentials.
+                if let Some(ref endpoint) = route.endpoint {
+                    let shown = crate::ai::route::display_endpoint(endpoint);
+                    if route.genai_endpoint().is_err() {
+                        output.push_str(&format!(
+                            "  Endpoint: {shown} (invalid: requests are refused; set an http:// or https:// URL)\n"
+                        ));
+                    } else if route.endpoint_is_ignored() {
+                        output.push_str(&format!(
+                            "  Endpoint: {shown} (ignored: {} requests for this model use the provider's own endpoint)\n",
+                            route.adapter.as_str()
+                        ));
+                    } else if route.source == crate::ai::route::RouteSource::Subscription {
+                        output.push_str(&format!("  Endpoint: {shown} (Codex backend)\n"));
+                    } else {
+                        output.push_str(&format!("  Endpoint: {shown}\n"));
+                    }
                 }
                 output.push_str(&format!("  Execution mode: {}\n", config.ai.execution_mode));
                 output.push_str(&format!("  Streaming: {}\n", config.ai.streaming));
@@ -3051,18 +3071,11 @@ impl CommandExecutor for Command {
                         },
                     }
                 } else {
-                    match crate::ai::key_storage::detect_key_storage(adapter) {
-                        Some(method) => {
-                            output.push_str(&format!("  API key: stored via {method}\n"))
-                        }
-                        None => {
-                            if crate::ai::key_storage::requires_api_key(adapter) {
-                                output.push_str("  API key: NOT SET (run \\ai setup)\n");
-                            } else {
-                                output.push_str("  API key: not required (local provider)\n");
-                            }
-                        }
-                    }
+                    let lookup = crate::ai::key_storage::find_key(&route);
+                    output.push_str(&format!(
+                        "  {}\n",
+                        crate::ai::key_storage::key_status_line(&route, &lookup)
+                    ));
                 }
 
                 output.push_str(

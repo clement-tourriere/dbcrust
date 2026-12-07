@@ -289,9 +289,17 @@ fn open_browser(url: &str) {
 
 // --- Token endpoint ---
 
-fn http_client() -> Result<reqwest::Client, AiError> {
+/// Token requests carry the authorization code or the refresh token in the
+/// body, which a 307/308 redirect would send again to wherever it points. The
+/// token endpoint has no reason to redirect, so none is followed.
+fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+fn http_client() -> Result<reqwest::Client, AiError> {
+    http_client_builder()
         .build()
         .map_err(|e| AiError::OAuth(format!("HTTP client error: {e}")))
 }
@@ -676,6 +684,12 @@ mod tests {
         assert!(parse_codex_auth("not json").is_err());
     }
 
+    /// The mock endpoint is on loopback: never go through a proxy, whatever
+    /// the environment (or, on macOS/Windows, the OS) says.
+    fn loopback_client() -> reqwest::Client {
+        http_client_builder().no_proxy().build().unwrap()
+    }
+
     /// One-shot mock token endpoint: accepts a single connection, ignores the
     /// request body, answers with `body` as JSON.
     async fn spawn_token_endpoint(body: String) -> u16 {
@@ -714,7 +728,7 @@ mod tests {
             r#"{{"access_token":"{access}","refresh_token":"r-1","id_token":"i.d.t","expires_in":3600}}"#
         );
         let port = spawn_token_endpoint(body).await;
-        let http = http_client().unwrap();
+        let http = loopback_client();
 
         let tokens = exchange_code(&test_oauth_config(port), &http, "code-1", "verifier-1")
             .await
@@ -731,7 +745,7 @@ mod tests {
         // endpoint omits refresh_token → rotation keeps the previous one
         let body = format!(r#"{{"access_token":"{access}","expires_in":600}}"#);
         let port = spawn_token_endpoint(body).await;
-        let http = http_client().unwrap();
+        let http = loopback_client();
 
         let previous = ChatGptTokens {
             access_token: "old".to_string(),
@@ -745,6 +759,41 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.refresh_token, "keep-me");
         assert_ne!(refreshed.access_token, "old");
+    }
+
+    /// A 307 would replay the form, refresh token included, to its target.
+    #[tokio::test]
+    async fn the_token_request_follows_no_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bind = || tokio::net::TcpListener::bind(("127.0.0.1", 0));
+        let other = bind().await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let gateway = bind().await.unwrap();
+        let port = gateway.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = gateway.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{other_port}/oauth/token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let http = loopback_client();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            exchange_code(&test_oauth_config(port), &http, "code-1", "verifier-1"),
+        )
+        .await
+        .expect("the redirect target never answers");
+        assert!(matches!(result, Err(AiError::OAuth(msg)) if msg.contains("307")));
+        // nothing is waiting to be accepted on the redirect target
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), other.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -763,7 +812,7 @@ mod tests {
                     .await;
             }
         });
-        let http = http_client().unwrap();
+        let http = loopback_client();
         let result = exchange_code(&test_oauth_config(port), &http, "c", "v").await;
         assert!(matches!(result, Err(AiError::OAuth(msg)) if msg.contains("400")));
     }
