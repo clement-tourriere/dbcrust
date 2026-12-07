@@ -96,6 +96,7 @@ mod tests {
             tracing::debug!(target: "reqwest::connect", "HOST-DEBUG starting new connection");
             tracing::debug!(target: "hyper_util::client::legacy::connect::http", "HOST-DEBUG connecting");
             tracing::debug!(target: "rustls::client::hs", "HOST-DEBUG no cached session");
+            tracing::trace!(target: "hyper_util::client::legacy::connect::http", "HOST-TRACE resolving host");
             tracing::warn!(target: "rustls::client::hs", "TLS-WARN kept");
         });
         let bytes = buffer.0.lock().unwrap().clone();
@@ -122,7 +123,7 @@ mod tests {
         // the connection stack never names a host, but keeps its warnings
         for level in [LogLevel::Trace, LogLevel::Debug] {
             let logged = logged_with(&cli_directives(level));
-            assert!(!logged.contains("HOST-DEBUG"), "{level:?}: {logged}");
+            assert!(!logged.contains("HOST-"), "{level:?}: {logged}");
             assert!(logged.contains("TLS-WARN"), "{level:?}: {logged}");
         }
         // and without the silencing the same events do come through
