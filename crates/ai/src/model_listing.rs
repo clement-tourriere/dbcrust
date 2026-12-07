@@ -82,13 +82,8 @@ pub(crate) async fn list_models_with(
     };
     let provider_config = ProviderConfig::from((endpoint, auth));
 
-    dbcrust_core::tls::install_default_crypto_provider();
-
-    let mut builder = Client::builder();
-    if let Some(http) = &inputs.http {
-        builder = builder.with_reqwest(http.clone());
-    }
-    let client = builder
+    let client = Client::builder()
+        .with_reqwest(crate::http::client(inputs.proxies)?)
         .build()
         .map_err(|e| AiError::RequestFailed(e.to_string()))?;
     let names = tokio::time::timeout(
