@@ -121,7 +121,7 @@ pub fn setup_key_note(route: &AiRoute, stored_for: AdapterKind) -> Option<String
 /// genai ignores the override for the route. The endpoint is shown as
 /// scheme, host and port only.
 pub fn custom_endpoint_warning(route: &AiRoute) -> Option<String> {
-    let endpoint = route.endpoint.as_deref()?;
+    let shown = route.shown_endpoint()?;
     if route.source == RouteSource::Subscription
         || route.endpoint_is_ignored()
         || !(requires_api_key(route.adapter) || matches!(route.adapter, AdapterKind::Custom(_)))
@@ -129,14 +129,42 @@ pub fn custom_endpoint_warning(route: &AiRoute) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Warning: a custom endpoint is configured ({}); requests and any API key are configured to go there. Run \\ai setup to change it.",
-        crate::route::display_endpoint(endpoint)
+        "Warning: a custom endpoint is configured ({shown}); requests and any API key are configured to go there. Run \\ai setup to change it."
     ))
 }
 
+/// The variable genai itself reads for a custom `genai_<N>` provider
+/// (`GENAI_<N>_API_KEY`) when it is set. genai uses it whenever dbcrust finds no
+/// key of its own, so the provider is not keyless then.
+fn genai_custom_key_env(adapter: AdapterKind, env: fn(&str) -> Option<String>) -> Option<String> {
+    let AdapterKind::Custom(n) = adapter else {
+        return None;
+    };
+    let name = format!("GENAI_{n}_API_KEY");
+    env(&name).is_some().then_some(name)
+}
+
 /// The `API key:` line of `\ai status`, from the resolved route and its key
-/// lookup. Pure, so the wording is tested.
+/// lookup.
 pub fn key_status_line(route: &AiRoute, lookup: &Result<Option<FoundKey>, AiError>) -> String {
+    key_status_line_with(route, lookup, process_env)
+}
+
+/// [`key_status_line`] with the environment injected: pure, so the wording is
+/// tested.
+fn key_status_line_with(
+    route: &AiRoute,
+    lookup: &Result<Option<FoundKey>, AiError>,
+    env: fn(&str) -> Option<String>,
+) -> String {
+    if let Some(name) = genai_custom_key_env(route.adapter, env) {
+        let line = format!("API key: environment variable {name} (read by genai)");
+        match lookup {
+            Ok(None) => return line,
+            Err(e) => return format!("{line}; an optional stored key could not be read: {e}"),
+            Ok(Some(_)) => {}
+        }
+    }
     match lookup {
         Ok(Some(found)) => format!("API key: {}", found.source),
         Ok(None) if !requires_api_key(route.adapter) => {
@@ -951,6 +979,43 @@ mod tests {
         assert_eq!(
             line(AdapterKind::Ollama, None, Ok(None)),
             "API key: not required (keyless provider)"
+        );
+    }
+
+    #[test]
+    fn a_custom_providers_env_key_is_reported() {
+        fn genai_1_key(name: &str) -> Option<String> {
+            (name == "GENAI_1_API_KEY").then(|| "sk-secret".to_string())
+        }
+        let line = |adapter, env: fn(&str) -> Option<String>, lookup| {
+            key_status_line_with(&route_for(adapter, None), &lookup, env)
+        };
+        let custom = AdapterKind::Custom(1);
+        assert_eq!(
+            line(custom, genai_1_key, Ok(None)),
+            "API key: environment variable GENAI_1_API_KEY (read by genai)"
+        );
+        let locked = Err(AiError::KeyStorageError("locked".to_string()));
+        let text = line(custom, genai_1_key, locked);
+        assert!(
+            text.contains("GENAI_1_API_KEY") && text.contains("locked"),
+            "{text}"
+        );
+        // another number, or nothing set: keyless
+        for (adapter, env) in [
+            (AdapterKind::Custom(2), genai_1_key as fn(&str) -> _),
+            (custom, no_env),
+        ] {
+            assert!(line(adapter, env, Ok(None)).contains("keyless"));
+        }
+        // a key dbcrust found is what is sent
+        let found = Ok(Some(FoundKey {
+            key: "k".to_string(),
+            source: KeySource::Store("ai:custom".to_string()),
+        }));
+        assert_eq!(
+            line(custom, genai_1_key, found),
+            "API key: secure store (ai:custom)"
         );
     }
 

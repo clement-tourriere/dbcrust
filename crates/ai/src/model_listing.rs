@@ -12,16 +12,30 @@ use genai::Client;
 use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint, ProviderConfig};
 
-use crate::route::{AiRoute, RouteSource};
+use crate::route::{AiRoute, RouteSource, ZAI_CODING};
 use crate::{AiError, ClientInputs, key_storage};
 
 /// Sentinel entry appended to every picker list — selecting it falls through
 /// to a free-text prompt.
 pub const CUSTOM_MODEL_OPTION: &str = "Enter custom model…";
 
+/// The coding plan's base URL: genai 0.7.6 (`adapters/zai/adapter_impl.rs`)
+/// swaps it in for `zai_coding::` chat requests, but not for a listing.
+const ZAI_CODING_BASE: &str = "https://api.z.ai/api/coding/paas/v4/";
+
+/// Where the listing is sent: the route's endpoint override, else the coding
+/// plan's base for a `zai_coding::` route, else genai's default. An unusable
+/// override is an error ([`AiRoute::genai_endpoint`]).
+fn listing_endpoint(route: &AiRoute) -> Result<Option<Endpoint>, AiError> {
+    let coding = route.adapter == AdapterKind::Zai && route.namespace() == Some(ZAI_CODING);
+    Ok(route
+        .genai_endpoint()?
+        .or_else(|| coding.then(|| Endpoint::from_static(ZAI_CODING_BASE))))
+}
+
 /// Fetch the live model list for the route's provider, authenticating with
 /// the key [`key_storage::find_key`] resolves for it and querying the route's
-/// endpoint. Sorted and deduped. A ChatGPT subscription has no listing
+/// endpoint ([`listing_endpoint`]). Sorted and deduped. A ChatGPT subscription has no listing
 /// endpoint ([`chatgpt_subscription_models`] is its list): that is an error
 /// here, never a request. So is an endpoint override on Z.AI
 /// ([`AiRoute::listing_endpoint_is_ignored`]): genai ignores it for Z.AI's chat
@@ -50,6 +64,8 @@ pub(crate) async fn list_models_with(
             adapter.as_str()
         )));
     }
+    // Before any credential: an unusable endpoint gets none.
+    let endpoint = listing_endpoint(route)?;
     let auth = match key_storage::find_key_with(route, &inputs.keys) {
         Ok(Some(found)) => {
             found.note_use();
@@ -64,7 +80,6 @@ pub(crate) async fn list_models_with(
             None
         }
     };
-    let endpoint = route.endpoint.clone().map(Endpoint::from_owned);
     let provider_config = ProviderConfig::from((endpoint, auth));
 
     dbcrust_core::tls::install_default_crypto_provider();
@@ -177,6 +192,8 @@ pub fn build_model_options(
     if !current.is_empty() && !options.iter().any(|m| m == current) {
         options.insert(0, current.to_string());
     }
+    let mut seen = std::collections::HashSet::new();
+    options.retain(|m| seen.insert(m.clone()));
     options.push(CUSTOM_MODEL_OPTION.to_string());
     (options, used_fallback)
 }
@@ -200,6 +217,39 @@ mod tests {
         let (options, fallback) = build_model_options(live, &["curated-1"], "my-model");
         assert!(fallback);
         assert_eq!(options, vec!["my-model", "curated-1", CUSTOM_MODEL_OPTION]);
+    }
+
+    #[test]
+    fn test_build_model_options_dedupes_keeping_the_order() {
+        // two listed ids can map to the same saved string
+        let live = Ok(["openai::a", "b", "openai::a"].map(String::from).to_vec());
+        let (options, _) = build_model_options(live, &[], "b");
+        assert_eq!(options, vec!["openai::a", "b", CUSTOM_MODEL_OPTION]);
+    }
+
+    #[test]
+    fn a_zai_coding_listing_uses_the_coding_plans_base() {
+        let listed = |model: &str, endpoint: Option<&str>| {
+            let route = crate::route::resolve(&crate::config::AiConfig {
+                model: model.to_string(),
+                endpoint: endpoint.map(str::to_string),
+                ..Default::default()
+            });
+            listing_endpoint(&route)
+                .unwrap()
+                .map(|e| e.base_url().to_string())
+        };
+        assert_eq!(
+            listed("zai_coding::glm-4.6", None).as_deref(),
+            Some("https://api.z.ai/api/coding/paas/v4/")
+        );
+        // the regular API is genai's default, and an override is never replaced
+        assert_eq!(listed("zai::glm-4.6", None), None);
+        assert_eq!(listed("glm-4.6", None), None);
+        assert_eq!(
+            listed("zai_coding::glm-4.6", Some("http://gw")).as_deref(),
+            Some("http://gw/")
+        );
     }
 
     #[test]

@@ -41,7 +41,8 @@ const TRUNCATED: &str = " … [truncated]";
 
 /// `err` as it may be shown: see the module documentation.
 pub(crate) fn render(err: &genai::Error, route: &AiRoute) -> String {
-    match route.endpoint.as_deref() {
+    // judged as typed, not as the normalized URL the request went to
+    match route.typed_endpoint.as_deref() {
         Some(endpoint) if !endpoint_is_plain(endpoint) && !route.endpoint_is_ignored() => {
             summary(err, route, endpoint)
         }
@@ -486,6 +487,7 @@ mod tests {
             adapter: genai::adapter::AdapterKind::OpenAI,
             source: crate::route::RouteSource::Config,
             endpoint: Some(endpoint.to_string()),
+            typed_endpoint: Some(endpoint.to_string()),
             model: "gpt-4o".to_string(),
         }
     }
@@ -627,6 +629,7 @@ mod tests {
         for endpoint in ["https://gw.example.com/v1", ""] {
             let mut route = route_to(endpoint);
             route.endpoint = (!endpoint.is_empty()).then(|| endpoint.to_string());
+            route.typed_endpoint = route.endpoint.clone();
             assert_eq!(
                 render(&err, &route),
                 "Internal error: boom at https://gw.example.com for gpt-4o"

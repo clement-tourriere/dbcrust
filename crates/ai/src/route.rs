@@ -19,10 +19,11 @@
 //! so genai never re-infers an adapter that differs from the one reported.
 
 use genai::adapter::AdapterKind;
+use genai::resolver::Endpoint;
 
 use crate::chatgpt_auth::CHATGPT_CODEX_BASE;
 use crate::config::{AiAuthMethod, AiConfig};
-use crate::same_provider;
+use crate::{AiError, default_model_for, same_provider};
 
 /// Why a route points where it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,9 +57,17 @@ pub struct AiRoute {
     pub adapter: AdapterKind,
     pub source: RouteSource,
     /// Endpoint override. `None` is genai's default endpoint for the adapter.
+    /// A usable one is a base URL ending in `/` ([`resolve`] normalizes it); an
+    /// unusable one is kept as configured and refused by
+    /// [`AiRoute::genai_endpoint`], the only way it reaches genai.
     /// May carry userinfo or a query token: print it only through
-    /// [`display_endpoint`].
+    /// [`AiRoute::shown_endpoint`].
     pub endpoint: Option<String>,
+    /// The same override as the user typed it (trimmed). Requests never use
+    /// it; what may be shown is judged on it ([`endpoint_is_plain`],
+    /// [`display_endpoint`]), because normalizing can move text between parts
+    /// of a URL: `https:///SECRET/v1` becomes `https://secret/v1/`.
+    pub(crate) typed_endpoint: Option<String>,
     /// Model string handed to genai alongside `adapter`. Namespaces that carry
     /// meaning for genai (`zai_coding::`) are kept.
     pub model: String,
@@ -70,7 +79,7 @@ impl std::fmt::Debug for AiRoute {
         f.debug_struct("AiRoute")
             .field("adapter", &self.adapter)
             .field("source", &self.source)
-            .field("endpoint", &self.endpoint.as_deref().map(display_endpoint))
+            .field("endpoint", &self.shown_endpoint())
             .field("model", &self.model)
             .finish()
     }
@@ -198,9 +207,17 @@ fn could_be_credential(segment: &str) -> bool {
         || segment.len() >= LONG_SEGMENT
 }
 
+/// Namespace under which genai sends Z.AI chat requests to the coding plan.
+pub(crate) const ZAI_CODING: &str = "zai_coding";
+
 /// Namespace under which genai sends Baidu chat requests through the Anthropic
 /// adapter, which takes the endpoint it is given.
 const BAIDU_CODING_ANTHROPIC: &str = "baidu-coding-anthropic";
+
+/// The namespaces genai maps to an adapter besides the provider keys: the whole
+/// list of `AdapterKind::from_model_namespace` in genai 0.7.6.
+const GENAI_ALIAS_NAMESPACES: [&str; 3] =
+    [ZAI_CODING, "baidu-coding-openai", BAIDU_CODING_ANTHROPIC];
 
 /// Whether genai sends chat requests to a fixed host whatever endpoint
 /// override is set. genai 0.7.6: Z.AI replaces the target's endpoint in
@@ -226,8 +243,35 @@ impl AiRoute {
             adapter,
             source: RouteSource::Config,
             endpoint: clean_endpoint(endpoint),
+            typed_endpoint: typed_endpoint(endpoint),
             model: String::new(),
         }
+    }
+
+    /// The endpoint override as it may be printed: the scheme, host and port
+    /// of what the user typed ([`display_endpoint`]).
+    pub fn shown_endpoint(&self) -> Option<String> {
+        self.typed_endpoint.as_deref().map(display_endpoint)
+    }
+
+    /// The endpoint override as genai takes it, and the one place it becomes
+    /// genai's. genai builds most URLs by appending to the base
+    /// (`{base}models`), so only a normalized http(s) base ending in `/` is
+    /// handed over: no suffix can then change the host. Anything else is an
+    /// error, to be returned before a credential is looked up. The message
+    /// does not repeat the endpoint, which may hold credentials.
+    pub fn genai_endpoint(&self) -> Result<Option<Endpoint>, AiError> {
+        let Some(endpoint) = self.endpoint.as_deref() else {
+            return Ok(None);
+        };
+        normalize_endpoint(endpoint)
+            .map(|url| Some(Endpoint::from_owned(url)))
+            .ok_or_else(|| {
+                AiError::RequestFailed(
+                    "invalid AI endpoint: expected http://host[:port][/path] or https://… (set ai.endpoint)"
+                        .to_string(),
+                )
+            })
     }
 
     /// The endpoint override is set but genai will not use it for this
@@ -294,24 +338,46 @@ impl AiRoute {
     }
 }
 
-/// Whether genai gives `namespace::` a meaning: a provider key, or an alias it
-/// maps to an adapter itself (`zai_coding`, `baidu-coding-openai`). Detected
-/// from genai: a known namespace changes the pick, an unknown one is just the
-/// start of the name genai infers from.
+/// Whether genai gives `namespace::` a meaning: a provider key, or one of its
+/// aliases. Anything else is just the start of the name genai infers from —
+/// even one that reads like a model (`gpt-5::x`).
 fn namespace_is_known(namespace: &str) -> bool {
-    AdapterKind::from_lower_str(namespace).is_some()
-        || genai_adapter(&format!("{namespace}::x")) != genai_adapter(namespace)
+    AdapterKind::from_lower_str(namespace).is_some() || GENAI_ALIAS_NAMESPACES.contains(&namespace)
 }
 
 fn namespace_of(model: &str) -> Option<&str> {
     model.split_once("::").map(|(ns, _)| ns)
 }
 
-fn clean_endpoint(endpoint: Option<&str>) -> Option<String> {
+/// An http(s) URL with a host, re-serialized (`http:gw` is `http://gw/`) with a
+/// path ending in `/` and no fragment. `None` for anything else.
+fn normalize_endpoint(endpoint: &str) -> Option<String> {
+    let mut url = url::Url::parse(endpoint.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+/// The configured endpoint as typed, surrounding blanks aside.
+fn typed_endpoint(endpoint: Option<&str>) -> Option<String> {
     endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// The route's endpoint from the configured one: blank is the default, a usable
+/// one is normalized, an unusable one is kept so it is refused, never silently
+/// replaced by the provider's default.
+fn clean_endpoint(endpoint: Option<&str>) -> Option<String> {
+    let endpoint = endpoint.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(normalize_endpoint(endpoint).unwrap_or_else(|| endpoint.to_string()))
 }
 
 /// The provider named by `ai.provider`, unless it is `auto`, empty or invalid.
@@ -350,11 +416,13 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: AdapterKind::OpenAIResp,
             source: RouteSource::Subscription,
             endpoint: Some(CHATGPT_CODEX_BASE.to_string()),
+            typed_endpoint: Some(CHATGPT_CODEX_BASE.to_string()),
             model: config.model.clone(),
         };
     }
 
     let endpoint = clean_endpoint(config.endpoint.as_deref());
+    let typed_endpoint = typed_endpoint(config.endpoint.as_deref());
     let model = config.model.as_str();
 
     // A namespaced model wins over `ai.provider`: genai routes the whole
@@ -364,6 +432,7 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: genai_adapter(model),
             source: RouteSource::Namespace,
             endpoint,
+            typed_endpoint,
             model: model.to_string(),
         };
     }
@@ -385,6 +454,7 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: genai_pick,
             source,
             endpoint,
+            typed_endpoint,
             model: model.to_string(),
         }
     } else {
@@ -393,6 +463,7 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: genai_adapter(&qualified),
             source,
             endpoint,
+            typed_endpoint,
             model: qualified,
         }
     }
@@ -400,34 +471,66 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
 
 /// The model string to save when the user picks `id` from the models listed
 /// for `listed` (the route `config` resolves to, or the one the setup wizard is
-/// about to save).
+/// about to save). Free text typed by the user never goes through this.
 ///
-/// Unchanged if it already has a `::`; bare when it resolves back to the same
-/// provider (the OpenAI family counts as one) under `config`; otherwise
-/// prefixed with the listing namespace, so the pick keeps routing where it was
-/// listed. A prefix genai does not know is dropped, not kept
-/// ([`AiRoute::listing_namespace`]). Free text typed by the user never goes
-/// through this.
-pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> String {
-    if id.contains("::") {
-        return id.to_string();
-    }
-    let candidate = AiConfig {
-        model: id.to_string(),
-        ..config.clone()
-    };
-    let route = resolve(&candidate);
+/// `id` is kept as it is when it already goes to the listed provider: a bare id
+/// that resolves back to it under `config`, or a `provider::` id whose provider
+/// key is that provider. Otherwise it is prefixed with the listing namespace —
+/// genai splits at the first `::` only, so `openai::zai::glm` is the OpenAI
+/// adapter with the model `zai::glm`. A listing cannot send the next request
+/// elsewhere. `None` when no prefix routes to the listed adapter: the id must
+/// not be offered.
+///
+/// On the default endpoint the OpenAI family counts as one provider. With a
+/// custom endpoint the adapter must be exactly the listed one:
+/// [`crate::key_storage::find_key`] reads no sibling's key there, and a gateway
+/// may speak only one of the two APIs.
+pub fn model_to_save(config: &AiConfig, listed: &AiRoute, id: &str) -> Option<String> {
+    let namespace = listed.listing_namespace();
     // A namespace that is an alias (`zai_coding::`, `genai_1::`) is part of
-    // where the id was listed: a bare id would lose it.
-    let alias = listed.listing_namespace() != listed.adapter.as_lower_str();
-    if route.source != RouteSource::Subscription
-        && !alias
-        && same_provider(route.adapter, listed.adapter)
-    {
-        id.to_string()
-    } else {
-        format!("{}::{id}", listed.listing_namespace())
+    // where the id was listed: anything else would lose it.
+    let alias = namespace != listed.adapter.as_lower_str();
+    // `endpoint` is what turns the sibling key fallback off in `find_key`.
+    let custom_endpoint = clean_endpoint(config.endpoint.as_deref()).is_some();
+    let same_route = |adapter: AdapterKind| {
+        if custom_endpoint {
+            adapter == listed.adapter
+        } else {
+            same_provider(adapter, listed.adapter)
+        }
+    };
+    let as_listed = match namespace_of(id) {
+        Some(ns) if alias => ns == namespace,
+        Some(ns) => AdapterKind::from_lower_str(ns).is_some_and(same_route),
+        None => {
+            let route = resolve(&AiConfig {
+                model: id.to_string(),
+                ..config.clone()
+            });
+            route.source != RouteSource::Subscription && !alias && same_route(route.adapter)
+        }
+    };
+    if as_listed {
+        return Some(id.to_string());
     }
+    let prefixed = format!("{namespace}::{id}");
+    (genai_adapter(&prefixed) == listed.adapter).then_some(prefixed)
+}
+
+/// The model `\ai setup` preselects (and keeps on Esc) for the provider of
+/// `listed`: the current model when it belongs to that provider, else the
+/// provider's default. A bare name is saved the way a pick from the list is
+/// ([`model_to_save`]); a `provider::` one is the user's own configured string.
+pub fn setup_default_model(candidate: &AiConfig, listed: &AiRoute, current: &str) -> String {
+    let model = if same_provider(inferred_adapter(current), listed.adapter) {
+        current
+    } else {
+        default_model_for(listed.adapter).unwrap_or(current)
+    };
+    if model.contains("::") {
+        return model.to_string();
+    }
+    model_to_save(candidate, listed, model).unwrap_or_else(|| model.to_string())
 }
 
 /// The note `\ai provider` prints after switching to `chosen`, given the
@@ -916,12 +1019,14 @@ mod tests {
     // OpenAI: gpt-5* resolves to the Responses adapter, the same family
     #[case("openai", "gpt-5.1", "gpt-5-mini", "gpt-5-mini")]
     #[case("auto", "gpt-4o", "gpt-5", "gpt-5")]
-    // an already namespaced id is untouched
+    // a listed id naming the listed provider is untouched
+    #[case("auto", "groq::x", "groq::y", "groq::y")]
+    // …one naming another provider cannot move the next request there
     #[case(
         "auto",
         "groq::x",
         "anthropic::claude-sonnet-4-6",
-        "anthropic::claude-sonnet-4-6"
+        "groq::anthropic::claude-sonnet-4-6"
     )]
     fn model_to_save_round_trips(
         #[case] provider: &str,
@@ -931,22 +1036,19 @@ mod tests {
     ) {
         let cfg = config(provider, current);
         let listed = resolve(&cfg);
-        let result = model_to_save(&cfg, &listed, picked);
+        let result = model_to_save(&cfg, &listed, picked).unwrap();
         assert_eq!(result, saved);
         // and what is saved resolves back to the provider it was listed for
-        // (a typed `provider::id` goes where it says, by design)
-        if !picked.contains("::") {
-            let back = resolve(&AiConfig {
-                model: result,
-                ..cfg
-            });
-            assert!(
-                same_provider(back.adapter, listed.adapter),
-                "{picked}: {} != {}",
-                back.adapter,
-                listed.adapter
-            );
-        }
+        let back = resolve(&AiConfig {
+            model: result,
+            ..cfg
+        });
+        assert!(
+            same_provider(back.adapter, listed.adapter),
+            "{picked}: {} != {}",
+            back.adapter,
+            listed.adapter
+        );
     }
 
     #[rstest]
@@ -972,10 +1074,42 @@ mod tests {
     ) {
         let cfg = config(provider, current);
         let listed = resolve(&cfg);
-        assert_eq!(model_to_save(&cfg, &listed, picked), saved);
+        assert_eq!(model_to_save(&cfg, &listed, picked).as_deref(), Some(saved));
         // what is saved goes where the list came from
         let back = resolve(&AiConfig {
             model: saved.to_string(),
+            ..cfg
+        });
+        assert_eq!(back.adapter, listed.adapter, "{current} -> {saved}");
+    }
+
+    #[rstest]
+    // the other OpenAI adapter is somewhere else on a gateway: keep the listed one
+    #[case("openai", "gpt-4o", "gpt-5-mini", "openai::gpt-5-mini")]
+    #[case("auto", "gpt-4o", "gpt-5", "openai::gpt-5")]
+    #[case("openai", "gpt-5.1", "gpt-4o", "openai_resp::gpt-4o")]
+    #[case("auto", "openai::gpt-5.1", "gpt-5-mini", "openai::gpt-5-mini")]
+    // the exact same adapter stays bare
+    #[case("openai", "gpt-4o", "gpt-4o-mini", "gpt-4o-mini")]
+    #[case("openai", "gpt-5.1", "gpt-5-mini", "gpt-5-mini")]
+    #[case(
+        "groq",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "llama-3.1-8b-instant"
+    )]
+    fn model_to_save_keeps_the_exact_adapter_on_a_custom_endpoint(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] picked: &str,
+        #[case] saved: &str,
+    ) {
+        let cfg = with_endpoint(config(provider, current), "http://gw.invalid/v1/");
+        let listed = resolve(&cfg);
+        let result = model_to_save(&cfg, &listed, picked).unwrap();
+        assert_eq!(result, saved);
+        let back = resolve(&AiConfig {
+            model: result,
             ..cfg
         });
         assert_eq!(back.adapter, listed.adapter, "{current} -> {saved}");
@@ -986,9 +1120,171 @@ mod tests {
         let cfg = subscription("gpt-5.5");
         let listed = AiRoute::for_listing(AdapterKind::Anthropic, None);
         assert_eq!(
-            model_to_save(&cfg, &listed, "claude-sonnet-4-6"),
-            "anthropic::claude-sonnet-4-6"
+            model_to_save(&cfg, &listed, "claude-sonnet-4-6").as_deref(),
+            Some("anthropic::claude-sonnet-4-6")
         );
+    }
+
+    /// Ids with `::` come from the listing endpoint, which a gateway controls.
+    #[rstest]
+    // a gateway cannot move the next request to another provider's host
+    #[case("openai", "gpt-4o", "zai::glm-4.6", "openai::zai::glm-4.6")]
+    #[case(
+        "openai",
+        "gpt-4o",
+        "zai_coding::glm-4.6",
+        "openai::zai_coding::glm-4.6"
+    )]
+    // the other OpenAI adapter is somewhere else on a gateway
+    #[case("openai", "gpt-4o", "openai_resp::x", "openai::openai_resp::x")]
+    // an unknown prefix is part of the model name, not a route
+    #[case("openai", "gpt-4o", "typo::x", "openai::typo::x")]
+    #[case("openai", "gpt-4o", "gpt-5::x", "openai::gpt-5::x")]
+    // the listed provider's own key is kept as returned
+    #[case("openai", "gpt-4o", "openai::gpt-4o", "openai::gpt-4o")]
+    // an alias listing keeps its alias
+    #[case("auto", "genai_1::g", "zai::glm", "genai_1::zai::glm")]
+    #[case("auto", "genai_1::g", "genai_1::m", "genai_1::m")]
+    fn a_namespaced_listed_id_stays_on_the_listed_adapter(
+        #[case] provider: &str,
+        #[case] current: &str,
+        #[case] listed_id: &str,
+        #[case] saved: &str,
+    ) {
+        let cfg = with_endpoint(config(provider, current), "http://gw.invalid/v1/");
+        let listed = resolve(&cfg);
+        let result = model_to_save(&cfg, &listed, listed_id);
+        assert_eq!(result.as_deref(), Some(saved));
+        let back = resolve(&AiConfig {
+            model: saved.to_string(),
+            ..cfg
+        });
+        assert_eq!(back.adapter, listed.adapter, "{listed_id} -> {saved}");
+    }
+
+    #[test]
+    fn an_id_no_prefix_can_route_is_not_offered() {
+        // `custom` is not a namespace genai reads (it wants `genai_N`)
+        let listed = AiRoute::for_listing(AdapterKind::Custom(1), None);
+        let cfg = config("auto", "llama3.1");
+        assert_eq!(model_to_save(&cfg, &listed, "zai::glm"), None);
+        assert_eq!(model_to_save(&cfg, &listed, "some-model"), None);
+    }
+
+    /// The setup wizard preselects (and keeps on Esc) its default: it must
+    /// route where the list and the just-stored key are, and be listed once.
+    #[rstest]
+    #[case(AdapterKind::OpenAI, "claude-sonnet-4-6", "openai::gpt-5.1")]
+    // a kept current model is saved the same way
+    #[case(AdapterKind::OpenAI, "gpt-5-mini", "openai::gpt-5-mini")]
+    #[case(AdapterKind::OpenAI, "gpt-4o", "gpt-4o")]
+    #[case(AdapterKind::Anthropic, "gpt-4o", "claude-sonnet-4-6")]
+    // the user's own namespaced model is left alone
+    #[case(AdapterKind::OpenAI, "openai::gpt-5.1", "openai::gpt-5.1")]
+    fn the_setup_default_stays_on_the_listed_adapter(
+        #[case] adapter: AdapterKind,
+        #[case] current: &str,
+        #[case] default: &str,
+    ) {
+        use crate::model_listing::build_model_options;
+        let endpoint = "http://gw.invalid/v1/";
+        let candidate = with_endpoint(config(adapter.as_lower_str(), current), endpoint);
+        let listed = AiRoute::for_listing(adapter, Some(endpoint));
+        let suggested = setup_default_model(&candidate, &listed, current);
+        assert_eq!(suggested, default);
+        let back = resolve(&AiConfig {
+            model: suggested.clone(),
+            ..candidate.clone()
+        });
+        assert_eq!(back.adapter, adapter);
+
+        let bare = default.rsplit("::").next().unwrap();
+        let live = vec![model_to_save(&candidate, &listed, bare).unwrap()];
+        let (options, _) = build_model_options(Ok(live), &[], &suggested);
+        let matching: Vec<&String> = options.iter().filter(|o| o.ends_with(bare)).collect();
+        assert_eq!(matching, [&suggested], "{options:?}");
+    }
+
+    #[test]
+    fn only_genais_own_namespaces_are_known() {
+        for key in AdapterKind::all().iter().map(|a| a.as_lower_str()) {
+            assert!(namespace_is_known(key), "{key}");
+        }
+        assert!(namespace_is_known("genai_1"));
+        // the aliases, and what genai maps them to
+        for (alias, adapter) in [
+            ("zai_coding", AdapterKind::Zai),
+            ("baidu-coding-openai", AdapterKind::Baidu),
+            ("baidu-coding-anthropic", AdapterKind::Baidu),
+        ] {
+            assert!(namespace_is_known(alias), "{alias}");
+            assert_eq!(genai_adapter(&format!("{alias}::x")), adapter, "{alias}");
+        }
+        assert_eq!(GENAI_ALIAS_NAMESPACES.len(), 3);
+        // model-like prefixes are not namespaces, although genai's pick for
+        // `gpt-5::x` differs from its pick for `gpt-5`
+        assert_ne!(genai_adapter("gpt-5::x"), genai_adapter("gpt-5"));
+        for ns in [
+            "gpt-5",
+            "gpt-5.1",
+            "gpt-4o-pro",
+            "claude",
+            "gemini-4",
+            "gemini_interactions",
+            "custom",
+            "typo",
+            "",
+        ] {
+            assert!(!namespace_is_known(ns), "{ns}");
+        }
+        let route = resolve(&config("auto", "gpt-5::x"));
+        assert!(route.has_unknown_namespace());
+        assert!(route.routing_warning().is_some());
+        assert_eq!(route.listing_namespace(), route.adapter.as_lower_str());
+    }
+
+    #[rstest]
+    #[case("http://gw", "http://gw/")]
+    #[case("http://gw:8080", "http://gw:8080/")]
+    #[case("https://gw/v1", "https://gw/v1/")]
+    #[case("https://gw/v1/", "https://gw/v1/")]
+    #[case("https://u:p@gw/v1?k=v#f", "https://u:p@gw/v1/?k=v")]
+    #[case("http:gw", "http://gw/")]
+    // unusable ones are kept as configured, to be refused
+    #[case("gw/v1", "gw/v1")]
+    #[case("localhost:11434", "localhost:11434")]
+    fn the_route_endpoint_is_a_normalized_base(#[case] configured: &str, #[case] kept: &str) {
+        let route = resolve(&with_endpoint(config("auto", "gpt-4o"), configured));
+        assert_eq!(route.endpoint.as_deref(), Some(kept));
+        let usable = kept.starts_with("http://") || kept.starts_with("https://");
+        assert_eq!(route.genai_endpoint().is_ok(), usable, "{configured}");
+    }
+
+    /// Requests use the normalized URL; what is printed or judged does not.
+    /// Normalizing `https:///SECRET/v1` turns the path segment into the host.
+    #[test]
+    fn what_is_shown_comes_from_the_endpoint_as_typed() {
+        let cfg = with_endpoint(config("openai", "gpt-4o"), " https:///fixturesecret/v1 ");
+        for route in [
+            resolve(&cfg),
+            AiRoute::for_listing(AdapterKind::OpenAI, cfg.endpoint.as_deref()),
+        ] {
+            assert_eq!(route.endpoint.as_deref(), Some("https://fixturesecret/v1/"));
+            assert_eq!(
+                route.shown_endpoint().as_deref(),
+                Some("<invalid endpoint>")
+            );
+            let warning = crate::key_storage::custom_endpoint_warning(&route).unwrap();
+            for text in [format!("{route:?}"), warning] {
+                assert!(!text.contains("fixturesecret"), "{text}");
+            }
+            let err = genai::Error::Internal("boom at fixturesecret".into());
+            let shown = crate::AiError::from_provider(&err, &route);
+            for text in [shown.to_string(), format!("{shown:?}")] {
+                assert!(!text.contains("fixturesecret"), "{text}");
+                assert!(text.contains("Details are hidden"), "{text}");
+            }
+        }
     }
 
     // --- the `\ai provider` note ---
