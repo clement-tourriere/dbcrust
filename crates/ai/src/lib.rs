@@ -15,6 +15,7 @@ pub mod agent;
 pub mod chatgpt_auth;
 pub mod config;
 pub mod conversation;
+mod http;
 pub mod key_storage;
 pub mod model_listing;
 pub mod prompt_templates;
@@ -191,11 +192,12 @@ fn with_tool_strictness(req: &ChatRequest, adapter: AdapterKind) -> ChatRequest 
 }
 
 /// Process inputs of a request that tests replace: the environment and legacy
-/// files the key lookup reads, and the HTTP client genai sends with.
+/// files the key lookup reads, and the proxies of the HTTP client genai sends
+/// with ([`http::client`]).
 #[derive(Default)]
 pub(crate) struct ClientInputs {
     pub keys: key_storage::KeySources,
-    pub http: Option<reqwest_genai::Client>,
+    pub proxies: http::Proxies,
 }
 
 /// A genai client together with the route it was built for. The model handed
@@ -248,17 +250,11 @@ pub(crate) fn build_client_with(
         return Err(AiError::NotConfigured);
     }
 
-    // genai's reqwest ships without a bundled rustls provider
-    dbcrust_core::tls::install_default_crypto_provider();
-
     let route = route::resolve(ai_config);
     // Before any credential: an unusable endpoint gets none.
     let endpoint = route.genai_endpoint()?;
     let adapter = route.adapter;
-    let mut builder = Client::builder();
-    if let Some(http) = &inputs.http {
-        builder = builder.with_reqwest(http.clone());
-    }
+    let mut builder = Client::builder().with_reqwest(http::client(inputs.proxies)?);
 
     match (route.source, mode) {
         (
@@ -707,12 +703,7 @@ mod tests {
         dbcrust_core::tls::install_default_crypto_provider();
         ClientInputs {
             keys: NO_KEY_SOURCES,
-            http: Some(
-                reqwest_genai::Client::builder()
-                    .no_proxy()
-                    .build()
-                    .expect("test HTTP client"),
-            ),
+            proxies: http::Proxies::Off,
         }
     }
 
@@ -1236,20 +1227,7 @@ mod tests {
             assert_eq!(route.adapter, adapter, "{model}");
             assert_eq!(route.endpoint_is_ignored(), own_host.is_some(), "{model}");
 
-            let inputs = ClientInputs {
-                keys: NO_KEY_SOURCES,
-                http: Some(
-                    reqwest_genai::Client::builder()
-                        .no_proxy()
-                        .proxy(
-                            reqwest_genai::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
-                                .unwrap()
-                                .no_proxy(reqwest_genai::NoProxy::from_string("127.0.0.1")),
-                        )
-                        .build()
-                        .expect("test HTTP client"),
-                ),
-            };
+            let inputs = proxied_inputs(proxy_port);
 
             with_keys(&[(adapter, "fixture-key")], || {
                 let rt = runtime();
@@ -1348,17 +1326,7 @@ mod tests {
     fn proxied_inputs(proxy_port: u16) -> ClientInputs {
         ClientInputs {
             keys: NO_KEY_SOURCES,
-            http: Some(
-                reqwest_genai::Client::builder()
-                    .no_proxy()
-                    .proxy(
-                        reqwest_genai::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
-                            .unwrap()
-                            .no_proxy(reqwest_genai::NoProxy::from_string("127.0.0.1")),
-                    )
-                    .build()
-                    .expect("test HTTP client"),
-            ),
+            proxies: http::Proxies::Loopback(proxy_port),
         }
     }
 
@@ -1435,6 +1403,148 @@ mod tests {
         }
     }
 
+    fn redirect_reply(status: &str, location: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Sent {
+        Chat,
+        Stream,
+        Listing,
+    }
+
+    /// A gateway that redirects to another origin gets the key; the other
+    /// origin gets no request at all. reqwest's default policy would follow,
+    /// keeping `x-api-key` and `x-goog-api-key`.
+    #[rstest::rstest]
+    fn a_redirect_to_another_origin_is_not_followed(
+        #[values(
+            ("anthropic", "claude-sonnet-4-6", "x-api-key: fixture-key"),
+            ("gemini", "gemini-2.5-pro", "x-goog-api-key: fixture-key"),
+            ("openai", "gpt-4o", "authorization: bearer fixture-key"),
+            ("openai", "gpt-5.1", "authorization: bearer fixture-key"),
+        )]
+        provider: (&str, &str, &str),
+        #[values(Sent::Chat, Sent::Stream, Sent::Listing)] sent: Sent,
+        #[values("302 Found", "307 Temporary Redirect")] status: &str,
+        // another port, or only another host name
+        #[values("127.0.0.1", "localhost")] other_host: &str,
+    ) {
+        use std::sync::atomic::Ordering;
+        let (provider, model, header) = provider;
+
+        let (other_port, other_stop, other) = serve_one(Vec::new());
+        let location = format!("http://{other_host}:{other_port}/elsewhere");
+        let (port, stop, gateway) = serve_one(redirect_reply(status, &location));
+
+        let mut config = config_with(provider, model);
+        config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
+        let route = resolve(&config);
+        let error = with_keys(&[(route.adapter, "fixture-key")], || {
+            runtime().block_on(async {
+                let inputs = test_inputs();
+                let request = async {
+                    let built =
+                        || build_client_with(&config, &ResolvedAuthMode::ApiKey, &inputs).unwrap();
+                    match sent {
+                        Sent::Chat => {
+                            let prepared = built();
+                            prepared
+                                .client
+                                .exec_chat(prepared.model_iden(), agent_request(), None)
+                                .await
+                                .err()
+                                .map(|e| e.to_string())
+                        }
+                        Sent::Stream => run_agent_step_with(&config, &agent_request(), &inputs)
+                            .await
+                            .err()
+                            .map(|e| e.to_string()),
+                        Sent::Listing => model_listing::list_models_with(&route, &inputs)
+                            .await
+                            .err()
+                            .map(|e| e.to_string()),
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), request)
+                    .await
+                    .expect("a bounded request")
+            })
+        });
+        let error = error.expect("a refused redirect is an error");
+        assert!(!error.contains("fixture-key"), "{error}");
+
+        stop.store(true, Ordering::SeqCst);
+        other_stop.store(true, Ordering::SeqCst);
+        let head = gateway.join().unwrap().expect("the gateway got a request");
+        assert!(head.to_ascii_lowercase().contains(header), "{head}");
+        assert_eq!(other.join().unwrap(), None, "the redirect was followed");
+    }
+
+    /// Within one origin a redirect is still followed, with the key.
+    #[test]
+    fn a_redirect_within_the_origin_is_followed() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let json = r#"{"data":[{"id":"moved-model"}]}"#;
+        let replies = [
+            redirect_reply("307 Temporary Redirect", "/v2/models"),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            )
+            .into_bytes(),
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gateway = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut heads = Vec::new();
+            for reply in replies {
+                let mut conn = loop {
+                    match listener.accept() {
+                        Ok((conn, _)) => break conn,
+                        Err(_) if Instant::now() >= deadline => return heads,
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(n) if n > 0 => data.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = conn.write_all(&reply);
+                heads.push(String::from_utf8_lossy(&data).to_ascii_lowercase());
+            }
+            heads
+        });
+
+        let mut config = config_with("anthropic", "claude-sonnet-4-6");
+        config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
+        let route = resolve(&config);
+        let names = with_keys(&[(route.adapter, "fixture-key")], || {
+            runtime()
+                .block_on(model_listing::list_models_with(&route, &test_inputs()))
+                .unwrap()
+        });
+        assert_eq!(names, vec!["moved-model".to_string()]);
+        let heads = gateway.join().unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[1].starts_with("get /v2/models "), "{}", heads[1]);
+        assert!(heads[1].contains("x-api-key: fixture-key"), "{}", heads[1]);
+    }
+
     /// An endpoint that is not an http(s) URL with a host is refused before a
     /// credential is looked up, and the message does not repeat it.
     #[test]
@@ -1505,7 +1615,7 @@ mod tests {
                 .unwrap();
             assert_eq!(names, vec![picked.to_string()]);
 
-            let model = route::model_to_save(&config, &listed, &names[0]).unwrap();
+            let model = route::model_to_save(&config, &listed, &names[0], false).unwrap();
             assert_eq!(model, saved);
             let config = AiConfig {
                 model,
@@ -1530,6 +1640,53 @@ mod tests {
             .join()
             .unwrap()
             .expect("the gateway got the listing");
+    }
+
+    /// `provider = "openai"` on a gateway that only speaks the Responses API:
+    /// picking `gpt-4o` saves `openai_resp::gpt-4o`, and the next `\ai model`
+    /// must still list and save for that adapter, not for `openai`.
+    #[test]
+    fn a_saved_pick_prefix_is_not_second_guessed_by_the_next_pick() {
+        use std::sync::atomic::Ordering;
+        let mut config = config_with("openai", "gpt-5.1");
+        with_keys(
+            &[
+                (AdapterKind::OpenAI, "chat-key"),
+                (AdapterKind::OpenAIResp, "resp-key"),
+            ],
+            || {
+                for (picked, saved) in [("gpt-4o", "openai_resp::gpt-4o"), ("gpt-5.1", "gpt-5.1")] {
+                    let json = format!(r#"{{"data":[{{"id":"{picked}"}}]}}"#);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                    .into_bytes();
+                    let (port, stop, gateway) = serve_one(reply);
+                    config.endpoint = Some(format!("http://127.0.0.1:{port}/v1/"));
+
+                    // what `\ai model` lists
+                    let listed = resolve(&config);
+                    assert_eq!(listed.adapter, AdapterKind::OpenAIResp, "{}", config.model);
+                    let names = runtime()
+                        .block_on(model_listing::list_models_with(&listed, &test_inputs()))
+                        .unwrap();
+                    config.model =
+                        route::model_to_save(&config, &listed, &names[0], false).unwrap();
+                    assert_eq!(config.model, saved);
+
+                    let target = target_of(&built(&config).unwrap());
+                    assert_eq!(target.model.adapter_kind, AdapterKind::OpenAIResp);
+                    assert_eq!(key_of(&target), "resp-key");
+                    stop.store(true, Ordering::SeqCst);
+                    let head = gateway
+                        .join()
+                        .unwrap()
+                        .expect("the gateway got the listing");
+                    assert!(head.contains("resp-key"), "{head}");
+                }
+            },
+        );
     }
 
     #[test]

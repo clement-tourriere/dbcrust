@@ -43,14 +43,30 @@ fn listing_endpoint(route: &AiRoute) -> Result<Option<Endpoint>, AiError> {
 /// gateway the requests never reach; the caller shows the suggestions instead.
 /// (Baidu's list is static and sends nothing.) A failing
 /// store is an error too when the provider needs a key and the endpoint is the
-/// default one ([`key_storage::preflight_requires_key`]).
-pub async fn list_models(route: &AiRoute) -> Result<Vec<String>, AiError> {
-    list_models_with(route, &ClientInputs::default()).await
+/// default one ([`key_storage::preflight_requires_key`]). `keys` is the
+/// command's [`key_storage::KeyFlow`], so a listing and the decisions around it
+/// ask the store to unlock once.
+pub async fn list_models(
+    route: &AiRoute,
+    keys: &key_storage::KeyFlow,
+) -> Result<Vec<String>, AiError> {
+    list_models_in(route, keys, ClientInputs::default().proxies).await
 }
 
+/// A listing that is a flow of its own, with every input replaced.
+#[cfg(test)]
 pub(crate) async fn list_models_with(
     route: &AiRoute,
     inputs: &ClientInputs,
+) -> Result<Vec<String>, AiError> {
+    let keys = key_storage::KeyFlow::with_sources(inputs.keys);
+    list_models_in(route, &keys, inputs.proxies).await
+}
+
+pub(crate) async fn list_models_in(
+    route: &AiRoute,
+    keys: &key_storage::KeyFlow,
+    proxies: crate::http::Proxies,
 ) -> Result<Vec<String>, AiError> {
     if route.source == RouteSource::Subscription {
         return Err(AiError::RequestFailed(
@@ -66,7 +82,7 @@ pub(crate) async fn list_models_with(
     }
     // Before any credential: an unusable endpoint gets none.
     let endpoint = listing_endpoint(route)?;
-    let auth = match key_storage::find_key_with(route, &inputs.keys) {
+    let auth = match keys.find_key(route) {
         Ok(Some(found)) => {
             found.note_use();
             Some(AuthData::from_single(found.expose()))
@@ -82,13 +98,8 @@ pub(crate) async fn list_models_with(
     };
     let provider_config = ProviderConfig::from((endpoint, auth));
 
-    dbcrust_core::tls::install_default_crypto_provider();
-
-    let mut builder = Client::builder();
-    if let Some(http) = &inputs.http {
-        builder = builder.with_reqwest(http.clone());
-    }
-    let client = builder
+    let client = Client::builder()
+        .with_reqwest(crate::http::client(proxies)?)
         .build()
         .map_err(|e| AiError::from_provider(&e, route))?;
     let names = tokio::time::timeout(
@@ -318,7 +329,7 @@ mod tests {
         });
         // refused before any request or key lookup
         assert!(matches!(
-            list_models(&subscription).await,
+            list_models(&subscription, &key_storage::KeyFlow::new()).await,
             Err(AiError::RequestFailed(m)) if m.contains("no model listing")
         ));
     }

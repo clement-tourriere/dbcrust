@@ -15,6 +15,8 @@ use crate::{AiError, same_provider};
 use dbcrust_secrets::legacy::ai_keys as legacy;
 use dbcrust_secrets::{RecordId, SecretError};
 use genai::adapter::AdapterKind;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyStorageMethod {
@@ -308,57 +310,178 @@ pub(crate) fn find_key_with(
     route: &AiRoute,
     sources: &KeySources,
 ) -> Result<Option<FoundKey>, AiError> {
-    let env = sources.env;
-    let adapter = route.adapter;
+    KeyFlow::with_sources(*sources).find_key(route)
+}
 
-    // 1. Environment variable (highest priority)
-    if let Some(name) = env_var_name(adapter)
-        && let Some(value) = env(name)
-    {
-        let value = value.trim();
-        if !value.is_empty() {
-            return Ok(Some(FoundKey {
-                key: value.to_string(),
-                source: KeySource::Env(name),
-            }));
+/// The key lookups of one interactive command (`\ai setup`, `\ai model`,
+/// `\ai provider`). Each record is read at most once and the answer reused;
+/// once the secure store fails — a cancelled unlock, a wrong passphrase, a
+/// locked or missing keychain — it is not asked again. So one command shows at
+/// most one unlock prompt. A flow ends with its command: the next one asks
+/// again.
+#[derive(Default)]
+pub struct KeyFlow {
+    sources: KeySources,
+    seen: Mutex<Seen>,
+}
+
+/// What a [`KeyFlow`] has learned. Holds keys: no `Debug`.
+#[derive(Default)]
+struct Seen {
+    store: HashMap<String, Option<String>>,
+    legacy: HashMap<String, Option<String>>,
+    store_failure: Option<String>,
+}
+
+impl Seen {
+    /// The store's record. The store is asked only for an id not read yet, and
+    /// only while it has not failed.
+    fn stored(&mut self, id: &str) -> Option<String> {
+        if let Some(known) = self.store.get(id) {
+            return known.clone();
         }
-    }
-
-    // 2./3. The exact adapter, then its siblings: store, then legacy
-    let mut candidates = vec![adapter];
-    if route.endpoint.is_none() {
-        candidates.extend(credential_siblings(adapter));
-    }
-    let mut store_problem = None;
-    for candidate in candidates {
-        // After a store failure (locked, no keychain) do not ask it again for
-        // every sibling — a passphrase prompt would repeat.
-        if store_problem.is_none() {
-            let id = store_id(candidate);
-            match dbcrust_secrets::default_store().get_secret(&id) {
-                Ok(Some(key)) => {
-                    return Ok(Some(FoundKey {
-                        key: key.to_string(),
-                        source: KeySource::Store(id),
-                    }));
-                }
-                Ok(None) => {}
-                Err(e) => store_problem = Some(e),
+        if self.store_failure.is_some() {
+            return None;
+        }
+        match dbcrust_secrets::default_store().get_secret(id) {
+            Ok(value) => {
+                let value = value.map(|key| key.to_string());
+                self.store.insert(id.to_string(), value.clone());
+                value
+            }
+            Err(e) => {
+                self.store_failure = Some(e.to_string());
+                None
             }
         }
-        let name = legacy_key_name(candidate);
-        if let Some(key) = (sources.legacy)(&name) {
-            return Ok(Some(FoundKey {
-                key,
-                source: KeySource::Legacy(name),
-            }));
+    }
+}
+
+impl KeyFlow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_sources(sources: KeySources) -> Self {
+        KeyFlow {
+            sources,
+            seen: Mutex::default(),
         }
     }
 
-    match store_problem {
-        // A locked store is not a missing key: say what to do.
-        Some(e) => Err(storage_error(e)),
-        None => Ok(None),
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`find_key`] within this flow.
+    pub fn find_key(&self, route: &AiRoute) -> Result<Option<FoundKey>, AiError> {
+        let env = self.sources.env;
+        let adapter = route.adapter;
+
+        // 1. Environment variable (highest priority)
+        if let Some(name) = env_var_name(adapter)
+            && let Some(value) = env(name)
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Ok(Some(FoundKey {
+                    key: value.to_string(),
+                    source: KeySource::Env(name),
+                }));
+            }
+        }
+
+        // 2./3. The exact adapter, then its siblings: store, then legacy
+        let mut candidates = vec![adapter];
+        if route.endpoint.is_none() {
+            candidates.extend(credential_siblings(adapter));
+        }
+        let mut seen = self.seen();
+        for candidate in candidates {
+            let id = store_id(candidate);
+            if let Some(key) = seen.stored(&id) {
+                return Ok(Some(FoundKey {
+                    key,
+                    source: KeySource::Store(id),
+                }));
+            }
+            let name = legacy_key_name(candidate);
+            let legacy = seen
+                .legacy
+                .entry(name.clone())
+                .or_insert_with(|| (self.sources.legacy)(&name));
+            if let Some(key) = legacy.clone() {
+                return Ok(Some(FoundKey {
+                    key,
+                    source: KeySource::Legacy(name),
+                }));
+            }
+        }
+
+        match &seen.store_failure {
+            // A locked store is not a missing key: say what to do.
+            Some(e) => Err(AiError::KeyStorageError(e.clone())),
+            None => Ok(None),
+        }
+    }
+
+    /// [`store_api_key`] within this flow: a cancelled or refused unlock here
+    /// also stops the later lookups from asking again.
+    pub fn store_api_key(
+        &self,
+        adapter: AdapterKind,
+        key: &str,
+        method: &KeyStorageMethod,
+    ) -> Result<(), AiError> {
+        if *method != KeyStorageMethod::SecretStore {
+            return store_api_key(adapter, key, method);
+        }
+        let id = store_id(adapter);
+        match dbcrust_secrets::default_store().put_secret(&id, key) {
+            Ok(()) => {
+                self.seen().store.insert(id, Some(key.to_string()));
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(e, SecretError::Locked(_) | SecretError::Denied(_)) {
+                    self.seen().store_failure = Some(e.to_string());
+                }
+                Err(storage_error(e))
+            }
+        }
+    }
+
+    /// Whether the other adapter of `listed`'s provider (OpenAI and OpenAI
+    /// Responses) would send a different key than `listed` does: two different
+    /// keys are stored, one under each. A bare pick from `listed`'s models
+    /// could then change keys, so [`crate::route::model_to_save`] keeps the
+    /// listed adapter. `false` with one key, the same key twice, an environment
+    /// variable, a custom endpoint (picks keep the adapter there anyway), or no
+    /// readable key.
+    ///
+    /// Unknown is `false` too: with a locked or cancelled store a pick is saved
+    /// as if there were one key (bare on the default endpoint), rather than
+    /// moved to another API on a guess. Both adapters use the same host there.
+    pub fn sibling_uses_another_key(&self, listed: &AiRoute) -> bool {
+        if listed.endpoint.is_some() || listed.source == RouteSource::Subscription {
+            return false;
+        }
+        let siblings: Vec<AdapterKind> = credential_siblings(listed.adapter)
+            .into_iter()
+            .filter(|sibling| same_provider(*sibling, listed.adapter))
+            .collect();
+        if siblings.is_empty() {
+            return false;
+        }
+        let Ok(Some(used)) = self.find_key(listed) else {
+            return false;
+        };
+        siblings.into_iter().any(|sibling| {
+            matches!(
+                self.find_key(&AiRoute::for_listing(sibling, None)),
+                Ok(Some(other)) if other.expose() != used.expose()
+            )
+        })
     }
 }
 
@@ -420,8 +543,11 @@ pub fn delete_named_secret(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbcrust_secrets::testing::FaultyBackend;
-    use dbcrust_secrets::{MemoryBackend, SecretStore, with_store_override};
+    use dbcrust_secrets::testing::{CancelledPassphrase, FaultyBackend};
+    use dbcrust_secrets::{
+        FixedPassphrase, KdfParams, KeySource as SecretsKeySource, MemoryBackend,
+        PassphraseFileBackend, SecretStore, with_store_override,
+    };
     use std::sync::Arc;
 
     // Tests never touch the developer's real keychain: the default store is
@@ -589,6 +715,198 @@ mod tests {
             // an unrelated provider never borrows it
             assert_eq!(found(&route_for(AdapterKind::Anthropic, None)), None);
             assert_eq!(found(&route_for(AdapterKind::Groq, None)), None);
+        });
+    }
+
+    /// A pick from the list keeps the key the list was fetched with. Only two
+    /// different keys under `openai` and `openai_resp` need a prefix for that.
+    #[rstest::rstest]
+    // both stored: the pick that would change adapter keeps the listed one
+    #[case(Some("k1"), Some("k2"), "gpt-5.1", "gpt-4o", "openai_resp::gpt-4o")]
+    #[case(Some("k1"), Some("k2"), "gpt-4o", "gpt-5-mini", "openai::gpt-5-mini")]
+    // …a pick that stays on the adapter is bare
+    #[case(Some("k1"), Some("k2"), "gpt-5.1", "gpt-5-mini", "gpt-5-mini")]
+    #[case(Some("k1"), Some("k2"), "gpt-4o", "gpt-4o-mini", "gpt-4o-mini")]
+    // one record (what `\ai setup` writes), or the same key twice: bare
+    #[case(Some("k1"), None, "gpt-5.1", "gpt-4o", "gpt-4o")]
+    #[case(Some("k1"), None, "gpt-4o", "gpt-5-mini", "gpt-5-mini")]
+    #[case(None, Some("k2"), "gpt-5.1", "gpt-4o", "gpt-4o")]
+    #[case(None, Some("k2"), "gpt-4o", "gpt-5-mini", "gpt-5-mini")]
+    #[case(Some("k1"), Some("k1"), "gpt-5.1", "gpt-4o", "gpt-4o")]
+    #[case(None, None, "gpt-5.1", "gpt-4o", "gpt-4o")]
+    fn a_pick_keeps_the_key_the_list_was_fetched_with(
+        #[case] openai: Option<&str>,
+        #[case] openai_resp: Option<&str>,
+        #[case] current: &str,
+        #[case] picked: &str,
+        #[case] saved: &str,
+    ) {
+        use crate::config::AiConfig;
+        use crate::route::{model_to_save, resolve};
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            for (adapter, key) in [
+                (AdapterKind::OpenAI, openai),
+                (AdapterKind::OpenAIResp, openai_resp),
+            ] {
+                if let Some(key) = key {
+                    store_api_key(adapter, key, &KeyStorageMethod::SecretStore).unwrap();
+                }
+            }
+            let config = AiConfig {
+                enabled: true,
+                provider: "openai".to_string(),
+                model: current.to_string(),
+                ..AiConfig::default()
+            };
+            let listed = resolve(&config);
+            let other = KeyFlow::with_sources(NO_SOURCES).sibling_uses_another_key(&listed);
+            let model = model_to_save(&config, &listed, picked, other).unwrap();
+            assert_eq!(model, saved);
+            let next = resolve(&AiConfig { model, ..config });
+            assert_eq!(found(&next).map(|k| k.0), found(&listed).map(|k| k.0));
+        });
+    }
+
+    #[test]
+    fn a_second_key_matters_only_where_a_pick_could_switch_to_it() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store, || {
+            for (adapter, key) in [
+                (AdapterKind::OpenAI, "k-openai"),
+                (AdapterKind::Gemini, "g"),
+                (AdapterKind::GeminiIx, "g-ix"),
+            ] {
+                store_api_key(adapter, key, &KeyStorageMethod::SecretStore).unwrap();
+            }
+            let differs = |adapter, endpoint, sources: &KeySources| {
+                KeyFlow::with_sources(*sources)
+                    .sibling_uses_another_key(&route_for(adapter, endpoint))
+            };
+            // a legacy record of the other adapter is a second key too
+            assert!(differs(AdapterKind::OpenAI, None, &LEGACY));
+            assert!(differs(AdapterKind::OpenAIResp, None, &LEGACY));
+            // the environment variable serves both adapters
+            let env = KeySources {
+                env: |_| Some("env-key".to_string()),
+                ..LEGACY
+            };
+            assert!(!differs(AdapterKind::OpenAI, None, &env));
+            // a custom endpoint keeps the adapter without asking
+            assert!(!differs(
+                AdapterKind::OpenAI,
+                Some("http://gw.invalid/v1/"),
+                &LEGACY
+            ));
+            // Gemini's pair is two providers for a pick: always exact already
+            assert!(!differs(AdapterKind::Gemini, None, &NO_SOURCES));
+            assert!(!differs(AdapterKind::Anthropic, None, &LEGACY));
+        });
+        let faulty = Arc::new(FaultyBackend::new(MemoryBackend::new()));
+        faulty.fail_get_with(SecretError::Locked("passphrase needed".to_string()));
+        let locked = Arc::new(SecretStore::with_backend(faulty, None));
+        with_store_override(locked, || {
+            let route = route_for(AdapterKind::OpenAI, None);
+            assert!(!KeyFlow::with_sources(NO_SOURCES).sibling_uses_another_key(&route));
+        });
+    }
+
+    /// The lookups `\ai model` and `\ai setup` make, against a real encrypted
+    /// file whose unlock prompt the user cancels: one prompt per command.
+    #[rstest::rstest]
+    #[case::model(false)]
+    #[case::setup_storing_a_key(true)]
+    fn a_cancelled_unlock_is_not_asked_again_in_the_same_flow(#[case] stores_a_key: bool) {
+        use crate::config::AiConfig;
+        use crate::route::{model_to_save, resolve, setup_default_model};
+        let dir = std::env::temp_dir().join(format!("dbcrust_ai_flow_{}", uuid::Uuid::new_v4()));
+        let file = |passphrase| {
+            let backend =
+                PassphraseFileBackend::in_dir(&dir, SecretsKeySource::Passphrase(passphrase))
+                    .with_kdf_params(KdfParams::INSECURE_FOR_TESTS);
+            Arc::new(SecretStore::with_backend(Arc::new(backend), None))
+        };
+        with_store_override(
+            file(Arc::new(FixedPassphrase::new("correct horse"))),
+            || {
+                for (adapter, key) in [(AdapterKind::OpenAI, "k1"), (AdapterKind::OpenAIResp, "k2")]
+                {
+                    store_api_key(adapter, key, &KeyStorageMethod::SecretStore).unwrap();
+                }
+            },
+        );
+
+        dbcrust_core::tls::install_default_crypto_provider();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prompt = Arc::new(CancelledPassphrase::default());
+        let config = AiConfig {
+            enabled: true,
+            provider: "openai".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            ..AiConfig::default()
+        };
+        with_store_override(file(prompt.clone()), || {
+            let flow = KeyFlow::with_sources(NO_SOURCES);
+            if stores_a_key {
+                let stored =
+                    flow.store_api_key(AdapterKind::OpenAI, "new", &KeyStorageMethod::SecretStore);
+                assert!(matches!(stored, Err(AiError::KeyStorageError(_))));
+            }
+            let listed = route_for(AdapterKind::OpenAI, None);
+            // setup's preselected model
+            let other = flow.sibling_uses_another_key(&listed);
+            assert!(!other, "unknown keys are not different keys");
+            setup_default_model(&config, &config, &listed, other);
+            // the listing says why there is no list, without a request
+            let listing = runtime.block_on(crate::model_listing::list_models_in(
+                &listed,
+                &flow,
+                crate::http::Proxies::Off,
+            ));
+            assert!(
+                matches!(&listing, Err(AiError::KeyStorageError(m)) if m.contains("cancelled")),
+                "{listing:?}"
+            );
+            // …and the pick after it
+            let other = flow.sibling_uses_another_key(&listed);
+            assert_eq!(
+                model_to_save(&config, &resolve(&config), "gpt-4o", other).as_deref(),
+                Some("gpt-4o")
+            );
+            assert!(flow.find_key(&listed).is_err());
+            assert_eq!(prompt.asked(), 1);
+
+            // the next command may ask again
+            assert!(KeyFlow::with_sources(NO_SOURCES).find_key(&listed).is_err());
+            assert_eq!(prompt.asked(), 2);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flow_reads_each_record_once() {
+        let store = Arc::new(SecretStore::in_memory());
+        with_store_override(store.clone(), || {
+            let flow = KeyFlow::with_sources(NO_SOURCES);
+            let route = route_for(AdapterKind::Anthropic, None);
+            let key = |flow: &KeyFlow| {
+                flow.find_key(&route)
+                    .unwrap()
+                    .map(|k| k.expose().to_string())
+            };
+            flow.store_api_key(
+                AdapterKind::Anthropic,
+                "one",
+                &KeyStorageMethod::SecretStore,
+            )
+            .unwrap();
+            assert_eq!(key(&flow).as_deref(), Some("one"));
+            store.delete("ai:anthropic").unwrap();
+            assert_eq!(key(&flow).as_deref(), Some("one"));
+            assert_eq!(key(&KeyFlow::with_sources(NO_SOURCES)), None);
         });
     }
 
