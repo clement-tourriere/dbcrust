@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use genai::chat::{ChatMessage, ChatRequest, Tool, ToolCall, ToolResponse};
+use genai::chat::{ChatMessage, ChatRequest, StopReason, Tool, ToolCall, ToolResponse};
 use serde_json::json;
 
 use crate::config::AiConfig;
@@ -206,8 +206,14 @@ pub async fn run_agent(
 
         // Re-append the ORIGINAL tool calls (preserves Gemini thought signatures),
         // except that unusable arguments are replayed as `{}` (see `answer_tool_calls`).
-        let (replay, responses) =
-            answer_tool_calls(&step.tool_calls, executor, progress, interrupt).await?;
+        let (replay, responses) = answer_tool_calls(
+            &step.tool_calls,
+            step.stop_reason.as_ref(),
+            executor,
+            progress,
+            interrupt,
+        )
+        .await?;
         req = req.append_message(replay);
         for response in responses {
             req = req.append_message(response);
@@ -233,13 +239,22 @@ pub async fn run_agent(
 /// genai hands over a parsed JSON value when the arguments parse, and the raw
 /// string when they do not: a call cut off by `max_tokens`, but also, from its
 /// OpenAI Chat and Responses streamers, a complete call without parameters
-/// (`Value::String("")`). So an object or null is usable as it is; a blank string
-/// counts as `{}` when the advertised tool has no required argument (derived from
-/// `tools`, so an unknown tool is not covered); anything else is unusable.
-fn usable_arguments(call: &ToolCall, tools: &[Tool]) -> Option<serde_json::Value> {
+/// (`Value::String("")`). A call cut off before its first argument byte looks the
+/// same, so a blank string is only trusted when the round did not end on a token
+/// limit (`cut_by_token_limit`).
+///
+/// So an object or null is usable as it is; a blank string counts as `{}` when
+/// the round was not cut and the advertised tool has no required argument
+/// (derived from `tools`, so an unknown tool is not covered); anything else is
+/// unusable.
+fn usable_arguments(
+    call: &ToolCall,
+    tools: &[Tool],
+    cut_by_token_limit: bool,
+) -> Option<serde_json::Value> {
     match &call.fn_arguments {
         args if args.is_object() || args.is_null() => Some(args.clone()),
-        serde_json::Value::String(s) if s.trim().is_empty() => tools
+        serde_json::Value::String(s) if s.trim().is_empty() && !cut_by_token_limit => tools
             .iter()
             .find(|t| t.name.as_str() == call.fn_name)
             .is_some_and(|t| {
@@ -275,15 +290,18 @@ fn unusable_arguments_outcome(call: &ToolCall) -> ToolOutcome {
 /// `input` (Anthropic answers 400) and the model's next request would fail
 /// otherwise, and its response is a tool error asking for a shorter call. A
 /// blank string for a tool without required arguments runs, and is replayed, as
-/// `{}`. Call ids and thought signatures are preserved; complete calls in the
-/// same batch run as usual.
+/// `{}`, unless `stop_reason` says the round hit a token limit. Call ids and
+/// thought signatures are preserved; complete calls in the same batch run as
+/// usual.
 async fn answer_tool_calls(
     calls: &[ToolCall],
+    stop_reason: Option<&StopReason>,
     executor: &dyn AgentToolExecutor,
     progress: &dyn ProgressSink,
     interrupt: &Arc<AtomicBool>,
 ) -> Result<(Vec<ToolCall>, Vec<ToolResponse>), AiError> {
     let tools = agent_tools();
+    let cut_by_token_limit = stop_reason.is_some_and(StopReason::is_max_tokens);
     let mut replay = Vec::with_capacity(calls.len());
     let mut responses = Vec::with_capacity(calls.len());
     for call in calls {
@@ -292,7 +310,7 @@ async fn answer_tool_calls(
         }
         progress.note(&format!("🔧 {}", tool_call_label(call)));
         let mut replayed = call.clone();
-        let outcome = match usable_arguments(call, &tools) {
+        let outcome = match usable_arguments(call, &tools, cut_by_token_limit) {
             Some(args) => {
                 replayed.fn_arguments = args;
                 executor.execute(&replayed).await
@@ -808,8 +826,17 @@ mod truncated_call_tests {
     }
 
     async fn answer(calls: &[ToolCall], rec: &Recorder) -> (Vec<ToolCall>, Vec<ToolResponse>) {
+        answer_after(None, calls, rec).await
+    }
+
+    /// `answer` for a round that ended with `stop`.
+    async fn answer_after(
+        stop: Option<&StopReason>,
+        calls: &[ToolCall],
+        rec: &Recorder,
+    ) -> (Vec<ToolCall>, Vec<ToolResponse>) {
         let quiet = Arc::new(AtomicBool::new(false));
-        answer_tool_calls(calls, rec, &NoOpProgress, &quiet)
+        answer_tool_calls(calls, stop, rec, &NoOpProgress, &quiet)
             .await
             .unwrap()
     }
@@ -862,6 +889,40 @@ mod truncated_call_tests {
         assert_eq!(responses[0].content, format!("ran {name}"));
     }
 
+    /// The same blank arguments, judged by why the round ended (each provider's
+    /// own string): a token limit may have cut the call off before its first
+    /// argument byte. The complete sibling runs either way.
+    #[rstest]
+    #[case::anthropic_max_tokens("max_tokens", false)]
+    #[case::anthropic_context_window("model_context_window_exceeded", false)]
+    #[case::openai_chat_length("length", false)]
+    #[case::openai_responses_max_output("max_output_tokens", false)]
+    #[case::openai_responses_incomplete("incomplete", false)]
+    #[case::gemini_max_tokens("MAX_TOKENS", false)]
+    #[case::anthropic_tool_use("tool_use", true)]
+    #[case::openai_tool_calls("tool_calls", true)]
+    #[case::completed("completed", true)]
+    #[tokio::test]
+    async fn blank_arguments_depend_on_why_the_round_ended(#[case] stop: &str, #[case] runs: bool) {
+        let stop = StopReason::from(stop.to_string());
+        let calls = [
+            call("complete", "run_sql", json!({"query": "SELECT 1"})),
+            call("blank", "list_tables", json!("")),
+        ];
+        let rec = Recorder::default();
+
+        let (replay, responses) = answer_after(Some(&stop), &calls, &rec).await;
+
+        let expected: &[&str] = if runs {
+            &["complete", "blank"]
+        } else {
+            &["complete"]
+        };
+        assert_eq!(rec.ids(), expected);
+        assert_eq!(replay[1].fn_arguments, json!({}));
+        assert_eq!(responses[1].content.starts_with("ERROR:"), !runs);
+    }
+
     /// Ctrl-C before the first call, and Ctrl-C arriving while call 1 of 2 runs.
     #[rstest]
     #[case::before_the_first_call(true, 0)]
@@ -878,7 +939,7 @@ mod truncated_call_tests {
             call("b", "list_tables", json!({})),
         ];
 
-        let res = answer_tool_calls(&calls, &rec, &NoOpProgress, &flag).await;
+        let res = answer_tool_calls(&calls, None, &rec, &NoOpProgress, &flag).await;
 
         assert!(matches!(res, Err(AiError::Cancelled)));
         assert_eq!(rec.ids().len(), runs);
@@ -1053,13 +1114,14 @@ mod truncated_call_tests {
     fn blank_arguments_follow_the_schema(#[case] schema: Option<Value>, #[case] usable: bool) {
         let mut tool = Tool::new("t");
         tool.schema = schema;
-        let args = usable_arguments(&call("c", "t", json!("")), &[tool]);
+        let args = usable_arguments(&call("c", "t", json!("")), &[tool], false);
         assert_eq!(args, usable.then(|| json!({})));
     }
 
-    /// Mirrors `wire_test_skip_reason` in lib.rs: `run_agent` builds its own
-    /// client, which honours proxies, and a provider key in the environment wins
-    /// over the in-memory store, so either would let the test leave loopback.
+    /// Why the end-to-end test cannot be confined to loopback here: `run_agent`
+    /// builds its own client, which honours proxies, and a provider key in the
+    /// environment wins over the in-memory store, so either would let the test
+    /// leave loopback.
     fn run_agent_skip_reason() -> Option<String> {
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             return Some("the OS proxy settings could apply".to_string());
@@ -1072,19 +1134,29 @@ mod truncated_call_tests {
     }
 
     /// End to end through `run_agent`: a streamed Anthropic call cut off by
-    /// `max_tokens` is not executed, and the next request replays it with an
-    /// object `input` (the API answers 400 to a string).
-    #[test]
-    fn run_agent_survives_a_call_cut_off_by_max_tokens() {
+    /// `max_tokens`, inside its arguments or before their first byte, is not
+    /// executed, and the next request replays it with an object `input` (the API
+    /// answers 400 to a string).
+    #[rstest]
+    #[case::inside_the_arguments(
+        "run_sql",
+        r#"content_block_delta {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\": \"SELECT * FROM us"}}"#
+    )]
+    #[case::before_the_first_argument_byte("list_tables", "")]
+    fn run_agent_survives_a_call_cut_off_by_max_tokens(
+        #[case] tool: &str,
+        #[case] argument_events: &str,
+    ) {
         if let Some(reason) = run_agent_skip_reason() {
             eprintln!("skipping: {reason}; the test must only reach loopback with a fixture key");
             return;
         }
-        let cut = sse(r#"
-            content_block_start {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"run_sql","input":{}}}
-            content_block_delta {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\": \"SELECT * FROM us"}}
+        let start = r#"content_block_start {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"TOOL","input":{}}}"#;
+        let end = r#"
             message_delta {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}
-            message_stop {"type":"message_stop"}"#);
+            message_stop {"type":"message_stop"}"#;
+        let start = start.replace("TOOL", tool);
+        let cut = sse(&format!("{start}\n{argument_events}{end}"));
         let done = sse(r#"
             content_block_start {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
             content_block_delta {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}

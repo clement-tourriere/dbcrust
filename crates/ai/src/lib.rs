@@ -398,6 +398,9 @@ where
 pub struct AgentStep {
     pub text: Option<String>,
     pub tool_calls: Vec<genai::chat::ToolCall>,
+    /// Why the provider ended the round, when it says so. A token limit means a
+    /// tool call may be incomplete.
+    pub stop_reason: Option<genai::chat::StopReason>,
 }
 
 /// Execute a single tool-enabled chat round. The caller threads the growing
@@ -426,12 +429,14 @@ pub async fn run_agent_step(ai_config: &AiConfig, req: &ChatRequest) -> Result<A
     let mut stream = chat_res.stream;
     let mut text = String::new();
     let mut tool_calls = Vec::new();
+    let mut stop_reason = None;
     let mut received_any = false;
     while let Some(event) = next_stream_event(&mut stream, received_any).await? {
         received_any = true;
         match event {
             Ok(ChatStreamEvent::Chunk(chunk)) => text.push_str(&chunk.content),
             Ok(ChatStreamEvent::End(end)) => {
+                stop_reason = end.captured_stop_reason.clone();
                 if let Some(captured) = end.captured_into_tool_calls() {
                     tool_calls = captured;
                 }
@@ -449,7 +454,11 @@ pub async fn run_agent_step(ai_config: &AiConfig, req: &ChatRequest) -> Result<A
     } else {
         Some(text)
     };
-    Ok(AgentStep { text, tool_calls })
+    Ok(AgentStep {
+        text,
+        tool_calls,
+        stop_reason,
+    })
 }
 
 /// Non-streaming completion. Reusable for any AI task (not just SQL).
