@@ -173,15 +173,32 @@ async fn connect_authenticates_with_the_acl_user_and_selects_the_database() {
     );
 }
 
+#[rstest]
+#[case::acl_user(
+    Some("app"),
+    "WRONGPASS invalid username-password pair or user is disabled."
+)]
+#[case::password_only(None, "WRONGPASS invalid username-password pair")]
+#[case::bare_code(Some("app"), "WRONGPASS")]
+#[case::noauth(Some("app"), "NOAUTH Authentication required.")]
+#[case::before_redis_6(None, "ERR invalid password")]
+#[case::no_password_configured(None, "ERR Client sent AUTH, but no password is set")]
+#[case::reply_echoes_the_password(
+    Some("app"),
+    "ERR unknown command 'AUTH', with args beginning with: 'app' 'Cnry-7f3a9'"
+)]
 #[tokio::test]
-async fn a_rejected_login_is_a_connection_error_without_the_password() {
-    let server = FakeRedis::start(|args| match args[0].to_ascii_uppercase().as_str() {
-        "AUTH" => error("WRONGPASS invalid username-password pair or user is disabled."),
+async fn a_rejected_login_is_a_connection_error_without_the_password(
+    #[case] user: Option<&str>,
+    #[case] reply: &'static str,
+) {
+    let server = FakeRedis::start(move |args| match args[0].to_ascii_uppercase().as_str() {
+        "AUTH" => error(reply),
         _ => ok(),
     })
     .await;
     let mut info = server.info();
-    info.username = Some("app".into());
+    info.username = user.map(str::to_string);
     info.password = Some("Cnry-7f3a9".into());
     let Err(error) = RedisClient::new(info).await else {
         panic!("login must fail");
@@ -196,6 +213,44 @@ async fn a_rejected_login_is_a_connection_error_without_the_password() {
         "{text}"
     );
     assert!(!text.contains("Cnry-7f3a9"), "{text}");
+    assert!(!format!("{error:?}").contains("Cnry-7f3a9"), "{error:?}");
+}
+
+#[tokio::test]
+async fn selecting_a_database_without_the_required_password_is_an_authentication_failure() {
+    let server = FakeRedis::start(|_| error("NOAUTH Authentication required.")).await;
+    let mut info = server.info();
+    info.database = Some("3".into());
+    let Err(error) = RedisClient::new(info).await else {
+        panic!("the server wants a password");
+    };
+    assert!(
+        matches!(error, DatabaseError::ConnectionError(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("authentication failed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_command_on_an_unauthenticated_connection_is_a_connection_error() {
+    let server = FakeRedis::start(|args| match args[0].as_str() {
+        "GET" => error("NOAUTH Authentication required."),
+        _ => ok(),
+    })
+    .await;
+    let client = connect(&server).await;
+    let error = client.execute_query("GET k").await.unwrap_err();
+    assert!(
+        matches!(error, DatabaseError::ConnectionError(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("authentication failed"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
