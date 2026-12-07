@@ -3032,7 +3032,11 @@ impl CommandExecutor for Command {
                 // string may hold credentials.
                 if let Some(ref endpoint) = route.endpoint {
                     let shown = crate::ai::route::display_endpoint(endpoint);
-                    if route.endpoint_is_ignored() {
+                    if route.genai_endpoint().is_err() {
+                        output.push_str(&format!(
+                            "  Endpoint: {shown} (invalid: requests are refused; set an http:// or https:// URL)\n"
+                        ));
+                    } else if route.endpoint_is_ignored() {
                         output.push_str(&format!(
                             "  Endpoint: {shown} (ignored: {} requests for this model use the provider's own endpoint)\n",
                             route.adapter.as_str()

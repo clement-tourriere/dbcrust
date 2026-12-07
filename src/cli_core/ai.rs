@@ -410,9 +410,17 @@ impl CliCore {
             listed.adapter.as_str()
         );
         let save = |id: &str| route::model_to_save(config, listed, id);
-        let live = model_listing::list_models(listed)
-            .await
-            .map(|models| models.iter().map(|m| save(m)).collect::<Vec<_>>());
+        let live = model_listing::list_models(listed).await.map(|models| {
+            let options: Vec<String> = models.iter().filter_map(|m| save(m)).collect();
+            let skipped = models.len() - options.len();
+            if skipped > 0 {
+                println!(
+                    "\x1b[2mSkipped {skipped} listed model(s) that cannot be saved so that requests go to {}.\x1b[0m",
+                    listed.adapter.as_str()
+                );
+            }
+            options
+        });
         if let Err(e) = &live {
             println!(
                 "\x1b[2mCould not fetch the live model list ({e}); showing suggestions.\x1b[0m"
@@ -420,7 +428,7 @@ impl CliCore {
         }
         let curated: Vec<String> = model_listing::curated_models(listed.adapter)
             .iter()
-            .map(|m| save(m))
+            .filter_map(|m| save(m))
             .collect();
         let curated: Vec<&str> = curated.iter().map(String::as_str).collect();
         let (options, _) = model_listing::build_model_options(live, &curated, current);
@@ -540,21 +548,13 @@ impl CliCore {
                 let config = config_arc.lock().unwrap();
                 (config.ai.model.clone(), config.ai.clone())
             };
-            let suggested_model = if crate::ai::same_provider(
-                crate::ai::route::inferred_adapter(&current_model),
-                adapter,
-            ) {
-                current_model.clone()
-            } else {
-                crate::ai::default_model_for(adapter)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| current_model.clone())
-            };
             // The configuration this wizard is about to save, for the pick.
             candidate.provider = adapter.as_lower_str().to_string();
             candidate.endpoint = endpoint.clone();
             candidate.auth_method = AiAuthMethod::ApiKey;
             let listed = crate::ai::route::AiRoute::for_listing(adapter, endpoint.as_deref());
+            let suggested_model =
+                crate::ai::route::setup_default_model(&candidate, &listed, &current_model);
             let model = Self::pick_model(&candidate, &listed, &suggested_model)
                 .await?
                 .unwrap_or(suggested_model);

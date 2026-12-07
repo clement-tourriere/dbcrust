@@ -241,6 +241,8 @@ pub(crate) fn build_client_with(
     dbcrust_core::tls::install_default_crypto_provider();
 
     let route = route::resolve(ai_config);
+    // Before any credential: an unusable endpoint gets none.
+    let endpoint = route.genai_endpoint()?;
     let adapter = route.adapter;
     let mut builder = Client::builder();
     if let Some(http) = &inputs.http {
@@ -255,14 +257,12 @@ pub(crate) fn build_client_with(
             // No API-key preflight: auth is the OAuth bearer, and the endpoint
             // is forced — the Codex backend only speaks the Responses API.
             let access = access_token.clone();
-            let endpoint = route
-                .endpoint
-                .clone()
-                .unwrap_or_else(|| chatgpt_auth::CHATGPT_CODEX_BASE.to_string());
+            let endpoint =
+                endpoint.unwrap_or_else(|| Endpoint::from_static(chatgpt_auth::CHATGPT_CODEX_BASE));
             let target_resolver = ServiceTargetResolver::from_resolver_fn(
                 move |mut target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
                     ensure_routed_adapter(target.model.adapter_kind, adapter)?;
-                    target.endpoint = Endpoint::from_owned(endpoint.clone());
+                    target.endpoint = endpoint.clone();
                     target.auth = AuthData::from_single(access.clone());
                     Ok(target)
                 },
@@ -309,11 +309,11 @@ pub(crate) fn build_client_with(
             ));
 
             // Override the endpoint for self-hosted / OpenAI-compatible gateways.
-            if let Some(endpoint) = route.endpoint.clone() {
+            if let Some(endpoint) = endpoint {
                 builder = builder.with_service_target_resolver(
                     ServiceTargetResolver::from_resolver_fn(
                         move |mut target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
-                            target.endpoint = Endpoint::from_owned(endpoint.clone());
+                            target.endpoint = endpoint.clone();
                             Ok(target)
                         },
                     ),
@@ -1271,6 +1271,137 @@ mod tests {
         );
     }
 
+    /// Test inputs whose HTTP client sends every non-loopback request to the
+    /// loopback "proxy" on `proxy_port`: it sees the absolute URL a plain-HTTP
+    /// request was built for, and nothing leaves the machine.
+    fn proxied_inputs(proxy_port: u16) -> ClientInputs {
+        ClientInputs {
+            keys: NO_KEY_SOURCES,
+            http: Some(
+                reqwest_genai::Client::builder()
+                    .no_proxy()
+                    .proxy(
+                        reqwest_genai::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
+                            .unwrap()
+                            .no_proxy(reqwest_genai::NoProxy::from_string("127.0.0.1")),
+                    )
+                    .build()
+                    .expect("test HTTP client"),
+            ),
+        }
+    }
+
+    /// The head of the one request `run` makes through the loopback proxy.
+    fn proxied_request(
+        run: impl FnOnce(&ClientInputs, &tokio::runtime::Runtime),
+    ) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        const REFUSE: &[u8] =
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (port, stop, proxy) = serve_one(REFUSE.to_vec());
+        run(&proxied_inputs(port), &runtime());
+        stop.store(true, Ordering::SeqCst);
+        proxy.join().unwrap()
+    }
+
+    /// genai appends paths to the endpoint by string concatenation in most
+    /// places (`{base_url}models`), so a slash-less `http://gateway` would send
+    /// the key to the host `gatewaymodels`. Whatever the spelling, the listing
+    /// and the chat request go to the configured host, under its path.
+    #[rstest::rstest]
+    #[case("openai", "gpt-4o", "models", "chat/completions")]
+    #[case("openai_resp", "gpt-5.1", "models", "responses")]
+    #[case("anthropic", "claude-sonnet-4-6", "models", "messages")]
+    #[case("ollama", "llama3.1", "api/tags", "api/chat")]
+    #[case("cohere", "command-r-plus", "models", "chat")]
+    fn every_endpoint_spelling_reaches_the_configured_host(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] list_path: &str,
+        #[case] chat_path: &str,
+    ) {
+        dbcrust_core::tls::install_default_crypto_provider();
+        for (endpoint, base) in [
+            ("http://gateway.invalid", "http://gateway.invalid/"),
+            ("http://gateway.invalid/", "http://gateway.invalid/"),
+            ("http://gateway.invalid/v1", "http://gateway.invalid/v1/"),
+            ("http://gateway.invalid/v1/", "http://gateway.invalid/v1/"),
+            // the URL parser reads this as `http://gateway.invalid/`
+            ("http:gateway.invalid", "http://gateway.invalid/"),
+            (
+                "  HTTP://Gateway.invalid/v1#frag ",
+                "http://gateway.invalid/v1/",
+            ),
+        ] {
+            let mut config = config_with(provider, model);
+            config.endpoint = Some(endpoint.to_string());
+            let route = resolve(&config);
+            with_keys(&[(route.adapter, "fixture-key")], || {
+                let head = proxied_request(|inputs, rt| {
+                    let _ = rt.block_on(model_listing::list_models_with(&route, inputs));
+                })
+                .unwrap_or_else(|| panic!("{provider} {endpoint}: no listing request"));
+                let line = format!("GET {base}{list_path} HTTP/1.1");
+                assert!(head.starts_with(&line), "{endpoint}: {head}");
+
+                let head = proxied_request(|inputs, rt| {
+                    let prepared =
+                        build_client_with(&config, &ResolvedAuthMode::ApiKey, inputs).unwrap();
+                    let _ = rt.block_on(async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            prepared
+                                .client
+                                .exec_chat(prepared.model_iden(), agent_request(), None),
+                        )
+                        .await
+                    });
+                })
+                .unwrap_or_else(|| panic!("{provider} {endpoint}: no chat request"));
+                let line = format!("POST {base}{chat_path} HTTP/1.1");
+                assert!(head.starts_with(&line), "{endpoint}: {head}");
+            });
+        }
+    }
+
+    /// An endpoint that is not an http(s) URL with a host is refused before a
+    /// credential is looked up, and the message does not repeat it.
+    #[test]
+    fn an_unusable_endpoint_is_refused_without_a_request() {
+        dbcrust_core::tls::install_default_crypto_provider();
+        for endpoint in [
+            "gateway.invalid/s3cret",
+            "s3cret.invalid:8080",
+            "ftp://gateway.invalid/s3cret",
+            "http://",
+            "not a url s3cret",
+        ] {
+            let mut config = config_with("openai", "gpt-4o");
+            config.endpoint = Some(endpoint.to_string());
+            let route = resolve(&config);
+            // a store that fails on any read: reaching it would change the error
+            let faulty = Arc::new(FaultyBackend::new(MemoryBackend::new()));
+            faulty.fail_get_with(SecretError::Locked("must not be read".to_string()));
+            let store = Arc::new(SecretStore::with_backend(faulty, None));
+            with_store_override(store, || {
+                let head = proxied_request(|inputs, rt| {
+                    let listing = rt
+                        .block_on(model_listing::list_models_with(&route, inputs))
+                        .unwrap_err();
+                    let request = build_client_with(&config, &ResolvedAuthMode::ApiKey, inputs)
+                        .err()
+                        .expect("refused");
+                    for error in [listing, request] {
+                        let text = error.to_string();
+                        assert!(text.contains("invalid AI endpoint"), "{endpoint}: {text}");
+                        assert!(!text.contains("s3cret"), "{text}");
+                    }
+                });
+                assert_eq!(head, None, "{endpoint}");
+            });
+        }
+    }
+
     /// `\ai model` on a gateway: list, pick a model genai would send to the
     /// other OpenAI adapter, and the saved model must keep the adapter and the
     /// key record the listing used.
@@ -1303,7 +1434,7 @@ mod tests {
                 .unwrap();
             assert_eq!(names, vec![picked.to_string()]);
 
-            let model = route::model_to_save(&config, &listed, &names[0]);
+            let model = route::model_to_save(&config, &listed, &names[0]).unwrap();
             assert_eq!(model, saved);
             let config = AiConfig {
                 model,
@@ -1328,6 +1459,13 @@ mod tests {
             .join()
             .unwrap()
             .expect("the gateway got the listing");
+    }
+
+    #[test]
+    fn a_namespaced_listed_id_is_sent_whole_to_the_listed_adapter() {
+        // what `model_to_save` stores for a gateway's `zai::glm-4.6`
+        let body = captured_agent_body("openai", "openai::zai::glm-4.6");
+        assert_eq!(body["model"], "zai::glm-4.6", "{body}");
     }
 
     #[test]
