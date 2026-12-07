@@ -4,7 +4,7 @@ extern crate dbcrust;
 // in the binaries.
 
 use dbcrust::cli::Args;
-use dbcrust::config::{Config, LogLevel};
+use dbcrust::config::Config;
 use std::error::Error as StdError;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -14,24 +14,8 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 fn init_tracing() -> Result<(), Box<dyn StdError>> {
     let config = Config::load();
 
-    // Convert our LogLevel to tracing filter
-    let level_filter = match config.logging.level {
-        LogLevel::Trace => "trace",
-        LogLevel::Debug => "debug",
-        LogLevel::Info => "info",
-        LogLevel::Warn => "warn",
-        LogLevel::Error => "error",
-    };
-
-    // The AWS SDK crates (opt-in `aws`/`s3` features) narrate every credential
-    // resolution at INFO; that is debug material, so at the default level they
-    // only speak up for warnings (debug and trace still show everything)
-    let filter = match config.logging.level {
-        LogLevel::Info => {
-            "info,aws_config=warn,aws_runtime=warn,aws_smithy_runtime=warn".to_string()
-        }
-        _ => level_filter.to_string(),
-    };
+    // One place builds the filter string (and keeps genai silent: see there)
+    let filter = dbcrust::log_filter::cli_directives(config.logging.level);
 
     // Create the base registry
     let registry = tracing_subscriber::registry().with(EnvFilter::new(filter));

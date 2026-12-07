@@ -123,7 +123,7 @@ pub fn setup_key_note(route: &AiRoute, stored_for: AdapterKind) -> Option<String
 /// genai ignores the override for the route. The endpoint is shown as
 /// scheme, host and port only.
 pub fn custom_endpoint_warning(route: &AiRoute) -> Option<String> {
-    let endpoint = route.endpoint.as_deref()?;
+    let shown = route.shown_endpoint()?;
     if route.source == RouteSource::Subscription
         || route.endpoint_is_ignored()
         || !(requires_api_key(route.adapter) || matches!(route.adapter, AdapterKind::Custom(_)))
@@ -131,8 +131,7 @@ pub fn custom_endpoint_warning(route: &AiRoute) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Warning: a custom endpoint is configured ({}); requests and any API key are configured to go there. Run \\ai setup to change it.",
-        crate::route::display_endpoint(endpoint)
+        "Warning: a custom endpoint is configured ({shown}); requests and any API key are configured to go there. Run \\ai setup to change it."
     ))
 }
 

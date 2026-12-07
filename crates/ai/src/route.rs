@@ -61,8 +61,15 @@ pub struct AiRoute {
     /// unusable one is kept as configured and refused by
     /// [`AiRoute::genai_endpoint`], the only way it reaches genai.
     /// May carry userinfo or a query token: print it only through
-    /// [`display_endpoint`].
-    pub endpoint: Option<String>,
+    /// [`AiRoute::shown_endpoint`]. Crate-private so it cannot change without
+    /// `typed_endpoint`, which redaction judges: read it with
+    /// [`AiRoute::endpoint`], replace it with [`AiRoute::set_endpoint`].
+    pub(crate) endpoint: Option<String>,
+    /// The same override as the user typed it (trimmed). Requests never use
+    /// it; what may be shown is judged on it ([`endpoint_is_plain`],
+    /// [`display_endpoint`]), because normalizing can move text between parts
+    /// of a URL: `https:///SECRET/v1` becomes `https://secret/v1/`.
+    pub(crate) typed_endpoint: Option<String>,
     /// Model string handed to genai alongside `adapter`. Namespaces that carry
     /// meaning for genai (`zai_coding::`) are kept.
     pub model: String,
@@ -74,28 +81,149 @@ impl std::fmt::Debug for AiRoute {
         f.debug_struct("AiRoute")
             .field("adapter", &self.adapter)
             .field("source", &self.source)
-            .field("endpoint", &self.endpoint.as_deref().map(display_endpoint))
+            .field("endpoint", &self.shown_endpoint())
             .field("model", &self.model)
             .finish()
     }
 }
 
-/// An endpoint reduced to scheme, host and port. The userinfo, path and query
-/// of a configured endpoint can hold credentials (`https://user:pass@gw/…`,
-/// `?token=…`), so `\ai provider`, `\ai status` and `Debug` go through this
-/// and never show the raw string. Error text from a provider can still contain
-/// parts of the URL: redacting that is a separate follow-up.
+/// An `http(s)` endpoint reduced to scheme, host and port. The userinfo, path
+/// and query of a configured endpoint can hold credentials
+/// (`https://user:pass@gw/…`, `?token=…`), so `\ai provider`, `\ai status`,
+/// warnings, `Debug` and the error summary go through this and never show the
+/// raw string. Anything that is not an `http(s)` URL with a host (another
+/// scheme's "host" could be a secret) shows as `<invalid endpoint>`. Error text
+/// from genai or reqwest follows [`endpoint_is_plain`] and
+/// [`crate::provider_text`].
 pub fn display_endpoint(endpoint: &str) -> String {
-    let Ok(url) = url::Url::parse(endpoint.trim()) else {
-        return "<invalid endpoint>".to_string();
+    match http_parts(endpoint.trim()) {
+        Some(_) => url_origin(endpoint),
+        None => INVALID_ENDPOINT.to_string(),
+    }
+}
+
+/// The authority and the rest of an endpoint **as typed**: `http://` or
+/// `https://` (any case) at the very start, then a host. The URL parser is
+/// laxer: it skips missing and extra slashes, so `https:///SECRET/v1` has the
+/// host `secret` for it, and `http:gw/SECRET/https://x` is a valid URL.
+fn http_parts(endpoint: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = endpoint.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    (!authority.is_empty() && !authority.contains(char::is_control)).then_some((authority, path))
+}
+
+/// Any URL reduced to `scheme://host[:port]`, or `<invalid endpoint>`. For text
+/// a provider wrote (`hf://org/model` stays readable there); an endpoint the
+/// user configured goes through [`display_endpoint`].
+pub(crate) fn url_origin(url: &str) -> String {
+    let Ok(url) = url::Url::parse(url.trim()) else {
+        return INVALID_ENDPOINT.to_string();
     };
     match url.host_str() {
         Some(host) => match url.port() {
             Some(port) => format!("{}://{host}:{port}", url.scheme()),
             None => format!("{}://{host}", url.scheme()),
         },
-        None => "<invalid endpoint>".to_string(),
+        None => INVALID_ENDPOINT.to_string(),
     }
+}
+
+pub(crate) const INVALID_ENDPOINT: &str = "<invalid endpoint>";
+
+/// Prefixes of provider API keys: a path segment that starts with one is
+/// taken for a credential.
+const KEY_PREFIXES: [&str; 9] = [
+    "sk-", "sk_", "gsk_", "xai-", "pplx-", "aiza", "hf_", "ghp_", "glpat-",
+];
+
+/// Whether the configured `endpoint` is one whose error text may be shown
+/// (see [`crate::provider_text`]): only then does a provider's own message,
+/// with its URLs reduced, reach the user. It is judged as typed, not as the URL
+/// parser normalises it (a gateway can echo the text it was given): true only
+/// for an `http(s)` URL with a host and
+/// - no `@` in the authority (an empty userinfo included), no backslash, no
+///   fragment;
+/// - no query, except Azure's single `api-version=` with a value in one of its
+///   version formats: `v1`, `latest`, `preview`, or a date `YYYY-MM-DD`,
+///   optionally followed by `-preview` or `-preview.N` (one or two digits);
+/// - no path segment, as typed, that could be a credential: one with a
+///   character outside `[A-Za-z0-9._~-]` (a percent-escape included), a known
+///   key prefix such as `sk-`, [`LONG_SEGMENT`] characters or more, or `.`/`..`.
+///
+/// The length rule ignores what the characters are: a token of letters only
+/// looks like a word, and once a gateway echoes it on its own nothing else
+/// would remove it. The price is that a long readable name (an Azure
+/// deployment, a project id) gets the summary instead of the provider's text.
+/// A shorter token with none of the other marks still counts as plain.
+///
+/// A scheme-less `host:8443/SECRET/v1` is not a URL with a host, so it fails.
+pub fn endpoint_is_plain(endpoint: &str) -> bool {
+    // the URL parser silently drops tabs and newlines and reads `\` as `/`
+    if endpoint.is_empty()
+        || endpoint
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some((authority, path)) = http_parts(endpoint) else {
+        return false;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query().is_none_or(is_api_version)
+        && !authority.contains('@')
+        && path
+            .split('/')
+            .skip(1)
+            .all(|s| s != "." && s != ".." && !could_be_credential(s))
+}
+
+/// Whether `query` is a lone `api-version` in a format Azure uses. The value is
+/// matched by shape, not just by its characters: a token under that name would
+/// otherwise count as plain, and a gateway can echo it on its own.
+fn is_api_version(query: &str) -> bool {
+    let Some(value) = query.strip_prefix("api-version=") else {
+        return false;
+    };
+    if matches!(value, "v1" | "latest" | "preview") {
+        return true;
+    }
+    let Some((date, suffix)) = value.split_at_checked("YYYY-MM-DD".len()) else {
+        return false;
+    };
+    let dated = date.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    let revision = |n: &str| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    dated
+        && (matches!(suffix, "" | "-preview")
+            || suffix.strip_prefix("-preview.").is_some_and(revision))
+}
+
+/// A path segment this long could be a token, whatever it is made of.
+const LONG_SEGMENT: usize = 16;
+
+fn could_be_credential(segment: &str) -> bool {
+    let plain_chars = segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b));
+    let lower = segment.to_ascii_lowercase();
+    !plain_chars
+        || KEY_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || segment.len() >= LONG_SEGMENT
 }
 
 /// Namespace under which genai sends Z.AI chat requests to the coding plan.
@@ -134,8 +262,28 @@ impl AiRoute {
             adapter,
             source: RouteSource::Config,
             endpoint: clean_endpoint(endpoint),
+            typed_endpoint: typed_endpoint(endpoint),
             model: String::new(),
         }
+    }
+
+    /// The normalized endpoint override requests use. May carry credentials:
+    /// print [`AiRoute::shown_endpoint`] instead.
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    /// Replaces the endpoint override, keeping the typed copy that redaction
+    /// judges in sync with the normalized one requests use.
+    pub fn set_endpoint(&mut self, endpoint: Option<&str>) {
+        self.endpoint = clean_endpoint(endpoint);
+        self.typed_endpoint = typed_endpoint(endpoint);
+    }
+
+    /// The endpoint override as it may be printed: the scheme, host and port
+    /// of what the user typed ([`display_endpoint`]).
+    pub fn shown_endpoint(&self) -> Option<String> {
+        self.typed_endpoint.as_deref().map(display_endpoint)
     }
 
     /// The endpoint override as genai takes it, and the one place it becomes
@@ -248,6 +396,14 @@ fn normalize_endpoint(endpoint: &str) -> Option<String> {
     Some(url.into())
 }
 
+/// The configured endpoint as typed, surrounding blanks aside.
+fn typed_endpoint(endpoint: Option<&str>) -> Option<String> {
+    endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// The route's endpoint from the configured one: blank is the default, a usable
 /// one is normalized, an unusable one is kept so it is refused, never silently
 /// replaced by the provider's default.
@@ -292,11 +448,13 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: AdapterKind::OpenAIResp,
             source: RouteSource::Subscription,
             endpoint: Some(CHATGPT_CODEX_BASE.to_string()),
+            typed_endpoint: Some(CHATGPT_CODEX_BASE.to_string()),
             model: config.model.clone(),
         };
     }
 
     let endpoint = clean_endpoint(config.endpoint.as_deref());
+    let typed_endpoint = typed_endpoint(config.endpoint.as_deref());
     let model = config.model.as_str();
 
     // A namespaced model wins over `ai.provider`: genai routes the whole
@@ -306,6 +464,7 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: genai_adapter(model),
             source: RouteSource::Namespace,
             endpoint,
+            typed_endpoint,
             model: model.to_string(),
         };
     }
@@ -327,6 +486,7 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: genai_pick,
             source,
             endpoint,
+            typed_endpoint,
             model: model.to_string(),
         }
     } else {
@@ -335,6 +495,7 @@ pub fn resolve(config: &AiConfig) -> AiRoute {
             adapter: genai_adapter(&qualified),
             source,
             endpoint,
+            typed_endpoint,
             model: qualified,
         }
     }
@@ -550,6 +711,17 @@ pub fn provider_note(route: &AiRoute, chosen: AdapterKind, model: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_endpoint_keeps_what_is_shown_in_sync() {
+        let mut route =
+            AiRoute::for_listing(AdapterKind::OpenAI, Some("https://gw.example.com/v1"));
+        route.set_endpoint(Some("https:///SECRET/v1"));
+        assert_eq!(route.shown_endpoint().as_deref(), Some(INVALID_ENDPOINT));
+        assert!(!format!("{route:?}").to_lowercase().contains("secret"));
+        route.set_endpoint(None);
+        assert_eq!((route.endpoint(), route.shown_endpoint()), (None, None));
+    }
     use rstest::rstest;
 
     fn config(provider: &str, model: &str) -> AiConfig {
@@ -1328,6 +1500,33 @@ mod tests {
         assert_eq!(route.genai_endpoint().is_ok(), usable, "{configured}");
     }
 
+    /// Requests use the normalized URL; what is printed or judged does not.
+    /// Normalizing `https:///SECRET/v1` turns the path segment into the host.
+    #[test]
+    fn what_is_shown_comes_from_the_endpoint_as_typed() {
+        let cfg = with_endpoint(config("openai", "gpt-4o"), " https:///fixturesecret/v1 ");
+        for route in [
+            resolve(&cfg),
+            AiRoute::for_listing(AdapterKind::OpenAI, cfg.endpoint.as_deref()),
+        ] {
+            assert_eq!(route.endpoint.as_deref(), Some("https://fixturesecret/v1/"));
+            assert_eq!(
+                route.shown_endpoint().as_deref(),
+                Some("<invalid endpoint>")
+            );
+            let warning = crate::key_storage::custom_endpoint_warning(&route).unwrap();
+            for text in [format!("{route:?}"), warning] {
+                assert!(!text.contains("fixturesecret"), "{text}");
+            }
+            let err = genai::Error::Internal("boom at fixturesecret".into());
+            let shown = crate::AiError::from_provider(&err, &route);
+            for text in [shown.to_string(), format!("{shown:?}")] {
+                assert!(!text.contains("fixturesecret"), "{text}");
+                assert!(text.contains("Details are hidden"), "{text}");
+            }
+        }
+    }
+
     // --- `\ai provider`, then `\ai model` ---
 
     /// A prefix that would keep requests elsewhere goes with the switch, and
@@ -1555,7 +1754,18 @@ mod tests {
     #[case("https://gw.example.com/path?api_key=abc", "https://gw.example.com")]
     #[case("http://[::1]:11434/", "http://[::1]:11434")]
     #[case("not a url s3cret", "<invalid endpoint>")]
+    // a scheme other than http(s) may carry a secret as its "host"
+    #[case("hf://s3cret/model", "<invalid endpoint>")]
+    #[case("ftp://gw.example.com/x", "<invalid endpoint>")]
+    #[case("file:///tmp/s3cret", "<invalid endpoint>")]
     #[case("s3cret-token", "<invalid endpoint>")]
+    // the URL parser would take the first path segment for the host
+    #[case("https:///s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https:/s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https:s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https://\\s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("https://\t/s3cret1234567890/v1", "<invalid endpoint>")]
+    #[case("HTTP://gw.example.com/s3cret", "http://gw.example.com")]
     fn display_endpoint_shows_scheme_host_and_port_only(
         #[case] endpoint: &str,
         #[case] shown: &str,
@@ -1635,5 +1845,118 @@ mod tests {
         assert!(!text.contains("local"), "{text}");
         let route = resolve(&with_endpoint(config("genai_1", "gemma"), "http://gw/v1/"));
         assert!(!route.routing_warning().unwrap().contains("local"));
+    }
+
+    #[rstest]
+    // plain
+    #[case("https://api.openai.com/v1", true)]
+    #[case("https://openrouter.ai/api/v1", true)]
+    #[case("http://litellm.internal:4000/v1/", true)]
+    #[case("http://localhost:11434/v1/", true)]
+    #[case("http://127.0.0.1:8080", true)]
+    #[case("http://[::1]:11434/v1/", true)]
+    #[case(
+        "https://res.openai.azure.com/openai/deployments/my-gpt4o-prod?api-version=2024-02-01",
+        true
+    )]
+    #[case("https://res.openai.azure.com/openai/v1?api-version=preview", true)]
+    #[case("https://res.openai.azure.com/openai/v1?api-version=latest", true)]
+    #[case("https://res.openai.azure.com/openai/v1?api-version=v1", true)]
+    #[case("https://gw.example.com/v1?api-version=2024-05-01-preview", true)]
+    #[case("https://gw.example.com/v1?api-version=2025-01-01-preview.2", true)]
+    // anything else could be a token under that name
+    #[case("https://gw.example.com/v1?api-version=x", false)]
+    #[case("https://gw.example.com/v1?api-version=q7Rk2mZp9Xw4Ln8Bv3Tc", false)]
+    #[case("https://gw.example.com/v1?api-version=q7Rk-mZ-p9", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-2-1", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-q7Rk2mZp", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01.q7Rk", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-preview.", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-preview.q7", false)]
+    #[case("https://gw.example.com/v1?api-version=2024-02-01-preview.123", false)]
+    #[case(
+        "https://res.services.ai.azure.com/api/projects/my-project/openai/v1/",
+        true
+    )]
+    #[case(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/google",
+        true
+    )]
+    #[case("https://GW.Example.com:8443/v1", true)]
+    // credentials in the authority, query or fragment
+    #[case("https://user:pw@gw.example.com/v1", false)]
+    #[case("https://token@gw.example.com/v1", false)]
+    #[case("https://gw.example.com/v1?key=abc", false)]
+    #[case("https://gw.example.com/v1?api-version=x&key=y", false)]
+    #[case("https://gw.example.com/v1?api-version=", false)]
+    #[case("https://gw.example.com/v1?api-version=a%2Fb", false)]
+    #[case(
+        "https://gw.example.com/v1?api-version=1234567890123456789012345678901234",
+        false
+    )]
+    #[case("https://gw.example.com/v1?", false)]
+    #[case("https://gw.example.com/v1#frag", false)]
+    // credential-looking path segments
+    #[case("https://gw.example.com/sk-abc/v1", false)]
+    #[case("https://gw.example.com/SK_abc/v1", false)]
+    #[case("https://gw.example.com/AIzaSyAbc/v1", false)]
+    #[case("https://gw.example.com/K8x93hQ2pLmZ4vR7tY/v1", false)]
+    #[case("https://gw.example.com/my-project-123456/v1", false)]
+    #[case("https://gw.example.com/ab%2Fcd/v1", false)]
+    #[case("https://gw.example.com/a%41b/v1", false)]
+    #[case("https://gw.example.com/it's/v1", false)]
+    #[case("https://gw.example.com/a,b/v1", false)]
+    #[case("https://gw.example.com/a@b/v1", false)]
+    // length alone, letters only included: 15 characters are plain, 16 are not
+    #[case("https://gw.example.com/abcdefghijklmno/v1", true)]
+    #[case("https://gw.example.com/abcdefghijklmnop/v1", false)]
+    #[case(
+        "https://gw.example.com/QwHzKvBnMrTpLsDgJxCyAeIoUqWhZkVbNmRtPlSd/v1",
+        false
+    )]
+    // the price of that rule: long readable names get the summary too
+    #[case("https://gw.example.com/openai-compatible/v1", false)]
+    #[case(
+        "https://res.openai.azure.com/openai/deployments/company-chat-production?api-version=2024-02-01",
+        false
+    )]
+    #[case(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-company-project/locations/us-central1/publishers/google",
+        false
+    )]
+    // judged as typed, not as the parser normalises it
+    #[case("https://gw/LONGTOKEN123456789/../v1", false)]
+    #[case("https://gw/LONGTOKEN123456789/./v1", false)]
+    #[case("https://gw/v1/..", false)]
+    #[case("https://gw/%2e%2E/v1", false)]
+    #[case("https://gw/%2e/v1", false)]
+    #[case("https://@gw.example.com/v1", false)]
+    #[case("https://:@gw.example.com/v1", false)]
+    #[case("https://gw.example.com\\LONGTOKEN123456789/v1", false)]
+    #[case("https://gw.example.com/v1\\x", false)]
+    #[case("http:gw.example.com/LONGTOKEN123456789", false)]
+    #[case("http:gw.example.com/LONGTOKEN123456789/https://public", false)]
+    #[case("https:/gw.example.com/LONGTOKEN123456789://a/v1", false)]
+    #[case("https:///gw.example.com/v1", false)]
+    #[case("HTTPS://GW.example.com:8443/v1/", true)]
+    #[case("https://gw.example.com/a/../v1", false)]
+    #[case("https://gw.example.com//v1", true)]
+    // not an http(s) URL with a host
+    #[case("GW.Example.com:8443/SECRET/v1", false)]
+    #[case("Localhost:8443/x", false)]
+    #[case("ftp://gw.example.com/v1", false)]
+    #[case("file:///tmp/x", false)]
+    #[case("gw.example.com", false)]
+    #[case("http://", false)]
+    #[case("http://gw:notaport/v1", false)]
+    #[case("not a url", false)]
+    // control characters and whitespace are dropped by the URL parser
+    #[case("https://gw.example.com/SEC\tRET/v1", false)]
+    #[case("https://gw.example.com/\nv1", false)]
+    #[case("https://gw.example.com/v1\u{7}", false)]
+    #[case(" https://gw.example.com/v1", false)]
+    #[case("", false)]
+    fn endpoint_is_plain_table(#[case] endpoint: &str, #[case] plain: bool) {
+        assert_eq!(endpoint_is_plain(endpoint), plain, "{endpoint:?}");
     }
 }

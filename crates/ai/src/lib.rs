@@ -19,6 +19,7 @@ mod http;
 pub mod key_storage;
 pub mod model_listing;
 pub mod prompt_templates;
+mod provider_text;
 pub mod route;
 pub mod schema_context;
 pub mod session;
@@ -61,6 +62,16 @@ pub enum AiError {
     NotLoggedIn,
     #[error("ChatGPT token refresh failed: {} Run \\ai login again.", dbcrust_core::password_sanitizer::redact_text(.0))]
     TokenRefreshFailed(String),
+}
+
+impl AiError {
+    /// A failure reported by genai or reqwest on `route`. The variant holds
+    /// only what [`provider_text::render`] makes of it (the provider's text with
+    /// its URLs reduced, or for an endpoint that may hold credentials a summary
+    /// of typed data), so `Display`, `Debug` and logs show no more than that.
+    pub(crate) fn from_provider(err: &genai::Error, route: &route::AiRoute) -> Self {
+        AiError::RequestFailed(provider_text::render(err, route))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -320,7 +331,7 @@ pub(crate) fn build_client_with(
 
     let client = builder
         .build()
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, &route))?;
     Ok(AiClient { client, route })
 }
 
@@ -429,7 +440,7 @@ pub(crate) async fn run_agent_step_with(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     let mut stream = chat_res.stream;
     let mut text = String::new();
@@ -450,7 +461,7 @@ pub(crate) async fn run_agent_step_with(
             // Start / ReasoningChunk / ToolCallChunk / … carry no final text here;
             // the assembled tool calls arrive in End via capture_tool_calls.
             Ok(_) => {}
-            Err(e) => return Err(AiError::RequestFailed(e.to_string())),
+            Err(e) => return Err(AiError::from_provider(&e, &prepared.route)),
         }
     }
 
@@ -472,15 +483,24 @@ pub async fn generate(
     system_prompt: &str,
     messages: &[(MessageRole, String)],
 ) -> Result<AiResponse, AiError> {
+    generate_with(ai_config, system_prompt, messages, &ClientInputs::default()).await
+}
+
+pub(crate) async fn generate_with(
+    ai_config: &AiConfig,
+    system_prompt: &str,
+    messages: &[(MessageRole, String)],
+    inputs: &ClientInputs,
+) -> Result<AiResponse, AiError> {
     let mode = resolve_auth_mode(ai_config).await?;
 
     // The Codex backend is SSE-only — aggregate the stream for callers that
     // asked for a non-streaming completion.
     if matches!(mode, ResolvedAuthMode::ChatGptSubscription { .. }) {
-        return generate_via_stream(ai_config, &mode, system_prompt, messages).await;
+        return generate_via_stream(ai_config, &mode, system_prompt, messages, inputs).await;
     }
 
-    let prepared = build_client(ai_config, &mode)?;
+    let prepared = build_client_with(ai_config, &mode, inputs)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, &mode);
 
@@ -488,7 +508,7 @@ pub async fn generate(
         .client
         .exec_chat(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     Ok(AiResponse {
         content: res.first_text().unwrap_or_default().to_string(),
@@ -503,8 +523,9 @@ async fn generate_via_stream(
     mode: &ResolvedAuthMode,
     system_prompt: &str,
     messages: &[(MessageRole, String)],
+    inputs: &ClientInputs,
 ) -> Result<AiResponse, AiError> {
-    let prepared = build_client(ai_config, mode)?;
+    let prepared = build_client_with(ai_config, mode, inputs)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, mode);
 
@@ -512,7 +533,7 @@ async fn generate_via_stream(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     let mut stream = chat_res.stream;
     let mut content = String::new();
@@ -523,7 +544,7 @@ async fn generate_via_stream(
             Ok(ChatStreamEvent::Chunk(chunk)) => content.push_str(&chunk.content),
             Ok(ChatStreamEvent::End(_)) => break,
             Ok(_) => {}
-            Err(e) => return Err(AiError::RequestFailed(e.to_string())),
+            Err(e) => return Err(AiError::from_provider(&e, &prepared.route)),
         }
     }
 
@@ -541,8 +562,25 @@ pub async fn generate_stream(
     messages: &[(MessageRole, String)],
     tx: mpsc::Sender<AiStreamEvent>,
 ) -> Result<(), AiError> {
+    generate_stream_with(
+        ai_config,
+        system_prompt,
+        messages,
+        tx,
+        &ClientInputs::default(),
+    )
+    .await
+}
+
+pub(crate) async fn generate_stream_with(
+    ai_config: &AiConfig,
+    system_prompt: &str,
+    messages: &[(MessageRole, String)],
+    tx: mpsc::Sender<AiStreamEvent>,
+    inputs: &ClientInputs,
+) -> Result<(), AiError> {
     let mode = resolve_auth_mode(ai_config).await?;
-    let prepared = build_client(ai_config, &mode)?;
+    let prepared = build_client_with(ai_config, &mode, inputs)?;
     let req = build_request(system_prompt, messages);
     let opts = chat_options(ai_config, &mode);
 
@@ -550,7 +588,7 @@ pub async fn generate_stream(
         .client
         .exec_chat_stream(prepared.model_iden(), req, Some(&opts))
         .await
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, &prepared.route))?;
 
     let mut stream = chat_res.stream;
     let mut received_any = false;
@@ -576,8 +614,10 @@ pub async fn generate_stream(
             // Start / ReasoningChunk / other events carry no assistant text.
             Ok(_) => {}
             Err(e) => {
-                let _ = tx.send(AiStreamEvent::Error(e.to_string())).await;
-                return Err(AiError::RequestFailed(e.to_string()));
+                // what the consumer is sent is the rendered text, never genai's
+                let text = provider_text::render(&e, &prepared.route);
+                let _ = tx.send(AiStreamEvent::Error(text.clone())).await;
+                return Err(AiError::RequestFailed(text));
             }
         }
     }
@@ -1079,6 +1119,18 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::thread::JoinHandle<Option<String>>,
     ) {
+        serve_one_with(move |_| reply)
+    }
+
+    /// [`serve_one`] with a reply built from the port the server got, for a
+    /// provider that echoes the URL it was called on.
+    fn serve_one_with(
+        reply: impl FnOnce(u16) -> Vec<u8> + Send + 'static,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<Option<String>>,
+    ) {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
@@ -1101,16 +1153,35 @@ mod tests {
             };
             conn.set_nonblocking(false).ok()?;
             conn.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            conn.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
             let mut data = Vec::new();
             let mut buf = [0u8; 4096];
-            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+            // the head, then the body its Content-Length announces: replying
+            // (and closing) with request bytes unread resets the connection on
+            // Windows and macOS before the client has read the answer
+            let mut total = None;
+            loop {
+                if total.is_none()
+                    && let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    total = Some(end + 4 + length);
+                }
+                if total.is_some_and(|t| data.len() >= t) {
+                    break;
+                }
                 let n = conn.read(&mut buf).ok()?;
                 if n == 0 {
                     break;
                 }
                 data.extend_from_slice(&buf[..n]);
             }
-            let _ = conn.write_all(&reply);
+            let _ = conn.write_all(&reply(port));
             Some(String::from_utf8_lossy(&data).to_string())
         });
         (port, stop, handle)
@@ -1423,6 +1494,64 @@ mod tests {
         assert_eq!(other.join().unwrap(), None, "the redirect was followed");
     }
 
+    /// A refused redirect is rendered like any other failure. The gateway's
+    /// `Location` repeats the endpoint's secrets: with an endpoint that is not
+    /// plain only the summary is shown, with a plain one both URLs are cut to
+    /// their origin. The other origin never gets a request.
+    #[rstest::rstest]
+    #[case::userinfo("http://user:FIXTUREPW@127.0.0.1:{p}/v1/", false)]
+    #[case::path_and_query("http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY", false)]
+    #[case::plain("http://127.0.0.1:{p}/v1/", true)]
+    fn a_refused_redirect_shows_no_more_of_the_endpoint(
+        #[case] template: &str,
+        #[case] plain: bool,
+        #[values("302 Found", "307 Temporary Redirect")] status: &str,
+    ) {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (other_port, other_stop, other) = serve_one(Vec::new());
+            let location =
+                format!("http://127.0.0.1:{other_port}/FIXTURELOCATION/ECHOMARK?key=FIXTUREKEY");
+            let (port, stop, gateway) = serve_one(redirect_reply(status, &location));
+            let endpoint = template.replace("{p}", &port.to_string());
+            assert_eq!(route::endpoint_is_plain(&endpoint), plain, "{endpoint}");
+
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            other_stop.store(true, Ordering::SeqCst);
+            gateway.join().unwrap().expect("the gateway got a request");
+            assert_eq!(other.join().unwrap(), None, "the redirect was followed");
+
+            let ctx = format!("{entry:?} {template:?} {status}");
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),
+                    "{ctx}: {events:?}"
+                );
+            }
+            if !plain {
+                assert_summary_only(&err, &events, &endpoint, &ctx);
+                for text in shown_texts(&err, &events) {
+                    assert!(
+                        text.contains("redirect not followed (OpenAI at "),
+                        "{ctx}: {text}"
+                    );
+                    assert!(
+                        !text.contains(&other_port.to_string()),
+                        "{ctx}: the target is hidden too: {text}"
+                    );
+                }
+                continue;
+            }
+            for text in shown_texts(&err, &events) {
+                assert!(text.contains("redirect"), "{ctx}: {text}");
+                for hidden in ["FIXTURE", "ECHOMARK", "/v1", "fixture-key"] {
+                    assert!(!text.contains(hidden), "{ctx}: {text}");
+                }
+            }
+        }
+    }
+
     /// Within one origin a redirect is still followed, with the key.
     #[test]
     fn a_redirect_within_the_origin_is_followed() {
@@ -1671,5 +1800,438 @@ mod tests {
                 ));
             });
         });
+    }
+
+    // -- error text and the configured endpoint --------------------------------
+
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        AgentStep,
+        Generate,
+        GenerateStream,
+        Listing,
+    }
+
+    const ENTRIES: [Entry; 4] = [
+        Entry::AgentStep,
+        Entry::Generate,
+        Entry::GenerateStream,
+        Entry::Listing,
+    ];
+
+    /// Run one entry point against `endpoint` (provider `openai`, model
+    /// `gpt-4o`, a fixture key, the no-proxy client) and return its error,
+    /// together with what the stream consumer was sent. Every wait is bounded.
+    fn failure_of(entry: Entry, endpoint: &str) -> (AiError, Vec<AiStreamEvent>) {
+        let mut config = config_with("openai", "gpt-4o");
+        config.endpoint = Some(endpoint.to_string());
+        let route = resolve(&config);
+        let inputs = test_inputs();
+        let messages = [(MessageRole::User, "hi".to_string())];
+        let limit = std::time::Duration::from_secs(10);
+        with_keys(&[(route.adapter, "fixture-key")], || {
+            runtime().block_on(async {
+                let mut events = Vec::new();
+                let result = tokio::time::timeout(limit, async {
+                    match entry {
+                        Entry::AgentStep => run_agent_step_with(&config, &agent_request(), &inputs)
+                            .await
+                            .map(|_| ()),
+                        Entry::Generate => generate_with(&config, "sys", &messages, &inputs)
+                            .await
+                            .map(|_| ()),
+                        Entry::GenerateStream => {
+                            let (tx, mut rx) = mpsc::channel(16);
+                            let result =
+                                generate_stream_with(&config, "sys", &messages, tx, &inputs).await;
+                            while let Ok(event) = rx.try_recv() {
+                                events.push(event);
+                            }
+                            result
+                        }
+                        Entry::Listing => model_listing::list_models_with(&route, &inputs)
+                            .await
+                            .map(|_| ()),
+                    }
+                })
+                .await
+                .expect("the request must not hang");
+                (result.expect_err("the request must fail"), events)
+            })
+        })
+    }
+
+    /// The text of `err` (`Display` and `Debug`) and of every error event sent
+    /// to a stream consumer.
+    fn shown_texts(err: &AiError, events: &[AiStreamEvent]) -> Vec<String> {
+        let mut texts = vec![err.to_string(), format!("{err:?}")];
+        for event in events {
+            if let AiStreamEvent::Error(text) = event {
+                texts.push(text.clone());
+            }
+        }
+        texts
+    }
+
+    /// The port a connection to `127.0.0.1` is refused on at once on every
+    /// platform (a bound but non-listening socket is not: macOS drops the SYN).
+    const REFUSED_PORT: u16 = 1;
+
+    /// Endpoints that are not plain, each spelling a reviewer used: `{p}` is
+    /// the port, every secret contains `FIXTURE`.
+    const SECRET_ENDPOINTS: [&str; 16] = [
+        "http://user:FIXTUREPW@127.0.0.1:{p}/v1/",
+        "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY",
+        "http://127.0.0.1:{p}/v1/?api-version=x&key=FIXTUREKEY",
+        "http://127.0.0.1:{p}/v1/#FIXTUREFRAG",
+        "http://127.0.0.1:{p}/sk-FIXTUREPATH/v1/",
+        "http://127.0.0.1:{p}/FIXTUREPATH1234567890/v1/",
+        "http://127.0.0.1:{p}/FIXTURE%50ATH/v1/",
+        "http://us%65r:FIXTURE%50W@127.0.0.1:{p}/v1/",
+        "http://127.0.0.1:{p}/it's-FIXTUREPATH/v1/",
+        "http://127.0.0.1:{p}/a`b-FIXTUREPATH/v1/",
+        "http://127.0.0.1:{p}/FIXTURE\tPATH/v1/",
+        "gw.example.invalid:{p}/FIXTUREPATH/v1",
+        "Localhost:{p}/FIXTUREPATH/v1",
+        "http:127.0.0.1:{p}/FIXTUREPATH1234567890/https://public",
+        "not a url FIXTUREPW FIXTUREPATH FIXTUREKEY FIXTUREFRAG",
+        "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY#FIXTUREFRAG",
+    ];
+
+    /// What a gateway puts in an error body: the endpoint raw, JSON-escaped
+    /// (`\/` as PHP writes it, `&` as Go does), percent-encoded and its
+    /// path alone.
+    fn echoes(endpoint: &str) -> Vec<String> {
+        let path = endpoint.splitn(4, '/').nth(3).unwrap_or(endpoint);
+        let percent = endpoint
+            .bytes()
+            .map(|b| match b {
+                b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+                b => format!("%{b:02X}"),
+            })
+            .collect::<String>();
+        vec![
+            endpoint.to_string(),
+            endpoint.replace('/', "\\/").replace('&', "\\u0026"),
+            percent,
+            format!("Cannot POST /{path}"),
+        ]
+    }
+
+    fn error_body(status: &str, message: &str) -> Vec<u8> {
+        let body = serde_json::json!({"error": {"message": message}}).to_string();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// Whether `route::resolve` accepts the endpoint for requests.
+    fn is_usable(endpoint: &str) -> bool {
+        let mut config = config_with("openai", "gpt-4o");
+        config.endpoint = Some(endpoint.to_string());
+        resolve(&config).genai_endpoint().is_ok()
+    }
+
+    /// An endpoint refused before any request: the fixed message, with nothing
+    /// of the endpoint in it.
+    fn assert_refused_without_endpoint_text(err: &AiError, events: &[AiStreamEvent], ctx: &str) {
+        for text in shown_texts(err, events) {
+            assert!(text.contains("invalid AI endpoint"), "{ctx}: {text}");
+            for part in ["FIXTURE", "example.invalid", "127.0.0.1", "Localhost"] {
+                assert!(!text.contains(part), "{ctx}: {text}");
+            }
+        }
+    }
+
+    /// For an endpoint that is not plain no provider text is shown at all: only
+    /// the summary, with the host.
+    fn assert_summary_only(err: &AiError, events: &[AiStreamEvent], endpoint: &str, ctx: &str) {
+        let shown = route::display_endpoint(endpoint);
+        for text in shown_texts(err, events) {
+            assert!(!text.contains("FIXTURE"), "{ctx}: {text}");
+            assert!(!text.contains("ECHOMARK"), "{ctx}: {text}");
+            assert!(text.contains("Details are hidden"), "{ctx}: {text}");
+            assert!(text.contains(&shown), "{ctx}: no {shown} in {text}");
+            // the model can equal a deployment id or come from a listing
+            assert!(!text.contains("gpt-4o"), "{ctx}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_with_a_secret_endpoint_shows_only_the_host() {
+        // one endpoint per kind of secret: Windows takes about two seconds to
+        // report each refusal, and the rest of the table goes through the
+        // gateway test below
+        for template in [
+            "http://user:FIXTUREPW@127.0.0.1:{p}/v1/",
+            "http://127.0.0.1:{p}/FIXTUREPATH/v1/?key=FIXTUREKEY",
+            "http://127.0.0.1:{p}/v1/#FIXTUREFRAG",
+            "http://127.0.0.1:{p}/sk-FIXTUREPATH/v1/",
+        ] {
+            let endpoint = template.replace("{p}", &REFUSED_PORT.to_string());
+            for entry in ENTRIES {
+                let (err, events) = failure_of(entry, &endpoint);
+                let ctx = format!("{entry:?} {template:?}");
+                assert!(matches!(err, AiError::RequestFailed(_)), "{ctx}: {err:?}");
+                assert_summary_only(&err, &events, &endpoint, &ctx);
+                assert!(
+                    err.to_string().contains("cannot connect (OpenAI"),
+                    "{ctx}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_gateway_echoing_a_secret_endpoint_is_never_quoted() {
+        use std::sync::atomic::Ordering;
+        for template in SECRET_ENDPOINTS {
+            for entry in ENTRIES {
+                for echo in 0..4 {
+                    let t = template.to_string();
+                    let (port, stop, server) = serve_one_with(move |port| {
+                        let endpoint = t.replace("{p}", &port.to_string());
+                        error_body(
+                            "502 Bad Gateway",
+                            &format!("ECHOMARK {}", echoes(&endpoint)[echo]),
+                        )
+                    });
+                    let endpoint = template.replace("{p}", &port.to_string());
+                    let (err, events) = failure_of(entry, &endpoint);
+                    stop.store(true, Ordering::SeqCst);
+                    server.join().unwrap();
+                    let ctx = format!("{entry:?} {template:?} echo {echo}");
+                    if !is_usable(&endpoint) {
+                        assert_refused_without_endpoint_text(&err, &events, &ctx);
+                        continue;
+                    }
+                    assert_summary_only(&err, &events, &endpoint, &ctx);
+                    // the status comes from the typed error, wherever genai
+                    // wrapped it, also when the origin is not shown
+                    for text in shown_texts(&err, &events) {
+                        assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A long token of letters only has nothing to tell it from a word but its
+    /// length. Echoed on its own it carries no scheme for the URL reduction and
+    /// no shape the generic redaction knows, so the endpoint must not be plain.
+    #[test]
+    fn a_gateway_echoing_a_long_alphabetic_segment_is_never_quoted() {
+        use std::sync::atomic::Ordering;
+        const TOKEN: &str = "FIXTUREqwhzkvbnmrtplsdgjxcyaeiouQWHZKVBN";
+        assert_eq!(TOKEN.len(), 40);
+        assert!(TOKEN.bytes().all(|b| b.is_ascii_alphabetic()));
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|_| {
+                error_body(
+                    "502 Bad Gateway",
+                    &format!("ECHOMARK unknown tenant {TOKEN}"),
+                )
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/{TOKEN}/v1/");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            for text in shown_texts(&err, &events) {
+                assert!(!text.contains(TOKEN), "{ctx}: {text}");
+                assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
+            }
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),
+                    "{ctx}: {events:?}"
+                );
+            }
+        }
+    }
+
+    /// Only Azure's own version formats pass under `api-version`: anything else
+    /// could be a token, and a gateway can echo it on its own.
+    #[test]
+    fn a_gateway_echoing_an_opaque_api_version_is_never_quoted() {
+        use std::sync::atomic::Ordering;
+        const TOKEN: &str = "FIXTUREq7Rk2mZp9Xw4Ln8";
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|_| {
+                error_body(
+                    "502 Bad Gateway",
+                    &format!("ECHOMARK unknown version {TOKEN}"),
+                )
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/v1/?api-version={TOKEN}");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),
+                    "{ctx}: {events:?}"
+                );
+            }
+        }
+    }
+
+    /// Kind and status of a failure come from the typed error through all four
+    /// entry points, however genai wrapped it (the streaming ones box it).
+    #[rstest::rstest]
+    #[case::unauthorized("401 Unauthorized", "application/json", "HTTP error 401 (")]
+    #[case::rate_limited("429 Too Many Requests", "application/json", "HTTP error 429 (")]
+    #[case::bad_gateway("502 Bad Gateway", "application/json", "HTTP error 502 (")]
+    fn a_failure_status_survives_in_the_summary(
+        #[case] status: &'static str,
+        #[case] content_type: &'static str,
+        #[case] expected: &'static str,
+    ) {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(move |_| {
+                let body = r#"{"error":{"message":"ECHOMARK"}}"#;
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/v1/?key=FIXTUREKEY");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?} {status}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            for text in shown_texts(&err, &events) {
+                assert!(text.contains(expected), "{ctx}: {text}");
+            }
+        }
+    }
+
+    /// A 200 that is not what the client asked for is an invalid response, not
+    /// an HTTP error. Streaming reports the status (genai keeps it); the
+    /// non-streaming call has none to report.
+    #[test]
+    fn an_html_page_with_status_200_is_an_invalid_response() {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|_| {
+                let body = "<html>FIXTUREPATH ECHOMARK</html>";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/v1/?key=FIXTUREKEY");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            for text in shown_texts(&err, &events) {
+                assert!(!text.contains("HTTP error"), "{ctx}: {text}");
+                assert!(text.contains("invalid response"), "{ctx}: {text}");
+            }
+            if matches!(entry, Entry::AgentStep | Entry::GenerateStream) {
+                for text in shown_texts(&err, &events) {
+                    assert!(text.contains("invalid response 200 ("), "{ctx}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_stream_with_a_secret_endpoint_shows_only_the_host() {
+        use std::sync::atomic::Ordering;
+        for entry in [Entry::AgentStep, Entry::Generate, Entry::GenerateStream] {
+            let (port, stop, server) = serve_one_with(|port| {
+                // a valid chunk first, then the provider fails and quotes the URL
+                let chunk = r#"data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}"#;
+                let error = format!(
+                    r#"data: {{"error":{{"message":"ECHOMARK upstream at http://user:FIXTUREPW@127.0.0.1:{port}/FIXTUREPATH?key=FIXTUREKEY failed","type":"server_error"}}}}"#
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}\n\n{error}\n\n"
+                )
+                .into_bytes()
+            });
+            let endpoint = format!("http://user:FIXTUREPW@127.0.0.1:{port}/v1/?key=FIXTUREKEY");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            assert_summary_only(&err, &events, &endpoint, &format!("{entry:?}"));
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    matches!(events.first(), Some(AiStreamEvent::TextDelta(t)) if t == "partial"),
+                    "the chunk before the failure reached the consumer: {events:?}"
+                );
+                let errors = events
+                    .iter()
+                    .filter(|e| matches!(e, AiStreamEvent::Error(_)))
+                    .count();
+                assert_eq!(errors, 1, "{events:?}");
+            }
+        }
+    }
+
+    /// Plain endpoints: the provider's text is shown, its URLs reduced.
+    #[rstest::rstest]
+    #[case::openai_like("/v1/")]
+    #[case::azure_deployment("/openai/deployments/my-gpt4o-prod?api-version=2024-02-01")]
+    #[case::project_path("/api/projects/my-project/openai/v1/")]
+    fn a_plain_endpoint_keeps_the_provider_message(#[case] path: &'static str) {
+        use std::sync::atomic::Ordering;
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(move |port| {
+                error_body(
+                    "404 Not Found",
+                    &format!(
+                        "The API deployment my-gpt4o-prod (api-version 2024-02-01) for model gpt-4o does not exist, see http://127.0.0.1:{port}/openai/docs?key=ECHOKEY"
+                    ),
+                )
+            });
+            let endpoint = format!("http://127.0.0.1:{port}{path}");
+            assert!(route::endpoint_is_plain(&endpoint), "{endpoint}");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            for text in shown_texts(&err, &events) {
+                let ctx = format!("{entry:?} {path}: {text}");
+                assert!(text.contains("404"), "{ctx}");
+                assert!(text.contains("The API deployment my-gpt4o-prod"), "{ctx}");
+                assert!(text.contains("api-version 2024-02-01"), "{ctx}");
+                assert!(text.contains("for model gpt-4o"), "{ctx}");
+                // the URL the provider quoted is cut to its host
+                assert!(text.contains(&format!("http://127.0.0.1:{port}")), "{ctx}");
+                assert!(
+                    !text.contains("ECHOKEY") && !text.contains("/openai/docs"),
+                    "{ctx}"
+                );
+                assert!(!text.contains("Details are hidden"), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_endpoint_that_refuses_the_connection_names_the_host() {
+        let endpoint = format!("http://127.0.0.1:{REFUSED_PORT}/v1/");
+        for entry in ENTRIES {
+            let (err, events) = failure_of(entry, &endpoint);
+            for text in shown_texts(&err, &events) {
+                assert!(
+                    text.contains(&format!("http://127.0.0.1:{REFUSED_PORT}")),
+                    "{text}"
+                );
+                assert!(!text.contains("invalid endpoint"), "{text}");
+                assert!(!text.contains("Details are hidden"), "{text}");
+            }
+        }
     }
 }

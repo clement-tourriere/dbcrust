@@ -101,14 +101,14 @@ pub(crate) async fn list_models_in(
     let client = Client::builder()
         .with_reqwest(crate::http::client(proxies)?)
         .build()
-        .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+        .map_err(|e| AiError::from_provider(&e, route))?;
     let names = tokio::time::timeout(
         Duration::from_secs(10),
         client.all_model_names(adapter, provider_config),
     )
     .await
     .map_err(|_| AiError::RequestFailed("model listing timed out".to_string()))?
-    .map_err(|e| AiError::RequestFailed(e.to_string()))?;
+    .map_err(|e| AiError::from_provider(&e, route))?;
 
     let mut names: Vec<String> = names
         .into_iter()
