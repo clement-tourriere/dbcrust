@@ -1509,6 +1509,41 @@ mod tests {
         }
     }
 
+    /// A long token of letters only has nothing to tell it from a word but its
+    /// length. Echoed on its own it carries no scheme for the URL reduction and
+    /// no shape the generic redaction knows, so the endpoint must not be plain.
+    #[test]
+    fn a_gateway_echoing_a_long_alphabetic_segment_is_never_quoted() {
+        use std::sync::atomic::Ordering;
+        const TOKEN: &str = "FIXTUREqwhzkvbnmrtplsdgjxcyaeiouQWHZKVBN";
+        assert_eq!(TOKEN.len(), 40);
+        assert!(TOKEN.bytes().all(|b| b.is_ascii_alphabetic()));
+        for entry in ENTRIES {
+            let (port, stop, server) = serve_one_with(|_| {
+                error_body(
+                    "502 Bad Gateway",
+                    &format!("ECHOMARK unknown tenant {TOKEN}"),
+                )
+            });
+            let endpoint = format!("http://127.0.0.1:{port}/{TOKEN}/v1/");
+            let (err, events) = failure_of(entry, &endpoint);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            let ctx = format!("{entry:?}");
+            assert_summary_only(&err, &events, &endpoint, &ctx);
+            for text in shown_texts(&err, &events) {
+                assert!(!text.contains(TOKEN), "{ctx}: {text}");
+                assert!(text.contains("HTTP error 502 (OpenAI at "), "{ctx}: {text}");
+            }
+            if matches!(entry, Entry::GenerateStream) {
+                assert!(
+                    events.iter().any(|e| matches!(e, AiStreamEvent::Error(_))),
+                    "{ctx}: {events:?}"
+                );
+            }
+        }
+    }
+
     /// Kind and status of a failure come from the typed error through all four
     /// entry points, however genai wrapped it (the streaming ones box it).
     #[rstest::rstest]

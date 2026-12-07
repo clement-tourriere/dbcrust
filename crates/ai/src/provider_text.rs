@@ -23,8 +23,9 @@
 //! What is **not** covered: a secret a provider echoes that is not in
 //! `ai.endpoint` (the generic redaction handles key-shaped text only; this
 //! includes endpoints genai reads from `OMLX_ENDPOINT` or `GENAI_<N>_ENDPOINT`),
-//! and a word-like short path segment of a plain endpoint, which a provider
-//! message can repeat.
+//! and a path segment of a plain endpoint (under 16 characters, see
+//! [`endpoint_is_plain`]), which a provider message can repeat, even if it is
+//! in fact a short token.
 //!
 //! Library users of `dbcrust-ai` who install their own `tracing` subscriber
 //! should switch the `genai` target off (`genai=off`): genai logs the raw error

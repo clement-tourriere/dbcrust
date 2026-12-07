@@ -140,7 +140,13 @@ const KEY_PREFIXES: [&str; 9] = [
 /// - no query, except Azure's single `api-version=<[0-9A-Za-z.-], at most 32>`;
 /// - no path segment, as typed, that could be a credential: one with a
 ///   character outside `[A-Za-z0-9._~-]` (a percent-escape included), a known
-///   key prefix such as `sk-`, at least 16 characters and a digit, or `.`/`..`.
+///   key prefix such as `sk-`, [`LONG_SEGMENT`] characters or more, or `.`/`..`.
+///
+/// The length rule ignores what the characters are: a token of letters only
+/// looks like a word, and once a gateway echoes it on its own nothing else
+/// would remove it. The price is that a long readable name (an Azure
+/// deployment, a project id) gets the summary instead of the provider's text.
+/// A shorter token with none of the other marks still counts as plain.
 ///
 /// A scheme-less `host:8443/SECRET/v1` is not a URL with a host, so it fails.
 pub fn endpoint_is_plain(endpoint: &str) -> bool {
@@ -179,6 +185,9 @@ fn is_api_version(query: &str) -> bool {
     })
 }
 
+/// A path segment this long could be a token, whatever it is made of.
+const LONG_SEGMENT: usize = 16;
+
 fn could_be_credential(segment: &str) -> bool {
     let plain_chars = segment
         .bytes()
@@ -186,7 +195,7 @@ fn could_be_credential(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     !plain_chars
         || KEY_PREFIXES.iter().any(|p| lower.starts_with(p))
-        || (segment.len() >= 16 && segment.bytes().any(|b| b.is_ascii_digit()))
+        || segment.len() >= LONG_SEGMENT
 }
 
 /// Namespace under which genai sends Baidu chat requests through the Anthropic
@@ -1196,6 +1205,23 @@ mod tests {
     #[case("https://gw.example.com/it's/v1", false)]
     #[case("https://gw.example.com/a,b/v1", false)]
     #[case("https://gw.example.com/a@b/v1", false)]
+    // length alone, letters only included: 15 characters are plain, 16 are not
+    #[case("https://gw.example.com/abcdefghijklmno/v1", true)]
+    #[case("https://gw.example.com/abcdefghijklmnop/v1", false)]
+    #[case(
+        "https://gw.example.com/QwHzKvBnMrTpLsDgJxCyAeIoUqWhZkVbNmRtPlSd/v1",
+        false
+    )]
+    // the price of that rule: long readable names get the summary too
+    #[case("https://gw.example.com/openai-compatible/v1", false)]
+    #[case(
+        "https://res.openai.azure.com/openai/deployments/company-chat-production?api-version=2024-02-01",
+        false
+    )]
+    #[case(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-company-project/locations/us-central1/publishers/google",
+        false
+    )]
     // judged as typed, not as the parser normalises it
     #[case("https://gw/LONGTOKEN123456789/../v1", false)]
     #[case("https://gw/LONGTOKEN123456789/./v1", false)]
