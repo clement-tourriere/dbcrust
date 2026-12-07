@@ -233,7 +233,9 @@ model = "claude-sonnet-4-6"
 auth_method = "api_key"
 
 # Custom endpoint for self-hosted gateways, Ollama, LM Studio (optional)
-# endpoint = "http://localhost:11434/v1/"
+# Ollama's native API takes the server root; an OpenAI-compatible API
+# (provider = "openai") takes the base ending in /v1/
+# endpoint = "http://localhost:11434/"
 
 # Generation settings
 max_tokens = 4096

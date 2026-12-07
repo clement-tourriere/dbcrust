@@ -37,7 +37,7 @@ The wizard walks you through:
 
 1. **Provider** — Anthropic, OpenAI, Gemini, Ollama, Groq, DeepSeek, xAI, OpenRouter, Z.AI, GitHub Copilot, Cohere, or Together. The choice is saved (`provider` under `[ai]`) and drives authentication and routing.
 2. **Authentication** — an API key stored in the [secret store](secret-storage.md) (OS keychain, or a passphrase-encrypted file on Linux) or an environment variable. For OpenAI you can instead [sign in with ChatGPT](#sign-in-with-chatgpt) and use your subscription.
-3. **Model** — picked from a **live list fetched from your provider** (so it reflects what your key can access), with type-to-filter and a free-text escape hatch. Falls back to curated suggestions when the list can't be fetched.
+3. **Model** — picked from a **live list fetched from your provider** (so it reflects what your key can access), with type-to-filter and a free-text escape hatch. Falls back to curated suggestions when the list can't be fetched. When you run setup again, your current model is preselected and kept as written if it belongs to the chosen provider, or if the provider and endpoint are unchanged.
 
 Local providers like Ollama need no API key — just a model name and optionally an `endpoint`.
 
@@ -148,17 +148,31 @@ OpenAI and OpenAI Responses (what genai uses for `gpt-5*`) are one credential, a
 
 A few providers can authenticate without a stored key (oMLX runs keyless; Bedrock's API adapter also reads `AWS_BEARER_TOKEN_BEDROCK`): for them a missing key is not an error, genai decides. Z.AI always uses its own endpoint for requests, and so does Baidu except for `baidu-coding-anthropic::…` models, so a custom `endpoint` is ignored for them: `\ai status` says the endpoint is ignored, and for Z.AI `\ai model` shows suggestions instead of querying the endpoint (the listing would otherwise send the provider's key there). `\ai provider` and `\ai status` print the endpoint as scheme, host and port only. An error message from a provider can still contain parts of the URL, so keep credentials out of `endpoint` where you can.
 
-`\ai model` without an argument fetches the **live model list** from your provider's `/models` endpoint using your stored key — so restricted keys only show what they can use — and falls back to curated suggestions when the endpoint is unreachable. Baidu's list is built in, not fetched. Under a ChatGPT subscription it offers the Codex models instead (that backend has no listing). A pick is saved with its `provider::` prefix when a bare name would route somewhere else, so it keeps going where it was listed. This also applies to ids the listing itself returns with a `::`: unless the prefix is the listed provider's own, the whole id is kept as the model name behind the listed provider (a gateway's `zai::glm-4.6` is saved as `openai::zai::glm-4.6` and goes to the gateway, not to Z.AI). A model you type yourself is saved as typed. With a custom `endpoint`, OpenAI and OpenAI Responses count as different places: picking `gpt-5-mini` from a Chat Completions list saves `openai::gpt-5-mini`.
+`\ai model` without an argument fetches the **live model list** from your provider's `/models` endpoint using your stored key — so restricted keys only show what they can use — and falls back to curated suggestions when the endpoint is unreachable. Baidu's list is built in, not fetched. Under a ChatGPT subscription it offers the Codex models instead (that backend has no listing). A pick is saved with its `provider::` prefix when a bare name would route somewhere else, so it keeps going where it was listed. This also applies to ids the listing itself returns with a `::`: unless the prefix is exactly the listed provider's own (`openai_resp::` is not `openai`'s), the whole id is kept as the model name behind the listed provider (a gateway's `zai::glm-4.6` is saved as `openai::zai::glm-4.6` and goes to the gateway, not to Z.AI). A model you type yourself is saved as typed. With a custom `endpoint`, OpenAI and OpenAI Responses count as different places: picking `gpt-5-mini` from a Chat Completions list saves `openai::gpt-5-mini`.
 
-For self-hosted gateways, Ollama, LM Studio, or any OpenAI-compatible service, set a custom endpoint in the config:
+For self-hosted gateways, Ollama, LM Studio, or any OpenAI-compatible service, set a custom endpoint in the config. For Ollama's native API, the endpoint is the server root (requests go to `api/chat` and `api/tags` under it):
 
 ```toml
 [ai]
+provider = "ollama"
+model = "llama3.2"
+endpoint = "http://localhost:11434/"
+```
+
+For an OpenAI-compatible API (Ollama's included, or LM Studio on its own port), use the `openai` provider and the base that ends in `/v1/`:
+
+```toml
+[ai]
+provider = "openai"
 model = "llama3.2"
 endpoint = "http://localhost:11434/v1/"
 ```
 
+The `openai` provider needs a key even for a local server: if the server ignores it, set `OPENAI_API_KEY` to any placeholder. A real `OPENAI_API_KEY` or a stored `openai` key would be sent to that endpoint. A `gpt-5*` model name goes to the Responses API unless you write it as `openai::<model>`.
+
 The endpoint is a base URL: it must be `http://` or `https://` with a host, and request paths are added under it, with or without a trailing `/` (`https://gw.example.com/v1` and `…/v1/` are the same). Do not include the request path itself (`…/chat/completions`). Anything else is refused before a key is read, and `\ai status` says the endpoint is invalid.
+
+Because API keys travel in request headers, a redirect is followed only within the same origin (scheme, host and port). A server that redirects elsewhere, `http://` to `https://` included, makes the request fail: set `endpoint` to the final address.
 
 ## API key storage
 
