@@ -36,8 +36,9 @@ Results use the envelope below (`-o json`, NULL is `null`); errors are
 
 Results are truncated at the alias's row/byte ceiling (`truncated: true`);
 ask for aggregates or add filters instead of paging blindly. "Cannot find the
-broker socket" or "permission denied" means the user must start the broker or
-join the `dbcrust-agents` group — report it, don't work around it.
+broker socket" or "permission denied" for an alias means the user must start the
+broker or join the `dbcrust-agents` group — report it, don't work around it. With
+no broker set up at all, use the direct connection the user named.
 
 Everything below is for **direct connections** (URLs, `session://`), where the
 agent runs as the user and the password path is the user's own.
@@ -81,7 +82,8 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 - `truncated:true` means the output guards dropped rows (10k rows / 32MB).
 - `-o jsonl` → one `{"col":"value"}` object per row; on truncation the final
   line is `{"_truncated":true,"_row_count":N}`.
-- SQL and connection errors (under `-o json|jsonl`) are a single stderr line:
+- SQL and connection errors (under `-o json|jsonl`) are a single JSON line,
+  the last one on stderr (plain-text diagnostics may precede it):
   `{"error":{"code":"query_error|connection_error|read_only_violation|…","message":"…"}}`
 - Statements with no result set (DDL/DML) print nothing — rely on the exit code.
 
@@ -129,7 +131,7 @@ mental model in a token-efficient form.
   everywhere — no credentials on the command line or in shell history.
 - Named queries are parameterized shortcuts: `dbcrust <url> -c "top_users 10"`
   (`$1`, `$*` substitution; manage with `\n`, `\ns`, `\nd`).
-- House policy: `dbcrust config set read_only_default true`.
+- House policy: the user can set `dbcrust config set read_only_default true`.
 - Privacy: dbcrust only talks to your database. Its own AI assistant
   (`??`, `\ai`) is a separate opt-in feature that sends nothing to a provider
   unless you configure it. Query results do enter your context, and so go to

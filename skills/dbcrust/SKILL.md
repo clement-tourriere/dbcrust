@@ -20,13 +20,23 @@ dbcrust agents
 
 ## 2. Broker aliases first
 
-Probe `dbcrust-agent list` (it is not shipped in pip, uv or pipx installs).
-Aliases show an `access` column: read-only is the default but a policy can allow
-writes, so check it. Use `dbcrust-agent tables|describe|query|explain ALIAS`, or
-the MCP tools `list_connections`, `list_tables`, `describe_table`, `query`,
-`explain`. Never ask for a URL or password for an aliased database. If the
-broker is denied, locked or unavailable, report it; never fall back to a direct
-connection to get around it.
+Probe `dbcrust-agent list` (many installs do not include it). Check each alias's
+`access`: read-only is the default, but a policy can allow writes.
+
+```
+dbcrust-agent tables prod
+dbcrust-agent describe prod public.orders
+dbcrust-agent query prod -c 'SELECT status FROM orders LIMIT 20' -o json
+dbcrust-agent explain prod -c 'SELECT status FROM orders LIMIT 20'
+```
+
+MCP equivalents: `list_connections`, `list_tables`, `describe_table`, `query`,
+`explain`. Never ask for a URL or password for an aliased database.
+
+- No `dbcrust-agent`, no broker socket, or no alias listed: no broker is in use.
+  Go to section 3 for a target the user named.
+- The user asked for an alias, or the broker answers denied, locked or
+  permission denied: report it and stop. Never reach that database directly.
 
 ## 3. Direct connection
 
@@ -40,16 +50,20 @@ dbcrust session://dev --read-only --no-input --timeout 30 --max-rows 500 -o json
 dbcrust ./data.parquet --read-only --no-input --timeout 30 --max-rows 500 -o json -c 'SELECT status, count(*) AS n FROM data GROUP BY status LIMIT 50'
 ```
 
-Use plain `\ddl` only for a small schema. Never put a password in argv and never
-ask the user to paste one: ask them to save a session instead.
+`\ddl` prints plain SQL and `\d` a table-details object, not the query envelope.
+Use `\ddl` without table names only for a small schema. A file's table is named
+after the file (`data.parquet` is `data`); run `\dt` for the exact name.
+
+Never put a password in argv and never ask the user to paste one: ask them to
+save a session instead.
 
 ## Query rules
 
 - One statement per call, only the columns you need, with filters or aggregates.
 - Always write an explicit LIMIT in the dialect's syntax. `--max-rows` only
   auto-appends a LIMIT to some top-level SELECTs; it is not a hard cap.
-- A result with as many rows as the limit, or `truncated: true`, is incomplete:
-  say so and narrow the query rather than presenting it as the full answer.
+- `truncated: true` means the result is incomplete; a row count equal to the
+  limit means it may be. Say so, and narrow the query or count to check.
 
 ## Safety rules
 

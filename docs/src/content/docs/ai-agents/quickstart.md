@@ -57,7 +57,7 @@ ClickHouse, MongoDB, Elasticsearch, and Parquet/CSV/JSON files.
 - Full contract: run `dbcrust agents`
 ```
 
-**Claude Code tip:** approve `dbcrust` calls per use. Avoid a blanket `Bash(dbcrust *)` allow rule: it also pre-approves writes, `config set` and `secrets` commands. If you use the [credential broker](/dbcrust/user-guide/agent-connections/), `Bash(dbcrust-agent *)` is a narrower rule to allow: the broker applies each alias's policy to every call. Keep those aliases read-only.
+**Claude Code tip:** approve `dbcrust` calls per use. Avoid a blanket `Bash(dbcrust *)` allow rule: it also pre-approves writes, `config set` and `secrets` commands. If you use the [credential broker](/dbcrust/user-guide/agent-connections/), `Bash(dbcrust-agent *)` is a narrower rule to allow: the broker applies each alias's policy to every call. Keep those aliases read-only. The install script and pip/uv/pipx do not install `dbcrust-agent`; take it from the [GitHub release](https://github.com/clement-tourriere/dbcrust/releases) archive.
 
 ## 3. Set up credentials once
 

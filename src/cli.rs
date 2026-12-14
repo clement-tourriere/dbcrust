@@ -826,40 +826,56 @@ mod tests {
 
     #[test]
     fn test_agent_skill_is_valid_and_its_commands_parse() {
-        let skill = include_str!("../skills/dbcrust/SKILL.md");
+        let skill = include_str!("../skills/dbcrust/SKILL.md").replace("\r\n", "\n");
         let rest = skill.strip_prefix("---\n").expect("frontmatter start");
         let (front, body) = rest.split_once("\n---\n").expect("frontmatter end");
         let field = |key: &str| {
-            front
+            let value = front
                 .lines()
                 .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix(": ")))
-                .unwrap_or_else(|| panic!("missing frontmatter field {key}"))
+                .unwrap_or_else(|| panic!("missing frontmatter field {key}"));
+            // Either would break or cut short an unquoted YAML value
+            assert!(!value.contains(": ") && !value.contains(" #"), "{key}");
+            value
         };
         assert_eq!(field("name"), "dbcrust");
-        let description = field("description");
-        assert!(!description.is_empty() && description.len() <= 1024);
-        assert!(body.contains("dbcrust agents"));
+        assert!((1..=1024).contains(&field("description").chars().count()));
+        assert!((1..=500).contains(&field("compatibility").chars().count()));
 
-        let mut in_block = false;
-        let mut found = 0;
+        let (mut in_block, mut guide, mut queries) = (false, 0, 0);
         for line in body.lines() {
-            if line.trim_start().starts_with("```") {
+            if line.starts_with("```") {
                 in_block = !in_block;
-            } else if in_block && line.starts_with("dbcrust ") {
-                let args = Args::parse_from_argv(split_command_line(line))
-                    .unwrap_or_else(|e| panic!("skill command does not parse: {line}: {e:?}"));
-                if matches!(args.subcommand, Some(CliCommand::Agents)) {
-                    assert_eq!(line, "dbcrust agents");
-                } else {
-                    assert_eq!(args.read_only, Some(true), "{line}");
-                    assert!(args.no_input, "{line}");
-                    assert!(args.timeout.is_some() && args.max_rows.is_some(), "{line}");
-                    assert_eq!(args.format, Some(OutputFormat::Json), "{line}");
-                }
-                found += 1;
+                continue;
+            }
+            if !in_block || line.starts_with("dbcrust-agent ") {
+                continue;
+            }
+            assert!(line.starts_with("dbcrust "), "unexpected example: {line}");
+            let args = Args::parse_from_argv(split_command_line(line))
+                .unwrap_or_else(|e| panic!("skill command does not parse: {line}: {e:?}"));
+            if matches!(args.subcommand, Some(CliCommand::Agents)) {
+                guide += 1;
+                continue;
+            }
+            assert!(args.connection_url.is_some(), "{line}");
+            assert_eq!(args.read_only, Some(true), "{line}");
+            assert!(args.no_input, "{line}");
+            assert!(args.timeout.is_some_and(|n| n > 0), "{line}");
+            assert!(args.max_rows.is_some_and(|n| n > 0), "{line}");
+            assert_eq!(args.format, Some(OutputFormat::Json), "{line}");
+            let [command] = args.command.as_slice() else {
+                panic!("expected exactly one -c: {line}");
+            };
+            if command.starts_with('\\') {
+                let parsed = crate::commands::CommandParser::parse(command);
+                assert!(parsed.is_ok(), "{line}: {parsed:?}");
+            } else {
+                queries += 1;
             }
         }
-        assert!(found > 0, "no dbcrust command found in the skill");
+        assert!(guide > 0, "the skill must show `dbcrust agents`");
+        assert!(queries > 0, "the skill must show a direct query");
     }
 
     #[test]
