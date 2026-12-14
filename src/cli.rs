@@ -793,6 +793,75 @@ mod tests {
         assert!(args.connection_url.is_none());
     }
 
+    /// Split a command line on whitespace, honouring single/double quotes
+    /// (enough for the examples in `skills/dbcrust/SKILL.md`).
+    fn split_command_line(line: &str) -> Vec<String> {
+        let (mut words, mut cur, mut quote) = (Vec::new(), String::new(), None);
+        let mut in_word = false;
+        for c in line.chars() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), c) => cur.push(c),
+                (None, '\'' | '"') => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                (None, c) if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                (None, c) => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            }
+        }
+        if in_word {
+            words.push(cur);
+        }
+        words
+    }
+
+    #[test]
+    fn test_agent_skill_is_valid_and_its_commands_parse() {
+        let skill = include_str!("../skills/dbcrust/SKILL.md");
+        let rest = skill.strip_prefix("---\n").expect("frontmatter start");
+        let (front, body) = rest.split_once("\n---\n").expect("frontmatter end");
+        let field = |key: &str| {
+            front
+                .lines()
+                .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix(": ")))
+                .unwrap_or_else(|| panic!("missing frontmatter field {key}"))
+        };
+        assert_eq!(field("name"), "dbcrust");
+        let description = field("description");
+        assert!(!description.is_empty() && description.len() <= 1024);
+        assert!(body.contains("dbcrust agents"));
+
+        let mut in_block = false;
+        let mut found = 0;
+        for line in body.lines() {
+            if line.trim_start().starts_with("```") {
+                in_block = !in_block;
+            } else if in_block && line.starts_with("dbcrust ") {
+                let args = Args::parse_from_argv(split_command_line(line))
+                    .unwrap_or_else(|e| panic!("skill command does not parse: {line}: {e:?}"));
+                if matches!(args.subcommand, Some(CliCommand::Agents)) {
+                    assert_eq!(line, "dbcrust agents");
+                } else {
+                    assert_eq!(args.read_only, Some(true), "{line}");
+                    assert!(args.no_input, "{line}");
+                    assert!(args.timeout.is_some() && args.max_rows.is_some(), "{line}");
+                    assert_eq!(args.format, Some(OutputFormat::Json), "{line}");
+                }
+                found += 1;
+            }
+        }
+        assert!(found > 0, "no dbcrust command found in the skill");
+    }
+
     #[test]
     fn test_secrets_subcommands() {
         let args = Args::parse_from_argv(["dbcrust", "secrets"]).unwrap();

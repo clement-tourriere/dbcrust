@@ -36,12 +36,13 @@ MCP still makes sense when the agent has no shell (hosted assistants), or when y
 | Credential hygiene | `session://name` — no secrets in argv; the secret store (keychain / encrypted file), Vault and pgpass are supported. For production, the [credential broker](/dbcrust/user-guide/agent-connections/) keeps the password out of the agent's reach entirely |
 | Scripts | `-f file.sql` (interleaved with `-c` in argv order) and stdin pipes |
 | Self-documentation | `dbcrust agents` prints the full contract in ~130 lines |
+| Installable skill | [`skills/dbcrust`](/dbcrust/ai-agents/quickstart/) teaches Codex or Claude Code the safe workflow (`npx skills add clement-tourriere/dbcrust --skill dbcrust`) |
 
 ## Two directions, one tool
 
 Don't confuse the two AI stories here:
 
-- **This section** is about *external agents driving DBCrust* — dbcrust as the agent's database tool. No AI configuration is needed, and nothing leaves your machine.
+- **This section** is about *external agents driving DBCrust* — dbcrust as the agent's database tool. No AI configuration is needed, and DBCrust itself sends nothing to an AI provider. Query results do enter the agent's context, though, and so reach that agent's model provider.
 - **[The AI assistant](/dbcrust/user-guide/ai-assistant/)** is the inverse: *DBCrust's own opt-in AI* (`??` text-to-SQL, `???` investigations), which calls an LLM provider you configure.
 
 They compose nicely — an agent can even invoke `dbcrust "$URL" -c '\ddl'` to ground its own reasoning — but only the second one ever talks to an AI provider.

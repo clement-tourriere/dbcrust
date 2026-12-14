@@ -20,7 +20,24 @@ The binary documents its own contract — an agent can bootstrap itself with one
 dbcrust agents
 ```
 
-For a durable setup, paste this block into your project's agent memory file — `CLAUDE.md` (Claude Code), `AGENTS.md` (Codex and others), or your Cursor rules:
+### Install the skill (recommended)
+
+DBCrust ships an [Agent Skill](https://agentskills.io) in `skills/dbcrust`. It tells the agent to read `dbcrust agents`, prefer broker aliases, and keep direct connections read-only with limits:
+
+```bash
+npx skills add clement-tourriere/dbcrust --skill dbcrust -g -a codex        # Codex, all projects
+npx skills add clement-tourriere/dbcrust --skill dbcrust -g -a claude-code  # Claude Code, all projects
+```
+
+Omit `-g` to install for the current project only. `--skill dbcrust` matters: the repository also holds a maintainer-only release skill. `skills` is a third-party installer that sends anonymous telemetry; set `DISABLE_TELEMETRY=1` to turn it off.
+
+Manual install: copy the `skills/dbcrust` directory into `~/.agents/skills/` (Codex) or `~/.claude/skills/` (Claude Code).
+
+A skill is instructions, not enforcement: the agent can still ignore it. The real safeguards are a read-only database role or the [credential broker](/dbcrust/user-guide/agent-connections/).
+
+### Or paste a memory block
+
+Without an installer, paste this block into your project's agent memory file — `CLAUDE.md` (Claude Code), `AGENTS.md` (Codex and others), or your Cursor rules:
 
 ```markdown
 ## Database access (dbcrust)
@@ -30,8 +47,8 @@ ClickHouse, MongoDB, Elasticsearch, and Parquet/CSV/JSON files.
 
 - Connect: `dbcrust 'session://dev'` (saved session) or any URL
   (`postgres://…`, `mysql://…`, `./data.csv`, `./app.sqlite`)
-- Default flags: `--read-only --no-input -o json`
-  (drop `--read-only` only when a write is explicitly intended)
+- Default flags: `--read-only --no-input --timeout 30 --max-rows 500 -o json`
+  (drop `--read-only` only when the user explicitly asks for that write)
 - Discover schema first: `dbcrust <url> -c '\ddl'` → compact DDL for all tables
 - Query: `dbcrust <url> -o json -c "SELECT …"` → one single-line
   `{"columns":[…],"rows":[[…]],"row_count":n,"truncated":bool}` envelope per statement
@@ -40,7 +57,7 @@ ClickHouse, MongoDB, Elasticsearch, and Parquet/CSV/JSON files.
 - Full contract: run `dbcrust agents`
 ```
 
-**Claude Code tip:** allow the tool once with a permission rule like `Bash(dbcrust *)` in `.claude/settings.json`, or approve interactively on first use.
+**Claude Code tip:** approve `dbcrust` calls per use. Avoid a blanket `Bash(dbcrust *)` allow rule: it also pre-approves writes, `config set` and `secrets` commands. If you use the [credential broker](/dbcrust/user-guide/agent-connections/), `Bash(dbcrust-agent *)` is a narrower rule to allow: the broker applies each alias's policy to every call. Keep those aliases read-only.
 
 ## 3. Set up credentials once
 
@@ -53,7 +70,7 @@ dbcrust postgres://user@host/db        # prompts once, saves to the secure store
 
 From then on the agent connects with `dbcrust session://dev` — no secrets in shell history, no prompts to hang on (`--no-input` fails fast with a hint if anything would prompt).
 
-Vault users: `vault://role@mount/database` gets dynamic credentials with zero agent-visible secrets.
+Vault users: `vault://role@mount/database` gets short-lived dynamic credentials, so no long-lived password is stored. The agent still runs as you, on your machine; use the broker when credentials must stay out of its reach.
 
 ## 4. The loop in practice
 
@@ -72,7 +89,7 @@ dbcrust session://dev --read-only --no-input -o json \
 dbcrust session://dev --read-only -o json -c "$SQL" || case $? in
   1) echo "SQL error — read stderr JSON";;
   3) echo "connection problem";;
-  4) echo "write blocked — rerun with --read-only=false if intended";;
+  4) echo "write blocked — ask the user before changing anything";;
 esac
 ```
 

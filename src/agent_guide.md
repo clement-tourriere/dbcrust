@@ -1,15 +1,17 @@
 # DBCrust for AI agents
 
-One binary that talks to PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB,
-Elasticsearch, and data files (Parquet/CSV/JSON) — with a one-shot mode built
+One binary that talks to many databases (PostgreSQL, MySQL, SQLite, ClickHouse,
+MongoDB, Elasticsearch, Redis, SQL Server and more, depending on the build) and
+data files (Parquet/CSV/JSON) — with a one-shot mode built
 for programmatic callers: structured output, stable exit codes, and a
 read-only guard. No server to run, no wrapper needed: shell out to the CLI.
 
 ## Protected connections (preferred for production)
 
 If `dbcrust-agent list` (or an MCP server named `dbcrust`) shows aliases, use
-those — not a URL. A credential broker holds the password, forces read-only
-access, caps rows/time and audits every request. You never need, and must
+those — not a URL. A credential broker holds the password, enforces each alias's
+access (read-only by default; `access` in `list` says which), caps rows/time and
+audits every request. You never need, and must
 never ask for, a password, URL, host or key.
 
     dbcrust-agent list                                  # aliases, engine, access, limits
@@ -129,5 +131,6 @@ mental model in a token-efficient form.
   (`$1`, `$*` substitution; manage with `\n`, `\ns`, `\nd`).
 - House policy: `dbcrust config set read_only_default true`.
 - Privacy: dbcrust only talks to your database. Its own AI assistant
-  (`??`, `\ai`) is a separate opt-in feature; nothing leaves the machine
-  unless you configure that.
+  (`??`, `\ai`) is a separate opt-in feature that sends nothing to a provider
+  unless you configure it. Query results do enter your context, and so go to
+  your model provider: avoid secrets and personal data.
