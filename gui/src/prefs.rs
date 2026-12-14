@@ -26,6 +26,9 @@ pub struct Prefs {
     /// went (this run only).
     pub last_sql_dir: Option<std::path::PathBuf>,
     pub last_export_dir: Option<std::path::PathBuf>,
+    /// Tests: make the final write fail with this.
+    #[cfg(test)]
+    pub fail_with: Option<String>,
 }
 
 impl Prefs {
@@ -41,6 +44,8 @@ impl Prefs {
             error: None,
             last_sql_dir: None,
             last_export_dir: None,
+            #[cfg(test)]
+            fail_with: None,
         }
     }
 
@@ -106,6 +111,10 @@ impl Prefs {
 
     /// At quit, on the UI thread: write what is pending now.
     pub fn flush_blocking(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(e) = &self.fail_with {
+            return Err(e.clone());
+        }
         if self.is_saved() {
             return Ok(());
         }

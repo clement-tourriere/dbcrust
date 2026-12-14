@@ -18,6 +18,8 @@ pub enum ConfirmAction {
     RemoveRecent(String, String),
     Disconnect(Vec<ConnectionId>),
     Quit,
+    /// Quit although the final save failed.
+    QuitAnyway,
     ClearRecents,
     ClearVaultCache,
     DeleteSavedQuery(String),
@@ -53,7 +55,30 @@ pub enum Dialog {
         list: Option<Result<Vec<String>, String>>,
         current: String,
     },
+    /// Said once, before the first close that hides the window.
+    FirstClose {
+        title: String,
+        body: String,
+    },
     About,
+}
+
+/// Put the dialog away without doing what it asks.
+fn dismiss(s: &mut App) {
+    let asked_to_quit = matches!(
+        s.dialog,
+        Some(Dialog::Confirm(Confirm {
+            action: ConfirmAction::Quit | ConfirmAction::QuitAnyway,
+            ..
+        }))
+    );
+    if asked_to_quit {
+        // Tell the system its quit request is over.
+        if let Some(h) = &s.handle {
+            h.cancel_quit();
+        }
+    }
+    s.dialog = None;
 }
 
 pub fn open_save_session(s: &mut App) {
@@ -126,7 +151,7 @@ pub fn open_database(s: &mut App, conn: ConnectionId) {
     });
 }
 
-fn confirm(s: &mut App, tx: &mut Tx) {
+pub(crate) fn confirm(s: &mut App, tx: &mut Tx) {
     let Some(Dialog::Confirm(c)) = s.dialog.take() else {
         return;
     };
@@ -139,6 +164,7 @@ fn confirm(s: &mut App, tx: &mut Tx) {
             }
         }
         ConfirmAction::Quit => crate::lifecycle::finish_quit(s, tx),
+        ConfirmAction::QuitAnyway => crate::lifecycle::quit_now(s, tx),
         ConfirmAction::ClearRecents => crate::settings::clear_recents(s),
         ConfirmAction::ClearVaultCache => crate::settings::clear_vault_cache(s),
         ConfirmAction::DeleteSavedQuery(key) => crate::settings::saved_queries::delete(s, key),
@@ -211,7 +237,7 @@ fn footer(k: &Kit, cancel: &str, ok: El) -> El {
             Button::new(cancel.to_string())
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press(|s: &mut App| s.dialog = None)
+                .on_press(|s: &mut App| dismiss(s))
                 .build(k),
         )
         .child(ok)
@@ -233,7 +259,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                 .build(k);
             let cancel = if matches!(
                 conf.action,
-                ConfirmAction::Quit | ConfirmAction::Disconnect(_)
+                ConfirmAction::Quit | ConfirmAction::QuitAnyway | ConfirmAction::Disconnect(_)
             ) {
                 "Keep working"
             } else {
@@ -245,6 +271,38 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                 .width(440.0)
                 .description(conf.body.clone())
                 .child(footer(k, cancel, ok))
+                .on_close(|s: &mut App| dismiss(s))
+                .build(k, layer);
+        }
+        Dialog::FirstClose { title, body } => {
+            let buttons = row()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .pt(6.0)
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    Button::new("Quit DBCrust")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut App, tx: &mut Tx| crate::lifecycle::quit_chosen(s, tx))
+                        .build(k),
+                )
+                .child(
+                    Button::new("Keep running")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut App| crate::lifecycle::keep_running_chosen(s))
+                        .build(k),
+                );
+            KitDialog::new("first-close", title.clone())
+                .open(true)
+                .fit()
+                .width(460.0)
+                .description(body.clone())
+                .child(buttons)
+                // Esc keeps the window; the next close asks again.
                 .on_close(|s: &mut App| s.dialog = None)
                 .build(k, layer);
         }

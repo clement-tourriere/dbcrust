@@ -73,11 +73,30 @@ DBCrust picks the route itself, fastest first: a published port, an OrbStack dom
 
 You can keep **several connections open at once**. Each runs on its own worker thread, so a long query on one never blocks another. Every connection gets an accent colour shown next to its name in the explorer, the tabs and the editor toolbar, with its engine badge and environment.
 
-### Closing the window
+### Keep it running in the menu bar or tray
 
-On Linux and Windows, closing the window keeps DBCrust running in the system tray (the notification area), with its connections, tabs and running queries intact. Click the tray icon to bring the window back; its menu shows how many connections are open and whether a query runs, and offers **Open DBCrust**, **New query**, **New connection…**, **Connect to** each saved connection, **Disconnect all**, **Settings…** and **Quit DBCrust**. The menu shows names only, never URLs, hosts or credentials. Turn this off in **Settings → General → Keep running in the system tray** to make closing the window quit. On Linux the icon shows where a tray host runs (KDE, most bars; GNOME needs an extension).
+With **Settings → General → Keep running in the menu bar** (macOS), **notification area** (Windows) or **system tray** (Linux) on, which is the default, closing the window hides it instead of quitting: connections, tabs and running queries stay as they are. The first time, DBCrust asks: **Keep running** or **Quit DBCrust**.
 
-`⌘Q` / `Ctrl+Q` always quits — and on macOS, where Rune has no menu bar icon yet, so does closing the window. If a query is still running DBCrust asks first; then it saves your settings and open queries (unless **Reopen unsaved queries** is off) and closes every connection. On macOS the menu bar holds every command — File, View, Query and Window menus, each entry with its shortcut — and the Dock icon's menu offers **New Query** and **New Connection…**. On Linux and Windows there is no native menu bar: the command palette and the shortcuts are the same everywhere.
+Bring the window back from the DBCrust icon, by starting DBCrust again, or on macOS from the Dock. On Windows and Linux a click on the icon opens the window; on macOS a click opens the menu. The menu offers:
+
+- **Open DBCrust** and **New query**;
+- **Connect**: your saved sessions (an open one is checked, and picking it shows it) and recent connections, **All connections…** when not all of them fit, and **New connection…**;
+- **Connections**: every open one, with **Open**, **New query** and **Disconnect**;
+- **Disconnect all**, **Settings…** and **Quit DBCrust**.
+
+Its first line, like the icon's tooltip, says how many connections are open and whether a query is running. The menu shows names only, never URLs, hosts or credentials.
+
+On macOS, **Hide the Dock icon while the window is closed** leaves only the menu bar icon.
+
+**On Linux** the icon needs a tray that draws it (a StatusNotifierItem host: KDE Plasma and most bars have one, GNOME needs the AppIndicator extension). Without one, closing the window quits DBCrust, and Settings says so. If the tray goes away while the window is hidden, DBCrust waits five seconds for it to come back, then shows the window again.
+
+Starting DBCrust a second time shows the running window instead of opening another one (each `DBCRUST_CONFIG_DIR` counts separately).
+
+### Quitting
+
+`⌘Q` / `Ctrl+Q`, **Quit DBCrust** in the tray menu and **Quit** in the Dock menu quit. If a query is still running, DBCrust shows its window and asks first; then it saves your settings and open queries (unless **Reopen unsaved queries** is off) and closes every connection. If that save fails, it says so and lets you keep working or quit anyway. With **Keep running** off, closing the window quits the same way.
+
+On macOS the menu bar holds every command — File, View, Query and Window menus, each entry with its shortcut — and the Dock icon's menu offers **New Query** and **New Connection…**. On Linux and Windows there is no native menu bar: the command palette and the shortcuts are the same everywhere.
 
 ## Explore schemas
 

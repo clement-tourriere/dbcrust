@@ -283,9 +283,32 @@ does not replace review or constrain arbitrary local `cargo update` commands.
 Moving the pin is a reviewed change:
 
 1. Pick a `dev` commit at least a day old and review what changed since the current pin.
-2. Update the three `rev`s in `gui/Cargo.toml` and the matching `REVIEWED_GIT_SOURCES` entry together.
+2. Update the three `rev`s in `gui/Cargo.toml`, the five forks in the root `Cargo.toml` `[patch.crates-io]` (Cargo does not inherit a dependency's `[patch]`) and the matching `REVIEWED_GIT_SOURCES` entry together.
 3. Run the cooldown check, `cargo audit`, and `cargo tree --locked -i aws-lc-rs` (must stay empty).
 4. Run `mise run gui:test` and re-render the screenshots (`mise run gui:screenshots`).
+
+### Review snapshot — 2026-12-14
+
+The desktop app's lockfile, on Rune `45d57f46` (`dev`, 2026-12-13):
+
+- The five forks Rune needs are patched in the root `Cargo.toml` at the same
+  revision, so the same allow-listed source string covers them.
+- Turning on Rune's `x11`, `wayland-csd-frame`, `png` and `tooling` features
+  added 14 registry crates and the forked `sctk-adwaita`.
+- `gpu-allocator` 0.28.0 had resolved to `windows` 0.61.3 while the forked
+  `wgpu-hal` uses 0.62.2, so the Windows build did not compile. Its lockfile
+  entry now points at 0.62.2 (inside the range it declares), which also drops the
+  unused 0.61 `windows-*` crates. CI does not build the desktop app for Windows.
+- The tray and window lifecycle work added no crate. The GUI's direct `png`
+  dependency is gone (Rune still brings it), and `rstest`, already locked, is a
+  GUI dev-dependency.
+- The cooldown guard passes against `main` (139 new external entries), and
+  `aws-lc-rs` is not in the tree.
+- `cargo audit` (cargo-audit 0.22.1, 1645 advisories) reports no
+  vulnerability. It warns about `parquet` 58.4.1 (RUSTSEC-2026-0595) and
+  `rustix` 1.1.4 (RUSTSEC-2026-0486) as unsound, eight unmaintained crates, and
+  four yanked versions (`serde`, `serde_core`, `serde_derive` 1.0.229,
+  `pin-project-lite` 0.2.16).
 
 ### Review snapshot — 2026-11-06
 

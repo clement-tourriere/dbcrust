@@ -545,7 +545,8 @@ pub fn view(s: &App, tab: Host, rs: &Arc<ResultSet>, k: &Kit, _layer: &mut Vec<E
             .key(format!("r{i}"))
             .role("row")
             .h(ROW_H)
-            .w(total_w)
+            .w_full()
+            .min_w(total_w)
             .child(number);
         if row_selected {
             r = r.fill(selected_fill);
@@ -582,7 +583,8 @@ pub fn view(s: &App, tab: Host, rs: &Arc<ResultSet>, k: &Kit, _layer: &mut Vec<E
                 });
             r = r.child(e);
         }
-        r.child(
+        // As wide as the header: the rest of the panel belongs to the row.
+        r.child(el().key("rest").grow(1.0)).child(
             el().key("rule")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
                 .h(1.0)
@@ -592,7 +594,8 @@ pub fn view(s: &App, tab: Host, rs: &Arc<ResultSet>, k: &Kit, _layer: &mut Vec<E
     let version = (g.version, g.result, n_rows);
     let rows = col()
         .key("rows")
-        .w(total_w)
+        .w_full()
+        .min_w(total_w)
         .growth(GrowthSpec::default())
         .virtual_rows(
             n_rows,
@@ -601,6 +604,8 @@ pub fn view(s: &App, tab: Host, rs: &Arc<ResultSet>, k: &Kit, _layer: &mut Vec<E
             build_row,
         )
         .virtual_rows_version(version);
+    // A scrolled column takes its content's width, so the panel's width is asked for here.
+    let rows = col().key("fill").min_w_frac(1.0).child(rows);
     let scroll = g.scroll.clone();
     let body = col()
         .key("grid-body")

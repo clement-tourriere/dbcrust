@@ -77,6 +77,35 @@ pub fn spec() -> AppSpec<App> {
     }
 }
 
+/// The hooks of the window's life: closing hides to the tray or quits, and
+/// every quit goes through one coordinator ([`lifecycle`]). `keep_running`
+/// makes an allowed close hide the window instead of ending the app.
+pub fn lifecycle_hooks(app: rune::App<App>) -> rune::App<App> {
+    app.keep_running()
+        .on_close_request(lifecycle::close_requested)
+        .on_quit_request_with_reason(lifecycle::quit_requested)
+        .on_quit(lifecycle::on_quit)
+        .on_reopen(lifecycle::reopen)
+}
+
+/// Which running app a launch belongs to: one per config directory
+/// (`DBCRUST_CONFIG_DIR`), and debug builds apart from installed ones. A
+/// valid D-Bus name.
+pub fn instance_id(config_dir: Option<&std::ffi::OsStr>, debug: bool) -> String {
+    let mut id = "dev.dbcrust.DBCrust".to_string();
+    if debug {
+        id.push_str(".dev");
+    }
+    if let Some(dir) = config_dir.filter(|d| !d.is_empty()) {
+        let dir = std::fs::canonicalize(dir)
+            .or_else(|_| std::path::absolute(dir))
+            .unwrap_or_else(|_| dir.into());
+        let key = tray::model::recent_key(&dir.to_string_lossy());
+        id.push_str(&format!(".c{key:016x}"));
+    }
+    id
+}
+
 /// The window frame: content under a transparent titlebar on macOS, the
 /// traffic lights centred on the toolbar band.
 pub fn chrome() -> Chrome {

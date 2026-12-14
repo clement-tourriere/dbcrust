@@ -718,11 +718,13 @@ fn columns_view(t: &TableTab, d: &Described, _db: &DatabaseType, k: &Kit) -> El 
                 text(col_.name.clone())
                     .font(mono(k))
                     .color(c.text_base)
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(col_.name.clone()),
                 text(col_.data_type.clone())
                     .font(mono(k))
                     .color(c.text_accent)
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(col_.data_type.clone()),
                 text(if col_.nullable { "yes" } else { "no" })
                     .font(k.ty.text_small)
                     .color(if col_.nullable {
@@ -734,7 +736,8 @@ fn columns_view(t: &TableTab, d: &Described, _db: &DatabaseType, k: &Kit) -> El 
                 text(col_.default_value.clone().unwrap_or_else(|| "—".into()))
                     .font(mono(k))
                     .color(c.text_muted)
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(col_.default_value.clone().unwrap_or_default()),
                 details,
             ]
         })
@@ -744,7 +747,7 @@ fn columns_view(t: &TableTab, d: &Described, _db: &DatabaseType, k: &Kit) -> El 
         &[
             ("#", 28.0),
             ("Name", 200.0),
-            ("Type", 170.0),
+            ("Type", 210.0),
             ("Nullable", 64.0),
             ("Keys", 90.0),
             ("Default", 160.0),

@@ -374,7 +374,8 @@ fn row_el(s: &App, node: &Node, k: &Kit) -> El {
                         .color(if active { c.text_base } else { c.text_muted })
                         .truncate()
                         .shrink()
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .help_when_truncated(live.summary.label.clone()),
                 );
             if live.summary.read_only {
                 label = label.child(
@@ -462,7 +463,8 @@ fn row_el(s: &App, node: &Node, k: &Kit) -> El {
                         .font(k.ty.text_small_medium)
                         .color(ink)
                         .grow(1.0)
-                        .truncate(),
+                        .truncate()
+                        .help_when_truncated(title.clone()),
                 )
                 .child(
                     text(count.to_string())
@@ -585,7 +587,8 @@ fn row_el(s: &App, node: &Node, k: &Kit) -> El {
                     .color(c.text_base)
                     .truncate()
                     .shrink()
-                    .min_w(0.0),
+                    .min_w(0.0)
+                    .help_when_truncated(name.clone()),
             );
             let flag = |l: &str, hue: f32, help: &str| {
                 let t = crate::theme::tint(hue, k.dark);

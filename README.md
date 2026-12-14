@@ -225,7 +225,7 @@ A native, GPU-rendered desktop app built with [Rune](https://github.com/anomalyc
 - **Results:** a virtualized results grid with distinct NULLs and numeric sorting, copy/export as CSV, TSV, JSON or Markdown, and a row inspector.
 - **Plans:** an EXPLAIN visualizer with plan tree, cost shares, row-estimate checks and recommendations.
 - **Navigate:** a command palette (`⌘K`), a native macOS menu bar built from the same command catalogue, full keyboard shortcuts, light and dark themes that follow the OS, and drafts that are autosaved and restored.
-- **Stays at hand:** on Linux and Windows, closing the window keeps DBCrust in the system tray with its connections and running queries; reopen or connect from there.
+- **Stays at hand:** closing the window keeps DBCrust in the macOS menu bar, the Windows notification area or the Linux system tray, with its connections and running queries; reopen or connect from there.
 
 <p>
   <img src="docs/public/screenshots/gui-home.png" alt="Connect page" width="49%">

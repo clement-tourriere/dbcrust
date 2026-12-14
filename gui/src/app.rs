@@ -1,5 +1,5 @@
-//! The app's state and its lifecycle hooks (`init`, `setup`, `poll`,
-//! `on_close`). Everything the window shows is read from [`App`]; handlers
+//! The app's state and its frame hooks (`init`, `setup`, `poll`; closing and
+//! quitting are in [`crate::lifecycle`]). Everything the window shows is read from [`App`]; handlers
 //! change it on the UI thread, and background work lands through
 //! [`crate::bridge::Tasks`].
 
@@ -60,11 +60,11 @@ pub struct App {
     pub scratch_edit: rune::TextEdit,
     /// Headless demo run (`--snap`, `--scene`): no real files or databases.
     pub demo: bool,
-    /// The window, to bring it back from a hidden state (quit confirmation).
+    /// The window, to hide it and bring it back.
     pub handle: Option<rune::AppHandle<App>>,
     /// The window title as last set.
     pub window_title: String,
-    /// The notification-area icon (Linux, Windows).
+    /// The tray icon, and whether the window is hidden behind it.
     pub tray: crate::tray::TrayState,
     /// The OS appearance as the last frame saw it (handlers have no `Cx`).
     pub system_dark: std::cell::Cell<bool>,
@@ -239,6 +239,7 @@ pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         job(s, tx);
         changed = true;
     }
+    changed |= crate::lifecycle::tick(s, tx);
     changed |= s.notices.expire(clock);
     if let Some(next) = s.notices.next_expiry() {
         tx.wake_after(Duration::from_secs_f64((next - clock).max(0.05)));
@@ -262,10 +263,4 @@ pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.window_title = title;
     }
     changed
-}
-
-/// The window is closing (close button, ⌘Q, the Dock): hide to the tray, or
-/// ask first while a statement runs, then save and quit.
-pub fn on_close(s: &mut App, tx: &mut Tx) {
-    crate::lifecycle::window_closing(s, tx);
 }

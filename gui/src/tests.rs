@@ -443,3 +443,381 @@ fn renaming_a_tab_keeps_focus_until_return_and_a_blank_title_is_refused() {
     });
     assert_eq!(rt.state.query(tab).unwrap().title, "Weekly report");
 }
+
+/// The window's life: close, hide, come back, quit — through the hooks
+/// `main` registers.
+mod window {
+    use super::*;
+    use crate::dialogs::{Confirm, ConfirmAction, Dialog};
+    use crate::lifecycle;
+    use crate::query::{RunKind, Running};
+    use crate::tray::model::{HOST_GRACE, HostGrace, TrayCommand};
+    use rstest::rstest;
+    use rune::{CloseResponse, Key, KeyEvent, QuitReason, QuitResponse};
+    use std::sync::atomic::AtomicBool;
+
+    /// A tray something draws (`TrayState::stand_in`).
+    const SHOWN: Option<Option<bool>> = Some(Some(true));
+
+    fn window(tray: Option<Option<bool>>) -> Runtime<App> {
+        let app = rune::App::new(crate::spec());
+        let handle = app.handle();
+        let mut rt = crate::lifecycle_hooks(app).headless_runtime(
+            (1440.0, 900.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.state.handle = Some(handle);
+        rt.state.tray.stand_in = tray;
+        rt.frame(0.0);
+        rt
+    }
+
+    /// The same, past the one-time question.
+    fn explained() -> Runtime<App> {
+        let mut rt = window(SHOWN);
+        rt.update(|s, _| s.prefs.change(|g| g.tray_notice_shown = true));
+        rt
+    }
+
+    fn draft(rt: &mut Runtime<App>, sql: &str) -> TabId {
+        let sql = sql.to_string();
+        rt.update(move |s, _| {
+            crate::tabs::open_query(s, None, None, sql);
+        });
+        rt.state.active_tab
+    }
+
+    /// A statement that never ends, without a backend.
+    fn running(rt: &mut Runtime<App>) -> TabId {
+        let tab = draft(rt, "select pg_sleep(60);");
+        rt.update(move |s, _| {
+            s.query_mut(tab).expect("a query tab").running = Some(Running {
+                kind: RunKind::Statements,
+                started: Instant::now(),
+                requests: Vec::new(),
+                done: 0,
+                total: 1,
+                cancel_requested: false,
+                stop: Arc::new(AtomicBool::new(false)),
+            });
+        });
+        tab
+    }
+
+    fn escape(rt: &mut Runtime<App>) {
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn asks_first_close(s: &App) -> bool {
+        matches!(s.dialog, Some(Dialog::FirstClose { .. }))
+    }
+
+    fn asks(s: &App, wanted: &ConfirmAction) -> bool {
+        matches!(&s.dialog, Some(Dialog::Confirm(Confirm { action, .. })) if action == wanted)
+    }
+
+    fn settings_tabs(s: &App) -> usize {
+        s.tabs
+            .iter()
+            .filter(|t| matches!(t.kind, TabKind::Settings))
+            .count()
+    }
+
+    #[rstest]
+    #[case::no_tray(None, true)]
+    #[case::no_host(Some(Some(false)), true)]
+    #[case::host_unknown(Some(None), true)]
+    #[case::turned_off(SHOWN, false)]
+    fn closing_without_a_way_back_quits(
+        #[case] tray: Option<Option<bool>>,
+        #[case] keep_running: bool,
+    ) {
+        let mut rt = window(tray);
+        rt.update(move |s, _| s.prefs.change(|g| g.keep_running_in_tray = keep_running));
+        // The window stays up until the process ends.
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        assert!(rt.state.quitting && !rt.state.tray.hidden);
+        assert!(rt.state.dialog.is_none(), "nothing to explain");
+        assert_eq!(rt.request_close(), CloseResponse::Close);
+    }
+
+    #[test]
+    fn the_first_close_asks_and_escape_changes_nothing() {
+        let mut rt = window(SHOWN);
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        assert!(asks_first_close(&rt.state));
+        // A second click keeps the window while the question is up.
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        assert!(asks_first_close(&rt.state));
+        escape(&mut rt);
+        assert!(rt.state.dialog.is_none());
+        assert!(!rt.state.prefs.state.tray_notice_shown);
+        assert!(!rt.state.quitting && !rt.state.tray.hidden);
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        assert!(asks_first_close(&rt.state), "asked again");
+    }
+
+    #[test]
+    fn keep_running_hides_and_comes_back_as_it_was() {
+        let mut rt = window(SHOWN);
+        let first = draft(&mut rt, "select 1;");
+        let second = draft(&mut rt, "select 2;");
+        rt.request_close();
+        rt.update(|s, _| lifecycle::keep_running_chosen(s));
+        assert!(rt.state.tray.hidden && !rt.state.quitting);
+        assert!(rt.state.prefs.state.tray_notice_shown);
+        assert_eq!(rt.state.prefs.state.drafts.len(), 2);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| crate::tray::perform(s, TrayCommand::Open, tx));
+        assert!(!rt.state.tray.hidden);
+        assert_eq!(rt.state.active_tab, second);
+        assert_eq!(rt.state.query(first).unwrap().text(), "select 1;");
+        assert_eq!(rt.state.query(second).unwrap().text(), "select 2;");
+    }
+
+    #[test]
+    fn after_the_first_answer_closing_hides_and_reopening_shows() {
+        let mut rt = explained();
+        assert_eq!(rt.request_close(), CloseResponse::Close);
+        assert!(rt.state.tray.hidden && !rt.state.quitting);
+        assert!(rt.state.dialog.is_none());
+        rt.update(|s, tx| assert!(lifecycle::reopen(s, false, tx)));
+        assert!(!rt.state.tray.hidden);
+    }
+
+    #[test]
+    fn quit_in_the_first_close_dialog_quits() {
+        let mut rt = window(SHOWN);
+        rt.request_close();
+        rt.update(lifecycle::quit_chosen);
+        assert!(rt.state.quitting && !rt.state.tray.hidden);
+        assert!(rt.state.prefs.state.tray_notice_shown);
+    }
+
+    #[test]
+    fn keep_running_needs_the_tray_to_still_be_there() {
+        let mut rt = window(SHOWN);
+        rt.request_close();
+        rt.update(|s, _| {
+            s.tray.stand_in = Some(Some(false));
+            lifecycle::keep_running_chosen(s);
+        });
+        assert!(!rt.state.tray.hidden && !rt.state.quitting);
+    }
+
+    #[test]
+    fn drafts_are_saved_on_hide_only_when_they_are_restored() {
+        let mut rt = explained();
+        rt.update(|s, _| s.prefs.change(|g| g.restore_drafts = false));
+        draft(&mut rt, "select 'secret';");
+        rt.request_close();
+        assert!(rt.state.tray.hidden);
+        assert!(rt.state.prefs.state.drafts.is_empty());
+    }
+
+    #[test]
+    fn a_quit_without_a_running_statement_goes_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = window(SHOWN);
+        connect(&mut rt, sqlite_url(&dir));
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Quit);
+        assert!(rt.quitted() && rt.state.quitting);
+        assert!(rt.state.conns.is_empty(), "connections are closed");
+    }
+
+    #[test]
+    fn a_quit_with_a_running_statement_asks_from_every_door() {
+        let mut rt = window(None);
+        running(&mut rt);
+        // The system's quit.
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+        escape(&mut rt);
+        assert!(rt.state.dialog.is_none());
+        // The close button, and again while the question is up.
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+        escape(&mut rt);
+        // The app's own command.
+        rt.update(lifecycle::request_quit);
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+        assert!(!rt.state.quitting);
+        rt.update(crate::dialogs::confirm);
+        assert!(rt.state.quitting);
+    }
+
+    #[test]
+    fn the_tray_s_quit_shows_the_window_to_ask() {
+        let mut rt = explained();
+        running(&mut rt);
+        rt.request_close();
+        assert!(rt.state.tray.hidden, "a running statement keeps running");
+        rt.update(|s, tx| crate::tray::perform(s, TrayCommand::Quit, tx));
+        assert!(!rt.state.tray.hidden);
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+    }
+
+    #[test]
+    fn a_session_end_is_not_held_up() {
+        let mut rt = window(SHOWN);
+        running(&mut rt);
+        assert_eq!(rt.request_quit(QuitReason::SessionEnd), QuitResponse::Quit);
+        assert!(rt.quitted());
+    }
+
+    #[test]
+    fn a_failed_final_save_is_said_before_quitting() {
+        let mut rt = window(SHOWN);
+        draft(&mut rt, "select 1;");
+        rt.update(|s, _| s.prefs.fail_with = Some("Disk full.".into()));
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway));
+        assert!(!rt.state.quitting);
+        assert!(matches!(
+            &rt.state.dialog,
+            Some(Dialog::Confirm(c)) if c.title == "Couldn’t save before quitting"
+                && c.body.starts_with("Disk full.")
+        ));
+        escape(&mut rt);
+        assert!(rt.state.dialog.is_none() && !rt.state.quitting);
+        // Asked again, then given up on.
+        rt.update(lifecycle::request_quit);
+        rt.update(crate::dialogs::confirm);
+        assert!(rt.state.quitting);
+    }
+
+    #[test]
+    fn a_tray_host_that_stays_away_brings_the_window_back() {
+        let mut rt = explained();
+        rt.request_close();
+        rt.update(|s, tx| {
+            s.tray.stand_in = Some(Some(false));
+            lifecycle::host_changed(s, false, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tray.hidden, "given a moment to come back");
+        rt.update(|s, _| {
+            let past = Instant::now()
+                .checked_sub(HOST_GRACE)
+                .expect("an uptime past the wait");
+            s.tray.grace = HostGrace::default();
+            s.tray.grace.host_changed(false, true, past);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.tray.hidden && !rt.state.quitting);
+        assert!(rt.state.notices.items().iter().any(|n| {
+            n.body
+                .as_deref()
+                .is_some_and(|b| b.contains("window is back"))
+        }));
+    }
+
+    #[test]
+    fn a_host_that_returns_leaves_the_window_hidden() {
+        let mut rt = explained();
+        rt.request_close();
+        rt.update(|s, tx| {
+            lifecycle::host_changed(s, false, tx);
+            lifecycle::host_changed(s, true, tx);
+        });
+        assert_eq!(rt.state.tray.grace, HostGrace::default());
+        assert!(rt.state.tray.hidden);
+    }
+
+    #[test]
+    fn turning_keep_running_off_brings_the_window_back() {
+        let mut rt = explained();
+        rt.request_close();
+        rt.update(|s, _| crate::tray::uninstall(s));
+        assert!(!rt.state.tray.hidden && !rt.state.tray.ready());
+    }
+
+    #[test]
+    fn tray_picks_reach_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = explained();
+        let pick = |rt: &mut Runtime<App>, command: TrayCommand| {
+            rt.update(move |s, tx| crate::tray::perform(s, command, tx));
+            rt.frame(1.0 / 60.0);
+        };
+        pick(&mut rt, TrayCommand::Settings);
+        pick(&mut rt, TrayCommand::Settings);
+        assert_eq!(settings_tabs(&rt.state), 1);
+        // Nothing to query yet: the Connections page says so.
+        pick(&mut rt, TrayCommand::NewQuery);
+        assert!(matches!(
+            rt.state.front().map(|t| &t.kind),
+            Some(TabKind::Home)
+        ));
+        // Targets that are gone only bring the window up.
+        rt.request_close();
+        let tabs = rt.state.tabs.len();
+        pick(&mut rt, TrayCommand::OpenConnection(u64::MAX));
+        pick(&mut rt, TrayCommand::ConnectSession("gone".into()));
+        pick(&mut rt, TrayCommand::ConnectRecent(1));
+        assert!(!rt.state.tray.hidden);
+        assert_eq!(rt.state.tabs.len(), tabs);
+
+        connect(&mut rt, sqlite_url(&dir));
+        let id = rt.state.conns[0].id;
+        assert_eq!(
+            crate::tray::snapshot(&rt.state).connections[0].label,
+            "shop"
+        );
+        let tabs = rt.state.tabs.len();
+        pick(&mut rt, TrayCommand::ConnectionNewQuery(id.as_u64()));
+        assert_eq!(rt.state.tabs.len(), tabs + 1);
+        pick(&mut rt, TrayCommand::Disconnect(id.as_u64()));
+        assert!(rt.state.conns.is_empty());
+        pick(&mut rt, TrayCommand::Quit);
+        assert!(rt.state.quitting);
+    }
+
+    #[test]
+    fn disconnecting_a_busy_connection_from_the_tray_shows_the_window_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = explained();
+        connect(&mut rt, sqlite_url(&dir));
+        let id = rt.state.conns[0].id;
+        let tab = running(&mut rt);
+        rt.update(move |s, _| s.query_mut(tab).unwrap().conn = Some(id));
+        rt.request_close();
+        rt.update(|s, tx| crate::tray::perform(s, TrayCommand::DisconnectAll, tx));
+        assert!(!rt.state.tray.hidden);
+        assert!(asks(&rt.state, &ConfirmAction::Disconnect(vec![id])));
+    }
+
+    #[test]
+    fn each_config_directory_is_its_own_instance() {
+        use std::ffi::OsStr;
+        let plain = crate::instance_id(None, false);
+        assert_eq!(plain, "dev.dbcrust.DBCrust");
+        assert_eq!(crate::instance_id(Some(OsStr::new("")), false), plain);
+        assert_eq!(crate::instance_id(None, true), "dev.dbcrust.DBCrust.dev");
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let id = crate::instance_id(Some(dir.path().as_os_str()), false);
+        let slashed = format!("{}/", dir.path().display());
+        assert_eq!(crate::instance_id(Some(OsStr::new(&slashed)), false), id);
+        assert_ne!(
+            crate::instance_id(Some(other.path().as_os_str()), false),
+            id
+        );
+        // A D-Bus name: no element starts with a digit.
+        assert!(
+            id.split('.')
+                .all(|part| part.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && part.chars().all(|c| c.is_ascii_alphanumeric())),
+            "{id}"
+        );
+    }
+}

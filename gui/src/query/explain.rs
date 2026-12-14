@@ -447,13 +447,16 @@ fn node_row(tab: TabId, st: &PlanState, node: &PlanNodeModel, timed: bool, k: &K
         );
     }
     if let Some(detail) = &node.detail {
+        // Only the room the rest leaves: the relation never gives way to it.
         label = label.child(
             text(detail.clone())
                 .font(k.ty.text_small)
                 .color(c.text_faint)
                 .truncate()
-                .shrink()
-                .min_w(0.0),
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .help_when_truncated(detail.clone()),
         );
     }
     let share = node.share.clamp(0.0, 1.0) as f32;

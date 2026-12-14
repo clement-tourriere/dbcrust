@@ -9,6 +9,7 @@ pub mod tunnels;
 
 use crate::app::App;
 use crate::icons;
+use crate::tray::model::Wording;
 use crate::widgets;
 use dbcrust_gui_core::dbcrust_app::config::Config;
 use dbcrust_gui_core::dbcrust_app::config_editor::{self, ConfigSection, FieldKind, FieldSpec};
@@ -23,6 +24,14 @@ use std::time::{Duration, Instant};
 use strum::{EnumIter, IntoEnumIterator};
 
 const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+const THEME_MODES: [&str; 3] = ["System", "Light", "Dark"];
+const SEPARATORS: [&str; 2] = ["; and blank lines", "; only"];
+
+/// A segmented choice as wide as its longest label, so none is ever cut short.
+fn segments(labels: &[&str], current: usize) -> SegmentedControl {
+    SegmentedControl::new(labels, Some(current)).fit()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, Default)]
 pub enum Page {
@@ -457,56 +466,91 @@ fn prefs_change(s: &mut App, f: impl FnOnce(&mut GuiState)) {
     s.prefs.change(f);
 }
 
+/// "Keep running" and, on macOS, the Dock icon.
+fn window_rows(s: &App, k: &Kit) -> Vec<El> {
+    let on = s.prefs.state.keep_running_in_tray;
+    let ready = s.tray.ready();
+    let wording = Wording::current(s.prefs.state.hide_dock_icon_when_closed);
+    let area = wording.area;
+    let failed = s.tray.error.as_ref().filter(|_| on);
+    let help = if !on {
+        "Closing the window quits DBCrust.".to_string()
+    } else if let Some(e) = failed {
+        format!("DBCrust couldn't create its {area} icon ({e}). Closing the window quits.")
+    } else if !ready {
+        "No system tray is showing the icon (GNOME needs the AppIndicator extension). Until one does, closing the window quits.".to_string()
+    } else {
+        format!(
+            "Closing the window hides it instead of quitting. Connections and queries stay active. {}; {} quits.",
+            wording.reopen, wording.quit_shortcut
+        )
+    };
+    let switch = Switch::new(on)
+        .label("Keep running")
+        .hide_label()
+        .on_toggle(|s: &mut App| {
+            prefs_change(s, |g| g.keep_running_in_tray = !g.keep_running_in_tray);
+            if s.prefs.state.keep_running_in_tray {
+                crate::tray::install(s);
+            } else {
+                crate::tray::uninstall(s);
+            }
+        })
+        .build(k);
+    let control = if failed.is_some() {
+        row()
+            .gap(12.0)
+            .center_y()
+            .child(
+                Button::new("Try again")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App| crate::tray::install(s))
+                    .build(k),
+            )
+            .child(switch)
+    } else {
+        switch
+    };
+    let mut rows = vec![row_frame(
+        k,
+        format!("Keep running in the {area}"),
+        &help,
+        control,
+        None,
+        false,
+    )];
+    if cfg!(target_os = "macos") {
+        rows.push(row_frame(
+            k,
+            "Hide the Dock icon while the window is closed".into(),
+            "The menu bar icon stays as the way back.",
+            Switch::new(s.prefs.state.hide_dock_icon_when_closed)
+                .label("Hide the Dock icon")
+                .hide_label()
+                .disabled(!(on && ready))
+                .on_toggle(|s: &mut App| {
+                    prefs_change(s, |g| {
+                        g.hide_dock_icon_when_closed = !g.hide_dock_icon_when_closed
+                    })
+                })
+                .build(k),
+            None,
+            false,
+        ));
+    }
+    rows
+}
+
 fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let page = s.settings.page;
     let mut items: Vec<El> = Vec::new();
     match page {
         Page::General => {
-            let area = if cfg!(target_os = "windows") {
-                "notification area"
-            } else {
-                "system tray"
-            };
-            let window_row = if crate::tray::supported() {
-                let hint = match &s.tray.error {
-                    Some(e) => format!(
-                        "DBCrust couldn't create its {area} icon ({e}), so closing the window quits it."
-                    ),
-                    None => format!(
-                        "Closing the window hides it instead of quitting. Connections and queries stay active; the {area} icon brings it back, and Quit DBCrust quits."
-                    ),
-                };
-                row_frame(
-                    k,
-                    format!("Keep running in the {area}"),
-                    &hint,
-                    Switch::new(s.prefs.state.keep_running_in_tray)
-                        .label("Keep running")
-                        .hide_label()
-                        .on_toggle(|s: &mut App| {
-                            prefs_change(s, |g| g.keep_running_in_tray = !g.keep_running_in_tray);
-                            if s.prefs.state.keep_running_in_tray {
-                                crate::tray::install(s);
-                            } else {
-                                crate::tray::uninstall(s);
-                            }
-                        })
-                        .build(k),
-                    None,
-                    false,
-                )
-            } else {
-                row_frame(
-                    k,
-                    "Closing the window quits DBCrust".into(),
-                    "A menu bar icon that keeps DBCrust running isn't available on macOS yet.",
-                    el(),
-                    None,
-                    false,
-                )
-            };
-            items.push(card(k, Some("Window"), vec![window_row]));
+            if crate::tray::supported() {
+                items.push(card(k, Some("Window"), window_rows(s, k)));
+            }
             items.push(card(
                 k,
                 Some("Startup"),
@@ -525,7 +569,6 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             ));
         }
         Page::Appearance => {
-            let modes = ["System", "Light", "Dark"];
             let current = match s.prefs.state.theme_mode {
                 ThemeModeSetting::System => 0,
                 ThemeModeSetting::Light => 1,
@@ -575,9 +618,8 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                         k,
                         "Mode".into(),
                         "System follows your OS appearance.",
-                        SegmentedControl::new(&modes, Some(current))
+                        segments(&THEME_MODES, current)
                             .label("Theme mode")
-                            .fit()
                             .on_pick(|s: &mut App, i, tx: &mut Tx| {
                                 let mode = [
                                     ThemeModeSetting::System,
@@ -604,7 +646,6 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
         }
         Page::Queries => {
             let mut cards = schema_cards(s, page, k, layer);
-            let seps = ["; and blank lines", "; only"];
             let current = match s.prefs.state.statement_separators {
                 StatementSeparators::SemicolonsAndBlankLines => 0,
                 StatementSeparators::SemicolonsOnly => 1,
@@ -616,7 +657,7 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                     k,
                     "Statement separators".into(),
                     "Run statement executes the statement under the cursor: a blank line between two SELECT queries can end one, or only a semicolon.",
-                    SegmentedControl::new(&seps, Some(current))
+                    segments(&SEPARATORS, current)
                         .label("Statement separators")
                         .on_pick(|s: &mut App, i, _tx: &mut Tx| {
                             let v = if i == 0 { StatementSeparators::SemicolonsAndBlankLines } else { StatementSeparators::SemicolonsOnly };
@@ -999,6 +1040,15 @@ pub fn view(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::theme(&super::THEME_MODES)]
+    #[case::separators(&super::SEPARATORS)]
+    fn segmented_labels_read_whole(#[case] labels: &[&str]) {
+        for dark in [false, true] {
+            assert!(super::segments(labels, 0).labels_fit(crate::theme::kit(dark)));
+        }
+    }
 
     #[test]
     fn every_schema_field_is_on_one_page() {

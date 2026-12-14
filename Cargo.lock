@@ -3303,7 +3303,7 @@ dependencies = [
  "chrono",
  "dbcrust-gui-core",
  "dbcrust-secrets",
- "png",
+ "rstest",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
@@ -3866,7 +3866,7 @@ dependencies = [
  "read-fonts",
  "roxmltree",
  "smallvec",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
  "yeslogic-fontconfig-sys",
 ]
@@ -4176,7 +4176,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.61.3",
+ "windows",
 ]
 
 [[package]]
@@ -7435,7 +7435,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "web-sys",
  "wgpu",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
  "windows-registry 0.6.0",
  "windows-sys 0.61.1",
@@ -7498,7 +7498,7 @@ dependencies = [
  "accesskit_consumer",
  "hashbrown 0.17.1",
  "static_assertions",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
 ]
 
@@ -7559,7 +7559,7 @@ dependencies = [
  "wayland-protocols",
  "wgpu",
  "wgpu-naga-bridge",
- "windows 0.62.2",
+ "windows",
  "windows-sys 0.61.1",
 ]
 
@@ -7654,7 +7654,7 @@ dependencies = [
  "rune-image",
  "rune-staging",
  "wgpu",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
  "windows-sys 0.61.1",
 ]
@@ -7736,7 +7736,7 @@ dependencies = [
  "procwatch",
  "rune-core",
  "rustc-hash 2.1.1",
- "windows 0.62.2",
+ "windows",
  "windows-sys 0.61.1",
 ]
 
@@ -7746,7 +7746,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a#45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a"
 dependencies = [
  "wgpu",
- "windows 0.62.2",
+ "windows",
 ]
 
 [[package]]
@@ -7786,7 +7786,7 @@ dependencies = [
  "unicode-segmentation",
  "wasm-bindgen",
  "web-sys",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
  "windows-sys 0.61.1",
  "zeno",
@@ -7838,7 +7838,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
  "windows-sys 0.61.1",
  "wl-clipboard-rs",
@@ -10312,7 +10312,7 @@ dependencies = [
  "web-sys",
  "wgpu-naga-bridge",
  "wgpu-types",
- "windows 0.62.2",
+ "windows",
  "windows-core 0.62.2",
  "windows-result 0.4.1",
 ]
@@ -10386,36 +10386,14 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows"
-version = "0.61.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9babd3a767a4c1aef6900409f85f5d53ce2544ccdfaa86dad48c91782c6d6893"
-dependencies = [
- "windows-collections 0.2.0",
- "windows-core 0.61.2",
- "windows-future 0.2.1",
- "windows-link 0.1.3",
- "windows-numerics 0.2.0",
-]
-
-[[package]]
-name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
 dependencies = [
- "windows-collections 0.3.2",
+ "windows-collections",
  "windows-core 0.62.2",
- "windows-future 0.3.2",
- "windows-numerics 0.3.1",
-]
-
-[[package]]
-name = "windows-collections"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3beeceb5e5cfd9eb1d76b381630e82c4241ccd0d27f1a39ed41b2760b255c5e8"
-dependencies = [
- "windows-core 0.61.2",
+ "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -10455,24 +10433,13 @@ dependencies = [
 
 [[package]]
 name = "windows-future"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc6a41e98427b19fe4b73c550f060b59fa592d7d686537eebf9385621bfbad8e"
-dependencies = [
- "windows-core 0.61.2",
- "windows-link 0.1.3",
- "windows-threading 0.1.0",
-]
-
-[[package]]
-name = "windows-future"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core 0.62.2",
  "windows-link 0.2.1",
- "windows-threading 0.2.1",
+ "windows-threading",
 ]
 
 [[package]]
@@ -10508,16 +10475,6 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-numerics"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9150af68066c4c5c07ddc0ce30421554771e528bde427614c61038bc2c92c2b1"
-dependencies = [
- "windows-core 0.61.2",
- "windows-link 0.1.3",
-]
 
 [[package]]
 name = "windows-numerics"
@@ -10702,15 +10659,6 @@ dependencies = [
  "windows_x86_64_gnu 0.53.0",
  "windows_x86_64_gnullvm 0.53.0",
  "windows_x86_64_msvc 0.53.0",
-]
-
-[[package]]
-name = "windows-threading"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b66463ad2e0ea3bbf808b7f1d371311c80e115c0b71d60efc142cafbcfb057a6"
-dependencies = [
- "windows-link 0.1.3",
 ]
 
 [[package]]

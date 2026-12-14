@@ -26,6 +26,18 @@ fn main() {
             std::env::set_var("RUST_TEST_MODE", "1");
         }
     }
+    // A second launch brings the running window forward and ends here.
+    if !headless {
+        // No argument is a link: any launch reopens the window.
+        rune::url_schemes(std::iter::empty::<&str>());
+        let id = dbcrust_gui::instance_id(
+            std::env::var_os("DBCRUST_CONFIG_DIR").as_deref(),
+            cfg!(debug_assertions),
+        );
+        if !rune::single_instance(&id) {
+            return;
+        }
+    }
     rune::prewarm_gpu();
 
     // A headless run (screenshots, checks) never reads the user's files.
@@ -51,17 +63,16 @@ fn main() {
         app = app.menu_item(item);
     }
     let handle = app.handle();
-    app.init(move || {
-        let mut state = match loaded {
-            Some((store, gui_state)) => App::with_loaded(store, gui_state),
-            None => App::demo(),
-        };
-        state.handle = Some(handle);
-        state
-    })
-    .chrome(dbcrust_gui::chrome())
-    .standard_menus()
-    .keep_running()
-    .on_close(dbcrust_gui::app::on_close)
-    .run();
+    let app = app
+        .init(move || {
+            let mut state = match loaded {
+                Some((store, gui_state)) => App::with_loaded(store, gui_state),
+                None => App::demo(),
+            };
+            state.handle = Some(handle);
+            state
+        })
+        .chrome(dbcrust_gui::chrome())
+        .standard_menus();
+    dbcrust_gui::lifecycle_hooks(app).run();
 }

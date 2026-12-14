@@ -28,11 +28,14 @@ and `--script` render the same view with Rune's own renderer, no window.
 
 Rune is pre-release and published only as a Git repository. `gui/Cargo.toml` pins one
 revision of its fast-forward-only `dev` branch for `rune`, `rune-kit` and
-`rune-theme-opencode`. Moving it is a reviewed change: pick a `dev` commit at least a day old,
-update the three revisions and the exact source string in
-`.github/scripts/check_cargo_cooldown.py` (`REVIEWED_GIT_SOURCES`), run the cooldown check,
-`cargo audit` and `cargo tree --locked -i aws-lc-rs` (must stay empty), and re-render the
-scenes.
+`rune-theme-opencode`. Rune also needs five forks of crates.io crates (`winit`,
+`sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`), and Cargo does not inherit `[patch]`
+from a dependency, so the root `Cargo.toml` lists them under `[patch.crates-io]` at the same
+revision. Moving the pin is a reviewed change: pick a `dev` commit at least a day old, update
+the revisions in `gui/Cargo.toml`, the root patches and the exact source string in
+`.github/scripts/check_cargo_cooldown.py` (`REVIEWED_GIT_SOURCES`) together, run the cooldown
+check, `cargo audit` and `cargo tree --locked -i aws-lc-rs` (must stay empty), and re-render
+the scenes.
 
 ## Backend (`gui/core`)
 
@@ -53,7 +56,7 @@ are `GuiError` (`Clone`, user-facing); `GuiError::Cancelled` is a notice, not a 
 
 | Module | Role |
 |---|---|
-| `app.rs` | `App`, the one state: store, `Tasks`, preferences, live connections, tabs, the explorer, the Connections page, Settings, history, the open menu / dialog / palette, notices. `setup` (waker), `poll` (lands background results, ticks timers), `on_close`. |
+| `app.rs` | `App`, the one state: store, `Tasks`, preferences, live connections, tabs, the explorer, the Connections page, Settings, history, the open menu / dialog / palette, notices. `setup` (waker), `poll` (lands background results, ticks timers). |
 | `bridge.rs` | `Tasks`: a two-thread tokio runtime that runs backend futures (`spawn`) and blocking file work (`blocking`), and an inbox of `FnOnce(&mut App, &mut Tx)` jobs drained by `poll` on the UI thread. `Poster` lets a long future post progress. Nothing blocks the UI thread. |
 | `conns.rs` | Live connections (`Live`: handle, summary, schema, description cache, accent, identity, environment): `register`, `connect`, `refresh_schema`, `describe` (cached by `schema::describe_name`), `disconnect`, read-only guard, save as session, open another database. |
 | `tabs.rs` | The tabs (`Home`, `Query`, `Table`, `Settings`): open / close / cycle / rename, closed tabs (⇧⌘T), re-binding drafts when their connection opens, drafts restored at launch and autosaved every 3 s. |
@@ -64,8 +67,8 @@ are `GuiError` (`Clone`, user-facing); `GuiError::Cancelled` is a notice, not a 
 | `inspector/` | The table inspector: columns, indexes, constraints, referenced by, data (the same grid, `grid::Host::Table`), DDL, count. |
 | `settings/` | Every `config_editor::schema()` field on exactly one page (`page_for`), desktop preferences, the saved queries manager and SSH tunnels. Edits apply in memory at once; `config.toml` is written 400 ms after a burst, one save at a time. |
 | `commands.rs`, `menubar.rs`, `palette.rs` | The command catalogue (strum `EnumIter`: label, category, icon, chords) → key bindings, the macOS menu bar / Dock menu, and the ⌘K palette (commands, tabs, connections, tables, saved queries; fuzzy). |
-| `tray.rs` | The system-tray icon (Linux StatusNotifierItem, Windows; Rune has no macOS tray yet): a flat menu of names only, rebuilt from `poll` when it changes; with it on, the close button hides the window (`lifecycle::window_closing`) and ⌘Q quits. |
-| `dialogs.rs`, `notices.rs`, `menus.rs`, `lifecycle.rs`, `files.rs`, `prefs.rs` | Confirmations and small forms, toasts, dropdown / context menus (one open at a time, `App::menu`), quit / disconnect with running statements, `.sql` files and saved queries, the `gui_state.toml` writer. |
+| `tray.rs`, `tray/model.rs` | The menu bar / tray icon (macOS, Windows, Linux StatusNotifierItem). `model.rs` is pure and tested: the menu, its ids and labels (names only), the wording per desktop, `close_decision` and the host grace period. `tray.rs` installs the icon, turns the model into Rune's `TrayItem`s and performs the picks; `poll` rebuilds the menu only when its snapshot changes. |
+| `dialogs.rs`, `notices.rs`, `menus.rs`, `lifecycle.rs`, `files.rs`, `prefs.rs` | Confirmations and small forms, toasts, dropdown / context menus (one open at a time, `App::menu`), the window's lifecycle (close, hide, reveal, quit, disconnect with running statements), `.sql` files and saved queries, the `gui_state.toml` writer. |
 | `theme.rs`, `icons.rs`, `widgets.rs` | The OpenCode kit plus DBCrust's hues (engines, connection accents, environments), Lucide icons, shared pieces (badges, chips, key hints, empty states). |
 | `scenes.rs`, `tests.rs` | Headless demo scenes (a seeded shop database, no user files) and end-to-end tests that drive the real state and view in Rune's `Runtime` against a real SQLite file. |
 
@@ -82,6 +85,25 @@ Rules:
 - **Headless runs read nothing of the user's.** `main` points `DBCRUST_CONFIG_DIR` at an empty
   temp directory for `--snap` / `--tree` / `--script`, and `App::demo()` starts from an empty
   in-memory config.
+
+## Window lifecycle
+
+`lib::lifecycle_hooks` attaches the hooks (`on_close_request`, `on_quit_request_with_reason`,
+`on_quit`, `on_reopen`, `keep_running`) for the app and for the headless tests; `lifecycle.rs`
+implements them.
+
+- **A hidden app always has a way back.** The window hides only while a tray icon exists and
+  its host says it draws it (`host_shown() == Some(true)`; unknown counts as no). A host lost
+  while hidden brings the window back after 5 s. Turning the setting off reveals it first.
+- **Drafts are never lost silently.** Hiding snapshots the drafts and flushes `gui_state.toml`.
+  A quit whose final save fails asks before going on.
+- **One way back, one way out.** `lifecycle::reveal` is the only thing that shows the window
+  on request; every quit goes through one path, and a running query is always asked about.
+- Close (the close button, `⌘W` on macOS) is decided in `on_close_request`, before the window
+  goes: with `keep_running`, Rune does not consult the quit hook for a close.
+- `main` takes `rune::single_instance` (one per `DBCRUST_CONFIG_DIR`, `.dev` in debug builds),
+  so a second launch reveals the first. Headless runs don't.
+- The tray icons are committed PNGs, regenerated by `gui/scripts/tray-icons.sh`.
 
 ## Design language
 
@@ -106,7 +128,7 @@ Inter for the interface and IBM Plex Mono for SQL, identifiers and values.
 `dbcrust-gui --list-scenes` lists them; `--snap out.png --scene query --size 1440x900 --theme
 dark` renders one (`home`, `home-new`, `home-first-run`, `home-docker-failed`, `query`,
 `query-statements`, `query-error`, `explorer`, `explain`, `inspector`, `settings`,
-`saved-queries`, `palette`). Scripts drive them (`--script s.json`: `tap`, `secondary-click`,
+`settings-general`, `first-close`, `saved-queries`, `palette`). Scripts drive them (`--script s.json`: `tap`, `secondary-click`,
 `type`, `key` by element key). Rendering needs a Vulkan driver; on a machine without a GPU use
 Mesa's lavapipe (`mesa-vulkan-drivers`, `VK_ICD_FILENAMES=…/lvp_icd.json`).
 `mise run gui:screenshots` regenerates the documentation's images.

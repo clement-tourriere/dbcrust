@@ -50,8 +50,9 @@ fn action(cmd: Command) -> fn(&mut App, &mut Tx) {
     )
 }
 
-/// `cmd`'s first chord as a native key equivalent ("cmd+shift+t").
-fn equivalent(cmd: Command) -> Option<rune::Shortcut> {
+/// `cmd`'s first chord as a native key equivalent ("mod+shift+t": ⌘ on
+/// macOS, Ctrl elsewhere), for the menu bar and the tray menu.
+pub(crate) fn equivalent(cmd: Command) -> Option<rune::Shortcut> {
     let chord = cmd.chords().into_iter().next()?;
     let mut parts: Vec<String> = Vec::new();
     if chord.ctrl {
@@ -64,7 +65,7 @@ fn equivalent(cmd: Command) -> Option<rune::Shortcut> {
         parts.push("shift".into());
     }
     if chord.secondary {
-        parts.push("cmd".into());
+        parts.push("mod".into());
     }
     parts.push(match chord.key {
         ChordKey::Char(c) => c.to_string(),

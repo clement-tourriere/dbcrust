@@ -60,14 +60,13 @@ strum = { workspace = true, features = ["derive", "std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 tracing-subscriber = { workspace = true, features = ["std", "fmt", "env-filter"] }
 chrono = { workspace = true }
-# Decodes the notification-area icon (already in the tree through Rune)
-png = "0.18"
 
 [dev-dependencies]
 # Enables the secrets crate's `test-mode` switch for this crate's tests: the
 # `cfg!(test)` heuristic is only true inside the crate that owns the code, so
 # threads a test spawns would otherwise reach the real config dir and keychain.
 dbcrust-secrets = { workspace = true, features = ["test-mode"] }
+rstest = { workspace = true }
 tempfile = { workspace = true, features = ["getrandom"] }
 
 [package.metadata.cargo-machete]

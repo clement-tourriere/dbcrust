@@ -30,6 +30,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("explain", explain),
     ("inspector", inspector),
     ("settings", settings),
+    ("settings-general", settings_general),
+    ("first-close", first_close),
     ("saved-queries", saved_queries),
     ("palette", palette),
 ];
@@ -470,6 +472,21 @@ fn inspector(s: &mut App) {
 fn settings(s: &mut App) {
     seed(s);
     crate::tabs::open_settings(s, Some(crate::settings::Page::Queries));
+}
+
+/// The window preferences, as with a tray icon on screen.
+fn settings_general(s: &mut App) {
+    seed(s);
+    s.tray.stand_in = Some(Some(true));
+    crate::tabs::open_settings(s, Some(crate::settings::Page::General));
+}
+
+/// The question the first close asks.
+fn first_close(s: &mut App) {
+    query(s);
+    s.tray.stand_in = Some(Some(true));
+    // A demo run has no window: nothing closes, the dialog only shows.
+    s.dialog = Some(crate::lifecycle::first_close_dialog(s));
 }
 
 fn saved_queries(s: &mut App) {
