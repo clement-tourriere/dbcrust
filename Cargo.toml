@@ -390,7 +390,7 @@ aws-sdk-cloudwatchlogs = { version = "=1.156.0", default-features = false, featu
 # InfluxDB: no SDK (see crates/driver-influxdb); csv-core reads the Flux/v3 CSV
 # streams record by record, already in the lockfile through `csv`
 csv-core = { version = "0.1.12", default-features = false }
-clickhouse = { version = "=0.15.1", default-features = false, features = ["lz4", "rustls-tls-ring", "rustls-tls-webpki-roots"] }
+clickhouse = { version = "=0.15.2", default-features = false, features = ["lz4", "rustls-tls-ring", "rustls-tls-webpki-roots"] }
 # DataFusion for file format support (Parquet, CSV, JSON, …). Optimized
 # features: disable unused crypto/encoding/nested/compression expressions
 datafusion = { version = "53.0", default-features = false, features = [
