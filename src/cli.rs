@@ -793,6 +793,91 @@ mod tests {
         assert!(args.connection_url.is_none());
     }
 
+    /// Split a command line on whitespace, honouring single/double quotes
+    /// (enough for the examples in `skills/dbcrust/SKILL.md`).
+    fn split_command_line(line: &str) -> Vec<String> {
+        let (mut words, mut cur, mut quote) = (Vec::new(), String::new(), None);
+        let mut in_word = false;
+        for c in line.chars() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), c) => cur.push(c),
+                (None, '\'' | '"') => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                (None, c) if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                (None, c) => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            }
+        }
+        if in_word {
+            words.push(cur);
+        }
+        words
+    }
+
+    #[test]
+    fn test_agent_skill_is_valid_and_its_commands_parse() {
+        let skill = include_str!("../skills/dbcrust/SKILL.md").replace("\r\n", "\n");
+        let rest = skill.strip_prefix("---\n").expect("frontmatter start");
+        let (front, body) = rest.split_once("\n---\n").expect("frontmatter end");
+        let field = |key: &str| {
+            let value = front
+                .lines()
+                .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix(": ")))
+                .unwrap_or_else(|| panic!("missing frontmatter field {key}"));
+            // Either would break or cut short an unquoted YAML value
+            assert!(!value.contains(": ") && !value.contains(" #"), "{key}");
+            value
+        };
+        assert_eq!(field("name"), "dbcrust");
+        assert!((1..=1024).contains(&field("description").chars().count()));
+        assert!((1..=500).contains(&field("compatibility").chars().count()));
+
+        let (mut in_block, mut guide, mut queries) = (false, 0, 0);
+        for line in body.lines() {
+            if line.starts_with("```") {
+                in_block = !in_block;
+                continue;
+            }
+            if !in_block || line.starts_with("dbcrust-agent ") {
+                continue;
+            }
+            assert!(line.starts_with("dbcrust "), "unexpected example: {line}");
+            let args = Args::parse_from_argv(split_command_line(line))
+                .unwrap_or_else(|e| panic!("skill command does not parse: {line}: {e:?}"));
+            if matches!(args.subcommand, Some(CliCommand::Agents)) {
+                guide += 1;
+                continue;
+            }
+            assert!(args.connection_url.is_some(), "{line}");
+            assert_eq!(args.read_only, Some(true), "{line}");
+            assert!(args.no_input, "{line}");
+            assert!(args.timeout.is_some_and(|n| n > 0), "{line}");
+            assert!(args.max_rows.is_some_and(|n| n > 0), "{line}");
+            assert_eq!(args.format, Some(OutputFormat::Json), "{line}");
+            let [command] = args.command.as_slice() else {
+                panic!("expected exactly one -c: {line}");
+            };
+            if command.starts_with('\\') {
+                let parsed = crate::commands::CommandParser::parse(command);
+                assert!(parsed.is_ok(), "{line}: {parsed:?}");
+            } else {
+                queries += 1;
+            }
+        }
+        assert!(guide > 0, "the skill must show `dbcrust agents`");
+        assert!(queries > 0, "the skill must show a direct query");
+    }
+
     #[test]
     fn test_secrets_subcommands() {
         let args = Args::parse_from_argv(["dbcrust", "secrets"]).unwrap();
