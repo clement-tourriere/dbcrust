@@ -452,7 +452,7 @@ fn panel(a: &Attempt, k: &Kit, on_edit: Option<String>) -> El {
                 Button::new("Copy error")
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
                         tx.copy(copy_message.clone());
                         s.notices.copied("Copied the error");
                     })

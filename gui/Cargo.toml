@@ -29,16 +29,27 @@ dbcrust-gui-core = { path = "core" }
 # its fast-forward-only `dev` branch (never rewritten), at least a day old, and
 # move it deliberately (see gui/ARCHITECTURE.md, "Rune").
 #
-# Features: no Ogg/WebM audio decoder (the app plays no media); the native
-# Open/Save dialogs (rfd on macOS/Windows, the XDG portal on Linux) for `.sql`
-# files and exports.
+# Features (upstream's defaults are off; what stays off: media/video, PDF,
+# web, GIF/WebP/JPEG decoders, spell checking):
+# - `x11` / `wayland-csd-frame`: Linux windows on X11, and Adwaita frames on
+#   compositors that draw none (GNOME Wayland). Wayland itself is built in.
+# - `metal-backend`: macOS draws with Rune's Metal renderer.
+# - `dbus`, `native-file-dialog`: desktop light/dark, tray, and the native
+#   Open/Save dialogs (XDG portal on Linux) for `.sql` files and exports.
+# - `png`: compressed `--snap` output (off, screenshots are stored uncompressed).
+# - `tooling`: `--snap`/`--scene`/`--list-scenes` in release builds, which
+#   `mise run gui:screenshots` uses.
 rune = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a", default-features = false, features = [
     "accessibility",
     "dbus",
     "embedded-fonts",
     "metal-backend",
     "native-file-dialog",
+    "png",
     "svg",
+    "tooling",
+    "wayland-csd-frame",
+    "x11",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }

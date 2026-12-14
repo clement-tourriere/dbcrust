@@ -826,7 +826,7 @@ fn files(s: &App, k: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .icon(&icons::BOOK)
-                    .on_press_tx(|_: &mut App, tx: &mut Tx| {
+                    .on_press(|_: &mut App, tx: &mut Tx| {
                         let _ = tx.open_url(crate::lifecycle::DOCS_URL);
                     })
                     .build(k),

@@ -17,7 +17,7 @@ fn sql_dialog(title: &str, dir: Option<PathBuf>, name: Option<String>) -> FileDi
         title: title.into(),
         directory: dir,
         file_name: name,
-        filters: Vec::new(),
+        ..Default::default()
     }
     .filter("SQL", &["sql", "txt"])
 }

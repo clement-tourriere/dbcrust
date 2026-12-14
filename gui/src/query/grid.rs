@@ -350,7 +350,7 @@ fn header_cell(k: &Kit, g: &GridState, j: usize, title: &str, tab: Host, n_rows:
         .help(help)
         .child(inner)
         .child(resize)
-        .on_press_tx(move |s: &mut App, _tx: &mut Tx| cycle_sort(s, tab, j))
+        .on_press(move |s: &mut App| cycle_sort(s, tab, j))
 }
 
 /// Header click: ascending → descending → query order.

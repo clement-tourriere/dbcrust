@@ -711,7 +711,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .icon(&icons::LINK)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| toggle_url(s, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| toggle_url(s, tx))
                 .build(k),
             ),
     );
@@ -825,7 +825,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             let browse = Button::new("Browse…")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| browse(s, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| browse(s, tx))
                 .build(k);
             target = target.child(
                 row()
@@ -1135,7 +1135,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             .icon(&icons::PLUG)
             .disabled(busy)
             .shortcut(format!("{}↵", widgets::mod_key()))
-            .on_press_tx(|s: &mut App, tx: &mut Tx| connect(s, tx))
+            .on_press(|s: &mut App, tx: &mut Tx| connect(s, tx))
             .build(k),
         );
     col()
@@ -1447,9 +1447,7 @@ fn browse(s: &mut App, tx: &mut Tx) {
     let engine = s.home.form.engine().cloned();
     let options = FileDialogOptions {
         title: "Choose a data file".into(),
-        directory: None,
-        file_name: None,
-        filters: Vec::new(),
+        ..Default::default()
     };
     let options = match engine {
         Some(DatabaseType::SQLite) => options.filter("SQLite", &["db", "sqlite", "sqlite3"]),

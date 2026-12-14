@@ -81,7 +81,7 @@ pub fn view(
                 .disabled(!target.enabled)
                 .help(help)
                 .shortcut(Command::RunStatement.shortcut().unwrap_or_default())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| super::run::run_current(s, tab, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| super::run::run_current(s, tab, tx))
                 .build(k)
                 .key("run"),
         );
@@ -96,7 +96,7 @@ pub fn view(
                 .disabled(!idle)
                 .help("Run every statement of the selection (or the editor), stopping at the first error")
                 .shortcut(Command::RunAll.shortcut().unwrap_or_default())
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| super::run::run_all(s, tab, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| super::run::run_all(s, tab, tx))
                 .build(k),
         );
     }
@@ -408,7 +408,7 @@ fn save_button(tab: TabId, q: &QueryTab, k: &Kit) -> El {
         .help(help)
         .shortcut(Command::SaveQuery.shortcut().unwrap_or_default())
         .disabled(q.text().trim().is_empty() && q.target.is_none())
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| crate::files::save(s, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| crate::files::save(s, tx))
         .build(k)
 }
 

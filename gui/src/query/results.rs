@@ -360,7 +360,7 @@ fn failure_page(_s: &App, tab: TabId, f: &Failure, k: &Kit) -> El {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .icon(&icons::COPY)
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
                         tx.copy(text_to_copy.clone());
                         s.notices.copied("Copied the error");
                     })
@@ -454,7 +454,7 @@ fn failure_banner(tab: TabId, f: &Failure, kept: usize, k: &Kit) -> El {
             Button::new("Copy error")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_press(move |s: &mut App, tx: &mut Tx| {
                     tx.copy(to_copy.clone());
                     s.notices.copied("Copied the error");
                 })
@@ -850,7 +850,7 @@ pub fn export(s: &mut App, tab: TabId, format: Option<ExportFormat>, tx: &mut Tx
         title: format!("Export results as {}", format.label()),
         directory,
         file_name: Some(format!("results.{}", format.extension())),
-        filters: Vec::new(),
+        ..Default::default()
     }
     .filter(format.label(), &[format.extension()]);
     tx.save_file(options, move |s: &mut App, result, _tx| {

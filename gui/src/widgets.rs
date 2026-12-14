@@ -176,7 +176,7 @@ pub fn icon_button<S: 'static>(
         .control_size(ControlSize::Small)
         .label(help)
         .help(help)
-        .on_press_tx(f)
+        .on_press(f)
         .build(k)
 }
 
@@ -190,7 +190,7 @@ pub fn button<S: 'static>(
     Button::new(label)
         .variant(variant)
         .control_size(ControlSize::Regular)
-        .on_press_tx(f)
+        .on_press(f)
 }
 
 /// A thin horizontal rule.

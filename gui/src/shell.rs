@@ -414,7 +414,7 @@ fn tab_el(s: &App, tab: &Tab, k: &Kit, layer: &mut Vec<El>) -> El {
             .hover(c.hover)
             .cursor(Cursor::Pointer)
             .child(icon(&icons::X, 12.0).color(c.icon_muted))
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| crate::tabs::close(s, id, tx));
+            .on_press(move |s: &mut App, tx: &mut Tx| crate::tabs::close(s, id, tx));
         if modified {
             // A dot that turns into the close button under the pointer.
             el().size(18.0, 18.0)
@@ -461,7 +461,7 @@ fn tab_el(s: &App, tab: &Tab, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(inner)
         .child(close)
         .pointer_buttons([rune::PointerButton::Primary, rune::PointerButton::Middle])
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             if tx.button() == rune::PointerButton::Middle {
                 if closable {
                     crate::tabs::close(s, id, tx);

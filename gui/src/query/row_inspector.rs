@@ -153,7 +153,7 @@ pub fn with_sheet(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .icon(&icons::BRACES)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 if let Some(j) = export::row_to_json(&rs_json, row_index) {
                     tx.copy(j);
                     s.notices.copied("Copied the row as JSON");

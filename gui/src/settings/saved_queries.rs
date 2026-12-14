@@ -9,6 +9,7 @@ use dbcrust_gui_core::DatabaseType;
 use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
 use dbcrust_gui_core::store::{SavedQuery, scope_label};
 use rune::{Cursor, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, TextInput};
 use std::sync::Arc;
 
@@ -395,6 +396,7 @@ fn editor(s: &App, d: &Draft, k: &Kit, layer: &mut Vec<El>) -> El {
         text(current.clone()).font(k.ty.ui).color(c.text_muted)
     } else {
         Select::new("scope", &scopes)
+            .label("Scope")
             .appearance(rune_kit::SelectAppearance::Field)
             .current(Some(&current))
             .width(240.0)
@@ -426,16 +428,17 @@ fn editor(s: &App, d: &Draft, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let sql = text_input(&d.sql, editor_style)
         .key("saved-sql")
+        .label("SQL")
         .w_full()
         .min_h(160.0)
         .padding(10.0)
         .color(c.text_base)
         .caret(c.text_base, k.selection())
         .placeholder("SELECT … — use $1, $2 for parameters", c.text_faint)
-        .decorations(
-            rune_kit::syntax::SyntaxTheme::from_kit(k)
-                .spans(&rune_kit::syntax::highlight(Some("sql"), &d.sql.text), 0),
-        )
+        .decorations(SyntaxTheme::from_kit(k).spans(
+            &Highlighter::builtin().highlight(Some("sql"), &d.sql.text),
+            0,
+        ))
         .on_edit(|s: &mut App| draft_edit(s, 2))
         .on_submit(|s: &mut App, _tx: &mut Tx| draft_edit(s, 2).insert("\n"));
     let p = params(&d.sql.text);

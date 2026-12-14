@@ -458,7 +458,7 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         } else {
             r.hover(c.hover)
         };
-        rows = rows.child(r.on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        rows = rows.child(r.on_press(move |s: &mut App, tx: &mut Tx| {
             if enabled {
                 run(s, action.clone(), tx);
             }
@@ -514,7 +514,9 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w(620.0)
         .max_h(520.0)
         .radius(12.0)
-        .fill(c.surface_float)
+        // Not `surface_float`: OpenCode keeps that one dark in light mode too
+        // (inverted tooltips), where the palette's text could not be read.
+        .fill(c.surface_raised)
         .border(1.0, c.border_weak)
         .clip_rounded(12.0)
         .child(row().w_full().h(52.0).px(8.0).center_y().child(input))

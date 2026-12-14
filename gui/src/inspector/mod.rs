@@ -11,6 +11,7 @@ use dbcrust_gui_core::schema::{self, ColumnOutline, ForeignKey, IndexOutline};
 use dbcrust_gui_core::types::{ResultSet, TableDetails, TableEntry, TableKind};
 use dbcrust_gui_core::{ConnectionId, DatabaseType, RequestId, TabId};
 use rune::{Cursor, Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
 use std::sync::Arc;
 
@@ -412,7 +413,7 @@ pub fn view(s: &App, id: TabId, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) 
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .icon(&icons::PLAY)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 crate::explorer::query_data(s, conn, &entry, tx)
             })
             .build(k),
@@ -990,7 +991,7 @@ fn ddl_view(d: &Described, k: &Kit) -> El {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .icon(&icons::COPY)
-                        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
                             tx.copy(copy.clone());
                             s.notices.copied("Copied the DDL");
                         })
@@ -1013,8 +1014,8 @@ fn ddl_view(d: &Described, k: &Kit) -> El {
                 .border(1.0, c.border_weak)
                 .w_full()
                 .spans(
-                    rune_kit::syntax::SyntaxTheme::from_kit(k)
-                        .spans(&rune_kit::syntax::highlight(Some("sql"), ddl), 0),
+                    SyntaxTheme::from_kit(k)
+                        .spans(&Highlighter::builtin().highlight(Some("sql"), ddl), 0),
                 ),
         )
 }
@@ -1049,7 +1050,7 @@ fn data_view(s: &App, id: TabId, t: &TableTab, k: &Kit, layer: &mut Vec<El>) -> 
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .icon(&icons::EXTERNAL)
-                    .on_press_tx({
+                    .on_press({
                         let entry = entry.clone();
                         move |s: &mut App, tx: &mut Tx| {
                             crate::explorer::query_data(s, conn, &entry, tx)

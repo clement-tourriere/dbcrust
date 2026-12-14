@@ -192,7 +192,7 @@ pub fn view(s: &App, tab: TabId, raw: &Arc<ExplainRaw>, k: &Kit, _layer: &mut Ve
             } else {
                 "The plan as text"
             })
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.copy(copy_text.clone());
                 s.notices.copied(if is_json {
                     "Copied the plan JSON"

@@ -12,7 +12,7 @@ use rune::{
     text_input,
 };
 use rune_kit::Kit;
-use rune_kit::syntax::SyntaxTheme;
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 
 /// Space above the first line and left of the text.
 const PAD_TOP: f32 = 10.0;
@@ -61,7 +61,7 @@ pub fn view(
             spans.push(Span::new(range.start, range.end).bg(surfaces.statement, 1.0));
         }
     }
-    let highlights = rune_kit::syntax::highlight(Some("sql"), text);
+    let highlights = Highlighter::builtin().highlight(Some("sql"), text);
     spans.extend(SyntaxTheme::from_kit(k).spans(&highlights, 0));
 
     // One text for every line number: cheap however long the buffer is.

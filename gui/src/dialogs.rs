@@ -229,7 +229,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                     ButtonVariant::Submit
                 })
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| confirm(s, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| confirm(s, tx))
                 .build(k);
             let cancel = if matches!(
                 conf.action,
@@ -487,8 +487,8 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                     row()
                         .gap(8.0)
                         .mt(6.0)
-                        .child(Button::new("Documentation").variant(ButtonVariant::Outline).control_size(ControlSize::Small).icon(&icons::BOOK).on_press_tx(|_: &mut App, tx: &mut Tx| { let _ = tx.open_url(crate::lifecycle::DOCS_URL); }).build(k))
-                        .child(Button::new("GitHub").variant(ButtonVariant::Outline).control_size(ControlSize::Small).icon(&icons::EXTERNAL).on_press_tx(|_: &mut App, tx: &mut Tx| { let _ = tx.open_url(crate::lifecycle::GITHUB_URL); }).build(k)),
+                        .child(Button::new("Documentation").variant(ButtonVariant::Outline).control_size(ControlSize::Small).icon(&icons::BOOK).on_press(|_: &mut App, tx: &mut Tx| { let _ = tx.open_url(crate::lifecycle::DOCS_URL); }).build(k))
+                        .child(Button::new("GitHub").variant(ButtonVariant::Outline).control_size(ControlSize::Small).icon(&icons::EXTERNAL).on_press(|_: &mut App, tx: &mut Tx| { let _ = tx.open_url(crate::lifecycle::GITHUB_URL); }).build(k)),
                 );
             KitDialog::new("about", "About DBCrust")
                 .open(true)
