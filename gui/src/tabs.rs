@@ -3,6 +3,7 @@
 //! drafts that survive a restart, and closed tabs that can come back.
 
 use crate::app::App;
+use crate::conns::Live;
 use crate::inspector::TableTab;
 use crate::query::QueryTab;
 use dbcrust_gui_core::gui_state::Draft;
@@ -29,6 +30,7 @@ pub struct ClosedTab {
     pub sql: String,
     pub conn: Option<ConnectionId>,
     pub conn_key: Option<String>,
+    pub conn_print: Option<String>,
     pub index: usize,
 }
 
@@ -114,10 +116,11 @@ pub fn open_query(
     sql: String,
 ) -> TabId {
     let title = title.unwrap_or_else(|| next_title(s));
-    let key = conn
-        .and_then(|c| s.conn(c))
-        .map(|c| c.summary.display_url.clone());
-    let q = QueryTab::new(title, conn, key, sql, &s.prefs);
+    let live = conn.and_then(|c| s.conn(c));
+    let key = live.map(|c| c.summary.display_url.clone());
+    let print = live.map(fingerprint);
+    let mut q = QueryTab::new(title, conn, key, sql, &s.prefs);
+    q.conn_print = print;
     push(s, TabKind::Query(Box::new(q)))
 }
 
@@ -193,7 +196,65 @@ pub fn open_workspace(s: &mut App, conn: ConnectionId) {
     }
 }
 
+/// A digest of what `live` is connected to, without any secret: the URL,
+/// the engine, the Docker daemon and the read-only mode. Two containers of
+/// one name on two daemons share a URL, not a digest.
+pub fn fingerprint(live: &Live) -> String {
+    let summary = &live.summary;
+    let daemon = live
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.docker_daemon());
+    // A Vault URL does not say which server: the database it led to does
+    let server = summary
+        .display_url
+        .starts_with("vault://")
+        .then(|| format!("{}:{}", summary.host, summary.port));
+    let parts = [
+        summary.display_url.split(" # ").next().unwrap_or_default(),
+        summary.type_name(),
+        daemon.unwrap_or_default(),
+        server.as_deref().unwrap_or_default(),
+        if summary.read_only { "ro" } else { "rw" },
+    ];
+    // FNV-1a: stable across builds, unlike the standard hasher
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in parts.join("\n").bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Whether a tab that was on the connection `key` / `print` belongs to
+/// `live`. A draft from before the digest existed binds by URL, except where
+/// a URL does not say which server it means.
+fn belongs(key: Option<&str>, print: Option<&str>, live: &Live) -> bool {
+    match (print, key) {
+        (Some(print), _) => print == fingerprint(live),
+        (None, Some(key)) => {
+            !key.starts_with("docker://")
+                && !key.starts_with("vault://")
+                && key == live.summary.display_url
+        }
+        (None, None) => false,
+    }
+}
+
+/// Note on every bound query tab which connection it is on, for when that
+/// one is gone.
+pub fn sync_bindings(s: &mut App) {
+    for tab in &mut s.tabs {
+        if let TabKind::Query(q) = &mut tab.kind
+            && let Some(live) = s.conns.iter().find(|c| Some(c.id) == q.conn)
+        {
+            q.conn_key = Some(live.summary.display_url.clone());
+            q.conn_print = Some(fingerprint(live));
+        }
+    }
+}
+
 pub fn close(s: &mut App, id: TabId, _tx: &mut Tx) {
+    sync_bindings(s);
     let Some(pos) = s.tabs.iter().position(|t| t.id == id) else {
         return;
     };
@@ -211,6 +272,7 @@ pub fn close(s: &mut App, id: TabId, _tx: &mut Tx) {
                     sql: q.text().to_string(),
                     conn: q.conn,
                     conn_key: q.conn_key.clone(),
+                    conn_print: q.conn_print.clone(),
                     index: pos,
                 });
                 if s.closed_tabs.len() > CLOSED_TABS_KEPT {
@@ -278,14 +340,13 @@ pub fn reopen_closed(s: &mut App, _tx: &mut Tx) {
         return;
     };
     let conn = closed.conn.filter(|c| s.conn(*c).is_some()).or_else(|| {
-        closed.conn_key.as_ref().and_then(|k| {
-            s.conns
-                .iter()
-                .find(|c| &c.summary.display_url == k)
-                .map(|c| c.id)
-        })
+        s.conns
+            .iter()
+            .find(|c| belongs(closed.conn_key.as_deref(), closed.conn_print.as_deref(), c))
+            .map(|c| c.id)
     });
     let mut q = QueryTab::new(closed.title, conn, closed.conn_key, closed.sql, &s.prefs);
+    q.conn_print = closed.conn_print;
     q.editor.focused = true;
     let id = TabId::next();
     let at = closed.index.clamp(1, s.tabs.len());
@@ -374,16 +435,17 @@ pub fn cancel_rename(s: &mut App, id: TabId) {
 /// A connection opened: drafts that belonged to it bind again; a connection
 /// without any query tab gets a blank one.
 pub fn on_connected(s: &mut App, id: ConnectionId) {
-    let Some(key) = s.conn(id).map(|c| c.summary.display_url.clone()) else {
+    let Some(live) = s.conns.iter().find(|c| c.id == id) else {
         return;
     };
     let mut first = None;
     for tab in &mut s.tabs {
-        if let TabKind::Query(q) = &mut tab.kind {
-            if q.conn.is_none() && q.conn_key.as_deref() == Some(key.as_str()) {
-                q.conn = Some(id);
-                first.get_or_insert(tab.id);
-            }
+        if let TabKind::Query(q) = &mut tab.kind
+            && q.conn.is_none()
+            && belongs(q.conn_key.as_deref(), q.conn_print.as_deref(), live)
+        {
+            q.conn = Some(id);
+            first.get_or_insert(tab.id);
         }
     }
     if let Some(tab) = first {
@@ -457,13 +519,19 @@ pub fn restore_drafts(s: &mut App) {
             d.sql.clone(),
             &s.prefs,
         );
+        q.conn_print = d.connection_print.clone();
         if let Some(target) = d.target {
-            q.restore_target(target);
+            q.restore_target(target, &s.store);
         }
+        let id = TabId::next();
+        let file = q.pending_file.clone();
         s.tabs.push(Tab {
-            id: TabId::next(),
+            id,
             kind: TabKind::Query(Box::new(q)),
         });
+        if let Some(path) = file {
+            crate::files::check_restored_file(s, id, path);
+        }
     }
     s.next_query_number = highest + 1;
 }
@@ -480,6 +548,7 @@ pub fn drafts(s: &App) -> Vec<Draft> {
                 title: q.title.clone(),
                 sql: q.text().to_string(),
                 connection_key: q.conn_key.clone(),
+                connection_print: q.conn_print.clone(),
                 target: q.draft_target(),
             }),
             _ => None,
@@ -506,6 +575,7 @@ pub fn autosave_tick(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 
 /// Copy drafts and layout into the preferences (written shortly after).
 pub fn snapshot(s: &mut App) {
+    sync_bindings(s);
     let drafts = drafts(s);
     let width = s.sidebar.width();
     let visible = s.sidebar.is_open();

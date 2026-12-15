@@ -6,8 +6,8 @@ use crate::app::App;
 use crate::query::SaveTarget;
 use crate::settings::Page;
 use crate::tabs::TabKind;
-use dbcrust_gui_core::TabId;
 use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
+use dbcrust_gui_core::{ConnectionId, TabId};
 use rune::{FileDialogOptions, Tx};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,10 +29,11 @@ fn sql_dialog(title: &str, dir: Option<PathBuf>, name: Option<String>) -> FileDi
 /// ⌘O: read a `.sql` file into a tab (the front one if it is blank).
 pub fn open_sql_file(s: &mut App, tx: &mut Tx) {
     let dir = s.prefs.last_sql_dir.clone();
+    let to = destination(s);
     tx.open_file(
         sql_dialog("Open SQL file", dir, None),
         |s: &mut App, result, _tx| match result {
-            Ok(Some(path)) => load(s, path),
+            Ok(Some(path)) => load(s, path, to),
             Ok(None) => {}
             Err(e) => s
                 .notices
@@ -41,34 +42,105 @@ pub fn open_sql_file(s: &mut App, tx: &mut Tx) {
     );
 }
 
-fn load(s: &mut App, path: PathBuf) {
+/// A `.sql` file's text. Only a regular file (a pipe or device would block
+/// or never end) of a reasonable size.
+fn read_sql_file(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("It is not a regular file.".into());
+    }
+    let too_big = |bytes: u64| {
+        format!(
+            "The file is {} MB; DBCrust opens SQL files up to 8 MB.",
+            bytes / (1024 * 1024)
+        )
+    };
+    if meta.len() > MAX_SQL_FILE {
+        return Err(too_big(meta.len()));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(MAX_SQL_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_SQL_FILE {
+        return Err(too_big(bytes.len() as u64));
+    }
+    String::from_utf8(bytes).map_err(|_| "It is not UTF-8 text.".into())
+}
+
+/// A restored draft saves to its file again only once that file is found
+/// readable; otherwise ⌘S asks where to save.
+pub fn check_restored_file(s: &mut App, tab: TabId, path: PathBuf) {
+    let read = path.clone();
+    s.tasks.blocking(
+        move || read_sql_file(&read),
+        move |s, result, _| {
+            let Some(q) = s.query_mut(tab) else { return };
+            // Opened or saved elsewhere meanwhile: that wins
+            if q.pending_file.take().as_ref() != Some(&path) || q.target.is_some() {
+                return;
+            }
+            match result {
+                Ok(text) => {
+                    q.saved_text = Some(text);
+                    q.target = Some(SaveTarget::File(path));
+                }
+                Err(e) => tracing::info!("restored tab left unbound: {e}"),
+            }
+        },
+    );
+}
+
+/// Where an opened file goes, as things stood when the open started.
+pub(crate) struct Destination {
+    /// A blank query tab in front.
+    blank: Option<TabId>,
+    conn: Option<ConnectionId>,
+}
+
+fn is_blank(q: &crate::query::QueryTab) -> bool {
+    q.text().trim().is_empty() && q.target.is_none() && q.pending_file.is_none()
+}
+
+pub(crate) fn destination(s: &App) -> Destination {
+    let front = s.front_query();
+    Destination {
+        blank: front.filter(|(_, q)| is_blank(q)).map(|(id, _)| id),
+        conn: match front {
+            Some((_, q)) => q.conn,
+            None => s.active_conn,
+        },
+    }
+}
+
+pub(crate) fn load(s: &mut App, path: PathBuf, to: Destination) {
     s.prefs.last_sql_dir = path.parent().map(Path::to_path_buf);
     let read = path.clone();
     s.tasks.blocking(
-        move || -> Result<String, String> {
-            let len = std::fs::metadata(&read).map_err(|e| e.to_string())?.len();
-            if len > MAX_SQL_FILE {
-                return Err(format!(
-                    "The file is {} MB; DBCrust opens SQL files up to 8 MB.",
-                    len / (1024 * 1024)
-                ));
-            }
-            std::fs::read_to_string(&read).map_err(|e| e.to_string())
-        },
+        move || read_sql_file(&read),
         move |s, result, _| match result {
             Ok(text) => {
                 let title = path
                     .file_stem()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "Query".into());
-                let blank_front = s
-                    .front_query()
-                    .is_some_and(|(_, q)| q.text().trim().is_empty() && q.target.is_none());
-                let tab = if blank_front {
-                    s.active_tab
-                } else {
-                    let conn = s.active_conn;
-                    crate::tabs::open_query(s, conn, Some(title.clone()), String::new())
+                // The blank tab only if nothing happened to it meanwhile
+                let blank = to.blank.filter(|id| {
+                    s.query(*id)
+                        .is_some_and(|q| is_blank(q) && q.conn == to.conn)
+                });
+                let tab = match blank {
+                    Some(tab) => {
+                        crate::tabs::activate(s, tab);
+                        tab
+                    }
+                    None => {
+                        let conn = to.conn.filter(|c| s.conn(*c).is_some());
+                        crate::tabs::open_query(s, conn, Some(title.clone()), String::new())
+                    }
                 };
                 if let Some(q) = s.query_mut(tab) {
                     q.title = title;
@@ -276,24 +348,16 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
 
 /// A saved query picked from the toolbar: load it into a blank editor (and
 /// bind the tab to it), or insert it at the caret.
-pub fn apply_named_query(s: &mut App, tab: TabId, name: &str, sql: &str) {
-    let key = s
-        .store
-        .all_named_queries()
-        .iter()
-        .find(|q| q.name == name && q.query == sql)
-        .map(|q| q.key.clone());
+pub fn apply_named_query(s: &mut App, tab: TabId, key: &str, name: &str, sql: &str) {
     let Some(q) = s.query_mut(tab) else { return };
     if q.text().trim().is_empty() {
         q.set_text(sql.to_string());
         q.title = name.to_string();
-        if let Some(key) = key {
-            q.target = Some(SaveTarget::Saved {
-                key,
-                name: name.to_string(),
-            });
-            q.saved_text = Some(sql.to_string());
-        }
+        q.target = Some(SaveTarget::Saved {
+            key: key.to_string(),
+            name: name.to_string(),
+        });
+        q.saved_text = Some(sql.to_string());
     } else {
         q.editor.insert(&format!("{sql}\n"));
     }

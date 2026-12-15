@@ -4,12 +4,14 @@
 //! each test steps frames until what it waits for has happened.
 
 use crate::app::{self, App};
+use crate::query::SaveTarget;
 use crate::query::{Outcome, Output};
 use crate::settings::saved_queries::{self, Pending};
 use crate::tabs::TabKind;
 use dbcrust_gui_core::DatabaseType;
 use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
 use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
+use dbcrust_gui_core::gui_state::{Draft, DraftTarget};
 use dbcrust_gui_core::launcher;
 use dbcrust_gui_core::{ConnectRequest, GuiError, TabId};
 use rune::{Env, Runtime};
@@ -1131,4 +1133,176 @@ fn settings_opened_while_the_store_is_busy_load_once_it_is_free() {
     release.send(()).unwrap();
     writer.join().unwrap();
     wait(&mut rt, "the settings", |s| s.settings.config.is_some());
+}
+
+/// A live Docker connection to `pg` on the daemon `pin`, without a backend.
+fn docker_connection(rt: &mut Runtime<App>, pin: &str) -> dbcrust_gui_core::ConnectionId {
+    let id = dbcrust_gui_core::ConnectionId::next();
+    let identity = launcher::TargetIdentity::container("pg", Some(pin));
+    rt.update(move |s, _| {
+        let summary = dbcrust_gui_core::types::ConnectionSummary {
+            id,
+            db_type: DatabaseType::PostgreSQL,
+            database: String::new(),
+            host: "pg".into(),
+            port: 5432,
+            user: String::new(),
+            display_url: "docker://pg".into(),
+            label: "pg".into(),
+            session_name: None,
+            read_only: false,
+        };
+        crate::conns::register(s, None, summary, Some(identity), None);
+    });
+    id
+}
+
+#[test]
+fn a_draft_does_not_bind_to_a_container_of_the_same_name_on_another_daemon() {
+    let mut rt = runtime();
+    let production = docker_connection(&mut rt, "unix:///production.sock");
+    let tab = rt.state.active_tab;
+    rt.update(move |s, _| {
+        s.query_mut(tab).unwrap().set_text("delete from t");
+        crate::conns::disconnect(s, production);
+    });
+    docker_connection(&mut rt, "unix:///local.sock");
+    assert!(
+        rt.state.query(tab).unwrap().conn.is_none(),
+        "another daemon"
+    );
+
+    // A draft saved without the digest does not guess among daemons
+    rt.update(move |s, _| s.query_mut(tab).unwrap().conn_print = None);
+    let again = docker_connection(&mut rt, "unix:///production.sock");
+    assert!(rt.state.query(tab).unwrap().conn.is_none(), "ambiguous");
+    rt.update(move |s, _| crate::conns::disconnect(s, again));
+}
+
+#[test]
+fn a_draft_binds_again_to_the_same_container_on_the_same_daemon() {
+    let mut rt = runtime();
+    let first = docker_connection(&mut rt, "unix:///a.sock");
+    let tab = rt.state.active_tab;
+    rt.update(move |s, _| {
+        s.query_mut(tab).unwrap().set_text("select 1");
+        crate::conns::disconnect(s, first);
+    });
+    let again = docker_connection(&mut rt, "unix:///a.sock");
+    assert_eq!(rt.state.query(tab).unwrap().conn, Some(again));
+}
+
+fn restore(rt: &mut Runtime<App>, drafts: Vec<Draft>) -> Vec<TabId> {
+    let before = rt.state.tabs.len();
+    rt.update(move |s, _| {
+        s.prefs.state.restore_drafts = true;
+        s.prefs.state.drafts = drafts;
+        crate::tabs::restore_drafts(s);
+    });
+    rt.state.tabs[before..].iter().map(|t| t.id).collect()
+}
+
+fn draft(sql: &str, target: DraftTarget) -> Draft {
+    Draft {
+        title: "Restored".into(),
+        sql: sql.into(),
+        target: Some(target),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_restored_saved_query_is_resolved_by_the_store() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.store
+            .save_named_query("daily", "select 1", None)
+            .expect("save the query");
+    });
+    let by_name = |name: &str| DraftTarget::SavedQuery {
+        name: name.into(),
+        engine: None,
+    };
+    let tabs = restore(
+        &mut rt,
+        vec![
+            draft("select 2", by_name("daily")),
+            draft("select 3", by_name("gone")),
+            draft(
+                "select 1",
+                DraftTarget::SavedQueryKey {
+                    key: "global::daily".into(),
+                },
+            ),
+        ],
+    );
+    let edited = rt.state.query(tabs[0]).unwrap();
+    assert!(matches!(
+        &edited.target,
+        Some(SaveTarget::Saved { key, name }) if key == "global::daily" && name == "daily"
+    ));
+    assert_eq!(edited.text(), "select 2", "the draft's text is kept");
+    assert!(edited.is_modified());
+    assert!(rt.state.query(tabs[1]).unwrap().target.is_none(), "gone");
+    let same = rt.state.query(tabs[2]).unwrap();
+    assert!(matches!(&same.target, Some(SaveTarget::Saved { name, .. }) if name == "daily"));
+    assert!(!same.is_modified());
+}
+
+#[test]
+fn a_restored_file_binds_only_once_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.sql");
+    std::fs::write(&file, "select 1").unwrap();
+    let huge = dir.path().join("dump.sql");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
+    let mut rt = runtime();
+    let target = |path: &std::path::Path| DraftTarget::File { path: path.into() };
+    let tabs = restore(
+        &mut rt,
+        vec![
+            draft("select 2", target(&file)),
+            draft("select 3", target(&dir.path().join("missing.sql"))),
+            draft("select 4", target(&huge)),
+        ],
+    );
+    let q = rt.state.query(tabs[0]).unwrap();
+    assert_eq!(q.text(), "select 2", "the text is there at once");
+    assert!(q.target.is_none(), "the file is not read on the UI thread");
+    assert!(q.draft_target().is_some(), "and the draft keeps its file");
+    let ids = tabs.clone();
+    wait(&mut rt, "the files", move |s| {
+        ids.iter()
+            .all(|id| s.query(*id).is_some_and(|q| q.pending_file.is_none()))
+    });
+    let q = rt.state.query(tabs[0]).unwrap();
+    assert!(matches!(&q.target, Some(SaveTarget::File(path)) if *path == file));
+    assert!(q.is_modified());
+    assert!(rt.state.query(tabs[1]).unwrap().target.is_none());
+    assert!(rt.state.query(tabs[2]).unwrap().target.is_none());
+}
+
+#[test]
+fn an_opened_file_lands_where_the_open_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.sql");
+    std::fs::write(&file, "select 1").unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    let conn = rt.state.conns[0].id;
+    let path = file.clone();
+    rt.update(move |s, _| {
+        let to = crate::files::destination(s);
+        // The user moves on while the file is chosen and read
+        crate::tabs::show_home(s);
+        crate::files::load(s, path, to);
+    });
+    wait(&mut rt, "the file", move |s| {
+        s.query(tab).is_some_and(|q| q.target.is_some())
+    });
+    let q = rt.state.query(tab).unwrap();
+    assert_eq!((q.text(), q.conn), ("select 1", Some(conn)));
 }

@@ -181,6 +181,8 @@ pub fn retry_describe(s: &mut App, id: ConnectionId, name: &str) {
 /// Close a connection: its query tabs keep their text (unbound), its table
 /// tabs close.
 pub fn disconnect(s: &mut App, id: ConnectionId) {
+    // While the connection is still known: its tabs remember it
+    crate::tabs::sync_bindings(s);
     let Some(pos) = s.conns.iter().position(|c| c.id == id) else {
         return;
     };

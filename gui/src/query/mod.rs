@@ -12,8 +12,10 @@ pub mod toolbar;
 
 use crate::app::App;
 use crate::prefs::Prefs;
+use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
 use dbcrust_gui_core::gui_state::DraftTarget;
 use dbcrust_gui_core::statements::{SplitConfig, StatementIndex};
+use dbcrust_gui_core::store::ConfigStore;
 use dbcrust_gui_core::types::{ExplainRaw, ResultSet};
 use dbcrust_gui_core::{ConnectionId, DatabaseType, GuiError, RequestId, TabId};
 use rune::{Cx, El, TextEdit, col};
@@ -93,6 +95,10 @@ pub struct QueryTab {
     /// `display_url` of the connection this tab belongs to, kept while it
     /// is closed so the tab binds again when it reopens.
     pub conn_key: Option<String>,
+    /// Which connection that was, see [`crate::tabs::fingerprint`].
+    pub conn_print: Option<String>,
+    /// A restored draft's `.sql` file, not yet read again.
+    pub pending_file: Option<PathBuf>,
     pub editor: TextEdit,
     pub renaming: Option<TextEdit>,
     pub running: Option<Running>,
@@ -131,6 +137,8 @@ impl QueryTab {
             title,
             conn,
             conn_key,
+            conn_print: None,
+            pending_file: None,
             editor,
             renaming: None,
             running: None,
@@ -214,25 +222,44 @@ impl QueryTab {
             Some(SaveTarget::Saved { key, .. }) => {
                 Some(DraftTarget::SavedQueryKey { key: key.clone() })
             }
-            None => None,
+            None => self
+                .pending_file
+                .clone()
+                .map(|path| DraftTarget::File { path }),
         }
     }
 
-    pub fn restore_target(&mut self, target: DraftTarget) {
-        self.target = match target {
+    /// Bind a restored draft where it saved. The text is the draft's: only
+    /// what it compares with comes from the target. A saved query that is
+    /// gone leaves the tab unbound; a file is checked later
+    /// ([`crate::files::check_restored_file`]).
+    pub fn restore_target(&mut self, target: DraftTarget, store: &ConfigStore) {
+        let saved = match target {
             DraftTarget::File { path } => {
-                self.saved_text = std::fs::read_to_string(&path).ok();
-                Some(SaveTarget::File(path))
+                self.pending_file = Some(path);
+                return;
             }
-            DraftTarget::SavedQuery { name, .. } => Some(SaveTarget::Saved {
-                key: name.clone(),
-                name,
-            }),
-            DraftTarget::SavedQueryKey { key } => Some(SaveTarget::Saved {
-                name: key.clone(),
-                key,
-            }),
+            DraftTarget::SavedQueryKey { key } => store.saved_query(&key),
+            DraftTarget::SavedQuery { name, engine } => {
+                let legacy = engine.is_none().then(|| format!("legacy::{name}"));
+                let scope = engine.map_or(NamedQueryScope::Global, NamedQueryScope::DatabaseType);
+                let key = NamedQueriesStorage::generate_key(&name, &scope);
+                store
+                    .saved_query(&key)
+                    .or_else(|| store.saved_query(&legacy?))
+            }
         };
+        let Some(saved) = saved else { return };
+        // Saved queries are stored trimmed
+        self.saved_text = Some(if self.text().trim() == saved.query.trim() {
+            self.text().to_string()
+        } else {
+            saved.query
+        });
+        self.target = Some(SaveTarget::Saved {
+            key: saved.key,
+            name: saved.name,
+        });
     }
 
     /// Replace the whole text (undoable).
