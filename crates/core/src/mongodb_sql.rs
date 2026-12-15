@@ -75,12 +75,22 @@ pub struct MongoSelect {
     pub skip: Option<u64>,
     /// `LIMIT n` as written (`Some(0)` is possible); `None` = the default.
     pub limit: Option<u64>,
+    /// `SELECT count(*)`: one row holding the number of documents the filter
+    /// matches (no projection, sort, skip or limit).
+    pub count: bool,
 }
 
 /// Translate one `SELECT` statement.
 pub fn translate(sql: &str) -> Result<MongoSelect> {
-    let mut statements = Parser::parse_sql(&GenericDialect {}, sql)
-        .map_err(|e| MongoSqlError::new(format!("cannot parse the SELECT: {e}")))?;
+    let mut statements = Parser::parse_sql(&GenericDialect {}, sql).map_err(|e| {
+        let hint = if has_unquoted_odd_name(sql) {
+            "; a collection or field name with `-` or starting with a digit needs double \
+             quotes, e.g. FROM \"my-coll\""
+        } else {
+            ""
+        };
+        MongoSqlError::new(format!("cannot parse the SELECT: {e}{hint}"))
+    })?;
     let statement = match statements.len() {
         1 => statements.remove(0),
         0 => return Err(MongoSqlError::new("empty statement")),
@@ -120,10 +130,59 @@ fn has_limit_all(sql: &str) -> bool {
     false
 }
 
+/// Whether the text holds a name the parser reads as something else: a word
+/// joined to the next one with `-` (`my-coll`), or a number glued to letters
+/// or underscores (`2024_logs`).
+fn has_unquoted_odd_name(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return false;
+    };
+    tokens.windows(2).any(|pair| match pair {
+        [Token::Word(word), Token::Minus] if word.quote_style.is_none() => true,
+        [Token::Number(..), Token::Word(word)] if word.quote_style.is_none() => true,
+        _ => false,
+    })
+}
+
+/// Whether the select list is exactly `count(*)`: then the query is one count
+/// of the filter's matches. Any other use of an aggregate is refused.
+fn count_star(select: &Select) -> Result<bool> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let [SelectItem::UnnamedExpr(Expr::Function(function))] = select.projection.as_slice() else {
+        return Ok(false);
+    };
+    if is_user_keyword(function) {
+        return Ok(false);
+    }
+    let plain = function.name.0.len() == 1
+        && function.name.to_string().eq_ignore_ascii_case("count")
+        && function.filter.is_none()
+        && function.null_treatment.is_none()
+        && function.over.is_none()
+        && function.within_group.is_empty()
+        && matches!(function.parameters, FunctionArguments::None);
+    let star = matches!(
+        &function.args,
+        FunctionArguments::List(list)
+            if list.duplicate_treatment.is_none()
+                && list.clauses.is_empty()
+                && matches!(list.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
+    );
+    if plain && star {
+        Ok(true)
+    } else {
+        Err(MongoSqlError::new(
+            "only SELECT count(*) FROM <collection> [WHERE …] is supported as an aggregate; \
+             for anything else use db.<collection>.aggregate([...])",
+        ))
+    }
+}
+
 fn unsupported<T>(what: &str) -> Result<T> {
     Err(MongoSqlError::new(format!(
         "{what} is not supported for MongoDB (supported: SELECT fields FROM collection \
-         [WHERE …] [ORDER BY …] [LIMIT n] [OFFSET m])"
+         [WHERE …] [ORDER BY …] [LIMIT n] [OFFSET m], and SELECT count(*) FROM collection \
+         [WHERE …]; for aggregates, grouping and joins use db.<collection>.aggregate([...]))"
     )))
 }
 
@@ -150,11 +209,19 @@ fn translate_query(query: &Query) -> Result<MongoSelect> {
     check_select(select)?;
 
     let collection = collection_name(select)?;
-    let projection = projection(select)?;
+    let count_only = count_star(select)?;
+    if count_only && (query.order_by.is_some() || query.limit_clause.is_some()) {
+        return unsupported("ORDER BY / LIMIT / OFFSET together with count(*)");
+    }
+    let projection = if count_only {
+        None
+    } else {
+        projection(select, &collection)?
+    };
     let filter = select
         .selection
         .as_ref()
-        .map(|expr| filter(expr).map(|value| value.to_string()))
+        .map(|expr| filter(expr, &collection).map(|value| value.to_string()))
         .transpose()?;
 
     let sort = match &query.order_by {
@@ -174,7 +241,7 @@ fn translate_query(query: &Query) -> Result<MongoSelect> {
                 if item.with_fill.is_some() {
                     return unsupported("WITH FILL");
                 }
-                let name = field(&item.expr, "ORDER BY")?;
+                let name = field(&item.expr, "ORDER BY", &collection)?;
                 let direction = if item.options.asc == Some(false) {
                     -1
                 } else {
@@ -224,6 +291,7 @@ fn translate_query(query: &Query) -> Result<MongoSelect> {
         sort,
         skip,
         limit,
+        count: count_only,
     })
 }
 
@@ -321,7 +389,7 @@ fn collection_name(select: &Select) -> Result<String> {
     Ok(collection)
 }
 
-fn projection(select: &Select) -> Result<Option<String>> {
+fn projection(select: &Select, collection: &str) -> Result<Option<String>> {
     if let [SelectItem::Wildcard(options)] = select.projection.as_slice() {
         if options.opt_ilike.is_some()
             || options.opt_exclude.is_some()
@@ -337,7 +405,7 @@ fn projection(select: &Select) -> Result<Option<String>> {
     for item in &select.projection {
         match item {
             SelectItem::UnnamedExpr(expr) => {
-                let name = field(expr, "the select list")?;
+                let name = field(expr, "the select list", collection)?;
                 if fields.contains(&name) {
                     return Err(MongoSqlError::new(format!("`{name}` is selected twice")));
                 }
@@ -392,15 +460,41 @@ fn count(expr: &Expr, clause: &str) -> Result<u64> {
 
 // -- fields and literals --------------------------------------------------------
 
-/// A field path from an identifier or a dotted identifier.
-fn field(expr: &Expr, context: &str) -> Result<String> {
+/// A field path from an identifier or a dotted identifier. A path that starts
+/// with the collection's own name, as in `users.name` for `FROM users`, is
+/// that collection's column `name` (a field called like the collection is
+/// `users.users.name`).
+fn field(expr: &Expr, context: &str, collection: &str) -> Result<String> {
     let name = match expr {
         Expr::Identifier(ident) => ident.value.clone(),
-        Expr::CompoundIdentifier(parts) => parts
-            .iter()
-            .map(|part| part.value.as_str())
-            .collect::<Vec<_>>()
-            .join("."),
+        Expr::CompoundIdentifier(parts) => {
+            let parts: Vec<&str> = parts.iter().map(|part| part.value.as_str()).collect();
+            let qualifier: Vec<&str> = collection.split('.').collect();
+            let unqualified = parts
+                .strip_prefix(qualifier.as_slice())
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&parts);
+            unqualified.join(".")
+        }
+        // `user` and `current_user` are keywords the parser reads as
+        // functions; as fields they are plain names.
+        Expr::Function(function) if is_user_keyword(function) => function.name.to_string(),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Minus,
+            right,
+        } if is_field(left) && is_field(right) => {
+            return Err(MongoSqlError::new(format!(
+                "{context} accepts field names only; a name with `-` needs double quotes \
+                 (\"my-field\"), otherwise it reads as a subtraction"
+            )));
+        }
+        Expr::Function(_) => {
+            return Err(MongoSqlError::new(format!(
+                "{context} accepts field names only (no functions; for aggregates use \
+                 db.<collection>.aggregate([...]))"
+            )));
+        }
         _ => {
             return Err(MongoSqlError::new(format!(
                 "{context} accepts field names only (no expressions, functions or literals)"
@@ -409,6 +503,17 @@ fn field(expr: &Expr, context: &str) -> Result<String> {
     };
     check_field(&name)?;
     Ok(name)
+}
+
+/// `USER` / `CURRENT_USER` written without parentheses.
+fn is_user_keyword(function: &sqlparser::ast::Function) -> bool {
+    use sqlparser::ast::FunctionArguments;
+    let name = function.name.to_string();
+    matches!(function.args, FunctionArguments::None)
+        && function.name.0.len() == 1
+        && function.over.is_none()
+        && function.filter.is_none()
+        && (name.eq_ignore_ascii_case("user") || name.eq_ignore_ascii_case("current_user"))
 }
 
 fn check_field(name: &str) -> Result<()> {
@@ -428,7 +533,11 @@ fn check_field(name: &str) -> Result<()> {
 }
 
 fn is_field(expr: &Expr) -> bool {
-    matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Function(function) => is_user_keyword(function),
+        _ => false,
+    }
 }
 
 fn literal(expr: &Expr, field: &str) -> Result<Json> {
@@ -476,6 +585,15 @@ fn number(text: &str, negative: bool) -> Result<Json> {
     if let Ok(n) = signed.parse::<i64>() {
         return Ok(json!(n));
     }
+    // An integer literal that does not fit 64 bits would silently become an
+    // inexact double: refuse it (write 1e30 or 123456789012345678901.0 for a
+    // decimal).
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MongoSqlError::new(format!(
+            "`{text}` does not fit in a 64-bit integer (write it with a decimal point or as \
+             a 'string' if a decimal or text is meant)"
+        )));
+    }
     match signed.parse::<f64>() {
         Ok(n)
             if n.is_finite()
@@ -500,22 +618,22 @@ fn string_value(field: &str, text: &str) -> Json {
 
 // -- conditions -----------------------------------------------------------------
 
-fn filter(expr: &Expr) -> Result<Json> {
+fn filter(expr: &Expr, collection: &str) -> Result<Json> {
     match expr {
-        Expr::Nested(inner) => filter(inner),
+        Expr::Nested(inner) => filter(inner, collection),
         Expr::BinaryOp { left, op, right } => match op {
-            BinaryOperator::And => combine("$and", expr),
-            BinaryOperator::Or => combine("$or", expr),
+            BinaryOperator::And => combine("$and", expr, collection),
+            BinaryOperator::Or => combine("$or", expr, collection),
             BinaryOperator::Eq
             | BinaryOperator::NotEq
             | BinaryOperator::Gt
             | BinaryOperator::GtEq
             | BinaryOperator::Lt
-            | BinaryOperator::LtEq => comparison(left, op, right),
-            BinaryOperator::PGRegexMatch => regex(left, right, false, false),
-            BinaryOperator::PGRegexIMatch => regex(left, right, true, false),
-            BinaryOperator::PGRegexNotMatch => regex(left, right, false, true),
-            BinaryOperator::PGRegexNotIMatch => regex(left, right, true, true),
+            | BinaryOperator::LtEq => comparison(left, op, right, collection),
+            BinaryOperator::PGRegexMatch => regex(left, right, false, false, collection),
+            BinaryOperator::PGRegexIMatch => regex(left, right, true, false, collection),
+            BinaryOperator::PGRegexNotMatch => regex(left, right, false, true, collection),
+            BinaryOperator::PGRegexNotIMatch => regex(left, right, true, true, collection),
             other => Err(MongoSqlError::new(format!(
                 "operator `{other}` is not supported in WHERE"
             ))),
@@ -523,13 +641,13 @@ fn filter(expr: &Expr) -> Result<Json> {
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
-        } => Ok(json!({ "$nor": [filter(expr)?] })),
+        } => Ok(json!({ "$nor": [filter(expr, collection)?] })),
         Expr::InList {
             expr,
             list,
             negated,
         } => {
-            let name = field(expr, "IN")?;
+            let name = field(expr, "IN", collection)?;
             if list.is_empty() {
                 return Err(MongoSqlError::new("IN needs at least one value"));
             }
@@ -546,7 +664,7 @@ fn filter(expr: &Expr) -> Result<Json> {
             low,
             high,
         } => {
-            let name = field(expr, "BETWEEN")?;
+            let name = field(expr, "BETWEEN", collection)?;
             let range = json!({ name.clone(): {
                 "$gte": literal(low, &name)?,
                 "$lte": literal(high, &name)?,
@@ -558,11 +676,11 @@ fn filter(expr: &Expr) -> Result<Json> {
             })
         }
         Expr::IsNull(expr) => {
-            let name = field(expr, "IS NULL")?;
+            let name = field(expr, "IS NULL", collection)?;
             Ok(json!({ "$or": [{ name.clone(): null }, { name: { "$exists": false } }] }))
         }
         Expr::IsNotNull(expr) => {
-            let name = field(expr, "IS NOT NULL")?;
+            let name = field(expr, "IS NOT NULL", collection)?;
             Ok(json!({ name: { "$exists": true, "$ne": null } }))
         }
         Expr::Like {
@@ -582,7 +700,7 @@ fn filter(expr: &Expr) -> Result<Json> {
             if *any || escape_char.is_some() {
                 return Err(MongoSqlError::new("LIKE ANY / ESCAPE is not supported"));
             }
-            let name = field(expr, "LIKE")?;
+            let name = field(expr, "LIKE", collection)?;
             let Expr::Value(value) = pattern.as_ref() else {
                 return Err(MongoSqlError::new("LIKE needs a 'quoted pattern'"));
             };
@@ -599,7 +717,7 @@ fn filter(expr: &Expr) -> Result<Json> {
 }
 
 /// `a AND b AND c` -> `{"$and": [a, b, c]}`, flattening the same operator.
-fn combine(key: &str, expr: &Expr) -> Result<Json> {
+fn combine(key: &str, expr: &Expr, collection: &str) -> Result<Json> {
     fn collect<'a>(expr: &'a Expr, op: &BinaryOperator, out: &mut Vec<&'a Expr>) {
         match expr {
             Expr::BinaryOp {
@@ -622,12 +740,12 @@ fn combine(key: &str, expr: &Expr) -> Result<Json> {
     collect(expr, &op, &mut operands);
     let parts = operands
         .into_iter()
-        .map(filter)
+        .map(|operand| filter(operand, collection))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({ key: parts }))
 }
 
-fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Json> {
+fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr, collection: &str) -> Result<Json> {
     // `5 < age` reads as `age > 5`
     let (name_expr, value_expr, op) = if is_field(left) {
         (left, right, op.clone())
@@ -641,11 +759,19 @@ fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Json> {
         };
         (right, left, flipped)
     } else {
+        let hyphenated = |expr: &Expr| {
+            matches!(expr, Expr::BinaryOp { left, op: BinaryOperator::Minus, right }
+                if is_field(left) && is_field(right))
+        };
         return Err(MongoSqlError::new(
-            "a comparison needs a field on one side (a literal compared with a literal is not supported)",
+            if hyphenated(left) || hyphenated(right) {
+                "a name with `-` needs double quotes (\"my-field\"), otherwise it reads as a subtraction"
+            } else {
+                "a comparison needs a field on one side (a literal compared with a literal is not supported)"
+            },
         ));
     };
-    let name = field(name_expr, "WHERE")?;
+    let name = field(name_expr, "WHERE", collection)?;
     let value = literal(value_expr, &name)?;
     let operator = match op {
         BinaryOperator::Eq => return Ok(json!({ name: value })),
@@ -658,8 +784,14 @@ fn comparison(left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Json> {
     Ok(json!({ name: { operator: value } }))
 }
 
-fn regex(left: &Expr, right: &Expr, insensitive: bool, negated: bool) -> Result<Json> {
-    let name = field(left, "a regex match")?;
+fn regex(
+    left: &Expr,
+    right: &Expr,
+    insensitive: bool,
+    negated: bool,
+    collection: &str,
+) -> Result<Json> {
+    let name = field(left, "a regex match", collection)?;
     let Expr::Value(value) = right else {
         return Err(MongoSqlError::new("a regex match needs a 'quoted pattern'"));
     };
@@ -924,7 +1056,6 @@ mod tests {
     // clauses that would be ignored
     #[case("SELECT DISTINCT a FROM t")]
     #[case("SELECT a, COUNT(*) FROM t GROUP BY a")]
-    #[case("SELECT COUNT(*) FROM t")]
     #[case("SELECT a FROM t GROUP BY a HAVING a > 1")]
     #[case("SELECT * FROM a JOIN b ON a.x = b.x")]
     #[case("SELECT * FROM a, b")]
@@ -987,5 +1118,137 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("IS NULL"), "{error}");
+    }
+
+    #[test]
+    fn user_and_current_user_are_field_names() {
+        let s = select(
+            "SELECT user, current_user FROM sessions WHERE user = 'ada' ORDER BY current_user",
+        );
+        assert_eq!(
+            serde_json::from_str::<Json>(&s.projection.unwrap()).unwrap(),
+            json!({"user": 1, "current_user": 1, "_id": 0})
+        );
+        assert_eq!(
+            serde_json::from_str::<Json>(&s.filter.unwrap()).unwrap(),
+            json!({"user": "ada"})
+        );
+        assert_eq!(s.sort.unwrap(), r#"{"current_user":1}"#);
+        // other niladic keywords stay refused: they are not field names
+        assert!(translate("SELECT current_date FROM sessions").is_err());
+    }
+
+    #[rstest]
+    #[case("SELECT users.name FROM users", Some(r#"{"name":1,"_id":0}"#), None)]
+    #[case("SELECT * FROM users WHERE users.age > 3", None, Some(json!({"age": {"$gt": 3}})))]
+    #[case("SELECT * FROM users ORDER BY users.name", None, None)]
+    // a field that is called like the collection is reached through the qualifier
+    #[case(
+        "SELECT users.users.name FROM users",
+        Some(r#"{"users.name":1,"_id":0}"#),
+        None
+    )]
+    #[case(
+        "SELECT events.archive.kind FROM events.archive",
+        Some(r#"{"kind":1,"_id":0}"#),
+        None
+    )]
+    // a qualifier that is not the collection is a nested path
+    #[case(
+        "SELECT profile.city FROM users",
+        Some(r#"{"profile.city":1,"_id":0}"#),
+        None
+    )]
+    // no field after it: it is a field
+    #[case("SELECT users FROM users", Some(r#"{"users":1,"_id":0}"#), None)]
+    fn a_column_qualified_by_the_collection_is_that_column(
+        #[case] sql: &str,
+        #[case] projection: Option<&str>,
+        #[case] filter: Option<Json>,
+    ) {
+        let s = select(sql);
+        assert_eq!(s.projection.as_deref(), projection);
+        if let Some(filter) = filter {
+            assert_eq!(
+                serde_json::from_str::<Json>(&s.filter.unwrap()).unwrap(),
+                filter
+            );
+        }
+        if sql.contains("ORDER BY") {
+            assert_eq!(s.sort.as_deref(), Some(r#"{"name":1}"#));
+        }
+    }
+
+    #[rstest]
+    #[case("SELECT * FROM c WHERE n = 9223372036854775808")]
+    #[case("SELECT * FROM c WHERE n = 12345678901234567890")]
+    #[case("SELECT * FROM c WHERE n > -9223372036854775809")]
+    #[case("SELECT * FROM c WHERE n IN (1, 99999999999999999999)")]
+    fn integers_beyond_64_bits_are_errors_not_rounded(#[case] sql: &str) {
+        let error = translate(sql).expect_err("out of range").to_string();
+        assert!(error.contains("64-bit"), "{error}");
+    }
+
+    #[rstest]
+    #[case("SELECT * FROM c WHERE n = 9223372036854775807", json!({"n": 9223372036854775807_i64}))]
+    #[case("SELECT * FROM c WHERE n = -9223372036854775808", json!({"n": -9223372036854775808_i64}))]
+    #[case("SELECT * FROM c WHERE n < 1e30", json!({"n": {"$lt": 1e30}}))]
+    #[case("SELECT * FROM c WHERE n < 12345678901234567890.5", json!({"n": {"$lt": 12345678901234567890.5}}))]
+    fn integers_at_the_limit_and_decimals_still_work(#[case] sql: &str, #[case] expected: Json) {
+        assert_eq!(filter_of(sql), expected);
+    }
+
+    #[rstest]
+    #[case("SELECT * FROM my-coll")]
+    #[case("SELECT * FROM 2024_logs")]
+    #[case("SELECT * FROM logs-2024 WHERE a = 1")]
+    #[case("SELECT my-field FROM c")]
+    #[case("SELECT * FROM c WHERE my-field = 1")]
+    #[case("SELECT * FROM c ORDER BY my-field")]
+    fn names_that_are_not_plain_identifiers_suggest_double_quotes(#[case] sql: &str) {
+        let error = translate(sql).expect_err("not an identifier").to_string();
+        assert!(error.contains("double quotes"), "{sql}: {error}");
+    }
+
+    #[test]
+    fn double_quoted_names_are_accepted() {
+        assert_eq!(select("SELECT * FROM \"my-coll\"").collection, "my-coll");
+        assert_eq!(
+            select("SELECT * FROM \"2024_logs\"").collection,
+            "2024_logs"
+        );
+        assert_eq!(
+            select("SELECT \"my-field\" FROM c").projection.as_deref(),
+            Some(r#"{"my-field":1,"_id":0}"#)
+        );
+    }
+
+    #[test]
+    fn count_star_is_one_count_of_the_filter() {
+        let s = select("SELECT count(*) FROM orders WHERE status = 'open' AND total > 5");
+        assert!(s.count);
+        assert_eq!(s.collection, "orders");
+        assert_eq!(
+            serde_json::from_str::<Json>(&s.filter.unwrap()).unwrap(),
+            json!({"$and": [{"status": "open"}, {"total": {"$gt": 5}}]})
+        );
+        assert!(select("SELECT COUNT(*) FROM orders").count);
+        assert!(!select("SELECT * FROM orders").count);
+    }
+
+    #[rstest]
+    #[case("SELECT count(*), status FROM orders")]
+    #[case("SELECT status, count(*) FROM orders")]
+    #[case("SELECT count(status) FROM orders")]
+    #[case("SELECT count(DISTINCT status) FROM orders")]
+    #[case("SELECT count(*) AS n FROM orders")]
+    #[case("SELECT count(*) FROM orders GROUP BY status")]
+    #[case("SELECT count(*) FROM orders ORDER BY status")]
+    #[case("SELECT count(*) FROM orders LIMIT 1")]
+    #[case("SELECT sum(total) FROM orders")]
+    #[case("SELECT max(total) FROM orders")]
+    fn every_other_aggregate_form_is_refused_and_points_at_aggregate(#[case] sql: &str) {
+        let error = translate(sql).expect_err("not supported").to_string();
+        assert!(error.contains("aggregate"), "{sql}: {error}");
     }
 }
