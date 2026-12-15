@@ -158,6 +158,18 @@ impl ConnectionSpec {
         self.scheme.as_deref() == Some("mongodb+srv")
     }
 
+    /// `mongodb+srv` implies TLS, but the driver reads only the options:
+    /// write what it implies, so that the connection is never silently plain.
+    pub fn make_srv_tls_explicit(&mut self) {
+        let said = self
+            .options
+            .iter()
+            .any(|(key, _)| matches!(key.to_ascii_lowercase().as_str(), "ssl" | "tls"));
+        if self.is_mongo_srv() && !said {
+            self.options.push(("tls".to_string(), "true".to_string()));
+        }
+    }
+
     /// TLS as the scheme itself spells it (`rediss`, `libsql+http`…); `None`
     /// when the scheme says nothing about it.
     fn scheme_tls(&self) -> Option<bool> {
@@ -198,13 +210,6 @@ impl ConnectionSpec {
     pub fn tls_enabled(&self) -> bool {
         if let Some(tls) = self.scheme_tls() {
             return tls;
-        }
-        if self.is_mongo_srv() {
-            // `mongodb+srv` encrypts unless told otherwise
-            return !self.options.iter().any(|(key, value)| {
-                matches!(key.to_ascii_lowercase().as_str(), "ssl" | "tls")
-                    && value.eq_ignore_ascii_case("false")
-            });
         }
         if self.engine == DatabaseType::SqlServer {
             // SQL Server encrypts unless the URL says `encrypt=false`
@@ -284,9 +289,8 @@ impl ConnectionSpec {
                 !matches!(k.to_ascii_lowercase().as_str(), "ssl" | "tls" | "secure")
             });
             if self.is_mongo_srv() {
-                if !enabled {
-                    self.options.push((key.to_string(), "false".to_string()));
-                }
+                // The driver reads the option, not the scheme: always say it
+                self.options.push((key.to_string(), enabled.to_string()));
             } else if enabled && self.scheme_tls().is_none() {
                 self.options.push((key.to_string(), "true".to_string()));
             }
@@ -575,13 +579,26 @@ fn render_url(spec: &ConnectionSpec, secret: Secret) -> String {
         spec.options
             .iter()
             .filter(|(key, _)| !key.is_empty())
-            .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value))),
+            .map(|(key, value)| query_pair(key, value, secret)),
     );
     if !query.is_empty() {
         url.push('?');
         url.push_str(&query.join("&"));
     }
     url
+}
+
+/// `key=value` of a query, with a secret value behind the mask for display.
+fn query_pair(key: &str, value: &str, secret: Secret) -> String {
+    let hidden = secret == Secret::Mask
+        && !value.is_empty()
+        && dbcrust_core::password_sanitizer::is_secret_key(key);
+    let value = if hidden {
+        PASSWORD_MASK.to_string()
+    } else {
+        percent_encode(value)
+    };
+    format!("{}={value}", percent_encode(key))
 }
 
 /// `docker://[user[:password]@]container[/database]`. The parts are written
@@ -622,7 +639,7 @@ fn render_docker_url(spec: &DockerSpec, secret: Secret) -> String {
         .filter(|(key, _)| !key.is_empty())
         // What is shown never carries a secret-looking option
         .filter(|(key, _)| secret == Secret::Reveal || !looks_secret(key))
-        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+        .map(|(key, value)| query_pair(key, value, secret))
         .collect();
     if spec.use_tls {
         query.push("ssl=true".to_string());
@@ -912,49 +929,86 @@ pub fn check_unmasked_password(url: &str, password: &str) -> Result<(), String> 
     }
 }
 
+/// Where a hidden secret of a pasted URL was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretSlot {
+    /// The userinfo password.
+    Password,
+    /// The value of this query option.
+    Option(String),
+}
+
+/// The secrets [`mask_secrets`] took, as written, each with its place.
+pub type Secrets = Vec<(SecretSlot, String)>;
+
 /// Hide every secret of a pasted URL (the userinfo password and
 /// secret-looking query values) behind [`PASSWORD_MASK`]. Returns the URL to
-/// show and the secrets, as written, for [`restore_secrets`].
-pub fn mask_secrets(url: &str) -> (String, Vec<String>) {
+/// show and the secrets for [`restore_secrets`].
+pub fn mask_secrets(url: &str) -> (String, Secrets) {
     let mut masked = url.to_string();
-    let mut secrets = Vec::new();
+    let mut secrets = Secrets::new();
     if let Some(range) = password_range(&masked)
         && !range.is_empty()
+        && &masked[range.clone()] != PASSWORD_MASK
     {
-        secrets.push(masked[range.clone()].to_string());
+        secrets.push((SecretSlot::Password, masked[range.clone()].to_string()));
         masked.replace_range(range, PASSWORD_MASK);
     }
-    let Some(start) = masked.find('?') else {
-        return (masked, secrets);
-    };
-    let query = masked
-        .split_off(start + 1)
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, value))
-                if !value.is_empty()
-                    && dbcrust_core::password_sanitizer::is_secret_key(&percent_decode(key)) =>
-            {
-                secrets.push(value.to_string());
-                format!("{key}={PASSWORD_MASK}")
-            }
-            _ => pair.to_string(),
+    let masked = map_query(masked, |key, value| {
+        let decoded = percent_decode(key);
+        let secret = !value.is_empty()
+            && value != PASSWORD_MASK
+            && dbcrust_core::password_sanitizer::is_secret_key(&decoded);
+        secret.then(|| {
+            secrets.push((SecretSlot::Option(decoded), value.to_string()));
+            PASSWORD_MASK.to_string()
         })
-        .collect::<Vec<_>>()
-        .join("&");
-    masked.push_str(&query);
+    });
     (masked, secrets)
 }
 
-/// Put the secrets [`mask_secrets`] took back where the mask still stands.
-pub fn restore_secrets(masked: &str, secrets: &[String]) -> String {
-    let mut secrets = secrets.iter();
-    let mut pieces = masked.split(PASSWORD_MASK);
-    let mut url = pieces.next().unwrap_or_default().to_string();
-    for piece in pieces {
-        url.push_str(secrets.next().map_or(PASSWORD_MASK, String::as_str));
-        url.push_str(piece);
+/// Put each secret [`mask_secrets`] took back where it was, if the mask still
+/// stands there. A mask anywhere else stays: its value has to be given again.
+pub fn restore_secrets(masked: &str, secrets: &[(SecretSlot, String)]) -> String {
+    let mut url = masked.to_string();
+    let mut left: Vec<Option<&(SecretSlot, String)>> = secrets.iter().map(Some).collect();
+    let mut take = |slot: &SecretSlot| {
+        left.iter_mut()
+            .find(|secret| secret.is_some_and(|(at, _)| at == slot))
+            .and_then(Option::take)
+            .map(|(_, secret)| secret.clone())
+    };
+    if let Some(range) = password_range(&url)
+        && &url[range.clone()] == PASSWORD_MASK
+        && let Some(password) = take(&SecretSlot::Password)
+    {
+        url.replace_range(range, &password);
     }
+    map_query(url, |key, value| {
+        (value == PASSWORD_MASK)
+            .then(|| take(&SecretSlot::Option(percent_decode(key))))
+            .flatten()
+    })
+}
+
+/// `url` with the query values `change` gives a new text for.
+fn map_query(mut url: String, mut change: impl FnMut(&str, &str) -> Option<String>) -> String {
+    let Some(start) = url.find('?') else {
+        return url;
+    };
+    let query = url
+        .split_off(start + 1)
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => match change(key, value) {
+                Some(value) => format!("{key}={value}"),
+                None => pair.to_string(),
+            },
+            None => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    url.push_str(&query);
     url
 }
 
@@ -1368,7 +1422,12 @@ pub fn import_target(input: &str, home: Option<&str>, cwd: Option<&str>) -> Resu
         input.contains("://") || input.contains('@') || detect_file_engine(path).is_some();
     let normalized = normalize_target(input, home, cwd);
     match parse_target(&normalized).filter(|_| recognisable) {
-        Some(target) => Ok(target),
+        Some(mut target) => {
+            if let Target::Database(spec) = &mut target {
+                spec.make_srv_tls_explicit();
+            }
+            Ok(target)
+        }
         None => Err(
             "That isn't a connection URL DBCrust recognises. Try postgres://, mysql://, \
              sqlite://, mongodb://, clickhouse://, docker:// or vault://, or the path of a \
@@ -1486,7 +1545,8 @@ mod tests {
     #[case("redis://h", false, "redis://h?tls=true")]
     #[case("influxdb3s://h", true, "influxdb3://h")]
     #[case("libsql+http://localhost", false, "libsql://localhost")]
-    #[case("mongodb+srv://h", true, "mongodb+srv://h?tls=false")]
+    #[case("mongodb+srv://h?tls=true", true, "mongodb+srv://h?tls=false")]
+    #[case("mongodb+srv://h", false, "mongodb+srv://h?tls=true")]
     fn the_tls_switch_agrees_with_the_scheme(
         #[case] url: &str,
         #[case] enabled: bool,
@@ -1508,7 +1568,45 @@ mod tests {
             "libsql://user:••••••••@host/ns?authToken=••••••••&tls=true"
         );
         assert_eq!(restore_secrets(&masked, &secrets), url);
-        assert_eq!(mask_secrets("redis://host").1, Vec::<String>::new());
+        assert_eq!(mask_secrets("redis://host").1, Secrets::new());
+    }
+
+    #[test]
+    fn a_hidden_secret_only_goes_back_where_it_was() {
+        let (masked, secrets) =
+            mask_secrets("libsql://u:pw@h/ns?authToken=tok&api_key=key&tls=true");
+        // renamed to an option anyone may see: the token does not follow
+        let renamed = masked.replace("authToken", "application_name");
+        assert_eq!(
+            restore_secrets(&renamed, &secrets),
+            format!("libsql://u:pw@h/ns?application_name={PASSWORD_MASK}&api_key=key&tls=true")
+        );
+        // one mask removed: the others keep their own values
+        let cut = masked.replace(&format!(":{PASSWORD_MASK}@"), "@");
+        assert_eq!(
+            restore_secrets(&cut, &secrets),
+            "libsql://u@h/ns?authToken=tok&api_key=key&tls=true"
+        );
+        // a mask is never taken for a secret
+        assert_eq!(mask_secrets(&masked).1, Secrets::new());
+    }
+
+    #[rstest]
+    #[case("libsql://h/ns?authToken=Qz9tok")]
+    #[case("influxdb2://h/b?org=acme&token=Qz9tok")]
+    #[case("s3://bucket?session_token=Qz9tok")]
+    fn previews_never_contain_a_secret_option(#[case] url: &str) {
+        let preview = build_masked_url(&parse_url(url).expect("parses"));
+        assert!(
+            !preview.contains("Qz9tok") && preview.contains(PASSWORD_MASK),
+            "{preview}"
+        );
+        let docker = build_masked_docker_url(&DockerSpec {
+            container: "pg".into(),
+            options: vec![("api_key".into(), "Qz9tok".into())],
+            ..Default::default()
+        });
+        assert!(!docker.contains("Qz9tok"), "{docker}");
     }
 
     fn network(engine: DatabaseType, user: &str, password: &str, database: &str) -> ConnectionSpec {
@@ -1634,6 +1732,15 @@ mod tests {
         let spec = parse_url("mongodb+srv://u:p@cluster0.example.net/app").expect("parses");
         assert_eq!(spec.engine, DatabaseType::MongoDB);
         assert!(build_url(&spec).starts_with("mongodb+srv://"));
+    }
+
+    #[rstest]
+    #[case("mongodb+srv://h/app", "mongodb+srv://h/app?tls=true")]
+    #[case("mongodb+srv://h/app?ssl=false", "mongodb+srv://h/app?ssl=false")]
+    #[case("mongodb://h/app", "mongodb://h/app")]
+    fn an_imported_srv_url_says_that_it_encrypts(#[case] url: &str, #[case] imported: &str) {
+        let target = import_target(url, None, None).expect("imports");
+        assert_eq!(build_target_url(&target), imported);
     }
 
     #[test]

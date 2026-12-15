@@ -77,9 +77,9 @@ pub struct Form {
     pub url_open: bool,
     pub url: TextEdit,
     /// What the URL box hides behind the password mask.
-    url_secrets: Vec<String>,
-    /// The box's length after its last edit, to tell a paste from typing.
-    url_len: usize,
+    url_secrets: urls::Secrets,
+    /// What the URL box held after its last edit: tells a paste from typing.
+    url_before: String,
     pub url_error: Option<String>,
     pub error: Option<(Field, String)>,
     pub engine_open: bool,
@@ -120,7 +120,7 @@ impl Form {
             url_open: false,
             url: TextEdit::new(""),
             url_secrets: Vec::new(),
-            url_len: 0,
+            url_before: String::new(),
             url_error: None,
             error: None,
             engine_open: false,
@@ -454,7 +454,10 @@ pub fn edit_entry(s: &mut App, key: &str, copy: bool) {
                 .next()
                 .unwrap_or(&recent.url)
                 .to_string();
-            if let Some(target) = urls::parse_target(&url) {
+            if let Some(mut target) = urls::parse_target(&url) {
+                if let Target::Database(spec) = &mut target {
+                    spec.make_srv_tls_explicit();
+                }
                 f.show(target);
             }
             f.name.replace_text(String::new());
@@ -1553,7 +1556,7 @@ impl Form {
     fn url_edited(&mut self) {
         let text = self.url.text.clone();
         // More than one character at a time is a paste, not typing
-        if text.chars().count() > self.url_len + 1 {
+        if inserted_chars(&self.url_before, &text) > 1 {
             let (masked, secrets) =
                 urls::mask_secrets(&urls::restore_secrets(&text, &self.url_secrets));
             self.url_secrets = secrets;
@@ -1561,16 +1564,38 @@ impl Form {
                 self.url.replace_text(masked);
             }
         }
-        self.url_len = self.url.text.chars().count();
+        if !self.url.text.contains(urls::PASSWORD_MASK) {
+            self.url_secrets.clear();
+        }
+        self.url_before = self.url.text.clone();
         self.url_error = None;
     }
 
     fn clear_url(&mut self) {
         self.url.replace_text("");
         self.url_secrets.clear();
-        self.url_len = 0;
+        self.url_before.clear();
         self.url_error = None;
     }
+}
+
+/// How many characters the edit of `before` into `after` put in: what is not
+/// part of the start and the end they share.
+fn inserted_chars(before: &str, after: &str) -> usize {
+    let before: Vec<char> = before.chars().collect();
+    let after: Vec<char> = after.chars().collect();
+    let start = before
+        .iter()
+        .zip(&after)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let end = before[start..]
+        .iter()
+        .rev()
+        .zip(after[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    after.len() - start - end
 }
 
 fn toggle_url(s: &mut App, tx: &mut Tx) {
@@ -1602,6 +1627,14 @@ fn import_url(s: &mut App) {
         .ok()
         .map(|p| p.display().to_string());
     let input = urls::restore_secrets(&s.home.form.url.text, &s.home.form.url_secrets);
+    // A mask that nothing was put back into is not a password
+    if input.contains(urls::PASSWORD_MASK) {
+        s.home.form.url_error = Some(format!(
+            "Enter the hidden value again where {} is: it only goes back to where it was pasted.",
+            urls::PASSWORD_MASK
+        ));
+        return;
+    }
     match urls::import_target(&input, home.as_deref(), cwd.as_deref()) {
         Ok(target) => {
             let f = &mut s.home.form;
@@ -1801,6 +1834,51 @@ mod tests {
         import_url(&mut app);
         assert_eq!(app.home.form.password.text, "s3cret");
         assert_eq!(app.home.form.url.text, "");
+    }
+
+    /// Put `text` in the URL box, as an edit would.
+    fn edit_url(app: &mut App, text: String) {
+        app.home.form.url.replace_text(text);
+        app.home.form.url_edited();
+    }
+
+    #[test]
+    fn a_paste_over_a_longer_url_is_still_masked() {
+        let mut app = App::demo();
+        app.home.form.url_open = true;
+        edit_url(
+            &mut app,
+            "postgres://somebody@a-rather-long-host-name.internal/shop".into(),
+        );
+        // Shorter than what it replaces: no net growth
+        edit_url(&mut app, "redis://:Qz9secret@cache".into());
+        assert!(
+            !app.home.form.url.text.contains("Qz9"),
+            "{}",
+            app.home.form.url.text
+        );
+    }
+
+    #[test]
+    fn a_mask_that_lost_its_secret_is_asked_for_again() {
+        let mut app = App::demo();
+        app.home.form.url_open = true;
+        edit_url(&mut app, "libsql://h/ns?authToken=Qz9tok".into());
+        let renamed = app
+            .home
+            .form
+            .url
+            .text
+            .replace("authToken", "application_name");
+        edit_url(&mut app, renamed);
+        import_url(&mut app);
+        assert!(app.home.form.url_error.is_some());
+        assert!(app.home.form.url_open, "nothing was imported");
+        assert!(
+            app.home.form.options.iter().all(|(_, v)| v != "Qz9tok"),
+            "{:?}",
+            app.home.form.options
+        );
     }
 
     #[test]
