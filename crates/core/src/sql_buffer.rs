@@ -701,6 +701,107 @@ fn is_plain_read_query(statement: &Statement) -> bool {
     check.plain
 }
 
+/// What a region holding blank lines is, once some of its paragraphs are calls
+/// to saved queries (see [`judge_paragraphs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParagraphVerdict {
+    /// No paragraph is entirely calls (or the region is too large, has no blank
+    /// line or holds an executable comment): nothing to decide here.
+    NoCalls,
+    /// Every other paragraph is a complete read query or a call: these are
+    /// the statements, each a call or a read.
+    Split(Vec<std::ops::Range<usize>>),
+    /// Another paragraph is not a complete statement (`select a,` … `from t`):
+    /// the whole region is one SQL statement.
+    OneStatement,
+    /// Another paragraph is a complete statement that is not a read
+    /// (`delete from users`): it may not run next to a call.
+    Refused,
+}
+
+/// The paragraphs of `text` (cut at blank lines) as non-empty ranges, with a
+/// comment-only paragraph joined to the one after it (one that ends the text
+/// is dropped).
+fn paragraphs(text: &str, facts: &RegionFacts) -> Vec<std::ops::Range<usize>> {
+    let mut cuts = Vec::new();
+    let mut pos = 0usize;
+    for blank in &facts.blank_lines {
+        cuts.push(pos..blank.start);
+        pos = blank.end;
+    }
+    cuts.push(pos..text.len());
+
+    let mut out = Vec::new();
+    let mut comments_from: Option<usize> = None;
+    for cut in cuts {
+        let piece = trim_range(text, cut.start, cut.end);
+        if piece.is_empty() {
+            continue;
+        }
+        if !has_sql_content(&text[piece.clone()]) {
+            comments_from.get_or_insert(piece.start);
+            continue;
+        }
+        let from = comments_from.take().unwrap_or(piece.start);
+        out.push(from..piece.end);
+    }
+    out
+}
+
+/// The blank-line paragraphs of `range` (a region of `buffer`) judged when at
+/// least one of them is entirely calls (`is_call`). Only then: without a call
+/// the answer is [`ParagraphVerdict::NoCalls`] and the region is left to the
+/// ordinary rules of [`split_statement_spans_with`].
+///
+/// With a call among them, a paragraph that is neither a call nor SQL on its
+/// own decides: complete reads and calls split into statements; a complete
+/// statement that is not a read refuses; an incomplete one (`select a,`) keeps
+/// the region as one SQL statement, in which a line like `count_people` is
+/// whatever SQL makes of it.
+pub fn judge_paragraphs(
+    buffer: &str,
+    range: &std::ops::Range<usize>,
+    dialect: SqlDialect,
+    is_call: &dyn Fn(&str) -> bool,
+) -> ParagraphVerdict {
+    if range.len() > SMART_REGION_LIMIT {
+        return ParagraphVerdict::NoCalls;
+    }
+    let text = &buffer[range.clone()];
+    let facts = region_facts(text);
+    if facts.blank_lines.is_empty() || facts.executable_comment {
+        return ParagraphVerdict::NoCalls;
+    }
+    let paragraphs = paragraphs(text, &facts);
+    let calls: Vec<bool> = paragraphs
+        .iter()
+        .map(|p| is_call(&text[p.clone()]))
+        .collect();
+    if !calls.iter().any(|c| *c) {
+        return ParagraphVerdict::NoCalls;
+    }
+    let mut incomplete = false;
+    for (p, call) in paragraphs.iter().zip(&calls) {
+        if *call {
+            continue;
+        }
+        match parse_single(&text[p.clone()], dialect) {
+            Some(statement) if is_plain_read_query(&statement) => {}
+            Some(_) => return ParagraphVerdict::Refused,
+            None => incomplete = true,
+        }
+    }
+    if incomplete || paragraphs.len() < 2 {
+        return ParagraphVerdict::OneStatement;
+    }
+    ParagraphVerdict::Split(
+        paragraphs
+            .into_iter()
+            .map(|p| (range.start + p.start)..(range.start + p.end))
+            .collect(),
+    )
+}
+
 /// The pieces `range` (a region of `buffer` holding a blank line) is cut
 /// into, or `None` when it stays whole. See [`split_statement_spans_with`].
 fn infer_pieces(
@@ -709,6 +810,11 @@ fn infer_pieces(
     dialect: SqlDialect,
     is_call: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<std::ops::Range<usize>>> {
+    match judge_paragraphs(buffer, range, dialect, is_call) {
+        ParagraphVerdict::Split(pieces) => return Some(pieces),
+        ParagraphVerdict::OneStatement | ParagraphVerdict::Refused => return None,
+        ParagraphVerdict::NoCalls => {}
+    }
     if range.len() > SMART_REGION_LIMIT {
         return None;
     }
@@ -720,36 +826,13 @@ fn infer_pieces(
     if parse_single(text, dialect).is_some() {
         return None;
     }
-
-    // Cut at every blank line at once
-    let mut cuts = Vec::new();
-    let mut pos = 0usize;
-    for blank in &facts.blank_lines {
-        cuts.push(pos..blank.start);
-        pos = blank.end;
-    }
-    cuts.push(pos..text.len());
-
-    let mut pieces: Vec<std::ops::Range<usize>> = Vec::new();
-    // Where the comment-only pieces waiting for their query start
-    let mut comments_from: Option<usize> = None;
-    for cut in cuts {
-        let piece = trim_range(text, cut.start, cut.end);
-        if piece.is_empty() {
-            continue;
+    let mut pieces = Vec::new();
+    for piece in paragraphs(text, &facts) {
+        let statement = parse_single(&text[piece.clone()], dialect)?;
+        if !is_plain_read_query(&statement) {
+            return None;
         }
-        if !has_sql_content(&text[piece.clone()]) {
-            comments_from.get_or_insert(piece.start);
-            continue;
-        }
-        if !is_call(&text[piece.clone()]) {
-            let statement = parse_single(&text[piece.clone()], dialect)?;
-            if !is_plain_read_query(&statement) {
-                return None;
-            }
-        }
-        let from = comments_from.take().unwrap_or(piece.start);
-        pieces.push((range.start + from)..(range.start + piece.end));
+        pieces.push((range.start + piece.start)..(range.start + piece.end));
     }
     (pieces.len() >= 2).then_some(pieces)
 }
@@ -953,6 +1036,93 @@ mod tests {
             with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
             vec![buffer]
         );
+    }
+
+    fn verdict(buffer: &str) -> ParagraphVerdict {
+        verdict_in(buffer, SqlDialect::Generic)
+    }
+
+    fn verdict_in(buffer: &str, dialect: SqlDialect) -> ParagraphVerdict {
+        judge_paragraphs(buffer, &(0..buffer.len()), dialect, &is_a_call)
+    }
+
+    /// `select 1` / blank / `count_people` also parses as ONE statement
+    /// (`count_people` is an alias), which is why the old check kept it whole.
+    #[test]
+    fn a_call_after_a_blank_line_is_a_statement_beside_a_complete_read() {
+        for buffer in [
+            "select 1\n\ncount_people",
+            "select 1\n\ncount_people\n\nselect 2",
+            "count_people\n\nselect * from t",
+        ] {
+            assert!(
+                matches!(verdict(buffer), ParagraphVerdict::Split(_)),
+                "{buffer:?}"
+            );
+        }
+        assert!(parses_as_single_statement(
+            "select 1\n\ncount_people",
+            SqlDialect::Generic
+        ));
+        assert_eq!(
+            with_calls(
+                "select 1\n\ncount_people",
+                SplitMode::Smart(SqlDialect::Generic)
+            ),
+            vec!["select 1", "count_people"]
+        );
+    }
+
+    #[test]
+    fn a_call_after_a_blank_line_beside_a_write_is_refused_and_not_split() {
+        for buffer in [
+            "delete from users\n\ncount_people",
+            "count_people\n\ndelete from users",
+            "select 1\n\ncount_people\n\ninsert into t values (1)",
+            "begin\n\ncount_people",
+        ] {
+            assert_eq!(verdict(buffer), ParagraphVerdict::Refused, "{buffer:?}");
+            assert_eq!(
+                with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+                vec![buffer],
+                "{buffer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_between_the_halves_of_a_statement_is_one_statement() {
+        // (`select a,` and `from t` are each complete statements to the
+        // generic dialect, so the engines' own dialects are used.)
+        for dialect in [
+            SqlDialect::PostgreSql,
+            SqlDialect::Sqlite,
+            SqlDialect::MySql,
+        ] {
+            for buffer in [
+                "select a,\n\ncount_people\n\nfrom t",
+                "select a\nfrom\n\ncount_people",
+            ] {
+                assert_eq!(
+                    verdict_in(buffer, dialect),
+                    ParagraphVerdict::OneStatement,
+                    "{buffer:?} {dialect:?}"
+                );
+                assert_eq!(with_calls(buffer, SplitMode::Smart(dialect)), vec![buffer]);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_call_paragraph_the_verdict_leaves_everything_alone() {
+        for buffer in [
+            "select 1\n\nselect 2",
+            "delete from users\n\nselect 2",
+            "select a,\n\ncount_people\nfrom t",
+            "select 1",
+        ] {
+            assert_eq!(verdict(buffer), ParagraphVerdict::NoCalls, "{buffer:?}");
+        }
     }
 
     // ----- Smart splitting -----

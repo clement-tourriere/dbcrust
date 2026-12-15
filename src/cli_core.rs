@@ -3482,6 +3482,41 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    /// A blank line ends a call: `search x` and `select 2` are two paragraphs,
+    /// as the desktop app reads them; the command line never takes the second
+    /// as arguments of the first.
+    #[test]
+    fn test_resolve_named_query_stops_at_a_blank_line() {
+        let config = make_test_config_with_query("search", "SELECT $*", NamedQueryScope::Global);
+        assert_eq!(
+            resolve_named_query("search x\n\nselect 2", &config, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_named_query("search x\nselect 2", &config, None, None),
+            Some((
+                "search".to_string(),
+                vec!["x".to_string(), "select".to_string(), "2".to_string()]
+            ))
+        );
+    }
+
+    /// Words v0.40.0 refused as a command name stay refused: a saved query
+    /// called `vacuum` is not what `VACUUM users` runs.
+    #[test]
+    fn test_resolve_named_query_refuses_the_words_of_v0_40_0() {
+        for word in [
+            "vacuum", "copy", "use", "table", "pragma", "attach", "values",
+        ] {
+            let config = make_test_config_with_query(word, "SELECT 1", NamedQueryScope::Global);
+            assert_eq!(
+                resolve_named_query(&format!("{word} users"), &config, None, None),
+                None,
+                "{word}"
+            );
+        }
+    }
+
     #[test]
     fn test_sql_keywords_constant_is_uppercase() {
         for keyword in dbcrust_core::named_query::RESERVED_FIRST_WORDS {

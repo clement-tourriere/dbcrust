@@ -20,9 +20,71 @@ use std::ops::Range;
 /// First words that are always SQL, never a call (compared ASCII
 /// case-insensitively).
 pub const RESERVED_FIRST_WORDS: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "EXPLAIN", "WITH", "SHOW",
-    "SET", "BEGIN", "COMMIT", "ROLLBACK", "GRANT", "REVOKE", "TRUNCATE",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "EXPLAIN",
+    "WITH",
+    "SHOW",
+    "SET",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "GRANT",
+    "REVOKE",
+    "TRUNCATE",
+    "COPY",
+    "VACUUM",
+    "ANALYZE",
+    "DO",
+    "CALL",
+    "EXECUTE",
+    "PREPARE",
+    "DEALLOCATE",
+    "DECLARE",
+    "FETCH",
+    "CLOSE",
+    "LISTEN",
+    "NOTIFY",
+    "UNLISTEN",
+    "LOAD",
+    "REINDEX",
+    "CLUSTER",
+    "COMMENT",
+    "LOCK",
+    "RESET",
+    "DISCARD",
+    "REFRESH",
+    "IMPORT",
+    "EXPORT",
+    "MERGE",
+    "REPLACE",
+    "UPSERT",
+    "DESCRIBE",
+    "USE",
+    "KILL",
+    "PRAGMA",
+    "ATTACH",
+    "DETACH",
+    "VALUES",
+    "TABLE",
 ];
+
+/// Whether typing `name` alone calls exactly that saved query: reading it as
+/// a call gives back `name` and no arguments. A name with a space (`Active
+/// users`), a reserved word, one starting a comment or a quote, or ending in
+/// `;` is not callable: it can only be inserted as its SQL.
+pub fn is_callable_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("--")
+        && !name.starts_with("/*")
+        && !name.starts_with(['"', '\''])
+        && matches!(parse_call(name), Some((n, args)) if n == name && args.is_empty())
+}
 
 /// Whether `word` is one of [`RESERVED_FIRST_WORDS`].
 pub fn is_reserved(word: &str) -> bool {
@@ -31,10 +93,22 @@ pub fn is_reserved(word: &str) -> bool {
         .any(|kw| kw.eq_ignore_ascii_case(word))
 }
 
+/// The highest `$N` that is a parameter; `$123456789` is text (a template
+/// asking for that many arguments could never be called, and the hint and
+/// the check would be built for each of them).
+pub const MAX_POSITIONAL: usize = 99;
+
+/// How many `<$N>` a hint spells out before `…`.
+pub const HINT_PLACEHOLDERS: usize = 8;
+
 /// `name arg…` on one line → (name, arguments as typed). `None` for a blank
-/// line or a reserved first word. Does not know whether `name` exists.
+/// line, a reserved first word, or text with a blank line inside (two
+/// paragraphs are never one call). Does not know whether `name` exists.
 pub fn parse_call(line: &str) -> Option<(&str, Vec<String>)> {
     let line = line.trim();
+    if line.lines().any(|l| l.trim().is_empty()) {
+        return None;
+    }
     let end = line.find(char::is_whitespace).unwrap_or(line.len());
     let (mut name, rest) = line.split_at(end);
     if rest.is_empty() {
@@ -101,7 +175,8 @@ fn quoted_end(text: &str, start: usize) -> Option<usize> {
             Some((_, next)) if *next == quote => {
                 chars.next();
             }
-            Some((_, next)) if !next.is_whitespace() => {}
+            // `"a"b`: the quote is part of a longer word, not an argument.
+            Some((_, next)) if !next.is_whitespace() => return None,
             _ => return Some(at + quote.len_utf8()),
         }
     }
@@ -176,7 +251,12 @@ impl Signature {
 
     /// `<$1> <$2>`, `<$1> [more…]`, `[more…]` or empty: shown after the name.
     pub fn hint(&self) -> String {
-        let mut parts: Vec<String> = (1..=self.positional).map(|n| format!("<${n}>")).collect();
+        let mut parts: Vec<String> = (1..=self.positional.min(HINT_PLACEHOLDERS))
+            .map(|n| format!("<${n}>"))
+            .collect();
+        if self.positional > HINT_PLACEHOLDERS {
+            parts.push("…".to_string());
+        }
         if self.rest {
             parts.push("[more…]".to_string());
         }
@@ -255,7 +335,11 @@ fn params(template: &str) -> Vec<Param> {
             Some(b'@') => (1, Some(Kind::Rest)),
             _ if digits > 0 => {
                 let n = template[i + 1..i + 1 + digits].parse::<usize>().ok();
-                (digits, n.filter(|n| *n >= 1).map(Kind::Positional))
+                (
+                    digits,
+                    n.filter(|n| (1..=MAX_POSITIONAL).contains(n))
+                        .map(Kind::Positional),
+                )
             }
             _ => (0, None),
         };
@@ -283,6 +367,32 @@ fn escaped(value: &str, region: Region) -> String {
         Region::Backtick => value.replace('`', "``"),
         Region::Code | Region::Comment | Region::DollarBody => value.to_string(),
     }
+}
+
+/// The parameters `template` has, as written: `$1`, `$2`… in numeric order,
+/// then `$*`, then `$@`; each once. The one reading of the text that
+/// [`Signature`] and [`expand`] share, so what a list shows is what a call
+/// fills.
+pub fn parameters(template: &str) -> Vec<String> {
+    let mut numbers = std::collections::BTreeSet::new();
+    let (mut all, mut rest) = (false, false);
+    for param in params(template) {
+        match param.kind {
+            Kind::Positional(n) => {
+                numbers.insert(n);
+            }
+            Kind::All => all = true,
+            Kind::Rest => rest = true,
+        }
+    }
+    let mut out: Vec<String> = numbers.into_iter().map(|n| format!("${n}")).collect();
+    if all {
+        out.push("$*".into());
+    }
+    if rest {
+        out.push("$@".into());
+    }
+    out
 }
 
 /// The saved SQL with `args` (as typed) filled in. Replaced text is never
@@ -402,7 +512,88 @@ mod tests {
                 assert_eq!(parse_call(&format!("{variant} x")), None, "{variant}");
             }
         }
-        assert_eq!(RESERVED_FIRST_WORDS.len(), 17);
+    }
+
+    /// The words v0.40.0 refused as a command name, spelled out so a change
+    /// to the constant cannot also change the expectation.
+    #[test]
+    fn the_reserved_words_are_the_ones_v0_40_0_had() {
+        let literal = "SELECT INSERT UPDATE DELETE CREATE ALTER DROP EXPLAIN WITH SHOW SET BEGIN \
+            COMMIT ROLLBACK GRANT REVOKE TRUNCATE COPY VACUUM ANALYZE DO CALL EXECUTE PREPARE \
+            DEALLOCATE DECLARE FETCH CLOSE LISTEN NOTIFY UNLISTEN LOAD REINDEX CLUSTER COMMENT \
+            LOCK RESET DISCARD REFRESH IMPORT EXPORT MERGE REPLACE UPSERT DESCRIBE USE KILL PRAGMA \
+            ATTACH DETACH VALUES TABLE";
+        let words: Vec<&str> = literal.split_whitespace().collect();
+        assert_eq!(words.len(), 52);
+        for word in &words {
+            assert!(is_reserved(word), "{word}");
+            assert!(is_reserved(&word.to_lowercase()), "{word}");
+            assert_eq!(parse_call(&format!("{word} x")), None, "{word}");
+            assert!(!is_callable_name(word), "{word}");
+        }
+        assert_eq!(RESERVED_FIRST_WORDS.len(), 52);
+        for word in ["vacuum", "copy", "use", "table", "Do", "pragma"] {
+            assert_eq!(parse_call(word), None, "{word}");
+        }
+    }
+
+    #[rstest]
+    #[case("count_people", true)]
+    #[case("a-b", true)]
+    #[case("Active users", false)]
+    #[case("select", false)]
+    #[case("vacuum", false)]
+    #[case("", false)]
+    #[case("--note", false)]
+    #[case("/*x", false)]
+    #[case("\"quoted", false)]
+    #[case("name;", false)]
+    fn is_callable_name_means_typing_it_calls_that_query(#[case] name: &str, #[case] want: bool) {
+        assert_eq!(is_callable_name(name), want, "{name:?}");
+    }
+
+    #[rstest]
+    #[case(r#""a"b "c""#, &[r#""a"b"#, r#""c""#])]
+    #[case(r#""a" "b"c"#, &[r#""a""#, r#""b"c"#])]
+    #[case(r#""x y"z w"#, &[r#""x"#, r#"y"z"#, "w"])]
+    fn a_quote_followed_by_text_does_not_join_arguments(#[case] text: &str, #[case] want: &[&str]) {
+        assert_eq!(split_args(text), args(want), "{text:?}");
+    }
+
+    #[test]
+    fn a_huge_placeholder_is_text_and_the_hint_stays_short() {
+        let template = "select $123456789, $99, $100";
+        let signature = Signature::of(template);
+        assert_eq!(signature.positional, 99);
+        let hint = signature.hint();
+        assert!(hint.len() < 80, "{hint}");
+        assert!(hint.ends_with('…'), "{hint}");
+        assert_eq!(Signature::of("select $123456789").positional, 0);
+        let many = vec!["1".to_string(); 99];
+        let sql = expand(template, &many).unwrap();
+        assert_eq!(sql, "select $123456789, 1, $100");
+    }
+
+    #[test]
+    fn parameters_are_what_a_call_would_fill() {
+        assert_eq!(
+            parameters("select $2, $1, $10 from t where x = $1"),
+            vec!["$1", "$2", "$10"]
+        );
+        assert_eq!(parameters("select $*, $@"), vec!["$*", "$@"]);
+        // Text, not parameters: a comment, a dollar-quoted body, a huge number.
+        assert_eq!(
+            parameters("select $1 -- $2\n, $$ $3 $$, $123456789, '$4'"),
+            vec!["$1", "$4"]
+        );
+        assert!(parameters("select 1").is_empty());
+    }
+
+    #[test]
+    fn two_paragraphs_are_not_one_call() {
+        assert_eq!(parse_call("search x\n\nselect 2"), None);
+        assert_eq!(parse_call("search x\n  \nmore"), None);
+        assert_eq!(parse_call("search x\nmore").map(|c| c.0), Some("search"));
     }
 
     #[test]
