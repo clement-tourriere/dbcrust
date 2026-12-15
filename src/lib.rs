@@ -203,10 +203,62 @@ pub struct PyResultSet {
 pub struct PyCursor {
     connection: Arc<TokioMutex<Database>>,
     rt: Arc<Runtime>,
-    results: Vec<Vec<Vec<String>>>,
+    results: Vec<CursorSet>,
     current_result_index: usize,
     current_row_index: usize,
-    column_names: Vec<String>,
+}
+
+/// One statement's response as the cursor keeps it: its own header and its
+/// own data rows, so `nextset` can switch both together.
+#[cfg(feature = "python")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CursorSet {
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+#[cfg(feature = "python")]
+impl CursorSet {
+    /// Split a display result (header row first, then data rows) into its
+    /// two parts. An empty response is a set with no columns and no rows.
+    fn from_display(display: Vec<Vec<String>>) -> Self {
+        let mut records = display.into_iter();
+        let columns = records.next().unwrap_or_default();
+        Self {
+            columns,
+            rows: records.collect(),
+        }
+    }
+}
+
+/// The statements of a script, split the way the CLI splits its own: SQL on
+/// top-level semicolons (quotes and comments respected), the line-oriented
+/// languages by their own splitters, and engines whose query language is not
+/// SQL as one statement.
+#[cfg(feature = "python")]
+fn split_cursor_script(
+    info: Option<&crate::database::ConnectionInfo>,
+    script: &str,
+) -> Vec<String> {
+    use crate::database::{DatabaseType, InfluxLanguage};
+    let Some(info) = info else {
+        return crate::sql_buffer::split_statements(script);
+    };
+    match info.database_type {
+        DatabaseType::Redis => crate::redis_command::split_script(script),
+        DatabaseType::S3 => crate::s3_command::split_script(script),
+        DatabaseType::DynamoDB => crate::dynamodb_command::split_script(script),
+        DatabaseType::CloudWatchLogs => crate::cloudwatch_command::split_script(script),
+        DatabaseType::MongoDB | DatabaseType::Elasticsearch | DatabaseType::WhiteDragon => {
+            vec![script.to_string()]
+        }
+        DatabaseType::InfluxDB
+            if InfluxLanguage::from_options(&info.options) == InfluxLanguage::Flux =>
+        {
+            vec![script.to_string()]
+        }
+        _ => crate::sql_buffer::split_statements(script),
+    }
 }
 
 // Define custom Python exceptions
@@ -588,7 +640,6 @@ impl PyConnection {
             results: Vec::new(),
             current_result_index: 0,
             current_row_index: 0,
-            column_names: Vec::new(),
         })
     }
 
@@ -700,123 +751,88 @@ impl PyConnection {
     }
 }
 
+/// Cursor state that does not cross into Python.
+#[cfg(feature = "python")]
+impl PyCursor {
+    /// The set `fetch*`, `description` and `rowcount` read, if any.
+    fn current_set(&self) -> Option<&CursorSet> {
+        self.results.get(self.current_result_index)
+    }
+
+    /// Replace the cursor's results and rewind it.
+    fn install(&mut self, sets: Vec<CursorSet>) {
+        self.results = sets;
+        self.current_result_index = 0;
+        self.current_row_index = 0;
+    }
+
+    /// Run one statement and keep its response as a set.
+    fn run_statement(&self, statement: &str, context: &str) -> PyResult<CursorSet> {
+        let display = self
+            .rt
+            .block_on(async {
+                let mut db = self.connection.lock().await;
+                db.execute_query(statement).await
+            })
+            .map_err(|e| {
+                DbcrustCommandError::new_err(format!(
+                    "{context}: {}",
+                    crate::password_sanitizer::redact_error(&e)
+                ))
+            })?;
+        Ok(CursorSet::from_display(display))
+    }
+}
+
 /// Implementation for PyCursor - Multi-query execution and result navigation
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyCursor {
-    /// Execute a single SQL statement
+    /// Execute a single SQL statement; returns its number of data rows
     pub fn execute(&mut self, query: &str) -> PyResult<usize> {
-        let results = self
-            .rt
-            .block_on(async {
-                let mut db = self.connection.lock().await;
-                db.execute_query(query).await
-            })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "Query execution failed: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
-
-        // Extract column names and data rows
-        if !results.is_empty() {
-            // First row contains column names
-            self.column_names = results[0].clone();
-            // Remaining rows contain actual data
-            let data_rows = if results.len() > 1 {
-                results[1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            self.results = vec![data_rows];
-        } else {
-            self.column_names = vec![];
-            self.results = vec![Vec::new()];
-        }
-
-        self.current_result_index = 0;
-        self.current_row_index = 0;
-
-        Ok(self.results[0].len())
+        let set = self.run_statement(query, "Query execution failed")?;
+        let rows = set.rows.len();
+        self.install(vec![set]);
+        Ok(rows)
     }
 
-    /// Execute multiple SQL statements separated by semicolons
+    /// Execute multiple SQL statements separated by semicolons; returns the
+    /// total number of data rows. Each statement keeps its own result set,
+    /// reachable with `nextset()`. On failure the previous results stay.
     pub fn executescript(&mut self, script: &str) -> PyResult<usize> {
-        // Split on semicolon and execute each statement
-        let statements: Vec<&str> = script
-            .split(';')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let statements = {
+            let db = self.rt.block_on(self.connection.lock());
+            split_cursor_script(db.get_connection_info(), script)
+        };
 
-        let mut all_results = Vec::new();
-        let mut total_rows = 0;
-        let mut first_column_names = Vec::new();
-
-        for (i, statement) in statements.iter().enumerate() {
-            let results = self
-                .rt
-                .block_on(async {
-                    let mut db = self.connection.lock().await;
-                    db.execute_query(statement).await
-                })
-                .map_err(|e| {
-                    DbcrustCommandError::new_err(format!(
-                        "Script execution failed: {}",
-                        crate::password_sanitizer::redact_error(&e)
-                    ))
-                })?;
-
-            // Process results to separate headers from data
-            if !results.is_empty() {
-                // For the first statement, save column names
-                if i == 0 {
-                    first_column_names = results[0].clone();
-                }
-                // Extract data rows (skip header row)
-                let data_rows = if results.len() > 1 {
-                    results[1..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                total_rows += data_rows.len();
-                all_results.push(data_rows);
-            } else {
-                all_results.push(Vec::new());
-            }
+        let mut sets = Vec::with_capacity(statements.len());
+        for statement in &statements {
+            sets.push(self.run_statement(statement, "Script execution failed")?);
         }
 
-        // Store all results for navigation
-        self.results = all_results;
-        self.current_result_index = 0;
-        self.current_row_index = 0;
-        self.column_names = first_column_names;
-
+        let total_rows = sets.iter().map(|set| set.rows.len()).sum();
+        self.install(sets);
         Ok(total_rows)
     }
 
     /// Fetch the next row from current result set
     pub fn fetchone(&mut self) -> PyResult<Option<PyRow>> {
-        if self.results.is_empty() || self.current_result_index >= self.results.len() {
+        let row_index = self.current_row_index;
+        let Some(set) = self.current_set() else {
             return Ok(None);
-        }
-
-        let current_results = &self.results[self.current_result_index];
-        if self.current_row_index >= current_results.len() {
+        };
+        let Some(data) = set.rows.get(row_index) else {
             return Ok(None);
-        }
-
-        let row_data = current_results[self.current_row_index].clone();
+        };
+        let row = PyRow {
+            data: data.clone(),
+            column_names: set.columns.clone(),
+        };
         self.current_row_index += 1;
-
-        Ok(Some(PyRow {
-            data: row_data,
-            column_names: self.column_names.clone(),
-        }))
+        Ok(Some(row))
     }
 
-    /// Fetch multiple rows from current result set
+    /// Fetch multiple rows from current result set (one by default)
     pub fn fetchmany(&mut self, size: Option<usize>) -> PyResult<Vec<PyRow>> {
         let fetch_size = size.unwrap_or(1);
         let mut rows = Vec::new();
@@ -834,30 +850,30 @@ impl PyCursor {
 
     /// Fetch all remaining rows from current result set
     pub fn fetchall(&mut self) -> PyResult<Vec<PyRow>> {
-        if self.results.is_empty() || self.current_result_index >= self.results.len() {
+        let row_index = self.current_row_index;
+        let Some(set) = self.current_set() else {
             return Ok(Vec::new());
-        }
-
-        let current_results = &self.results[self.current_result_index];
-        let rows: Vec<PyRow> = current_results
+        };
+        let rows: Vec<PyRow> = set
+            .rows
             .iter()
-            .skip(self.current_row_index)
+            .skip(row_index)
             .map(|data| PyRow {
                 data: data.clone(),
-                column_names: self.column_names.clone(),
+                column_names: set.columns.clone(),
             })
             .collect();
-
-        self.current_row_index = current_results.len();
+        self.current_row_index = set.rows.len();
         Ok(rows)
     }
 
-    /// Move to the next result set (for multi-statement queries)
+    /// Move to the next result set (for multi-statement queries), even if
+    /// rows of the current one were not read. Returns False, changing
+    /// nothing, when there is no further set.
     pub fn nextset(&mut self) -> PyResult<bool> {
         if self.current_result_index + 1 < self.results.len() {
             self.current_result_index += 1;
             self.current_row_index = 0;
-            // TODO: Update column names for new result set
             Ok(true)
         } else {
             Ok(false)
@@ -867,25 +883,20 @@ impl PyCursor {
     /// Get the number of rows in current result set
     #[getter]
     pub fn rowcount(&self) -> usize {
-        if self.results.is_empty() || self.current_result_index >= self.results.len() {
-            0
-        } else {
-            self.results[self.current_result_index].len()
-        }
+        self.current_set().map_or(0, |set| set.rows.len())
     }
 
-    /// Get column metadata for current result set
+    /// Get column names of the current result set
     #[getter]
     pub fn description(&self) -> Vec<String> {
-        self.column_names.clone()
+        self.current_set()
+            .map(|set| set.columns.clone())
+            .unwrap_or_default()
     }
 
     /// Close the cursor (cleanup)
     pub fn close(&mut self) -> PyResult<()> {
-        self.results.clear();
-        self.current_result_index = 0;
-        self.current_row_index = 0;
-        self.column_names.clear();
+        self.install(Vec::new());
         Ok(())
     }
 }
@@ -1312,4 +1323,215 @@ pub async fn run_interactive_cli(url: &str) -> Result<(), Box<dyn std::error::Er
             crate::password_sanitizer::redact_error(&e)
         ))) as Box<dyn std::error::Error>
     })
+}
+
+#[cfg(all(test, feature = "python", feature = "sqlite"))]
+mod cursor_tests {
+    use super::*;
+    use rstest::rstest;
+
+    fn display(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(|cell| cell.to_string()).collect())
+            .collect()
+    }
+
+    fn set(columns: &[&str], rows: &[&[&str]]) -> CursorSet {
+        CursorSet {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows: display(rows),
+        }
+    }
+
+    /// A cursor over a real (empty) SQLite file; the file lives as long as the guard.
+    fn sqlite_cursor() -> (tempfile::TempDir, PyCursor) {
+        // The bindings build with `extension-module`, which has no
+        // interpreter of its own; tests start the one they link against.
+        Python::initialize();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("cursor.db");
+        std::fs::File::create(&path).expect("create database file");
+        let url = format!("sqlite://{}", path.display());
+        let connection = PyConnection::new(&url, None, None).expect("connect");
+        (dir, connection.cursor().expect("cursor"))
+    }
+
+    fn texts(rows: &[PyRow]) -> Vec<Vec<String>> {
+        rows.iter().map(|row| row.data.clone()).collect()
+    }
+
+    #[rstest]
+    #[case::empty_response(vec![], set(&[], &[]))]
+    #[case::header_only(display(&[&["a", "b"]]), set(&["a", "b"], &[]))]
+    #[case::rows(display(&[&["a"], &["1"], &["2"]]), set(&["a"], &[&["1"], &["2"]]))]
+    fn from_display_splits_header_from_rows(
+        #[case] input: Vec<Vec<String>>,
+        #[case] expected: CursorSet,
+    ) {
+        assert_eq!(CursorSet::from_display(input), expected);
+    }
+
+    #[rstest]
+    #[case::quoted_semicolon("SELECT 'a;b' AS a; SELECT 2", &["SELECT 'a;b' AS a", "SELECT 2"])]
+    #[case::comments("SELECT 1 -- ; not a split\n; /* ; */ SELECT 2", &["SELECT 1 -- ; not a split", "/* ; */ SELECT 2"])]
+    #[case::trailing_and_blank(" ;; SELECT 1 ;; ", &["SELECT 1"])]
+    #[case::empty("  ", &[])]
+    fn sql_script_is_split_on_top_level_semicolons(
+        #[case] script: &str,
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(split_cursor_script(None, script), expected);
+    }
+
+    #[test]
+    fn non_sql_engines_keep_their_own_boundaries() {
+        use crate::database::{ConnectionInfo, DatabaseType};
+        let mut info = ConnectionInfo::default();
+        info.database_type = DatabaseType::MongoDB;
+        let script = "db.a.find({\"x\": 1}); db.b.find()";
+        assert_eq!(split_cursor_script(Some(&info), script), vec![script]);
+        info.database_type = DatabaseType::Redis;
+        assert_eq!(
+            split_cursor_script(Some(&info), "GET a;b\nGET c"),
+            vec!["GET a;b", "GET c"]
+        );
+    }
+
+    #[test]
+    fn nextset_switches_columns_for_every_accessor() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor.install(vec![
+            set(&["a"], &[&["1"], &["2"]]),
+            set(&["b", "c"], &[&["3", "4"], &["5", "6"]]),
+        ]);
+        assert_eq!(cursor.description(), vec!["a"]);
+        assert_eq!(cursor.rowcount(), 2);
+
+        let first = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(first.columns(), vec!["a"]);
+        assert_eq!(first.get("a").unwrap(), Some("1"));
+        // Unread row 2 of the first set does not stop the advance
+        assert!(cursor.nextset().unwrap());
+        assert_eq!(cursor.description(), vec!["b", "c"]);
+        assert_eq!(cursor.rowcount(), 2);
+        // The row fetched earlier still reports the columns it was read with
+        assert_eq!(first.columns(), vec!["a"]);
+
+        assert!(cursor.fetchmany(Some(0)).unwrap().is_empty());
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row.columns(), vec!["b", "c"]);
+        assert_eq!(row.get("b").unwrap(), Some("3"));
+        assert_eq!(row.get("a").unwrap(), None);
+        assert_eq!(row.__getitem__(1).unwrap(), "4");
+        // rowcount does not depend on how much was fetched
+        assert_eq!(cursor.rowcount(), 2);
+
+        let rest = cursor.fetchmany(Some(1)).unwrap();
+        assert_eq!(texts(&rest), display(&[&["5", "6"]]));
+        assert!(cursor.fetchall().unwrap().is_empty());
+        assert!(cursor.fetchone().unwrap().is_none());
+
+        // At the end: false, and nothing changes
+        assert!(!cursor.nextset().unwrap());
+        assert!(!cursor.nextset().unwrap());
+        assert_eq!(cursor.description(), vec!["b", "c"]);
+        assert_eq!(cursor.rowcount(), 2);
+        assert!(cursor.fetchone().unwrap().is_none());
+    }
+
+    #[test]
+    fn fetchall_and_fetchmany_default_use_the_current_set() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor.install(vec![
+            set(&["a"], &[&["1"], &["2"], &["3"]]),
+            set(&["b"], &[]),
+        ]);
+        assert_eq!(texts(&cursor.fetchmany(None).unwrap()), display(&[&["1"]]));
+        let rest = cursor.fetchall().unwrap();
+        assert_eq!(texts(&rest), display(&[&["2"], &["3"]]));
+        assert!(rest.iter().all(|row| row.columns() == vec!["a"]));
+        // A header-only set keeps its columns and has no rows
+        assert!(cursor.nextset().unwrap());
+        assert_eq!(cursor.description(), vec!["b"]);
+        assert_eq!(cursor.rowcount(), 0);
+        assert!(cursor.fetchall().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sqlite_script_keeps_one_set_per_statement() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        let total = cursor
+            .executescript("SELECT 1 AS a UNION ALL SELECT 2; SELECT 3 AS b, 4 AS c;")
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(cursor.results.len(), 2);
+        assert_eq!(cursor.description(), vec!["a"]);
+        let first = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(first.get("a").unwrap(), Some("1"));
+        assert!(cursor.nextset().unwrap());
+        assert_eq!(cursor.description(), vec!["b", "c"]);
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row.get("c").unwrap(), Some("4"));
+        assert_eq!(first.get("a").unwrap(), Some("1"));
+        assert!(!cursor.nextset().unwrap());
+    }
+
+    #[test]
+    fn quoted_semicolon_does_not_create_a_phantom_set() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        assert_eq!(cursor.executescript("SELECT 'a;b' AS a").unwrap(), 1);
+        assert_eq!(cursor.results.len(), 1);
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row.values(), vec!["a;b"]);
+    }
+
+    #[test]
+    fn execute_after_script_replaces_everything_and_rewinds() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor
+            .executescript("SELECT 1 AS a; SELECT 2 AS b")
+            .unwrap();
+        assert!(cursor.nextset().unwrap());
+        assert_eq!(cursor.execute("SELECT 7 AS z").unwrap(), 1);
+        assert_eq!(cursor.results.len(), 1);
+        assert_eq!(cursor.description(), vec!["z"]);
+        assert!(!cursor.nextset().unwrap());
+        assert_eq!(cursor.fetchone().unwrap().unwrap().values(), vec!["7"]);
+    }
+
+    #[test]
+    fn empty_script_clears_results_and_close_empties_the_cursor() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor.execute("SELECT 1 AS a").unwrap();
+        assert_eq!(cursor.executescript("  ;  ").unwrap(), 0);
+        assert!(cursor.results.is_empty());
+        assert!(cursor.description().is_empty());
+        assert_eq!(cursor.rowcount(), 0);
+        assert!(cursor.fetchone().unwrap().is_none());
+        assert!(!cursor.nextset().unwrap());
+
+        cursor.execute("SELECT 1 AS a").unwrap();
+        cursor.close().unwrap();
+        assert!(cursor.results.is_empty());
+        assert_eq!(
+            (cursor.current_result_index, cursor.current_row_index),
+            (0, 0)
+        );
+        assert!(cursor.description().is_empty());
+    }
+
+    #[test]
+    fn failing_script_keeps_the_previous_results() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor.execute("SELECT 1 AS a UNION ALL SELECT 2").unwrap();
+        cursor.fetchone().unwrap();
+        assert!(
+            cursor
+                .executescript("SELECT 5 AS z; SELECT * FROM missing_table")
+                .is_err()
+        );
+        assert_eq!(cursor.description(), vec!["a"]);
+        assert_eq!(cursor.current_row_index, 1);
+        assert_eq!(cursor.fetchone().unwrap().unwrap().values(), vec!["2"]);
+    }
 }
