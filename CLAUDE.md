@@ -85,7 +85,7 @@ mise run cache:gc         # reclaim disk space (`-- --dry-run` to preview)
 | `crates/driver-clickhouse/` | `dbcrust-driver-clickhouse` (`ClickHouseClient`): `clickhouse` crate exactly pinned to `=0.15.1` (in `[workspace.dependencies]`; see Rust dependency policy) + reqwest for the HTTP calls |
 | `crates/driver-elasticsearch/` | `dbcrust-driver-elasticsearch` (`ElasticsearchClient`): `elasticsearch` SDK (`elasticsearch::http` is an SDK module) + regex (default features: `(?i)` needs `unicode-case`) |
 | `crates/driver-mongodb/` | `dbcrust-driver-mongodb` (`MongoDBClient`): `mongodb` + `bson` SDKs |
-| `crates/driver-files/` | `dbcrust-driver-files` (`DataFusionClient`, serves Parquet/CSV/JSON; DuckDB is **not** DataFusion's anymore): Apache DataFusion (`datafusion::arrow`, `datafusion::sql::sqlparser` re-exports; `sqlparser` stays a single 0.61.0 shared with core) |
+| `crates/driver-files/` | `dbcrust-driver-files` (`DataFusionClient`, serves Parquet/CSV/JSON; DuckDB is **not** DataFusion's anymore): Apache DataFusion (`datafusion::arrow`, `datafusion::sql::sqlparser` re-exports; `sqlparser` stays a single 0.61.0 shared with core). `paths` plans a `file_path` (existing file/dir first, else a glob over its fixed directory; `glob` 0.3 per-component walker, no symlink descent for `**`) and lists the matching files; `register_file` filters them by engine suffix, undoes `.gz` and normalises JSON into temp files (blocking pool), checks per-file schemas (CSV/Parquet identical, JSON merged) and reads them through explicit encoded `file:` URLs as one lazy view — DataFusion never sees a wildcard string. The table is named after the sanitised directory before the first wildcard; `registered_tables` maps the resolved pattern to it and `get_current_database` returns it |
 | `src/drivers.rs` | `pub use dbcrust_drivers::*;` — the registry facade; `database::create_database_client` re-exports the factory |
 | `crates/core/src/model.rs` | Metadata DTOs (`TableDetails`, `ColumnInfo`, `IndexInfo`, …, `ColumnFilteringInfo`, `metadata_table_parts`); re-exported from `db` |
 | `crates/core/src/explain_plan.rs` | EXPLAIN plan tree + `parse_postgresql_plan` (UI-independent; `explain_tui` and the GUI re-use it) |
@@ -121,7 +121,7 @@ file://                 # compatible-file picker in current directory
 docker://container/db
 vault://role@mount/database  # optional vault_credential_process runs lazily
 path/to/file.csv        # infer CSV/Parquet/JSON/SQLite from extension
-parquet:///path/*.parquet
+parquet:///path/*.parquet  # glob: reads exactly the matching .parquet/.parq files (`**` recurses; quote it), table named after the directory before the first wildcard; `?` in a URL path must be %3F; .gz inputs are decompressed to temp files
 csv:///path/file.csv?header=true&delimiter=,
 json:///path/file.json
 ```

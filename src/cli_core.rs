@@ -3323,6 +3323,38 @@ mod tests {
         }
     }
 
+    /// A glob keeps its wildcards through the file URL round trip, and a bare
+    /// `?` in a command-line path still starts the options (so a wildcard `?`
+    /// must be written `%3F` in a URL), decoded exactly once.
+    #[test]
+    fn test_file_url_round_trips_globs_and_encoded_question_marks() {
+        // `?header=…` after a pattern is the option query, not part of the path
+        let url = CliCore::build_file_url_from_path("/data/logs/app-*.csv?header=false").unwrap();
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some("/data/logs/app-*.csv"));
+        assert_eq!(
+            info.options.get("header").map(String::as_str),
+            Some("false")
+        );
+
+        // `**` and character classes survive; the class brackets are encoded in
+        // the URL and decoded once
+        let url = CliCore::build_file_url_from_path("/data/logs/**/part-[0-9].csv").unwrap();
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        assert_eq!(
+            info.file_path.as_deref(),
+            Some("/data/logs/**/part-[0-9].csv")
+        );
+
+        // An explicit URL spells a wildcard `?` as %3F
+        let info = ConnectionInfo::parse_url("csv:///data/logs/app-%3F.csv?header=false").unwrap();
+        assert_eq!(info.file_path.as_deref(), Some("/data/logs/app-?.csv"));
+        assert_eq!(
+            info.options.get("header").map(String::as_str),
+            Some("false")
+        );
+    }
+
     #[test]
     fn test_resolve_named_query_match_with_args() {
         let config = make_test_config_with_query(
