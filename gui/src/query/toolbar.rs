@@ -326,9 +326,10 @@ fn saved_menu(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec<El>) -
             for nq in queries.into_iter().take(40) {
                 let sql = nq.query.clone();
                 let name = nq.name.clone();
+                let key = nq.key.clone();
                 entries.push(
                     menus::item(nq.name.clone(), move |s, _| {
-                        crate::files::apply_named_query(s, tab, &name, &sql)
+                        crate::files::apply_named_query(s, tab, &key, &name, &sql)
                     })
                     .badge(preview_sql(&nq.query, 48))
                     .into(),

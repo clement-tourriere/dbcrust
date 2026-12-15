@@ -4,6 +4,7 @@
 
 use crate::app::App;
 use crate::icons;
+use crate::tabs::TabKind;
 use rune::{Icon, Key, KeyEvent, Tx};
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -459,10 +460,28 @@ pub fn run(s: &mut App, command: Command, tx: &mut Tx) {
         ExplainAnalyze => crate::query::run::explain(s, s.active_tab, true, tx),
         FormatSql => crate::query::format_sql(s, s.active_tab),
         ToggleReadOnly => {
-            if let Some(live) = s.active() {
-                let (id, ro) = (live.id, !live.summary.read_only);
-                crate::conns::set_read_only(s, id, ro);
-            }
+            // The connection the front tab shows, not the one selected in
+            // the sidebar; a tab without a connection has nothing to toggle
+            let shown = match s.front() {
+                Some(tab) if matches!(tab.kind, TabKind::Query(_) | TabKind::Table(_)) => {
+                    tab.conn()
+                }
+                _ => s.active_conn,
+            };
+            let Some(live) = shown.and_then(|id| s.conn(id)) else {
+                s.notices.info("This tab has no connection", None);
+                return;
+            };
+            let (id, ro, label) = (live.id, !live.summary.read_only, live.summary.label.clone());
+            crate::conns::set_read_only(s, id, ro);
+            s.notices.info(
+                if ro {
+                    format!("{label} is now read-only")
+                } else {
+                    format!("{label} accepts writes again")
+                },
+                None,
+            );
         }
         ExportResults => crate::query::results::export(s, s.active_tab, None, tx),
         ToggleSidebar => s.sidebar.toggle(),

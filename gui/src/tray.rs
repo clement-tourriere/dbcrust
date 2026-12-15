@@ -346,16 +346,7 @@ fn connect_recent(s: &mut App, key: u64) {
         return;
     };
     show_list(s);
-    let mut entry = launcher::recent_key(&url);
-    // A recent of a running container is listed as the container.
-    if s.home.listing().entry(&entry).is_none() {
-        if let Some(rest) = url.strip_prefix("docker://") {
-            let authority = rest.split(['/', '?']).next().unwrap_or_default();
-            let container = authority.rsplit('@').next().unwrap_or_default();
-            entry = launcher::docker_key(container);
-        }
-    }
-    connect_entry(s, entry);
+    crate::home::connect_recent(s, &url);
 }
 
 /// From `poll`: keep the menu and tooltip in step with the state.

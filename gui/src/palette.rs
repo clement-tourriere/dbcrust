@@ -8,7 +8,7 @@ use crate::icons;
 use crate::tabs::TabKind;
 use crate::widgets;
 use dbcrust_gui_core::types::TableEntry;
-use dbcrust_gui_core::{ConnectRequest, ConnectionId, TabId};
+use dbcrust_gui_core::{ConnectionId, TabId};
 use rune::{
     Cursor, El, Icon, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, el, icon, rich, row, text,
 };
@@ -45,7 +45,7 @@ enum Action {
     Tab(TabId),
     Switch(ConnectionId),
     Session(String),
-    Recent(usize),
+    Recent(String),
     Table(ConnectionId, TableEntry),
     Saved {
         conn: Option<ConnectionId>,
@@ -158,7 +158,7 @@ fn items(s: &App, mode: Mode, typed: bool) -> Vec<Item> {
             action: Action::Session(sess.name.clone()),
         });
     }
-    for (i, r) in s.home.recents.iter().enumerate().take(5) {
+    for r in s.home.recents.iter().take(5) {
         if s.conns.iter().any(|l| l.summary.display_url == r.url) {
             continue;
         }
@@ -170,7 +170,7 @@ fn items(s: &App, mode: Mode, typed: bool) -> Vec<Item> {
             icon: &icons::HISTORY,
             shortcut: None,
             enabled: true,
-            action: Action::Recent(i),
+            action: Action::Recent(r.url.clone()),
         });
     }
     if let Some(l) = s.active() {
@@ -369,20 +369,27 @@ fn run(s: &mut App, action: Action, tx: &mut Tx) {
         Action::Command(c) => crate::commands::run(s, c, tx),
         Action::Tab(t) => crate::tabs::activate(s, t),
         Action::Switch(id) => crate::tabs::open_workspace(s, id),
+        // The planner of the Connections page: the entry's own read-only mode,
+        // environment and Vault address
         Action::Session(name) => {
-            crate::conns::connect(s, ConnectRequest::session(name.clone()), name)
+            crate::home::connect_entry(s, &dbcrust_gui_core::launcher::session_key(&name))
         }
-        Action::Recent(i) => {
-            if let Some(r) = s.home.recents.get(i).cloned() {
-                let label = r.display_name.clone();
-                crate::conns::connect(s, ConnectRequest::recent(r), label);
-            }
-        }
+        Action::Recent(url) => crate::home::connect_recent(s, &url),
         Action::Table(conn, t) => crate::tabs::open_table(s, conn, t),
         Action::Saved { conn, name, sql } => {
             crate::tabs::open_query(s, conn, Some(name), sql);
         }
     }
+}
+
+/// Run the item labelled `label`, as ↩ on it does.
+#[cfg(test)]
+pub(crate) fn run_label(s: &mut App, label: &str, tx: &mut Tx) {
+    let item = items(s, Mode::All, true)
+        .into_iter()
+        .find(|item| item.label == label)
+        .unwrap_or_else(|| panic!("no palette item “{label}”"));
+    run(s, item.action, tx);
 }
 
 fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {

@@ -1,12 +1,14 @@
 //! "Connect with Vault": address → database → role → connect, each step
-//! asking Vault what the token can use. Replies of steps already left are
-//! dropped.
+//! asking Vault what the token can use. Replies of steps already left, and of
+//! a wizard since closed, are dropped (and what they opened is closed).
 
 use crate::app::App;
 use crate::icons;
-use dbcrust_gui_core::ConnectRequest;
+use dbcrust_gui_core::launcher::EnvTag;
+use dbcrust_gui_core::types::ConnectionSummary;
 use dbcrust_gui_core::url_builder::{self as urls, VaultSpec};
 use dbcrust_gui_core::vault;
+use dbcrust_gui_core::{ConnectRequest, ConnectionHandle, GuiResult};
 use rune::{Cursor, El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Spinner, TextInput};
 
@@ -40,38 +42,82 @@ pub struct Wizard {
     pub connecting: bool,
     pub error: Option<String>,
     pub read_only: bool,
+    env: Option<EnvTag>,
+    /// What the form's `vault://` URL already names.
+    hint: VaultSpec,
+    /// The connection form this was opened from.
+    form: Option<u64>,
+    /// This opening of the wizard.
+    id: u64,
+    /// Which request a reply belongs to: unique across every wizard.
     generation: u64,
 }
 
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The wizard a reply to request `generation` belongs to, if still shown.
+fn waiting(s: &mut App, generation: u64) -> Option<&mut Wizard> {
+    s.home.vault.as_mut().filter(|w| w.generation == generation)
+}
+
+/// Open the wizard. From the connection form, its Read-only switch,
+/// environment and `vault://` fields apply.
 pub fn open(s: &mut App) {
-    let read_only = s
-        .home
-        .selected
-        .as_ref()
-        .is_some_and(|k| s.home.meta(k).read_only)
-        || super::forced_read_only(s);
+    let form = (s.home.pane == super::Pane::Form).then_some(&s.home.form);
+    let selected = s.home.selected.as_ref().map(|k| s.home.meta(k));
+    let read_only = match form {
+        Some(form) => form.read_only,
+        None => selected.as_ref().is_some_and(|m| m.read_only),
+    } || super::forced_read_only(s);
+    let env = match form {
+        Some(form) => form.env.clone(),
+        None => None,
+    };
+    let hint = form
+        .filter(|form| form.kind == super::form::Kind::Vault)
+        .and_then(|form| form.vault.clone())
+        .unwrap_or_default();
+    let form = form.map(|form| form.generation);
+    let generation = next_generation();
     let addr = s.home.vault_addr.clone().unwrap_or_default();
     s.home.vault = Some(Wizard {
         step: Step::Address,
         addr: TextEdit::new(addr),
-        mount: TextEdit::new("database"),
+        mount: TextEdit::new(if hint.mount.is_empty() {
+            "database"
+        } else {
+            &hint.mount
+        }),
         detected: None,
-        detecting: true,
+        detecting: !s.demo,
         token: true,
         databases: Load::Idle,
         roles: Load::Idle,
-        database: None,
+        database: Some(hint.database.clone()).filter(|d| !d.is_empty()),
         role: None,
         connecting: false,
         error: None,
         read_only,
-        generation: 0,
+        env,
+        hint,
+        form,
+        id: generation,
+        generation,
     });
+    // Headless demo and tests never look at the real environment
+    if s.demo {
+        return;
+    }
     let store = s.store.clone();
     s.tasks.blocking(
         move || vault::detect_environment(&store),
-        |s, env, _| {
-            let Some(w) = s.home.vault.as_mut() else {
+        move |s, env, _| {
+            // Only for the wizard that asked, whatever step it is on by now
+            let Some(w) = s.home.vault.as_mut().filter(|w| w.id == generation) else {
                 return;
             };
             w.detecting = false;
@@ -94,8 +140,9 @@ fn list_databases(s: &mut App) {
     let Some(w) = s.home.vault.as_mut() else {
         return;
     };
-    w.generation += 1;
+    w.generation = next_generation();
     let generation = w.generation;
+    w.connecting = false;
     w.step = Step::Database;
     w.databases = Load::Loading;
     w.error = None;
@@ -104,22 +151,33 @@ fn list_databases(s: &mut App) {
     let remembered = a.clone();
     s.prefs.change(|g| g.vault_addr = remembered);
     let store = s.store.clone();
-    s.tasks.spawn(vault::list_databases(&store, mount, a), move |s, result, _| {
-        let Some(w) = s.home.vault.as_mut().filter(|w| w.generation == generation) else { return };
-        w.databases = match result {
-            Ok(list) if list.is_empty() => Load::Failed("No database configs in this mount. Check the mount path and your token's permissions.".into()),
-            Ok(list) => Load::Ready(list),
-            Err(e) => Load::Failed(e.to_string()),
-        };
-    });
+    s.tasks.spawn(
+        vault::list_databases(&store, mount, a),
+        move |s, result, _| databases_listed(s, generation, result),
+    );
+}
+
+fn databases_listed(s: &mut App, generation: u64, result: GuiResult<Vec<String>>) {
+    let Some(w) = waiting(s, generation) else {
+        return;
+    };
+    w.databases = match result {
+        Ok(list) if list.is_empty() => Load::Failed(
+            "No database configs in this mount. Check the mount path and your token's permissions."
+                .into(),
+        ),
+        Ok(list) => Load::Ready(list),
+        Err(e) => Load::Failed(e.to_string()),
+    };
 }
 
 fn pick_database(s: &mut App, database: String) {
     let Some(w) = s.home.vault.as_mut() else {
         return;
     };
-    w.generation += 1;
+    w.generation = next_generation();
     let generation = w.generation;
+    w.connecting = false;
     w.database = Some(database.clone());
     w.role = None;
     w.roles = Load::Loading;
@@ -127,7 +185,7 @@ fn pick_database(s: &mut App, database: String) {
     let (mount, a) = (w.mount.text.trim().to_string(), addr(w));
     let store = s.store.clone();
     s.tasks.spawn(vault::list_roles(&store, mount, database, a), move |s, result, _| {
-        let Some(w) = s.home.vault.as_mut().filter(|w| w.generation == generation) else { return };
+        let Some(w) = waiting(s, generation) else { return };
         match result {
             Ok(roles) if roles.len() == 1 => {
                 w.role = roles.first().cloned();
@@ -135,7 +193,11 @@ fn pick_database(s: &mut App, database: String) {
                 w.step = Step::Confirm;
             }
             Ok(roles) if roles.is_empty() => w.roles = Load::Failed("Your token can't read any role of this database. Ask for access, or pick another database.".into()),
-            Ok(roles) => w.roles = Load::Ready(roles),
+            Ok(roles) => {
+                // Highlight the role the form named
+                w.role = roles.iter().find(|r| **r == w.hint.role).cloned();
+                w.roles = Load::Ready(roles);
+            }
             Err(e) => w.roles = Load::Failed(e.to_string()),
         }
     });
@@ -157,24 +219,43 @@ fn connect(s: &mut App) {
     let request = ConnectRequest::url(urls::build_vault_url(&spec))
         .vault_addr(addr(w))
         .read_only(w.read_only);
+    w.generation = next_generation();
+    let generation = w.generation;
     w.connecting = true;
     w.error = None;
     let store = s.store.clone();
     s.tasks.spawn(
-        dbcrust_gui_core::ConnectionHandle::connect(request, store),
-        |s, result, _| match result {
-            Ok((handle, summary)) => {
-                s.home.vault = None;
-                crate::conns::register(s, Some(handle), summary, None, None);
-            }
-            Err(e) => {
-                if let Some(w) = s.home.vault.as_mut() {
-                    w.connecting = false;
-                    w.error = Some(e.to_string());
-                }
-            }
-        },
+        ConnectionHandle::connect(request, store),
+        move |s, result, _| connected(s, generation, result),
     );
+}
+
+fn connected(
+    s: &mut App,
+    generation: u64,
+    result: GuiResult<(ConnectionHandle, ConnectionSummary)>,
+) {
+    let waiting = waiting(s, generation).is_some();
+    match result {
+        Ok((handle, summary)) => {
+            // Closed or started over meanwhile: nobody wants this session
+            let Some(w) = s.home.vault.take_if(|w| w.generation == generation) else {
+                handle.close();
+                return;
+            };
+            if w.form == Some(s.home.form.generation) {
+                s.home.form.touched = false;
+            }
+            crate::conns::register(s, Some(handle), summary, None, w.env);
+        }
+        Err(e) if waiting => {
+            if let Some(w) = s.home.vault.as_mut() {
+                w.connecting = false;
+                w.error = Some(e.to_string());
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 fn stepper(w: &Wizard, k: &Kit) -> El {
@@ -502,5 +583,58 @@ fn addr_edit(s: &mut App) -> &mut TextEdit {
     match s.home.vault.as_mut() {
         Some(w) => &mut w.addr,
         None => &mut s.scratch_edit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::Pane;
+    use crate::home::form::Kind;
+
+    #[test]
+    fn a_reply_to_an_earlier_wizard_is_dropped() {
+        let mut app = App::demo();
+        open(&mut app);
+        let earlier = app.home.vault.as_ref().unwrap().generation;
+        app.home.vault = None;
+        open(&mut app);
+        databases_listed(&mut app, earlier, Ok(vec!["other".into()]));
+        assert_eq!(app.home.vault.as_ref().unwrap().databases, Load::Idle);
+    }
+
+    #[test]
+    fn the_wizard_takes_the_form_switch_and_hint() {
+        let mut app = App::demo();
+        app.home.pane = Pane::Form;
+        app.home.form.kind = Kind::Vault;
+        app.home.form.read_only = true;
+        app.home.form.vault = urls::parse_vault_url("vault://kv-db/shop");
+        open(&mut app);
+        let w = app.home.vault.as_ref().unwrap();
+        assert!(w.read_only);
+        assert_eq!(w.mount.text, "kv-db");
+        assert_eq!(w.database.as_deref(), Some("shop"));
+    }
+
+    #[test]
+    fn a_connection_arriving_after_the_wizard_closed_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.db");
+        std::fs::File::create(&path).unwrap();
+        let mut app = App::demo();
+        open(&mut app);
+        let generation = app.home.vault.as_ref().unwrap().generation;
+        // Any live connection stands in for Vault's
+        let opened = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ConnectionHandle::connect(
+                ConnectRequest::url(format!("sqlite://{}", path.display())),
+                app.store.clone(),
+            ));
+        assert!(opened.is_ok());
+        app.home.vault = None;
+        connected(&mut app, generation, opened);
+        assert!(app.conns.is_empty());
     }
 }

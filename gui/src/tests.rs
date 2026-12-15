@@ -4,8 +4,15 @@
 //! each test steps frames until what it waits for has happened.
 
 use crate::app::{self, App};
+use crate::query::SaveTarget;
 use crate::query::{Outcome, Output};
+use crate::settings::saved_queries::{self, Pending};
 use crate::tabs::TabKind;
+use dbcrust_gui_core::DatabaseType;
+use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
+use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
+use dbcrust_gui_core::gui_state::{Draft, DraftTarget};
+use dbcrust_gui_core::launcher;
 use dbcrust_gui_core::{ConnectRequest, GuiError, TabId};
 use rune::{Env, Runtime};
 use std::sync::Arc;
@@ -379,6 +386,130 @@ fn a_failed_connect_stays_on_its_entry_until_dismissed() {
 }
 
 #[test]
+fn editing_the_form_cancels_the_attempt_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    std::fs::File::create(&path).unwrap();
+    let mut rt = runtime();
+    let p = path.display().to_string();
+    rt.update(move |s, tx| {
+        crate::home::open_new_form(s);
+        let f = &mut s.home.form;
+        f.kind = crate::home::form::Kind::Engine(dbcrust_gui_core::DatabaseType::SQLite);
+        f.path.replace_text(p);
+        crate::home::form::connect(s, tx);
+        assert_eq!(s.home.attempts.len(), 1);
+        s.home.form.path.replace_text("/tmp/new.db".to_string());
+        crate::home::form::form_changed(s);
+        assert!(s.home.attempts.is_empty(), "the old attempt is retired");
+    });
+    // Whatever the old attempt still opens is closed, never shown
+    let until = Instant::now() + Duration::from_millis(500);
+    wait(&mut rt, "the old attempt to finish", |_| {
+        Instant::now() > until
+    });
+    assert!(rt.state.conns.is_empty());
+}
+
+/// Save `url` as the session `name` and list it.
+fn saved_session(rt: &mut Runtime<App>, name: &str, info: ConnectionInfo) {
+    let name = name.to_string();
+    rt.update(move |s, _| {
+        s.store
+            .update_sessions(|config| config.save_session_from_connection_info(&name, &info))
+            .expect("save the session");
+        crate::home::reload_from_store(s);
+    });
+}
+
+fn mark_read_only(rt: &mut Runtime<App>, key: String) {
+    rt.update(move |s, _| {
+        let mut meta = s.home.meta(&key);
+        meta.read_only = true;
+        crate::home::set_meta(s, meta);
+    });
+}
+
+#[test]
+fn the_palette_connects_entries_with_their_own_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = sqlite_url(&dir);
+    let mut rt = runtime();
+    saved_session(&mut rt, "audit", ConnectionInfo::parse_url(&url).unwrap());
+    mark_read_only(&mut rt, launcher::session_key("audit"));
+    // A search that hides the entry does not change what the palette opens
+    rt.update(|s, _| s.home.search.replace_text("nothing matches this"));
+    rt.update(|s, tx| crate::palette::run_label(s, "Connect to audit", tx));
+    wait(&mut rt, "the session", |s| s.conns.len() == 1);
+    assert!(
+        rt.state.conns[0].summary.read_only,
+        "the session is read-only"
+    );
+
+    // And a recent connection the same way
+    let recent = format!("sqlite:///{}", &url["sqlite://".len()..]);
+    let added = recent.clone();
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| {
+        crate::conns::disconnect(s, id);
+        s.store
+            .update_recents(|config| {
+                config.add_recent_connection(
+                    added,
+                    "the file".into(),
+                    dbcrust_gui_core::DatabaseType::SQLite,
+                    true,
+                )
+            })
+            .expect("remember the recent");
+        crate::home::reload_from_store(s);
+    });
+    wait(&mut rt, "the disconnect", |s| s.conns.is_empty());
+    mark_read_only(&mut rt, launcher::recent_key(&recent));
+    rt.update(|s, tx| crate::palette::run_label(s, "Connect to the file", tx));
+    wait(&mut rt, "the recent connection", |s| s.conns.len() == 1);
+    assert!(
+        rt.state.conns[0].summary.read_only,
+        "the recent is read-only"
+    );
+}
+
+#[test]
+fn a_docker_session_finds_its_open_connection() {
+    let mut rt = runtime();
+    let target = dbcrust_gui_core::dbcrust_docker::docker::DockerTarget::parse("docker://pg")
+        .expect("a container");
+    saved_session(&mut rt, "local-pg", target.to_connection_info());
+    let pin = launcher::current_docker_pin();
+    assert!(pin.is_some(), "the current Docker context resolves");
+    let id = dbcrust_gui_core::ConnectionId::next();
+    rt.update(move |s, _| {
+        // As a live connection records it: with the daemon it went through
+        let identity = launcher::TargetIdentity::container("pg", pin.as_deref());
+        let summary = dbcrust_gui_core::types::ConnectionSummary {
+            id,
+            db_type: dbcrust_gui_core::DatabaseType::PostgreSQL,
+            database: String::new(),
+            host: "pg".into(),
+            port: 5432,
+            user: String::new(),
+            display_url: "docker://pg".into(),
+            label: "pg".into(),
+            session_name: None,
+            read_only: false,
+        };
+        crate::conns::register(s, None, summary, Some(identity), None);
+        crate::tabs::show_home(s);
+        crate::home::connect_key(s, &launcher::session_key("local-pg"), None);
+    });
+    wait(&mut rt, "the open connection's tab", |s| {
+        !matches!(s.tab(s.active_tab).map(|t| &t.kind), Some(TabKind::Home))
+            || !s.home.attempts.is_empty()
+    });
+    assert!(rt.state.home.attempts.is_empty(), "no second connection");
+}
+
+#[test]
 fn a_setting_applies_in_memory_at_once() {
     let mut rt = runtime();
     rt.update(|s, _| {
@@ -413,6 +544,9 @@ fn a_query_saved_by_name_binds_the_tab_and_shows_in_the_manager() {
             dbcrust_gui_core::dbcrust_app::config::NamedQueryScope::Global,
         )
         .unwrap();
+    });
+    wait(&mut rt, "the saved query", move |s| {
+        s.query(tab).is_some_and(|q| q.target.is_some())
     });
     let q = rt.state.query(tab).unwrap();
     assert!(
@@ -1218,4 +1352,390 @@ mod window {
             "{id}"
         );
     }
+}
+
+/// A runtime on the Saved queries page with `alpha` (global) and `beta`
+/// (PostgreSQL), `alpha` in the editor.
+fn saved_queries_page() -> Runtime<App> {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        for (name, sql, engine) in [
+            ("alpha", "SELECT $1", None),
+            ("beta", "SELECT 2", Some(DatabaseType::PostgreSQL)),
+        ] {
+            s.store
+                .save_named_query(name, sql, engine)
+                .expect("save the query");
+        }
+        crate::tabs::open_settings(s, Some(crate::settings::Page::SavedQueries));
+        saved_queries::select(s, "global::alpha".into());
+    });
+    rt
+}
+
+fn editor_name(s: &App) -> Option<&str> {
+    s.settings
+        .saved
+        .editing
+        .as_ref()
+        .map(|d| d.name.text.as_str())
+}
+
+fn edit_name(rt: &mut Runtime<App>, name: &str) {
+    let name = name.to_string();
+    rt.update(move |s, _| {
+        s.settings
+            .saved
+            .editing
+            .as_mut()
+            .expect("an editor")
+            .name
+            .replace_text(name);
+    });
+}
+
+#[test]
+fn switching_with_unsaved_edits_asks_and_delete_confirms() {
+    let mut rt = saved_queries_page();
+    let beta = "postgresql::beta".to_string();
+    edit_name(&mut rt, "unsaved");
+    for leaving in [Pending::Select(beta.clone()), Pending::New, Pending::Close] {
+        rt.update(move |s, _| saved_queries::leave(s, leaving));
+        assert!(rt.state.settings.saved.pending.is_some(), "it asks first");
+        assert_eq!(editor_name(&rt.state), Some("unsaved"));
+        rt.update(|s, _| s.settings.saved.pending = None);
+    }
+    // Confirming discards them
+    let k = beta.clone();
+    rt.update(move |s, _| {
+        saved_queries::select(s, k);
+        saved_queries::discard(s);
+    });
+    assert_eq!(editor_name(&rt.state), Some("beta"));
+    // Delete removes it and the neighbour takes the selection
+    let k = beta.clone();
+    rt.update(move |s, _| saved_queries::delete(s, k));
+    wait(&mut rt, "the delete", |s| !s.settings.saved.saving);
+    assert!(rt.state.store.saved_query(&beta).is_none());
+    assert_eq!(editor_name(&rt.state), Some("alpha"));
+}
+
+#[test]
+fn saving_in_the_manager_and_duplicating_a_query() {
+    let mut rt = saved_queries_page();
+    rt.update(|s, _| saved_queries::duplicate(s));
+    assert_eq!(editor_name(&rt.state), Some("alpha copy"));
+    // ⌘S, as in a query tab
+    rt.update(|s, tx| crate::commands::run(s, crate::commands::Command::SaveQuery, tx));
+    wait(&mut rt, "the save", |s| !s.settings.saved.saving);
+    let copy = rt.state.store.saved_query("global::alpha copy");
+    assert_eq!(copy.map(|q| q.query), Some("SELECT $1".into()));
+    let draft = rt.state.settings.saved.editing.as_ref().unwrap();
+    assert!(!draft.dirty(), "what was saved is not an unsaved edit");
+}
+
+#[test]
+fn opening_an_edited_query_uses_the_edits_and_a_matching_connection() {
+    let mut rt = saved_queries_page();
+    let dir = tempfile::tempdir().unwrap();
+    connect(&mut rt, sqlite_url(&dir));
+    rt.update(|s, _| {
+        // A PostgreSQL query has nowhere to run on SQLite
+        saved_queries::select(s, "postgresql::beta".into());
+        let draft = s.settings.saved.editing.as_mut().unwrap();
+        draft.sql.replace_text("SELECT 3".to_string());
+        saved_queries::open_in_tab(s, "postgresql::beta");
+    });
+    let q = rt.state.query(rt.state.active_tab).unwrap();
+    assert_eq!(q.text(), "SELECT 3");
+    assert!(q.conn.is_none(), "not bound to a SQLite connection");
+    assert!(q.is_modified(), "the stored query is still SELECT 2");
+}
+
+#[test]
+fn saving_a_selection_keeps_the_tab_unbound() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.set_text("select 1; select 2;");
+        q.editor.focus = 0;
+        q.editor.anchor = "select 1;".len();
+        crate::files::save_named(s, tab, "first".into(), NamedQueryScope::Global).unwrap();
+    });
+    wait(&mut rt, "the saved query", |s| {
+        s.store.saved_query("global::first").is_some()
+    });
+    let saved = rt.state.store.saved_query("global::first").unwrap();
+    assert_eq!(saved.query, "select 1;");
+    assert!(rt.state.query(tab).unwrap().target.is_none());
+}
+
+#[test]
+fn toggle_read_only_changes_the_connection_the_front_tab_shows() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&first));
+    let shown = rt.state.conns[0].id;
+    let url = sqlite_url(&second);
+    rt.update(move |s, _| crate::conns::connect(s, ConnectRequest::url(url), "other".into()));
+    wait(&mut rt, "the second connection", |s| s.conns.len() == 2);
+    let other = rt.state.conns[1].id;
+    rt.update(move |s, tx| {
+        crate::tabs::activate(s, tab);
+        // The sidebar points elsewhere than the visible query tab
+        s.active_conn = Some(other);
+        crate::commands::run(s, crate::commands::Command::ToggleReadOnly, tx);
+    });
+    assert!(rt.state.conn(shown).unwrap().summary.read_only);
+    assert!(!rt.state.conn(other).unwrap().summary.read_only);
+}
+
+#[test]
+fn a_session_is_never_written_before_its_read_only_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    connect(&mut rt, sqlite_url(&dir));
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| {
+        crate::conns::set_read_only(s, id, true);
+        crate::conns::save_session(s, id, "read-only-shop".into());
+    });
+    // Poll the store, not the app: no callback of the app has run yet when
+    // the session appears
+    let store = rt.state.store.clone();
+    wait(&mut rt, "the session", move |_| {
+        store.read(|c| c.get_session("read-only-shop").is_some())
+    });
+    let key = launcher::session_key("read-only-shop");
+    let saved = dbcrust_gui_core::gui_state::GuiState::load();
+    assert!(saved.launcher.meta(&key).is_some_and(|m| m.read_only));
+}
+
+#[test]
+fn settings_opened_while_the_store_is_busy_load_once_it_is_free() {
+    let mut rt = runtime();
+    let store = rt.state.store.clone();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        store.update(|_| {
+            locked.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    is_locked.recv().unwrap();
+    rt.update(|s, _| crate::tabs::open_settings(s, None));
+    assert!(rt.state.settings.config.is_none(), "the store is busy");
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    wait(&mut rt, "the settings", |s| s.settings.config.is_some());
+}
+
+/// A live Docker connection to `pg` on the daemon `pin`, without a backend.
+fn docker_connection(rt: &mut Runtime<App>, pin: &str) -> dbcrust_gui_core::ConnectionId {
+    let id = dbcrust_gui_core::ConnectionId::next();
+    let identity = launcher::TargetIdentity::container("pg", Some(pin));
+    rt.update(move |s, _| {
+        let summary = dbcrust_gui_core::types::ConnectionSummary {
+            id,
+            db_type: DatabaseType::PostgreSQL,
+            database: String::new(),
+            host: "pg".into(),
+            port: 5432,
+            user: String::new(),
+            display_url: "docker://pg".into(),
+            label: "pg".into(),
+            session_name: None,
+            read_only: false,
+        };
+        crate::conns::register(s, None, summary, Some(identity), None);
+    });
+    id
+}
+
+#[test]
+fn a_draft_does_not_bind_to_a_container_of_the_same_name_on_another_daemon() {
+    let mut rt = runtime();
+    let production = docker_connection(&mut rt, "unix:///production.sock");
+    let tab = rt.state.active_tab;
+    rt.update(move |s, _| {
+        s.query_mut(tab).unwrap().set_text("delete from t");
+        crate::conns::disconnect(s, production);
+    });
+    docker_connection(&mut rt, "unix:///local.sock");
+    assert!(
+        rt.state.query(tab).unwrap().conn.is_none(),
+        "another daemon"
+    );
+
+    // A draft saved without the digest does not guess among daemons
+    rt.update(move |s, _| s.query_mut(tab).unwrap().conn_print = None);
+    let again = docker_connection(&mut rt, "unix:///production.sock");
+    assert!(rt.state.query(tab).unwrap().conn.is_none(), "ambiguous");
+    rt.update(move |s, _| crate::conns::disconnect(s, again));
+}
+
+#[test]
+fn a_draft_binds_again_to_the_same_container_on_the_same_daemon() {
+    let mut rt = runtime();
+    let first = docker_connection(&mut rt, "unix:///a.sock");
+    let tab = rt.state.active_tab;
+    rt.update(move |s, _| {
+        s.query_mut(tab).unwrap().set_text("select 1");
+        crate::conns::disconnect(s, first);
+    });
+    let again = docker_connection(&mut rt, "unix:///a.sock");
+    assert_eq!(rt.state.query(tab).unwrap().conn, Some(again));
+}
+
+fn restore(rt: &mut Runtime<App>, drafts: Vec<Draft>) -> Vec<TabId> {
+    let before = rt.state.tabs.len();
+    rt.update(move |s, _| {
+        s.prefs.state.restore_drafts = true;
+        s.prefs.state.drafts = drafts;
+        crate::tabs::restore_drafts(s);
+    });
+    rt.state.tabs[before..].iter().map(|t| t.id).collect()
+}
+
+fn draft(sql: &str, target: DraftTarget) -> Draft {
+    Draft {
+        title: "Restored".into(),
+        sql: sql.into(),
+        target: Some(target),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_restored_saved_query_is_resolved_by_the_store() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.store
+            .save_named_query("daily", "select 1", None)
+            .expect("save the query");
+    });
+    let by_name = |name: &str| DraftTarget::SavedQuery {
+        name: name.into(),
+        engine: None,
+    };
+    let tabs = restore(
+        &mut rt,
+        vec![
+            draft("select 2", by_name("daily")),
+            draft("select 3", by_name("gone")),
+            draft(
+                "select 1",
+                DraftTarget::SavedQueryKey {
+                    key: "global::daily".into(),
+                },
+            ),
+        ],
+    );
+    let edited = rt.state.query(tabs[0]).unwrap();
+    assert!(matches!(
+        &edited.target,
+        Some(SaveTarget::Saved { key, name }) if key == "global::daily" && name == "daily"
+    ));
+    assert_eq!(edited.text(), "select 2", "the draft's text is kept");
+    assert!(edited.is_modified());
+    assert!(rt.state.query(tabs[1]).unwrap().target.is_none(), "gone");
+    let same = rt.state.query(tabs[2]).unwrap();
+    assert!(matches!(&same.target, Some(SaveTarget::Saved { name, .. }) if name == "daily"));
+    assert!(!same.is_modified());
+}
+
+#[test]
+fn a_restored_file_binds_only_once_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.sql");
+    std::fs::write(&file, "select 1").unwrap();
+    let huge = dir.path().join("dump.sql");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
+    let mut rt = runtime();
+    let target = |path: &std::path::Path| DraftTarget::File { path: path.into() };
+    let tabs = restore(
+        &mut rt,
+        vec![
+            draft("select 2", target(&file)),
+            draft("select 3", target(&dir.path().join("missing.sql"))),
+            draft("select 4", target(&huge)),
+        ],
+    );
+    let q = rt.state.query(tabs[0]).unwrap();
+    assert_eq!(q.text(), "select 2", "the text is there at once");
+    assert!(q.target.is_none(), "the file is not read on the UI thread");
+    assert!(q.draft_target().is_some(), "and the draft keeps its file");
+    let ids = tabs.clone();
+    wait(&mut rt, "the files", move |s| {
+        ids.iter()
+            .all(|id| s.query(*id).is_some_and(|q| q.pending_file.is_none()))
+    });
+    let q = rt.state.query(tabs[0]).unwrap();
+    assert!(matches!(&q.target, Some(SaveTarget::File(path)) if *path == file));
+    assert!(q.is_modified());
+    assert!(rt.state.query(tabs[1]).unwrap().target.is_none());
+    assert!(rt.state.query(tabs[2]).unwrap().target.is_none());
+}
+
+#[test]
+fn an_opened_file_lands_where_the_open_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.sql");
+    std::fs::write(&file, "select 1").unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    let conn = rt.state.conns[0].id;
+    let path = file.clone();
+    rt.update(move |s, _| {
+        let to = crate::files::destination(s);
+        // The user moves on while the file is chosen and read
+        crate::tabs::show_home(s);
+        crate::files::load(s, path, to);
+    });
+    wait(&mut rt, "the file", move |s| {
+        s.query(tab).is_some_and(|q| q.target.is_some())
+    });
+    let q = rt.state.query(tab).unwrap();
+    assert_eq!((q.text(), q.conn), ("select 1", Some(conn)));
+}
+
+#[test]
+fn saving_and_deleting_queries_do_not_wait_for_a_busy_store() {
+    let mut rt = saved_queries_page();
+    edit_name(&mut rt, "gamma");
+    while_the_store_is_busy(&mut rt, "⌘S", saved_queries::save);
+    assert!(rt.state.store.saved_query("global::gamma").is_some());
+
+    while_the_store_is_busy(&mut rt, "delete", |s| {
+        saved_queries::delete(s, "global::gamma".into())
+    });
+    assert!(rt.state.store.saved_query("global::gamma").is_none());
+}
+
+/// Run `action` while another writer holds the store: it must return at once
+/// and finish when the store is free.
+fn while_the_store_is_busy(rt: &mut Runtime<App>, what: &str, action: impl FnOnce(&mut App)) {
+    let store = rt.state.store.clone();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        store.update(|_| {
+            locked.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    is_locked.recv().unwrap();
+    let started = Instant::now();
+    rt.update(|s, _| action(s));
+    assert!(started.elapsed() < Duration::from_secs(5), "{what} waited");
+    assert!(rt.state.settings.saved.saving, "{what} is not pending");
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    wait(rt, what, |s| !s.settings.saved.saving);
 }

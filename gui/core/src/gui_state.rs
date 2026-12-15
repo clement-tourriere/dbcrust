@@ -52,6 +52,10 @@ pub struct Draft {
     /// re-binds when a connection with the same URL opens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_key: Option<String>,
+    /// A digest (no secrets) of that connection — URL, engine, Docker
+    /// daemon, read-only mode — so a draft never re-binds to a look-alike.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_print: Option<String>,
     /// The `.sql` file or saved query the tab saves to with ⌘S.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<DraftTarget>,
@@ -285,6 +289,7 @@ mod tests {
                     title: "Query 1".into(),
                     sql: "SELECT 1;\n-- \"quoted\" and 'single'\nSELECT 2".into(),
                     connection_key: Some("postgres://app@db.internal:5432/shop".into()),
+                    connection_print: Some("0123456789abcdef".into()),
                     target: Some(DraftTarget::SavedQuery {
                         name: "daily".into(),
                         engine: Some(dbcrust_core::database::DatabaseType::PostgreSQL),
@@ -294,6 +299,7 @@ mod tests {
                     title: "Scratch".into(),
                     sql: "select now()".into(),
                     connection_key: None,
+                    connection_print: None,
                     target: Some(DraftTarget::File {
                         path: "/tmp/scratch.sql".into(),
                     }),
@@ -302,6 +308,7 @@ mod tests {
                     title: "Health".into(),
                     sql: "SELECT 1".into(),
                     connection_key: None,
+                    connection_print: None,
                     target: Some(DraftTarget::SavedQueryKey {
                         key: "session::warehouse::health".into(),
                     }),

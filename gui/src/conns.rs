@@ -186,6 +186,8 @@ pub fn retry_describe(s: &mut App, id: ConnectionId, name: &str) {
 /// Close a connection: its query tabs keep their text (unbound), its table
 /// tabs close.
 pub fn disconnect(s: &mut App, id: ConnectionId) {
+    // While the connection is still known: its tabs remember it
+    crate::tabs::sync_bindings(s);
     let Some(pos) = s.conns.iter().position(|c| c.id == id) else {
         return;
     };
@@ -228,23 +230,33 @@ pub fn set_read_only(s: &mut App, id: ConnectionId, enabled: bool) {
 
 /// Save an open connection as a session (never its password).
 pub fn save_session(s: &mut App, id: ConnectionId, name: String) {
-    let Some(handle) = s.conn(id).and_then(|c| c.handle.clone()) else {
+    let Some(live) = s.conn(id) else { return };
+    let Some(handle) = live.handle.clone() else {
         return;
     };
-    s.tasks.spawn(
-        handle.save_session(name.clone()),
-        move |s, result, _| match result {
-            Ok(()) => {
-                if let Some(live) = s.conn_mut(id) {
-                    live.summary.session_name = Some(name.clone());
-                    live.summary.label = name.clone();
+    // The session keeps the connection's read-only mode and environment
+    let (env, read_only) = (live.env.clone(), live.summary.read_only);
+    let write_meta = crate::home::session_meta_write(s, &name, env, read_only);
+    s.tasks.blocking(write_meta, move |s, labelled, _| {
+        if let Err(e) = labelled {
+            s.notices.error("Couldn't save the session", e);
+            return;
+        }
+        s.tasks.spawn(
+            handle.save_session(name.clone()),
+            move |s, result, _| match result {
+                Ok(()) => {
+                    if let Some(live) = s.conn_mut(id) {
+                        live.summary.session_name = Some(name.clone());
+                        live.summary.label = name.clone();
+                    }
+                    crate::home::reload_from_store(s);
+                    s.notices.success(format!("Saved session “{name}”"), None);
                 }
-                crate::home::reload_from_store(s);
-                s.notices.success(format!("Saved session “{name}”"), None);
-            }
-            Err(e) => s.notices.error("Couldn't save the session", e.to_string()),
-        },
-    );
+                Err(e) => s.notices.error("Couldn't save the session", e.to_string()),
+            },
+        );
+    });
 }
 
 /// Open another database of an open connection's server, as a new connection.
