@@ -709,6 +709,49 @@ mod window {
         });
     }
 
+    #[rstest]
+    #[case::new_query("dock-new-query")]
+    #[case::new_connection("dock-new-connection")]
+    #[case::settings("OpenSettings")]
+    fn native_menu_commands_show_the_window_first(#[case] id: &str) {
+        let mut rt = explained();
+        rt.request_close();
+        assert!(rt.state.tray.hidden);
+        let id = id.to_string();
+        rt.update(move |s, tx| {
+            let items = crate::menubar::items();
+            let item = items.iter().find(|i| i.item_id() == id).expect("an item");
+            assert!(item.invoke(s, tx));
+        });
+        assert!(!rt.state.tray.hidden);
+    }
+
+    #[test]
+    fn about_replaces_the_standard_menu_item() {
+        let items = crate::menubar::items();
+        let about: Vec<_> = items
+            .iter()
+            .filter(|i| i.title().contains("About"))
+            .collect();
+        assert_eq!(about.len(), 1);
+        assert!(about[0].is_about());
+    }
+
+    /// Changing the environment is only sound before other threads exist, and
+    /// `main` can't run in a test: check the order it is written in.
+    #[test]
+    fn the_login_path_is_applied_before_anything_starts_threads() {
+        let main = include_str!("main.rs");
+        let at = |needle: &str| main.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        for starts_threads in [
+            "rune::single_instance",
+            "rune::prewarm_gpu",
+            "ConfigStore::load",
+        ] {
+            assert!(at(".apply()") < at(starts_threads), "{starts_threads}");
+        }
+    }
+
     fn escape(rt: &mut Runtime<App>) {
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent {
@@ -1010,20 +1053,25 @@ mod window {
 
     #[test]
     fn each_config_directory_is_its_own_instance() {
-        use std::ffi::OsStr;
-        let plain = crate::instance_id(None, false);
+        use std::path::Path;
+        let default = tempfile::tempdir().unwrap();
+        let default = Some(default.path());
+        let plain = crate::instance_id(default.unwrap(), default, false);
         assert_eq!(plain, "dev.dbcrust.DBCrust");
-        assert_eq!(crate::instance_id(Some(OsStr::new("")), false), plain);
-        assert_eq!(crate::instance_id(None, true), "dev.dbcrust.DBCrust.dev");
+        let slashed = format!("{}/", default.unwrap().display());
+        assert_eq!(
+            crate::instance_id(Path::new(&slashed), default, false),
+            plain
+        );
+        assert_eq!(
+            crate::instance_id(default.unwrap(), default, true),
+            "dev.dbcrust.DBCrust.dev"
+        );
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let id = crate::instance_id(Some(dir.path().as_os_str()), false);
-        let slashed = format!("{}/", dir.path().display());
-        assert_eq!(crate::instance_id(Some(OsStr::new(&slashed)), false), id);
-        assert_ne!(
-            crate::instance_id(Some(other.path().as_os_str()), false),
-            id
-        );
+        let id = crate::instance_id(dir.path(), default, false);
+        assert_ne!(id, plain);
+        assert_ne!(crate::instance_id(other.path(), default, false), id);
         // A D-Bus name: no element starts with a digit.
         assert!(
             id.split('.')

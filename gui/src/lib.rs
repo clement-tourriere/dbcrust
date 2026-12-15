@@ -89,18 +89,26 @@ pub fn lifecycle_hooks(app: rune::App<App>) -> rune::App<App> {
         .on_reopen(lifecycle::reopen)
 }
 
-/// Which running app a launch belongs to: one per config directory
-/// (`DBCRUST_CONFIG_DIR`), and debug builds apart from installed ones. A
-/// valid D-Bus name.
-pub fn instance_id(config_dir: Option<&std::ffi::OsStr>, debug: bool) -> String {
+/// Which running app a launch belongs to: one per config directory, and
+/// debug builds apart from installed ones. `config_dir` is the directory in
+/// effect; naming the `default` one (in `DBCRUST_CONFIG_DIR`) is the same
+/// instance as naming none. A valid D-Bus name.
+pub fn instance_id(
+    config_dir: &std::path::Path,
+    default: Option<&std::path::Path>,
+    debug: bool,
+) -> String {
+    let resolve = |dir: &std::path::Path| {
+        std::fs::canonicalize(dir)
+            .or_else(|_| std::path::absolute(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
     let mut id = "dev.dbcrust.DBCrust".to_string();
     if debug {
         id.push_str(".dev");
     }
-    if let Some(dir) = config_dir.filter(|d| !d.is_empty()) {
-        let dir = std::fs::canonicalize(dir)
-            .or_else(|_| std::path::absolute(dir))
-            .unwrap_or_else(|_| dir.into());
+    let dir = resolve(config_dir);
+    if default.map(resolve).as_deref() != Some(&dir) {
         let key = tray::model::recent_key(&dir.to_string_lossy());
         id.push_str(&format!(".c{key:016x}"));
     }

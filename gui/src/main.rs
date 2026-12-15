@@ -26,14 +26,23 @@ fn main() {
             std::env::set_var("RUST_TEST_MODE", "1");
         }
     }
+    if !headless {
+        // Finder and Dock launches get a minimal PATH: take the login
+        // shell's. It changes the environment, so it comes before anything
+        // that starts a thread.
+        dbcrust_gui_core::env::start_login_shell_path().apply();
+    }
     // A second launch brings the running window forward and ends here.
     if !headless {
         // No argument is a link: any launch reopens the window.
         rune::url_schemes(std::iter::empty::<&str>());
-        let id = dbcrust_gui::instance_id(
-            std::env::var_os("DBCRUST_CONFIG_DIR").as_deref(),
-            cfg!(debug_assertions),
-        );
+        use dbcrust_gui_core::dbcrust_secrets::paths;
+        let default = paths::home_config_dir();
+        let dir = paths::config_directory()
+            .ok()
+            .or_else(|| default.clone())
+            .unwrap_or_default();
+        let id = dbcrust_gui::instance_id(&dir, default.as_deref(), cfg!(debug_assertions));
         if !rune::single_instance(&id) {
             return;
         }
@@ -42,16 +51,11 @@ fn main() {
 
     // A headless run (screenshots, checks) never reads the user's files.
     let loaded = (!headless).then(|| {
-        // Import the login shell's PATH (Finder/Dock launches get a minimal
-        // one) while the settings are read; it is set before any thread that
-        // reads the environment exists.
-        let login_path = dbcrust_gui_core::env::start_login_shell_path();
         // A GUI never prompts for the secrets passphrase on a terminal it
         // may have been launched from: a locked store is reported as locked.
         dbcrust_gui_core::dbcrust_secrets::set_interactive(false);
         let store = ConfigStore::load();
         let gui_state = GuiState::load();
-        login_path.apply();
         dbcrust_gui_core::dbcrust_core::database::set_query_timeout_seconds(
             store.read(|config| config.query_timeout_seconds),
         );

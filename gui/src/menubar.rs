@@ -11,7 +11,7 @@ fn action(cmd: Command) -> fn(&mut App, &mut Tx) {
     macro_rules! each {
         ($($v:ident),* $(,)?) => {
             match cmd {
-                $(Command::$v => |s: &mut App, tx: &mut Tx| crate::commands::run(s, Command::$v, tx),)*
+                $(Command::$v => |s: &mut App, tx: &mut Tx| perform(s, Command::$v, tx),)*
             }
         };
     }
@@ -48,6 +48,19 @@ fn action(cmd: Command) -> fn(&mut App, &mut Tx) {
         ManageSavedQueries,
         Quit,
     )
+}
+
+/// The menu bar and the Dock menu work while the window is hidden: what a
+/// command shows needs the window first. (Quitting and disconnecting show it
+/// themselves, when they have something to ask.)
+fn perform(s: &mut App, cmd: Command, tx: &mut Tx) {
+    if !matches!(
+        cmd,
+        Command::Quit | Command::Disconnect | Command::CancelQuery
+    ) {
+        crate::lifecycle::reveal(s, None);
+    }
+    crate::commands::run(s, cmd, tx);
 }
 
 /// `cmd`'s first chord as a native key equivalent ("mod+shift+t": ⌘ on
@@ -115,7 +128,11 @@ fn item(cmd: Command, menu: Option<&str>) -> MenuItem<App> {
 pub fn items() -> Vec<MenuItem<App>> {
     use Command::*;
     let sep = |menu: &str| MenuItem::separator().menu(menu);
-    let mut v = vec![item(About, None), item(OpenSettings, None)];
+    // Replaces AppKit's own About item, instead of standing next to it.
+    let about = MenuItem::about(title_case(About.label()), action(About))
+        .id(format!("{About:?}"))
+        .keys_first();
+    let mut v = vec![about, item(OpenSettings, None)];
     v.extend([
         item(NewQuery, Some("File")),
         item(NewConnection, Some("File")),

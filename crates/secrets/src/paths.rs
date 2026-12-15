@@ -115,7 +115,7 @@ fn config_dir_override() -> Option<PathBuf> {
 }
 
 /// `~/.config/dbcrust`, ignoring every override and the test heuristic.
-fn home_config_dir() -> Option<PathBuf> {
+pub fn home_config_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".config").join("dbcrust"))
 }
 

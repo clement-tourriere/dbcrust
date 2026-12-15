@@ -128,15 +128,16 @@ impl Chord {
         if !ctrl_ok {
             return false;
         }
+        // Off macOS, Control is also the secondary modifier: Ctrl-Tab comes
+        // with `cmd` set.
+        let cmd = self.secondary || (self.ctrl && !cfg!(target_os = "macos"));
         match self.key {
             ChordKey::Char(c) => self.secondary && ev.is_command(c),
-            ChordKey::Enter => matches!(ev.key, Key::Enter) && m.cmd == self.secondary,
-            ChordKey::Tab => matches!(ev.key, Key::Tab) && m.cmd == self.secondary,
-            ChordKey::F(n) => {
-                matches!(ev.key, Key::Function(f) if f == n) && m.cmd == self.secondary
-            }
-            ChordKey::PageUp => matches!(ev.key, Key::PageUp) && m.cmd == self.secondary,
-            ChordKey::PageDown => matches!(ev.key, Key::PageDown) && m.cmd == self.secondary,
+            ChordKey::Enter => matches!(ev.key, Key::Enter) && m.cmd == cmd,
+            ChordKey::Tab => matches!(ev.key, Key::Tab) && m.cmd == cmd,
+            ChordKey::F(n) => matches!(ev.key, Key::Function(f) if f == n) && m.cmd == cmd,
+            ChordKey::PageUp => matches!(ev.key, Key::PageUp) && m.cmd == cmd,
+            ChordKey::PageDown => matches!(ev.key, Key::PageDown) && m.cmd == cmd,
         }
     }
 
@@ -491,6 +492,24 @@ pub fn run(s: &mut App, command: Command, tx: &mut Tx) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[rstest::rstest]
+    #[case::forward(false, Command::NextTab)]
+    #[case::back(true, Command::PreviousTab)]
+    fn ctrl_tab_cycles_tabs_on_every_platform(#[case] shift: bool, #[case] wanted: Command) {
+        // What Rune reports for Control: off macOS it is `cmd` too.
+        let mods = rune::Mods {
+            ctrl: true,
+            cmd: !cfg!(target_os = "macos"),
+            shift,
+            ..Default::default()
+        };
+        let key = KeyEvent {
+            key: Key::Tab,
+            mods,
+        };
+        assert_eq!(for_key(&key), Some(wanted));
+    }
 
     #[test]
     fn labels_are_unique_and_no_two_commands_share_a_chord() {
