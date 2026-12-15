@@ -266,8 +266,6 @@ enum Stop {
     TimedOut(Duration),
 }
 
-/// The session: the connection (absent until first use and after a failure)
-/// plus what is needed to open another.
 /// Whether a metadata request may still be running on the connection.
 ///
 /// The caller can drop the future of [`Shared::query_params`] (the app layer
@@ -296,6 +294,8 @@ impl InFlight {
     }
 }
 
+/// The session: the connection (absent until first use and after a failure)
+/// plus what is needed to open another.
 pub(crate) struct Shared {
     pub(crate) info: StdMutex<ConnectionInfo>,
     pub(crate) conn: Mutex<Option<Conn>>,
