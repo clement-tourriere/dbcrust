@@ -42,6 +42,8 @@ pub struct Home {
     restore: Option<String>,
     pub pane: Pane,
     pub form: form::Form,
+    /// A half-filled new connection, kept while another form is shown.
+    draft: Option<form::Form>,
     pub attempts: Vec<Attempt>,
     pub launcher: LauncherState,
     /// Identities of the saved sessions, by session name.
@@ -68,6 +70,7 @@ impl Home {
             restore: launcher.last_selected.clone(),
             pane: Pane::Details,
             form: form::Form::new(),
+            draft: None,
             attempts: Vec::new(),
             launcher,
             session_identities: Vec::new(),
@@ -245,10 +248,20 @@ pub fn select(s: &mut App, key: String) {
     s.prefs.change(|g| g.launcher.last_selected = Some(key));
 }
 
-/// ⌘N: the New connection form.
+/// Put `form` in the pane; a new connection being filled in is kept for ⌘N.
+fn replace_form(s: &mut App, form: form::Form) {
+    let old = std::mem::replace(&mut s.home.form, form);
+    if old.is_draft() {
+        s.home.draft = Some(old);
+    }
+}
+
+/// ⌘N: the New connection form, as it was left.
 pub fn open_new_form(s: &mut App) {
     crate::tabs::show_home(s);
-    s.home.form = form::Form::new();
+    if !s.home.form.is_draft() {
+        s.home.form = s.home.draft.take().unwrap_or_default();
+    }
     s.home.form.name.focused = false;
     s.home.form.focus_first = true;
     s.home.pane = Pane::Form;

@@ -179,6 +179,10 @@ fn finish(
         Ok(connected) => match connected.handle {
             Some(handle) => {
                 let a = s.home.attempts.remove(pos);
+                // The form did its job: ⌘N starts a fresh one
+                if a.target == s.home.form.attempt_key() {
+                    s.home.form.touched = false;
+                }
                 crate::conns::register(s, Some(handle), connected.summary, a.identity, a.env);
             }
             None => {
@@ -263,9 +267,10 @@ pub fn retire(s: &mut App, prefix: &str, keep: &[String]) {
             }
         }
     }
+    // Forgetting a cancelled attempt makes `finish` close what it still opens
     s.home
         .attempts
-        .retain(|a| !a.target.starts_with(prefix) || keep.contains(&a.target) || a.is_running());
+        .retain(|a| !a.target.starts_with(prefix) || keep.contains(&a.target));
 }
 
 /// The panels of the attempts of `key` (and its test).

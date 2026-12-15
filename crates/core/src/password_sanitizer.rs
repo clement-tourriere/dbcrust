@@ -481,10 +481,7 @@ mod tests {
     #[case("user:p@ss@jumphost.com:22", "user:[REDACTED]@jumphost.com:22")]
     #[case("user:a@b:c@d@jumphost.com", "user:[REDACTED]@jumphost.com")]
     #[case("jumphost.com:22", "jumphost.com:22")]
-    fn an_at_sign_in_the_tunnel_password_never_leaks(
-        #[case] tunnel: &str,
-        #[case] expected: &str,
-    ) {
+    fn an_at_sign_in_the_tunnel_password_never_leaks(#[case] tunnel: &str, #[case] expected: &str) {
         assert_eq!(sanitize_ssh_tunnel_string(tunnel), expected);
     }
 

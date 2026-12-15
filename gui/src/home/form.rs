@@ -49,6 +49,12 @@ pub enum Field {
 pub struct Form {
     pub mode: Mode,
     pub kind: Kind,
+    /// A scheme to keep that is not the engine's own (`rediss`,
+    /// `mongodb+srv`, `redis+unix`…).
+    pub scheme: Option<String>,
+    /// The user typed or chose something: a new connection is kept when the
+    /// form is left.
+    pub touched: bool,
     pub name: TextEdit,
     pub host: TextEdit,
     pub port: TextEdit,
@@ -69,6 +75,10 @@ pub struct Form {
     pub read_only: bool,
     pub url_open: bool,
     pub url: TextEdit,
+    /// What the URL box hides behind the password mask.
+    url_secrets: Vec<String>,
+    /// The box's length after its last edit, to tell a paste from typing.
+    url_len: usize,
     pub url_error: Option<String>,
     pub error: Option<(Field, String)>,
     pub engine_open: bool,
@@ -87,6 +97,8 @@ impl Form {
         let mut f = Form {
             mode: Mode::New,
             kind: Kind::Engine(DatabaseType::PostgreSQL),
+            scheme: None,
+            touched: false,
             name: TextEdit::new(""),
             host: TextEdit::new(""),
             port: TextEdit::new(""),
@@ -106,6 +118,8 @@ impl Form {
             read_only: false,
             url_open: false,
             url: TextEdit::new(""),
+            url_secrets: Vec::new(),
+            url_len: 0,
             url_error: None,
             error: None,
             engine_open: false,
@@ -117,6 +131,11 @@ impl Form {
         };
         f.apply_defaults(&DatabaseType::PostgreSQL, None);
         f
+    }
+
+    /// A new connection the user started filling in.
+    pub(super) fn is_draft(&self) -> bool {
+        self.mode == Mode::New && self.touched
     }
 
     pub fn engine(&self) -> Option<&DatabaseType> {
@@ -153,6 +172,24 @@ impl Form {
         );
     }
 
+    /// The fields name a unix socket instead of a host and port.
+    pub fn is_unix_socket(&self) -> bool {
+        matches!(self.scheme.as_deref(), Some("redis+unix" | "unix"))
+    }
+
+    /// Engine, scheme and options, as the encryption controls read them.
+    fn transport(&self) -> Option<ConnectionSpec> {
+        let mut spec = ConnectionSpec::new(self.engine()?.clone());
+        spec.scheme = self.scheme.clone();
+        spec.options = self.options.clone();
+        Some(spec)
+    }
+
+    fn set_transport(&mut self, spec: ConnectionSpec) {
+        self.scheme = spec.scheme;
+        self.options = spec.options;
+    }
+
     pub fn attempt_key(&self) -> String {
         launcher::form_key(self.generation, self.revision)
     }
@@ -162,11 +199,21 @@ impl Form {
         match &self.kind {
             Kind::Engine(engine) => {
                 let mut spec = ConnectionSpec::new(engine.clone());
+                spec.scheme = self.scheme.clone();
                 spec.options = self.options.clone();
-                if engine.is_file_based() {
+                if spec.is_unix_socket() {
+                    spec.path = self.path.text.trim().to_string();
+                    spec.user = self.user.text.trim().to_string();
+                    spec.password = self.password.text.clone();
+                    spec.database = self.database.text.trim().to_string();
+                } else if engine.is_file_based() {
                     spec.path = self.path.text.trim().to_string();
                     if *engine == DatabaseType::CSV {
-                        let d = self.delimiter.text.trim();
+                        // A tab is a delimiter too: trim spaces only
+                        let d = match self.delimiter.text.trim_matches(' ') {
+                            "\\t" => "\t",
+                            d => d,
+                        };
                         spec.set_option("delimiter", (!d.is_empty()).then_some(d));
                         spec.set_option("header", (!self.header).then_some("false"));
                     }
@@ -188,7 +235,7 @@ impl Form {
                 if strict {
                     urls::validate(&spec).map_err(|e| {
                         (
-                            if engine.is_file_based() {
+                            if engine.is_file_based() || spec.is_unix_socket() {
                                 Field::Path
                             } else {
                                 Field::Host
@@ -231,8 +278,16 @@ impl Form {
         }
     }
 
+    /// What the form connects to changed.
     fn changed(&mut self) {
         self.revision += 1;
+        self.edited();
+    }
+
+    /// An edit that changes nothing about the connection itself (its name,
+    /// its environment).
+    fn edited(&mut self) {
+        self.touched = true;
         self.error = None;
     }
 
@@ -240,9 +295,8 @@ impl Form {
     fn show(&mut self, target: Target) {
         match target {
             Target::Database(spec) => {
-                let previous = self.engine().cloned();
                 self.kind = Kind::Engine(spec.engine.clone());
-                let _ = previous;
+                self.scheme = spec.scheme.clone();
                 self.host.replace_text(spec.host.clone());
                 self.port
                     .replace_text(spec.port.map(|p| p.to_string()).unwrap_or_default());
@@ -251,7 +305,7 @@ impl Form {
                 self.database.replace_text(spec.database.clone());
                 self.path.replace_text(spec.path.clone());
                 self.delimiter
-                    .replace_text(spec.option("delimiter").unwrap_or_default().to_string());
+                    .replace_text(delimiter_text(spec.option("delimiter").unwrap_or_default()));
                 self.header = spec.option("header") != Some("false");
                 self.options = spec
                     .options
@@ -263,6 +317,7 @@ impl Form {
             }
             Target::Docker(spec) => {
                 self.kind = Kind::Docker;
+                self.scheme = None;
                 self.container.replace_text(spec.container);
                 self.user.replace_text(spec.user);
                 self.password.replace_text(spec.password);
@@ -274,6 +329,7 @@ impl Form {
             }
             Target::Vault(spec) => {
                 self.kind = Kind::Vault;
+                self.scheme = None;
                 self.vault = Some(spec);
             }
         }
@@ -284,6 +340,20 @@ impl Default for Form {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The delimiter field's spelling of a delimiter: a tab shows as `\t`.
+fn delimiter_text(delimiter: &str) -> String {
+    delimiter.replace('\t', "\\t")
+}
+
+/// The form changed what it connects to: attempts started from the previous
+/// fields are cancelled, whatever they open afterwards is closed.
+pub(crate) fn form_changed(s: &mut App) {
+    s.home.form.changed();
+    let key = s.home.form.attempt_key();
+    let keep = [attempts::test_target(&key), key];
+    attempts::retire(s, launcher::FORM_KEY_PREFIX, &keep);
 }
 
 /// Edit (or, with `copy`, duplicate) list entry `key` in the form.
@@ -345,8 +415,17 @@ pub fn edit_entry(s: &mut App, key: &str, copy: bool) {
                 let engine = saved.database_type.clone();
                 f.kind = Kind::Engine(engine.clone());
                 let mut spec = ConnectionSpec::new(engine.clone());
+                let socket = saved
+                    .file_path
+                    .clone()
+                    .filter(|_| engine == DatabaseType::Redis);
                 if engine.is_file_based() {
                     spec.path = saved.file_path.clone().unwrap_or_default();
+                } else if let Some(socket) = socket {
+                    spec.scheme = Some("redis+unix".into());
+                    spec.path = socket;
+                    spec.user = saved.user.clone();
+                    spec.database = saved.dbname.clone();
                 } else {
                     spec.host = saved.host.clone();
                     spec.port = Some(saved.port).filter(|p| *p != 0);
@@ -385,12 +464,16 @@ pub fn edit_entry(s: &mut App, key: &str, copy: bool) {
             };
             let Some(c) = containers.get(i) else { return };
             f.kind = Kind::Docker;
+            // The container's environment supplies what is left empty
+            f.user.replace_text("");
+            f.password.replace_text("");
+            f.database.replace_text("");
             f.container.replace_text(c.name.clone());
             f.docker_daemon = s.home.daemon.clone();
             f.name.replace_text(c.name.clone());
         }
     }
-    s.home.form = f;
+    super::replace_form(s, f);
     s.home.pane = Pane::Form;
     s.home.form.focus_first = true;
 }
@@ -567,6 +650,7 @@ pub fn save(s: &mut App) {
                     super::set_meta(s, meta);
                     super::reload_from_store(s);
                     if s.home.form.generation == generation {
+                        s.home.form.touched = false;
                         s.home.filter = launcher::Filter::All;
                         s.home.search.replace_text("");
                         super::select(s, key);
@@ -607,10 +691,6 @@ fn save_session(
         .map_err(|e| format!("Could not save “{name}”: {e}"))
 }
 
-fn form_mut(s: &mut App) -> &mut Form {
-    &mut s.home.form
-}
-
 /// A text field of the form.
 fn field(
     k: &Kit,
@@ -622,13 +702,20 @@ fn field(
     width: Option<f32>,
 ) -> El {
     let c = &k.c;
+    let renames = label == "Name";
     let mut input = TextInput::new(edit)
         .width(None)
         .placeholder(placeholder.to_string())
         .label(label.to_string())
         .invalid(error.is_some())
         .on_edit(access)
-        .on_change(|s: &mut App, _tx: &mut Tx| form_mut(s).changed());
+        .on_change(move |s: &mut App, _tx: &mut Tx| {
+            if renames {
+                s.home.form.edited();
+            } else {
+                form_changed(s);
+            }
+        });
     if edit.is_secure() {
         input = input.secure();
     }
@@ -734,6 +821,9 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                                 .placeholder("postgres://user@localhost:5432/app")
                                 .label("Connection URL")
                                 .on_edit(|s: &mut App| &mut s.home.form.url)
+                                .on_change(|s: &mut App, _tx: &mut Tx| {
+                                    s.home.form.url_edited()
+                                })
                                 .on_submit(|s: &mut App, _tx: &mut Tx| import_url(s))
                                 .build(k),
                         ),
@@ -863,13 +953,50 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                                 .label("First row holds the column names")
                                 .on_toggle(|s: &mut App| {
                                     s.home.form.header = !s.home.form.header;
-                                    s.home.form.changed();
+                                    form_changed(s);
                                 })
                                 .build(k)
                                 .mb(6.0),
                         ),
                 );
             }
+        }
+        Kind::Engine(engine) if f.is_unix_socket() => {
+            target = target
+                .child(field(
+                    k,
+                    "Socket path",
+                    &f.path,
+                    "/run/redis/redis.sock",
+                    |s| &mut s.home.form.path,
+                    err(Field::Path),
+                    None,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_start()
+                        .child(field(
+                            k,
+                            "User",
+                            &f.user,
+                            "",
+                            |s| &mut s.home.form.user,
+                            None,
+                            None,
+                        ))
+                        .child(secret_field(k, urls::secret_label(engine), f))
+                        .child(field(
+                            k,
+                            "Database",
+                            &f.database,
+                            "0",
+                            |s| &mut s.home.form.database,
+                            None,
+                            None,
+                        )),
+                );
         }
         Kind::Engine(engine) => {
             let defaults = urls::form_defaults(engine);
@@ -993,9 +1120,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
     content = content.child(section(k, "Where", target));
 
     // Encryption
-    if let Kind::Engine(engine) = &f.kind {
-        let mut spec = ConnectionSpec::new(engine.clone());
-        spec.options = f.options.clone();
+    if let (Kind::Engine(engine), Some(spec)) = (&f.kind, f.transport()) {
         if let Some(summary) = urls::tls_summary(&spec) {
             content = content.child(tls_card(k, f, engine, &spec, summary, layer));
         }
@@ -1031,7 +1156,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                         .disabled(forced)
                         .on_toggle(|s: &mut App| {
                             s.home.form.read_only = !s.home.form.read_only;
-                            s.home.form.changed();
+                            form_changed(s);
                         })
                         .build(k),
                 )
@@ -1209,7 +1334,7 @@ fn secret_field(k: &Kit, label: &str, f: &Form) -> El {
             |s: &mut App, _| s.home.form.reveal = !s.home.form.reveal,
         ))
         .on_edit(|s: &mut App| &mut s.home.form.password)
-        .on_change(|s: &mut App, _tx: &mut Tx| form_mut(s).changed())
+        .on_change(|s: &mut App, _tx: &mut Tx| form_changed(s))
         .build(k);
     col()
         .gap(6.0)
@@ -1296,14 +1421,13 @@ fn tls_card(
                                 .on_close(|s: &mut App| s.home.form.ssl_open = false)
                                 .on_choose(|s: &mut App, v: &str, _tx: &mut Tx| {
                                     let f = &mut s.home.form;
-                                    let mut spec = ConnectionSpec::new(
-                                        f.engine().cloned().unwrap_or(DatabaseType::PostgreSQL),
-                                    );
-                                    spec.options = f.options.clone();
-                                    spec.set_option("sslmode", (v != "Default").then_some(v));
-                                    f.options = spec.options;
+                                    let Some(mut spec) = f.transport() else {
+                                        return;
+                                    };
+                                    spec.set_sslmode((v != "Default").then_some(v));
+                                    f.set_transport(spec);
                                     f.ssl_open = false;
-                                    f.changed();
+                                    form_changed(s);
                                 })
                                 .build(k, layer),
                         ),
@@ -1315,14 +1439,13 @@ fn tls_card(
                         .label("Use TLS")
                         .on_toggle(|s: &mut App| {
                             let f = &mut s.home.form;
-                            let mut spec = ConnectionSpec::new(
-                                f.engine().cloned().unwrap_or(DatabaseType::MySQL),
-                            );
-                            spec.options = f.options.clone();
+                            let Some(mut spec) = f.transport() else {
+                                return;
+                            };
                             let on = spec.tls_enabled();
                             spec.set_tls(!on);
-                            f.options = spec.options;
-                            f.changed();
+                            f.set_transport(spec);
+                            form_changed(s);
                         })
                         .build(k),
                 );
@@ -1382,7 +1505,7 @@ fn env_pill(
     }
     p.hover(c.hover).on_press(move |s: &mut App| {
         f(s);
-        s.home.form.changed();
+        s.home.form.edited();
     })
 }
 
@@ -1393,29 +1516,69 @@ fn choose_engine(s: &mut App, label: &str) {
     else {
         return;
     };
-    let f = &mut s.home.form;
-    let previous = f.engine().cloned();
-    f.kind = Kind::Engine(engine.clone());
-    f.apply_defaults(&engine, previous.as_ref());
-    f.engine_open = false;
-    f.changed();
+    s.home.form.engine_open = false;
+    if s.home.form.engine() != Some(&engine) {
+        s.home.form.switch_engine(engine);
+        form_changed(s);
+    }
+}
+
+impl Form {
+    /// Another engine: its defaults, and none of what only made sense for the
+    /// previous one (scheme, TLS and other URL options, CSV settings).
+    fn switch_engine(&mut self, engine: DatabaseType) {
+        let previous = self.engine().cloned();
+        self.kind = Kind::Engine(engine.clone());
+        self.apply_defaults(&engine, previous.as_ref());
+        self.scheme = None;
+        self.options.clear();
+        self.delimiter.replace_text("");
+        self.header = true;
+        self.tls_open = false;
+        self.ssl_open = false;
+    }
+
+    /// The URL box changed: a password that was pasted is hidden at once.
+    fn url_edited(&mut self) {
+        let text = self.url.text.clone();
+        // More than one character at a time is a paste, not typing
+        if text.chars().count() > self.url_len + 1 {
+            let (masked, secrets) =
+                urls::mask_secrets(&urls::restore_secrets(&text, &self.url_secrets));
+            self.url_secrets = secrets;
+            if masked != text {
+                self.url.replace_text(masked);
+            }
+        }
+        self.url_len = self.url.text.chars().count();
+        self.url_error = None;
+    }
+
+    fn clear_url(&mut self) {
+        self.url.replace_text("");
+        self.url_secrets.clear();
+        self.url_len = 0;
+        self.url_error = None;
+    }
 }
 
 fn toggle_url(s: &mut App, tx: &mut Tx) {
     let f = &mut s.home.form;
     f.url_open = !f.url_open;
-    f.url_error = None;
+    f.clear_url();
     if f.url_open {
         f.url.focused = true;
         // Pre-fill from the clipboard when it holds a URL.
         tx.read_clipboard(
             |s: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
                 let t = content.text().trim();
-                if t.contains("://")
+                if s.home.form.url_open
+                    && t.contains("://")
                     && urls::parse_target(t).is_some()
                     && s.home.form.url.text.is_empty()
                 {
                     s.home.form.url.replace_text(t.to_string());
+                    s.home.form.url_edited();
                 }
             },
         );
@@ -1427,7 +1590,7 @@ fn import_url(s: &mut App) {
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string());
-    let input = s.home.form.url.text.clone();
+    let input = urls::restore_secrets(&s.home.form.url.text, &s.home.form.url_secrets);
     match urls::import_target(&input, home.as_deref(), cwd.as_deref()) {
         Ok(target) => {
             let f = &mut s.home.form;
@@ -1435,9 +1598,8 @@ fn import_url(s: &mut App) {
             f.docker_daemon = None;
             f.show(target);
             f.url_open = false;
-            f.url_error = None;
-            f.url.replace_text("");
-            f.changed();
+            f.clear_url();
+            form_changed(s);
         }
         Err(e) => s.home.form.url_error = Some(e),
     }
@@ -1459,25 +1621,200 @@ fn browse(s: &mut App, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut App, result, _tx| {
         if let Ok(Some(path)) = result {
-            let p = path.display().to_string();
-            let f = &mut s.home.form;
-            if let Some((engine, options)) = urls::detect_file_engine(&p) {
-                f.kind = Kind::Engine(engine);
-                for (k, v) in options {
-                    if k == "delimiter" {
-                        f.delimiter.replace_text(v.to_string());
-                    }
-                }
-            }
-            f.path.replace_text(p);
-            f.changed();
+            choose_file(s, path.display().to_string());
         }
     });
+}
+
+fn choose_file(s: &mut App, path: String) {
+    let f = &mut s.home.form;
+    if let Some((engine, options)) = urls::detect_file_engine(&path) {
+        if f.engine() != Some(&engine) {
+            f.switch_engine(engine);
+        }
+        for (k, v) in options {
+            if k == "delimiter" {
+                f.delimiter.replace_text(delimiter_text(v));
+            }
+        }
+    }
+    f.path.replace_text(path);
+    form_changed(s);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbcrust_gui_core::docker::DockerContainer;
+    use rstest::rstest;
+
+    fn filled(url: &str) -> Form {
+        let mut f = Form::new();
+        f.show(urls::parse_target(url).expect("parses"));
+        f
+    }
+
+    fn built(f: &Form) -> String {
+        urls::build_target_url(&f.target(true).expect("a complete form"))
+    }
+
+    #[rstest]
+    #[case("rediss://app:pw@cache.internal:6380/2")]
+    #[case("influxdb3s://:token@metrics.internal/telegraf")]
+    #[case("mongodb+srv://app:pw@cluster.example.net/shop")]
+    #[case("libsql+http://localhost:8080")]
+    #[case("redis+unix:///run/redis/redis.sock?db=2&user=app&pass=p%40ss")]
+    fn the_form_keeps_the_scheme_of_a_url(#[case] url: &str) {
+        assert_eq!(built(&filled(url)), url);
+    }
+
+    #[test]
+    fn another_engine_starts_without_the_previous_options() {
+        let mut app = App::demo();
+        app.home.form = filled("rediss://cache.internal:6380?protocol=resp3");
+        choose_engine(&mut app, "MySQL");
+        let f = &app.home.form;
+        assert_eq!(f.scheme, None);
+        assert!(f.options.is_empty(), "{:?}", f.options);
+        assert!(built(f).starts_with("mysql://"));
+
+        app.home.form = filled("postgres://db.internal/shop?sslmode=verify-full");
+        choose_engine(&mut app, "MongoDB");
+        assert!(app.home.form.options.is_empty());
+    }
+
+    #[test]
+    fn a_pasted_url_replaces_the_scheme() {
+        let mut app = App::demo();
+        app.home.form = filled("rediss://cache.internal");
+        app.home
+            .form
+            .url
+            .replace_text("redis://other:6379".to_string());
+        import_url(&mut app);
+        assert_eq!(app.home.form.scheme, None);
+        assert_eq!(built(&app.home.form), "redis://other:6379");
+    }
+
+    #[rstest]
+    #[case::shown_from_a_url("csv:///tmp/a.tsv?delimiter=%09")]
+    #[case::typed_as_an_escape("csv:///tmp/a.tsv?delimiter=%5Ct")]
+    fn a_tab_delimiter_survives_the_field(#[case] url: &str) {
+        let f = filled(url);
+        assert_eq!(f.delimiter.text, "\\t");
+        assert_eq!(built(&f), "csv:///tmp/a.tsv?delimiter=%09");
+        let mut raw = filled(url);
+        raw.delimiter.replace_text("\t".to_string());
+        assert_eq!(built(&raw), "csv:///tmp/a.tsv?delimiter=%09");
+    }
+
+    #[test]
+    fn choosing_a_tsv_file_fills_the_tab_delimiter() {
+        let mut app = App::demo();
+        choose_file(&mut app, "/tmp/events.tsv".to_string());
+        assert_eq!(app.home.form.delimiter.text, "\\t");
+        assert_eq!(built(&app.home.form), "csv:///tmp/events.tsv?delimiter=%09");
+    }
+
+    #[test]
+    fn a_container_leaves_the_credentials_to_its_environment() {
+        let mut app = App::demo();
+        app.home.docker = DockerListState::Ready {
+            containers: vec![DockerContainer {
+                id: "1".into(),
+                name: "shop-mysql".into(),
+                image: "mysql:8".into(),
+                status: "Up".into(),
+                db_type: Some(DatabaseType::MySQL),
+                host_port: Some(3306),
+                container_port: Some(3306),
+                running: true,
+            }],
+            context: None,
+        };
+        edit_entry(&mut app, &launcher::docker_key("shop-mysql"), false);
+        let f = &app.home.form;
+        assert_eq!(f.kind, Kind::Docker);
+        assert_eq!(
+            (&*f.user.text, &*f.password.text, &*f.database.text),
+            ("", "", "")
+        );
+    }
+
+    #[test]
+    fn a_half_filled_new_connection_survives_new_and_edit() {
+        let mut app = App::demo();
+        crate::home::open_new_form(&mut app);
+        app.home.form.host.replace_text("db.internal".to_string());
+        app.home.form.changed();
+        crate::home::open_new_form(&mut app);
+        assert_eq!(app.home.form.host.text, "db.internal");
+
+        // Editing another entry puts the draft aside, ⌘N brings it back
+        app.home.docker = DockerListState::Ready {
+            containers: vec![DockerContainer {
+                id: "1".into(),
+                name: "other".into(),
+                image: "postgres:17".into(),
+                status: "Up".into(),
+                db_type: Some(DatabaseType::PostgreSQL),
+                host_port: None,
+                container_port: Some(5432),
+                running: true,
+            }],
+            context: None,
+        };
+        edit_entry(&mut app, &launcher::docker_key("other"), false);
+        assert_eq!(app.home.form.kind, Kind::Docker);
+        crate::home::open_new_form(&mut app);
+        assert_eq!(app.home.form.host.text, "db.internal");
+    }
+
+    #[test]
+    fn an_untouched_form_is_replaced() {
+        let mut app = App::demo();
+        app.home.form.host.replace_text("seeded".to_string());
+        crate::home::open_new_form(&mut app);
+        assert_eq!(app.home.form.host.text, "localhost");
+    }
+
+    #[test]
+    fn a_pasted_password_is_masked_and_still_imported() {
+        let mut app = App::demo();
+        let f = &mut app.home.form;
+        f.url_open = true;
+        f.url
+            .replace_text("postgres://app:s3cret@db.internal/shop".to_string());
+        f.url_edited();
+        assert!(!f.url.text.contains("s3cret"), "{}", f.url.text);
+        import_url(&mut app);
+        assert_eq!(app.home.form.password.text, "s3cret");
+        assert_eq!(app.home.form.url.text, "");
+    }
+
+    #[test]
+    fn hiding_the_url_box_forgets_what_was_pasted() {
+        let mut rt = rune::Runtime::new(
+            App::demo(),
+            crate::shell::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.update(|s, tx| {
+            toggle_url(s, tx);
+            s.home
+                .form
+                .url
+                .replace_text("redis://:s3cret@cache".to_string());
+            s.home.form.url_edited();
+            toggle_url(s, tx);
+        });
+        assert_eq!(rt.state.home.form.url.text, "");
+        assert!(rt.state.home.form.url_secrets.is_empty());
+    }
 
     #[test]
     fn a_new_form_fills_the_engine_defaults() {

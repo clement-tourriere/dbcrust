@@ -363,6 +363,32 @@ fn a_failed_connect_stays_on_its_entry_until_dismissed() {
 }
 
 #[test]
+fn editing_the_form_cancels_the_attempt_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    std::fs::File::create(&path).unwrap();
+    let mut rt = runtime();
+    let p = path.display().to_string();
+    rt.update(move |s, tx| {
+        crate::home::open_new_form(s);
+        let f = &mut s.home.form;
+        f.kind = crate::home::form::Kind::Engine(dbcrust_gui_core::DatabaseType::SQLite);
+        f.path.replace_text(p);
+        crate::home::form::connect(s, tx);
+        assert_eq!(s.home.attempts.len(), 1);
+        s.home.form.path.replace_text("/tmp/new.db".to_string());
+        crate::home::form::form_changed(s);
+        assert!(s.home.attempts.is_empty(), "the old attempt is retired");
+    });
+    // Whatever the old attempt still opens is closed, never shown
+    let until = Instant::now() + Duration::from_millis(500);
+    wait(&mut rt, "the old attempt to finish", |_| {
+        Instant::now() > until
+    });
+    assert!(rt.state.conns.is_empty());
+}
+
+#[test]
 fn a_setting_applies_in_memory_at_once() {
     let mut rt = runtime();
     rt.update(|s, _| {
