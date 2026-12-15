@@ -2733,13 +2733,10 @@ fn mongo_find_command(
 }
 
 #[cfg(test)]
-mod tests {
+mod mongo_command_tests {
     use super::*;
     use dbcrust_core::database::DatabaseError;
     use rstest::rstest;
-
-    // -- docker:// pinning (the connect flow lives here, the daemon code in
-    // `dbcrust-docker`) ---------------------------------------------------
 
     // -- MongoDB metadata commands ----------------------------------------
 
@@ -2944,6 +2941,16 @@ mod tests {
         // successful table whose only cell said "Unsupported").
         assert!(dbcrust_core::mongodb_command::parse(query).is_err());
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbcrust_core::database::DatabaseError;
+    use rstest::rstest;
+
+    // -- docker:// pinning (the connect flow lives here, the daemon code in
+    // `dbcrust-docker`) ---------------------------------------------------
 
     // -- builds without an add-on or a connector ---------------------------
 
