@@ -2139,7 +2139,10 @@ impl CliCore {
                             .join(".dbcrust_history")
                     });
                 Box::new(
-                    FileBackedHistory::with_file(50, history_path)
+                    FileBackedHistory::with_file(
+                        crate::history_manager::HISTORY_CAPACITY,
+                        history_path,
+                    )
                     .unwrap_or_else(|_| FileBackedHistory::default()),
                 )
             }
