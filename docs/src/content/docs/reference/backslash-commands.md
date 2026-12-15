@@ -89,7 +89,7 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `\savepass` | Save password to .dbcrust file (interactive) | `\savepass` |
+| `\savepass` | Save the password in the [secret store](/dbcrust/user-guide/secret-storage/) (interactive) | `\savepass` |
 | `\listpass` | List stored passwords (without showing passwords) | `\listpass` |
 | `\deletepass` | Delete stored password (interactive selection) | `\deletepass` |
 | `\encryptpass` | Deprecated — explains `dbcrust secrets migrate` | `\encryptpass` |
