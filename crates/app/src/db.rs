@@ -89,6 +89,10 @@ pub struct Database {
 
     // SSH tunnel management
     ssh_tunnel: Option<crate::ssh_tunnel::SSHTunnel>,
+    // The tunnel the caller asked for (`--ssh-tunnel` or a saved session), minus
+    // any password, so `\ss` can save it again. Never set for tunnels derived
+    // from host patterns: their settings are not ours to persist.
+    ssh_tunnel_settings: Option<SSHTunnelConfig>,
 
     // `docker exec` relay for Docker connections the host cannot route to.
     // Owned here so it lives (and dies) with the connection: dropping the
@@ -700,6 +704,7 @@ impl Database {
             database_client: Some(database_client),
             connection_info_override,
             ssh_tunnel,
+            ssh_tunnel_settings: None,
             #[cfg(feature = "docker")]
             docker_tunnel: None,
             #[cfg(feature = "docker")]
@@ -1990,6 +1995,22 @@ impl Database {
         self.output_format = format;
     }
 
+    /// The explicit or saved SSH tunnel this connection was opened through
+    /// (never its password), for saving the connection as a session again.
+    pub fn ssh_tunnel_settings(&self) -> Option<&SSHTunnelConfig> {
+        self.ssh_tunnel_settings.as_ref()
+    }
+
+    /// Record the explicit or saved SSH tunnel used to open this connection.
+    /// Only enabled tunnels are kept, always without their password.
+    pub fn set_ssh_tunnel_settings(&mut self, settings: Option<&SSHTunnelConfig>) {
+        self.ssh_tunnel_settings = settings.filter(|tunnel| tunnel.enabled).map(|tunnel| {
+            let mut tunnel = tunnel.clone();
+            tunnel.ssh_password = None;
+            tunnel
+        });
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -2198,6 +2219,7 @@ impl Database {
             database_client: None, // No database client in test mode
             connection_info_override: None,
             ssh_tunnel: None, // No SSH tunnel in test mode
+            ssh_tunnel_settings: None,
             #[cfg(feature = "docker")]
             docker_tunnel: None,
             #[cfg(feature = "docker")]
@@ -2720,6 +2742,28 @@ mod tests {
 
     // -- docker:// pinning (the connect flow lives here, the daemon code in
     // `dbcrust-docker`) ---------------------------------------------------
+
+    #[test]
+    fn ssh_tunnel_settings_drop_the_password_and_disabled_tunnels() {
+        let mut db = Database::new_for_test();
+        let tunnel = SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "jump.example.com".to_string(),
+            ssh_password: Some("hunter2".to_string()),
+            ..Default::default()
+        };
+        db.set_ssh_tunnel_settings(Some(&tunnel));
+        let kept = db.ssh_tunnel_settings().expect("enabled tunnel is kept");
+        assert_eq!(kept.ssh_host, "jump.example.com");
+        assert!(kept.ssh_password.is_none());
+
+        let disabled = SSHTunnelConfig {
+            enabled: false,
+            ..tunnel
+        };
+        db.set_ssh_tunnel_settings(Some(&disabled));
+        assert!(db.ssh_tunnel_settings().is_none());
+    }
 
     // -- builds without an add-on or a connector ---------------------------
 

@@ -1538,22 +1538,57 @@ impl CliCore {
         let connection_url = args.connection_url.clone().ok_or_else(|| {
             CliError::ArgumentError("No database connection specified".to_string())
         })?;
-
-        // Normalize bare targets: known local file extensions open as file-backed
-        // connections, everything else keeps the historical PostgreSQL default.
-        let mut full_url_str = Self::normalize_connection_target(&connection_url);
-
-        // Handle different URL schemes
-        full_url_str = self.handle_special_url_schemes(full_url_str).await?;
-
         let explicit_ssh_tunnel_config =
             self.parse_explicit_ssh_tunnel(args.ssh_tunnel.as_deref())?;
 
+        let (database, connection_info) =
+            Box::pin(self.open_connection(&connection_url, explicit_ssh_tunnel_config.as_ref()))
+                .await?;
+
+        // A Vault connection reports its own success
+        let vault = connection_info
+            .as_ref()
+            .is_some_and(|info| info.options.contains_key("vault_role"));
+        self.database = Some(database);
+        self.connection_info = connection_info;
+
+        // Show success message — but keep one-shot stdout results-only
+        if !vault && !self.run_overrides.one_shot {
+            println!("✓ Successfully connected to database");
+        }
+        Ok(())
+    }
+
+    /// Resolve `connection_url` (special schemes, saved sessions, Vault, Docker,
+    /// password management) and connect, without touching the active
+    /// connection: startup stores the result, `\s <name>` swaps it in only
+    /// once this succeeded. The run overrides (`--read-only`, output format,
+    /// `\x`) are applied to every kind of connection, and exactly one
+    /// sanitized recent connection is recorded after the connection validated.
+    ///
+    /// An explicit `--ssh-tunnel` wins over the tunnel saved with a session;
+    /// host patterns apply when neither is given.
+    async fn open_connection(
+        &mut self,
+        connection_url: &str,
+        explicit_ssh_tunnel_config: Option<&crate::config::SSHTunnelConfig>,
+    ) -> Result<(Database, Option<ConnectionInfo>), CliError> {
+        // Normalize bare targets: known local file extensions open as file-backed
+        // connections, everything else keeps the historical PostgreSQL default.
+        let full_url_str = Self::normalize_connection_target(connection_url);
+
+        // Handle different URL schemes
+        let (full_url_str, saved_ssh_tunnel) =
+            self.handle_special_url_schemes(full_url_str).await?;
+        let ssh_tunnel_config = explicit_ssh_tunnel_config.or(saved_ssh_tunnel.as_ref());
+
         // Handle vault URLs
         if full_url_str.starts_with("vault://") {
-            let (database, connection_info) = self
-                .handle_vault_connection(&full_url_str, explicit_ssh_tunnel_config.as_ref())
+            let (mut database, connection_info) = self
+                .handle_vault_connection(&full_url_str, ssh_tunnel_config)
                 .await?;
+            database.set_ssh_tunnel_settings(ssh_tunnel_config);
+            self.apply_run_overrides(&mut database);
 
             // Track vault connection in history with vault metadata
             // Reconstruct the complete vault URL from metadata (like saved sessions do)
@@ -1590,13 +1625,11 @@ impl CliCore {
                 debug!("Failed to add vault connection to history: {}", e);
             }
 
-            self.database = Some(database);
-            self.connection_info = connection_info;
-            return Ok(());
+            return Ok((database, connection_info));
         }
 
         // Create database connection with password management
-        let (database, connection_info) = if full_url_str.starts_with("docker://") {
+        let (mut database, connection_info) = if full_url_str.starts_with("docker://") {
             #[cfg(not(feature = "docker"))]
             return Err(CliError::ConnectionError(
                 crate::features::FeatureNotCompiled::Docker.to_string(),
@@ -1627,11 +1660,8 @@ impl CliCore {
             }
         } else {
             // Try connection with password management and retry logic
-            self.connect_with_password_management(
-                &full_url_str,
-                explicit_ssh_tunnel_config.as_ref(),
-            )
-            .await?
+            self.connect_with_password_management(&full_url_str, ssh_tunnel_config)
+                .await?
         };
 
         // Track connection in history
@@ -1663,21 +1693,24 @@ impl CliCore {
             debug!("Failed to add connection to history: {}", e);
         }
 
-        self.database = Some(database);
-        self.connection_info = connection_info;
-
-        if let Some(db) = self.database.as_mut() {
-            db.set_output_format(self.run_overrides.format);
-            if self.run_overrides.force_expanded {
-                db.set_expanded_display(true);
-            }
+        if !full_url_str.starts_with("docker://") {
+            database.set_ssh_tunnel_settings(ssh_tunnel_config);
         }
+        self.apply_run_overrides(&mut database);
 
-        // Show success message — but keep one-shot stdout results-only
-        if !self.run_overrides.one_shot {
-            println!("✓ Successfully connected to database");
+        Ok((database, connection_info))
+    }
+
+    /// Apply the per-run settings (`--read-only`, `-o`, expanded display) to a
+    /// freshly connected database.
+    fn apply_run_overrides(&self, database: &mut Database) {
+        database.set_output_format(self.run_overrides.format);
+        if self.run_overrides.force_expanded {
+            database.set_expanded_display(true);
         }
-        Ok(())
+        if self.run_overrides.read_only {
+            database.set_read_only(true);
+        }
     }
 
     /// Handle -c/-f command mode (execute sources in command-line order and
@@ -1698,6 +1731,12 @@ impl CliCore {
                             CommandModeOutcome::Failed => exit_code = exit_code.max(1),
                             // \q is a clean stop, not an error
                             CommandModeOutcome::Exit => break 'sources,
+                            // A failed `\s <name>`: exit code 3 (connection),
+                            // nothing may run on the wrong database
+                            CommandModeOutcome::Stop => {
+                                exit_code = exit_code.max(3);
+                                break 'sources;
+                            }
                         }
                     } else if let Some((name, query_args)) =
                         self.resolve_named_query_for_command_mode(command_trimmed)
@@ -1908,7 +1947,13 @@ impl CliCore {
                 eprintln!("Error executing named query: {e}");
                 CommandModeOutcome::Failed
             }
-            _ => CommandModeOutcome::Success,
+            Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
+            Ok(CommandResult::Continue) => CommandModeOutcome::Success,
+            // A named query never switches connection
+            Ok(CommandResult::ConnectSession(_)) => {
+                eprintln!("Named query error: unexpected session switch");
+                CommandModeOutcome::Failed
+            }
         };
 
         // Restore database reference
@@ -1919,6 +1964,61 @@ impl CliCore {
 
         self.database = Some(updated_db);
         Ok(outcome)
+    }
+
+    /// Switch the live connection to the saved session `name` (`\s <name>`),
+    /// for one-shot and interactive mode alike.
+    ///
+    /// The candidate is opened first, through the same path as startup, with the
+    /// current `self.config` (interactive callers synchronise it with their
+    /// shared config around this call). Only when it is connected and validated
+    /// is it swapped into `db_arc`; on any error the old connection, prompt,
+    /// pending script and AI state are untouched. `--read-only` keeps applying,
+    /// also when it was turned on at runtime. The old database (and its SSH
+    /// tunnel) is dropped outside the lock.
+    async fn switch_session(
+        &mut self,
+        name: &str,
+        db_arc: &Arc<Mutex<Database>>,
+        last_script: &mut String,
+        prompt: &mut DbPrompt,
+    ) -> Result<(), CliError> {
+        // `--read-only` is published process-wide at startup, before any driver
+        // is built, so the candidate is hardened while connecting; a stricter
+        // state of the live connection is carried over on top of it
+        let was_read_only = db_arc.lock().unwrap().is_read_only();
+
+        // Never inherit the previous connection's tunnel: the session brings its
+        // own (or none)
+        let (mut candidate, connection_info) =
+            Box::pin(self.open_connection(&format!("session://{name}"), None)).await?;
+        if was_read_only {
+            candidate.set_read_only(true);
+        }
+
+        let username = candidate.get_username().to_string();
+        let db_name = candidate.get_current_db();
+        let previous = {
+            let mut guard = db_arc.lock().unwrap();
+            std::mem::replace(&mut *guard, candidate)
+        };
+        drop(previous);
+
+        self.connection_info = connection_info;
+        *prompt = DbPrompt::with_config(
+            username,
+            db_name,
+            self.config.multiline_prompt_indicator.clone(),
+        );
+        last_script.clear();
+        #[cfg(feature = "ai")]
+        {
+            self.ai_conversation.clear();
+            self.agentic_conversation.clear();
+            // Same database name on another server must not reuse the schema
+            self.ai_schema_cache = None;
+        }
+        Ok(())
     }
 
     /// Execute a backslash command using the new type-safe command system
@@ -1937,6 +2037,8 @@ impl CliCore {
         } else {
             command
         };
+
+        let is_session_switch = matches!(command, Command::ConnectSession { .. });
 
         let database = self
             .database
@@ -1982,7 +2084,36 @@ impl CliCore {
             }
             Ok(CommandResult::Error(error)) => {
                 eprintln!("Command error: {error}");
-                CommandModeOutcome::Failed
+                // A switch that did not happen (unknown session) must stop the
+                // run like one that failed: the next source would otherwise
+                // run on the wrong database
+                if is_session_switch {
+                    CommandModeOutcome::Stop
+                } else {
+                    CommandModeOutcome::Failed
+                }
+            }
+            Ok(CommandResult::ConnectSession(name)) => {
+                // The old database stays in `db_arc` until the candidate is
+                // connected; it is restored below whatever happens here
+                // Boxed: connecting is a very large future, and a debug build
+                // would otherwise keep it in this frame (stack overflow)
+                match Box::pin(self.switch_session(&name, &db_arc, &mut last_script, &mut prompt))
+                    .await
+                {
+                    Ok(()) => {
+                        // stderr: stdout carries results only
+                        eprintln!("Connected to session '{name}'.");
+                        CommandModeOutcome::Success
+                    }
+                    Err(e) => {
+                        self.emit_one_shot_error(
+                            "connection_error",
+                            &format!("Failed to switch to session '{name}': {e}"),
+                        );
+                        CommandModeOutcome::Stop
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("Error executing command: {e}");
@@ -1998,6 +2129,72 @@ impl CliCore {
 
         self.database = Some(updated_db);
         Ok(outcome)
+    }
+
+    /// The history for the database `db_arc` currently holds: per-connection
+    /// when enabled, so it follows `\s <name>` switches.
+    fn build_history(&self, db_arc: &Arc<Mutex<Database>>) -> Box<dyn reedline::History> {
+        use reedline::FileBackedHistory;
+        match SessionHistoryManager::new(&self.config) {
+            Ok(mut history_manager) => {
+                // Try to generate session ID from database connection
+                let session_id = {
+                    let db_guard = db_arc.lock().unwrap();
+                    SessionId::from_database(&db_guard)
+                };
+
+                if let Some(session_id) = session_id {
+                    debug!(
+                        "Using session-based history for: {}",
+                        session_id.display_name
+                    );
+                    history_manager.get_session_history(&session_id)
+                } else {
+                    debug!("No session info available, using default history");
+                    history_manager.get_default_history()
+                }
+            }
+            Err(e) => {
+                debug!(
+                    "Failed to create session history manager: {}, using fallback history",
+                    e
+                );
+                // Fallback to default history creation
+                let history_path = crate::config::Config::get_config_dir()
+                    .map(|dir| dir.join("history"))
+                    .unwrap_or_else(|_| {
+                        dirs::home_dir()
+                            .expect("Could not determine home directory")
+                            .join(".dbcrust_history")
+                    });
+                Box::new(
+                    FileBackedHistory::with_file(
+                        crate::history_manager::HISTORY_CAPACITY,
+                        history_path,
+                    )
+                    .unwrap_or_else(|_| FileBackedHistory::default()),
+                )
+            }
+        }
+    }
+
+    /// The SQL completer over the database `db_arc` currently holds (a fresh
+    /// metadata cache), or none when autocomplete is off.
+    fn build_completer(
+        &self,
+        db_arc: &Arc<Mutex<Database>>,
+        config_arc: &Arc<Mutex<DbCrustConfig>>,
+        full_line_buffer: &Arc<Mutex<Option<String>>>,
+    ) -> Box<dyn reedline::Completer> {
+        if self.config.autocomplete_enabled {
+            Box::new(SqlCompleter::new_with_line_buffer(
+                db_arc.clone(),
+                config_arc.clone(),
+                full_line_buffer.clone(),
+            ))
+        } else {
+            Box::new(NoopCompleter {})
+        }
     }
 
     /// Run interactive mode - core interactive logic
@@ -2073,8 +2270,8 @@ impl CliCore {
 
         // Set up reedline components exactly as in the working version
         use reedline::{
-            ColumnarMenu, DefaultHinter, Emacs, FileBackedHistory, KeyCode, KeyModifiers,
-            MenuBuilder, ReedlineEvent, ReedlineMenu, default_emacs_keybindings,
+            ColumnarMenu, DefaultHinter, Emacs, KeyCode, KeyModifiers, MenuBuilder, ReedlineEvent,
+            ReedlineMenu, default_emacs_keybindings,
         };
 
         // Set up completion menu
@@ -2106,58 +2303,10 @@ impl CliCore {
         );
 
         // Set up session-based history
-        let history = match SessionHistoryManager::new(&self.config) {
-            Ok(mut history_manager) => {
-                // Try to generate session ID from database connection
-                let session_id = {
-                    let db_guard = db_arc.lock().unwrap();
-                    SessionId::from_database(&db_guard)
-                };
-
-                if let Some(session_id) = session_id {
-                    debug!(
-                        "Using session-based history for: {}",
-                        session_id.display_name
-                    );
-                    history_manager.get_session_history(&session_id)
-                } else {
-                    debug!("No session info available, using default history");
-                    history_manager.get_default_history()
-                }
-            }
-            Err(e) => {
-                debug!(
-                    "Failed to create session history manager: {}, using fallback history",
-                    e
-                );
-                // Fallback to default history creation
-                let history_path = crate::config::Config::get_config_dir()
-                    .map(|dir| dir.join("history"))
-                    .unwrap_or_else(|_| {
-                        dirs::home_dir()
-                            .expect("Could not determine home directory")
-                            .join(".dbcrust_history")
-                    });
-                Box::new(
-                    FileBackedHistory::with_file(
-                        crate::history_manager::HISTORY_CAPACITY,
-                        history_path,
-                    )
-                    .unwrap_or_else(|_| FileBackedHistory::default()),
-                )
-            }
-        };
+        let history = self.build_history(&db_arc);
 
         // Create completer and editor with full configuration
-        let completer = if self.config.autocomplete_enabled {
-            Box::new(SqlCompleter::new_with_line_buffer(
-                db_arc.clone(),
-                config_arc.clone(),
-                full_line_buffer.clone(),
-            )) as Box<dyn reedline::Completer>
-        } else {
-            Box::new(NoopCompleter {}) as Box<dyn reedline::Completer>
-        };
+        let completer = self.build_completer(&db_arc, &config_arc, &full_line_buffer);
 
         let mut line_editor = Reedline::create()
             .use_bracketed_paste(true) // Enable bracketed paste for multi-line pasted content
@@ -2265,11 +2414,19 @@ impl CliCore {
                             )
                             .await
                         {
-                            Ok(should_exit) => {
-                                if should_exit {
-                                    break;
-                                }
+                            Ok(InteractiveOutcome::Exit) => break,
+                            Ok(InteractiveOutcome::Switched) => {
+                                // History and completion belong to the
+                                // connection: reopen them for the new one
+                                line_editor = line_editor
+                                    .with_history(self.build_history(&db_arc))
+                                    .with_completer(self.build_completer(
+                                        &db_arc,
+                                        &config_arc,
+                                        &full_line_buffer,
+                                    ));
                             }
+                            Ok(InteractiveOutcome::Continue) => {}
                             Err(e) => {
                                 eprintln!("Command error: {e}");
                             }
@@ -2319,7 +2476,11 @@ impl CliCore {
                                 Err(e) => {
                                     eprintln!("Error executing named query: {e}");
                                 }
-                                _ => {}
+                                Ok(
+                                    CommandResult::Exit
+                                    | CommandResult::Continue
+                                    | CommandResult::ConnectSession(_),
+                                ) => {}
                             }
                             continue;
                         }
@@ -2396,7 +2557,7 @@ impl CliCore {
         last_script: &mut String,
         interrupt_flag: &Arc<AtomicBool>,
         prompt: &mut DbPrompt,
-    ) -> Result<bool, CliError> {
+    ) -> Result<InteractiveOutcome, CliError> {
         // Parse string command into typed Command enum
         let command = CommandParser::parse(command_str)
             .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
@@ -2423,15 +2584,40 @@ impl CliCore {
         };
 
         match result {
-            Ok(CommandResult::Exit) => Ok(true),      // Signal exit
-            Ok(CommandResult::Continue) => Ok(false), // Continue interactive loop
+            Ok(CommandResult::Exit) => Ok(InteractiveOutcome::Exit),
+            Ok(CommandResult::Continue) => Ok(InteractiveOutcome::Continue),
+            Ok(CommandResult::ConnectSession(name)) => {
+                // No config guard is held here: connecting authenticates,
+                // prompts and opens tunnels. The shared config is lent to the
+                // switch (it is the live one, with sessions saved in this run)
+                // and written back with the recent connection it recorded.
+                self.config = config_arc.lock().unwrap().clone();
+                let switched = self
+                    .switch_session(&name, db_arc, last_script, prompt)
+                    .await;
+                *config_arc.lock().unwrap() = self.config.clone();
+                match switched {
+                    Ok(()) => {
+                        println!("Connected to session '{name}'.");
+                        Ok(InteractiveOutcome::Switched)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Failed to switch to session '{name}': {}",
+                            redact_text(&e.to_string())
+                        );
+                        eprintln!("Staying on the current connection.");
+                        Ok(InteractiveOutcome::Continue)
+                    }
+                }
+            }
             Ok(CommandResult::Output(output)) => {
                 // Handle AI interactive commands that need special handling
                 // (a build without the `ai` feature never produces these)
                 #[cfg(feature = "ai")]
                 if output == "__AI_SETUP__" {
                     self.handle_ai_setup(config_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if output == "__AI_CLEAR_HISTORY__" {
                     self.ai_conversation.clear();
                     self.agentic_conversation.clear();
@@ -2439,27 +2625,27 @@ impl CliCore {
                     // (e.g. after a DDL change the user wants reflected).
                     self.ai_schema_cache = None;
                     println!("AI conversation history cleared.");
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if output == "__AI_LOGIN__" {
                     self.handle_ai_login(config_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if let Some(arg) = output.strip_prefix("__AI_PROVIDER__") {
                     self.handle_ai_select_provider(arg, config_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if let Some(arg) = output.strip_prefix("__AI_MODEL__") {
                     self.handle_ai_select_model(arg, config_arc, db_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 }
                 println!("{output}");
-                Ok(false)
+                Ok(InteractiveOutcome::Continue)
             }
             Ok(CommandResult::Error(error)) => {
                 eprintln!("Command error: {error}");
-                Ok(false)
+                Ok(InteractiveOutcome::Continue)
             }
             Err(e) => {
                 eprintln!("Error executing command: {e}");
-                Ok(false)
+                Ok(InteractiveOutcome::Continue)
             }
         }
     }
@@ -2599,7 +2785,15 @@ impl CliCore {
     }
 
     /// Handle special URL schemes like file://, session:// and recent://
-    async fn handle_special_url_schemes(&mut self, mut url: String) -> Result<String, CliError> {
+    ///
+    /// Returns the effective URL and, for a `session://` target, the enabled SSH
+    /// tunnel saved with that session.
+    async fn handle_special_url_schemes(
+        &mut self,
+        mut url: String,
+    ) -> Result<(String, Option<crate::config::SSHTunnelConfig>), CliError> {
+        let mut saved_ssh_tunnel = None;
+
         // Handle file picker / generic file URLs before database URL parsing
         if url.starts_with("file://") {
             url = self.handle_file_url(&url).await?;
@@ -2607,7 +2801,9 @@ impl CliCore {
 
         // Handle session URLs
         if url.starts_with("session://") {
-            url = self.handle_session_url(&url).await?;
+            let (session_url, tunnel) = self.handle_session_url(&url).await?;
+            url = session_url;
+            saved_ssh_tunnel = tunnel;
         }
 
         // Handle recent URLs
@@ -2615,11 +2811,16 @@ impl CliCore {
             url = self.handle_recent_url().await?;
         }
 
-        Ok(url)
+        Ok((url, saved_ssh_tunnel))
     }
 
-    /// Handle session:// URLs
-    async fn handle_session_url(&mut self, url: &str) -> Result<String, CliError> {
+    /// Handle session:// URLs: the reconstructed URL plus the enabled SSH tunnel
+    /// saved with the session. History is recorded by the caller once the
+    /// connection validated, never here.
+    async fn handle_session_url(
+        &mut self,
+        url: &str,
+    ) -> Result<(String, Option<crate::config::SSHTunnelConfig>), CliError> {
         let session_name = url.strip_prefix("session://").unwrap_or("");
 
         let final_session_name = if session_name.is_empty() {
@@ -2698,20 +2899,7 @@ impl CliCore {
                     .reconstruct_connection_url()
                     .map_err(CliError::ConnectionError)?;
 
-                eprintln!("✓ Successfully retrieved session '{final_session_name}'");
-
-                // Track this connection in history
-                let sanitized_url =
-                    crate::password_sanitizer::sanitize_connection_url(&session_url);
-                if let Err(e) = self.config.add_recent_connection_auto_display(
-                    sanitized_url,
-                    session.database_type.clone(),
-                    true,
-                ) {
-                    debug!("Failed to add connection to history: {}", e);
-                }
-
-                Ok(session_url)
+                Ok((session_url, session.enabled_ssh_tunnel().cloned()))
             }
             None => Err(CliError::ConnectionError(format!(
                 "Session '{final_session_name}' not found. Use \\s to list available sessions."
@@ -3239,6 +3427,218 @@ mod tests {
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 1);
     }
 
+    /// A SQLite file holding one `marker` row, plus a saved session for it.
+    async fn sqlite_marker_db(
+        core: &mut CliCore,
+        dir: &Path,
+        name: &str,
+        session: Option<&str>,
+    ) -> String {
+        let path = dir.join(format!("{name}.db"));
+        std::fs::File::create(&path).unwrap();
+        let url = format!("sqlite://{}", path.display());
+        let mut setup = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec![format!(
+                "CREATE TABLE marker(v text); INSERT INTO marker VALUES ('{name}');"
+            )],
+        );
+        setup.handle_database_connection(&args).await.unwrap();
+        assert_eq!(setup.handle_command_mode(&args).await.unwrap(), 0);
+        if let Some(session) = session {
+            core.config
+                .save_session_from_connection_info(
+                    session,
+                    &ConnectionInfo::parse_url(&url).unwrap(),
+                )
+                .unwrap();
+        }
+        url
+    }
+
+    /// The `marker` row of the database the core is connected to.
+    async fn marker_of(core: &mut CliCore) -> String {
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT v FROM marker")
+            .await
+            .unwrap();
+        rows.last().unwrap()[0].clone()
+    }
+
+    fn unique_session(prefix: &str, dir: &Path) -> String {
+        format!(
+            "{prefix}-{}",
+            dir.file_name().unwrap().to_string_lossy().replace('.', "")
+        )
+    }
+
+    /// `\s <name>` really connects to the saved session and the commands after
+    /// it run there; the switch records one recent connection.
+    #[tokio::test]
+    async fn test_session_switch_in_one_shot_runs_next_commands_on_new_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-ok", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+
+        let args = one_shot_args(
+            &url_a,
+            vec![
+                format!("\\s {session}"),
+                "INSERT INTO marker VALUES ('written-after-switch')".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(marker_of(&mut core).await, "a");
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        // Connected to b: the INSERT landed there, and a was never touched
+        assert_eq!(marker_of(&mut core).await, "written-after-switch");
+        let b_path = dir.path().join("b.db").display().to_string();
+        let recents = core
+            .config
+            .get_recent_connections()
+            .iter()
+            .filter(|recent| recent.connection_url.contains(&b_path))
+            .count();
+        assert_eq!(recents, 1, "exactly one recent connection for the switch");
+        // a was never touched
+        let args_a = one_shot_args(&url_a, vec![]);
+        let mut check = CliCore::new();
+        check.handle_database_connection(&args_a).await.unwrap();
+        assert_eq!(marker_of(&mut check).await, "a");
+    }
+
+    /// A failed switch (unknown session, unreachable target) keeps the old
+    /// connection usable and stops the remaining sources with exit code 3.
+    #[rstest::rstest]
+    #[case::unknown_session(false)]
+    #[case::unreachable_target(true)]
+    #[tokio::test]
+    async fn test_failed_session_switch_keeps_connection_and_stops(#[case] saved: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-bad", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        if saved {
+            // A saved session whose directory does not exist
+            let missing = dir.path().join("missing-dir").join("x.db");
+            core.config
+                .save_session_from_connection_info(
+                    &session,
+                    &ConnectionInfo::parse_url(&format!("sqlite://{}", missing.display())).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let args = one_shot_args(
+            &url_a,
+            vec![
+                format!("\\s {session}"),
+                "INSERT INTO marker VALUES ('must-not-run')".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 3);
+
+        // The old connection still works and the second source never ran
+        assert_eq!(marker_of(&mut core).await, "a");
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM marker")
+            .await
+            .unwrap();
+        assert_eq!(rows.last().unwrap()[0], "1");
+    }
+
+    /// `--read-only` (and a stricter state of the live connection) still
+    /// applies after the switch.
+    #[rstest::rstest]
+    #[case::from_the_flag(true, false)]
+    #[case::from_the_live_connection(false, true)]
+    #[tokio::test]
+    async fn test_session_switch_keeps_read_only(
+        #[case] flag: bool,
+        #[case] live_connection: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-ro", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+        core.run_overrides.read_only = flag;
+
+        let args = one_shot_args(&url_a, vec![format!("\\s {session}")]);
+        core.handle_database_connection(&args).await.unwrap();
+        core.database
+            .as_mut()
+            .unwrap()
+            .set_read_only(live_connection);
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        assert_eq!(marker_of(&mut core).await, "b");
+        assert!(core.database.as_ref().unwrap().is_read_only());
+        let args = one_shot_args(&url_a, vec!["INSERT INTO marker VALUES ('x')".into()]);
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4);
+    }
+
+    /// A tunnel saved with a session is carried to the connection (SQLite has
+    /// no tunnel support, which makes the switch fail visibly) and the live
+    /// connection survives. A session without one switches normally.
+    #[tokio::test]
+    async fn test_session_switch_uses_the_saved_tunnel_and_survives_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let tunneled = unique_session("switch-tunnel", dir.path());
+        let plain = unique_session("switch-plain", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        let url_b = sqlite_marker_db(&mut core, dir.path(), "b", Some(&plain)).await;
+        let tunnel = crate::config::SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "jump.example.com".to_string(),
+            ssh_password: Some("hunter2".to_string()),
+            ..Default::default()
+        };
+        core.config
+            .save_session_with_ssh_tunnel(
+                &tunneled,
+                &ConnectionInfo::parse_url(&url_b).unwrap(),
+                None,
+                Some(&tunnel),
+            )
+            .unwrap();
+        let saved = core.config.get_session(&tunneled).unwrap();
+        assert_eq!(
+            saved.ssh_tunnel.as_ref().unwrap().ssh_host,
+            "jump.example.com"
+        );
+        assert!(saved.ssh_tunnel.as_ref().unwrap().ssh_password.is_none());
+
+        let (resolved, resolved_tunnel) = core
+            .handle_special_url_schemes(format!("session://{tunneled}"))
+            .await
+            .unwrap();
+        assert!(resolved.starts_with("sqlite://"));
+        assert_eq!(resolved_tunnel.unwrap().ssh_host, "jump.example.com");
+
+        let args = one_shot_args(&url_a, vec![format!("\\s {tunneled}")]);
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 3);
+        assert_eq!(marker_of(&mut core).await, "a");
+
+        // The next session has no tunnel: nothing is inherited from the last
+        let args = one_shot_args(&url_a, vec![format!("\\s {plain}")]);
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+        assert_eq!(marker_of(&mut core).await, "b");
+    }
+
     fn make_test_config_with_query(
         name: &str,
         query: &str,
@@ -3693,4 +4093,17 @@ enum CommandModeOutcome {
     Failed,
     /// \q or equivalent — stop processing and exit cleanly.
     Exit,
+    /// A failure after which later sources must not run (a failed `\s <name>`
+    /// switch: they would hit the wrong database) — stop, exit non-zero.
+    Stop,
+}
+
+/// What an interactive backslash command asks of the REPL loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveOutcome {
+    Continue,
+    Exit,
+    /// The connection was replaced: rebuild whatever is tied to it
+    /// (history file, completer).
+    Switched,
 }

@@ -855,9 +855,23 @@ Use 'session://<name>' to connect via command line
 
 **Output:**
 ```
-Connecting to saved session 'production'...
-✓ Successfully connected to database
+🔗 Connecting to saved session 'production'...
+Connected to session 'production'.
 ```
+
+`\s <name>` opens the saved session as a new connection, so it can switch to a
+different database engine (a PostgreSQL session to a SQLite file, for example).
+The session's saved SSH tunnel, password command and Vault role are honoured, and
+`--read-only`, the output format and the row limit keep applying. The prompt,
+completion and per-connection history follow the new connection, and any pending
+`\ed`/`\i` script and AI conversation are dropped.
+
+If the session does not exist, is cancelled, needs a feature this build lacks or
+cannot connect, the **current connection stays active and unchanged** and the
+error is printed (without credentials). With `-c '\s name' -c '…'` the status goes
+to stderr, the following commands run on the new database, and a failed switch
+stops the remaining commands with a non-zero exit code (3) so nothing runs on the
+wrong database.
 
 #### `\ss <name> [--password-command <command>]` - Save Session
 

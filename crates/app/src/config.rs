@@ -801,6 +801,24 @@ impl SavedSession {
         }
     }
 
+    /// Whether `other` names the same server, database and engine (the tunnel
+    /// and options do not count): a saved tunnel only belongs to such a target.
+    fn same_target(&self, other: &SavedSession) -> bool {
+        self.database_type == other.database_type
+            && self.host == other.host
+            && self.port == other.port
+            && self.user == other.user
+            && self.dbname == other.dbname
+            && self.file_path == other.file_path
+    }
+
+    /// The enabled SSH tunnel saved with this session, if any.
+    pub fn enabled_ssh_tunnel(&self) -> Option<&SSHTunnelConfig> {
+        self.ssh_tunnel
+            .as_ref()
+            .filter(|tunnel| tunnel.enabled && !tunnel.ssh_host.trim().is_empty())
+    }
+
     /// A copy fit for `sessions.toml`: secret options and the SSH password removed.
     pub fn scrubbed(&self) -> Self {
         let mut scrubbed = self.clone();
@@ -3170,6 +3188,23 @@ impl Config {
         connection_info: &dbcrust_core::database::ConnectionInfo,
         password_command: Option<&str>,
     ) -> Result<(), Box<dyn Error>> {
+        self.save_session_with_ssh_tunnel(name, connection_info, password_command, None)
+    }
+
+    /// [`Self::save_session_from_connection_info_with_password_command`] that
+    /// also stores the SSH tunnel the connection was opened through.
+    ///
+    /// `ssh_tunnel` is the explicit or saved tunnel of the live connection (see
+    /// `Database::ssh_tunnel_settings`); its password is never stored. Without
+    /// one, the tunnel of an existing session of the same name is kept only if
+    /// the new session targets the same server, never copied to another target.
+    pub fn save_session_with_ssh_tunnel(
+        &mut self,
+        name: &str,
+        connection_info: &dbcrust_core::database::ConnectionInfo,
+        password_command: Option<&str>,
+        ssh_tunnel: Option<&SSHTunnelConfig>,
+    ) -> Result<(), Box<dyn Error>> {
         // For Docker connections, we want to save a special marker that can be re-resolved
         let (host, port, user, dbname) = if connection_info.is_docker_connection() {
             // For Docker connections, save a special format that can be re-resolved
@@ -3252,16 +3287,26 @@ impl Config {
             options.insert("password_command".to_string(), command.to_string());
         }
 
-        let session = SavedSession {
+        let mut session = SavedSession {
             host,
             port,
             user,
             dbname,
-            ssh_tunnel: None, // SSH tunnel info not available in ConnectionInfo
+            ssh_tunnel: None,
             database_type: connection_info.database_type.clone(),
             file_path: normalized_file_path,
             options,
         };
+        session.ssh_tunnel = ssh_tunnel
+            .filter(|tunnel| tunnel.enabled && !tunnel.ssh_host.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                self.saved_sessions_storage
+                    .sessions
+                    .get(name)
+                    .filter(|existing| existing.same_target(&session))
+                    .and_then(|existing| existing.ssh_tunnel.clone())
+            });
         // Secret-looking options (sslpassword…) move into the secret store,
         // bound to this target, instead of being dropped by the scrub below.
         session.store_secret_options();
@@ -6252,6 +6297,68 @@ mod tests {
         );
         assert_eq!(recent[0].database_type, DatabaseType::PostgreSQL);
         assert!(recent[0].success);
+    }
+
+    fn pg_info(host: &str, db: &str) -> ConnectionInfo {
+        ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            host: Some(host.to_string()),
+            port: Some(5432),
+            username: Some("app".to_string()),
+            database: Some(db.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A saved SSH tunnel follows its own target: resaving the same server keeps
+    /// it, saving another server under the same name never inherits it, and no
+    /// password is ever stored.
+    #[rstest]
+    fn test_session_ssh_tunnel_follows_its_target() {
+        let mut config = get_test_config();
+        let tunnel = SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "jump.example.com".to_string(),
+            ssh_password: Some("hunter2".to_string()),
+            ..Default::default()
+        };
+
+        config
+            .save_session_with_ssh_tunnel("s", &pg_info("db1", "orders"), None, Some(&tunnel))
+            .unwrap();
+        let saved = config.get_session("s").unwrap().ssh_tunnel.clone().unwrap();
+        assert_eq!(saved.ssh_host, "jump.example.com");
+        assert!(saved.enabled);
+        assert!(saved.ssh_password.is_none(), "{saved:?}");
+
+        // Same target, no tunnel supplied (a plain `\ss`): kept
+        config
+            .save_session_from_connection_info("s", &pg_info("db1", "orders"))
+            .unwrap();
+        assert!(
+            config
+                .get_session("s")
+                .unwrap()
+                .enabled_ssh_tunnel()
+                .is_some()
+        );
+
+        // Another server under the same name: not copied across
+        config
+            .save_session_from_connection_info("s", &pg_info("db2", "orders"))
+            .unwrap();
+        assert!(config.get_session("s").unwrap().ssh_tunnel.is_none());
+
+        // A disabled or hostless tunnel is not a tunnel
+        let disabled = SSHTunnelConfig {
+            enabled: false,
+            ssh_host: "jump.example.com".to_string(),
+            ..Default::default()
+        };
+        config
+            .save_session_with_ssh_tunnel("t", &pg_info("db1", "orders"), None, Some(&disabled))
+            .unwrap();
+        assert!(config.get_session("t").unwrap().ssh_tunnel.is_none());
     }
 
     #[rstest]
