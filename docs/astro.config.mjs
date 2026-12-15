@@ -34,7 +34,6 @@ export default defineConfig({
             { label: 'AI Assistant', slug: 'user-guide/ai-assistant' },
             { label: 'Desktop GUI', slug: 'user-guide/gui' },
             { label: 'Advanced Features', slug: 'user-guide/advanced-features' },
-            { label: 'Performance Analysis', slug: 'user-guide/performance-analysis' },
             { label: 'Query files with SQL', slug: 'user-guide/file-formats' },
             { label: 'MongoDB', slug: 'user-guide/mongodb' },
             { label: 'Elasticsearch', slug: 'user-guide/elasticsearch' },
@@ -70,19 +69,13 @@ export default defineConfig({
             { label: 'Middleware', slug: 'django/middleware' },
             { label: 'Dashboard', slug: 'django/dashboard' },
             { label: 'Management Commands', slug: 'django/management-commands' },
-            { label: 'CI/CD Integration', slug: 'django/ci-integration' },
-            { label: 'Team Workflows', slug: 'django/team-workflows' },
           ],
         },
         {
           label: 'Python API',
           items: [
             { label: 'Overview', slug: 'python-api/overview' },
-            { label: 'Direct Execution', slug: 'python-api/direct-execution' },
-            { label: 'Client Classes', slug: 'python-api/client-classes' },
             { label: 'Django Integration', slug: 'python-api/django-integration' },
-            { label: 'Error Handling', slug: 'python-api/error-handling' },
-            { label: 'Examples', slug: 'python-api/examples' },
           ],
         },
         {
@@ -91,7 +84,6 @@ export default defineConfig({
             { label: 'SSH Tunneling', slug: 'advanced/ssh-tunneling' },
             { label: 'Vault Integration', slug: 'advanced/vault-integration' },
             { label: 'Docker Integration', slug: 'advanced/docker-integration' },
-            { label: 'Security', slug: 'advanced/security' },
           ],
         },
         {
