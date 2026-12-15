@@ -2642,8 +2642,11 @@ impl Config {
                 self.query_timeout_seconds
             ));
 
-            content.push_str("# Time limit for each schema request (completion, \\dt, \\d, schema browser), in seconds\n");
-            content.push_str("# (default: 10; 1-86400; takes effect on the next connection)\n");
+            content.push_str("# Time limit for each schema lookup made by autocomplete, in seconds (default: 10);\n");
+            content.push_str(
+                "# \\d, \\dt, the schema browser and the desktop app wait at least 60 seconds.\n",
+            );
+            content.push_str("# Takes effect on the next connection.\n");
             content.push_str(&format!(
                 "metadata_timeout_seconds = {}\n\n",
                 self.metadata_timeout_seconds

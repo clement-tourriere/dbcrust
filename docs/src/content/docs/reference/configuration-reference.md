@@ -87,9 +87,9 @@ query_timeout = 300
 | `auto_explain_threshold` | Integer | `1000` | Auto-EXPLAIN queries slower than N milliseconds |
 | `verify_ssl` | Boolean | `true` | Verify SSL certificates |
 | `query_timeout` | Integer | `300` | Query execution timeout (seconds) |
-| `metadata_timeout_seconds` | Integer | `10` | Time limit for **each** schema request (completion, `\dt`, `\d`, the schema browser, the GUI sidebar). Range 1–86,400; `0` or a larger value written by hand falls back to 10 |
+| `metadata_timeout_seconds` | Integer | `10` | Time limit for each schema lookup made by autocomplete; `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds. Range 1–86,400; `0` or a larger value written by hand falls back to 10 |
 
-`metadata_timeout_seconds` is a top-level key of `config.toml` (not inside a table; `\config set metadata_timeout_seconds 30` changes it). It bounds every single catalog request, not a whole traversal of a schema and not query execution, connecting or waiting for the connection. A slow catalog that used to hang the prompt now returns `Metadata request '…' timed out after N seconds`; completion then offers nothing for that keystroke and asks again on the next one. Giving up ends DBCrust's wait only; the server may still finish its work. The value is read when a connection is made, so a changed setting applies to the **next connection**.
+`metadata_timeout_seconds` is a top-level key of `config.toml` (not inside a table; `\config set metadata_timeout_seconds 30` changes it). Autocomplete uses it as it is, so a slow catalog cannot hold up typing for long. Everything you ask for explicitly (`\d`, `\dt`, the schema browser, the desktop app's schema loading) waits for `max(metadata_timeout_seconds, 60)` seconds, so the `10` that existing config files carry does not turn slow-but-working catalogs into errors. The limit is per catalog request, not for a whole traversal of a schema, and not for query execution, connecting or waiting for the connection; giving up ends DBCrust's wait only, the server may still finish its work. The value is read when a connection is made, so a changed setting applies to the **next connection**.
 
 ### `[display]` - Output Formatting Settings
 

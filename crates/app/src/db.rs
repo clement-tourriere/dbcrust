@@ -1,5 +1,7 @@
 use crate::config::SSHTunnelConfig;
-use crate::metadata_timeout::{Bounded, TimedMetadata, effective_metadata_timeout};
+use crate::metadata_timeout::{
+    Bounded, TimedMetadata, effective_metadata_timeout, explicit_metadata_timeout,
+};
 use crate::pgpass;
 use crate::terminal_ui::{self, TerminalUi};
 use dbcrust_core::database::{
@@ -125,9 +127,13 @@ pub struct Database {
     last_view_key: Option<String>,
     last_json_plan: Option<String>, // Store the last EXPLAIN JSON plan for copying
     frontend_mode: FrontendMode,
-    // Limit for each catalog request (`metadata_timeout_seconds`, read when the
-    // connection is created: a changed setting applies to the next connection)
+    // Limits for each catalog request, read when the connection is created (a
+    // changed setting applies to the next connection): completion runs on the
+    // configured `metadata_timeout_seconds`; everything the user asked for
+    // explicitly (`\d`, `\dt`, the schema browser, the desktop app) on
+    // `explicit_metadata_timeout`, never below `EXPLICIT_METADATA_TIMEOUT`.
     metadata_timeout: std::time::Duration,
+    explicit_metadata_timeout: std::time::Duration,
 }
 
 impl Database {
@@ -735,6 +741,7 @@ impl Database {
             last_json_plan: None,
             frontend_mode,
             metadata_timeout: effective_metadata_timeout(config.metadata_timeout_seconds),
+            explicit_metadata_timeout: explicit_metadata_timeout(config.metadata_timeout_seconds),
         };
 
         // Validate the connection before returning
@@ -1068,10 +1075,23 @@ impl Database {
         }
     }
 
-    /// The connection's metadata provider with `metadata_timeout_seconds`
-    /// applied to each request. Prefer it over
+    /// The connection's metadata provider for what the user asked for
+    /// explicitly (`\d`, `\dt`, the schema browser): each request gets
+    /// `max(metadata_timeout_seconds, 60 s)`. Prefer it over
     /// `get_database_client().get_metadata_provider()`, which waits forever.
     pub fn metadata_provider(&self) -> Option<TimedMetadata<'_>> {
+        self.database_client.as_ref().map(|client| {
+            TimedMetadata::new(
+                client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            )
+        })
+    }
+
+    /// Like [`Database::metadata_provider`], for background lookups that must
+    /// not hold up typing (completion): each request gets exactly the
+    /// configured `metadata_timeout_seconds`.
+    pub fn completion_metadata_provider(&self) -> Option<TimedMetadata<'_>> {
         self.database_client
             .as_ref()
             .map(|client| TimedMetadata::new(client.get_metadata_provider(), self.metadata_timeout))
@@ -1095,7 +1115,7 @@ impl Database {
                     // Get collection metadata from MongoDB
                     TimedMetadata::new(
                         database_client.get_metadata_provider(),
-                        self.metadata_timeout,
+                        self.explicit_metadata_timeout,
                     )
                     .get_table_details(collection_name, None)
                     .await
@@ -1471,7 +1491,7 @@ impl Database {
         if let Some(ref database_client) = self.database_client {
             let provider = TimedMetadata::new(
                 database_client.get_metadata_provider(),
-                self.metadata_timeout,
+                self.explicit_metadata_timeout,
             );
             let tables = provider.get_tables(None).await?;
 
@@ -2118,7 +2138,7 @@ impl Database {
             let database_type = &database_client.get_connection_info().database_type;
             let provider = TimedMetadata::new(
                 database_client.get_metadata_provider(),
-                self.metadata_timeout,
+                self.explicit_metadata_timeout,
             );
             let (schema, table) = metadata_table_parts(table_name, database_type);
             let mut result = provider
@@ -2168,7 +2188,7 @@ impl Database {
         if let Some(ref database_client) = self.database_client {
             TimedMetadata::new(
                 database_client.get_metadata_provider(),
-                self.metadata_timeout,
+                self.explicit_metadata_timeout,
             )
             .get_table_details(table_name, schema)
             .await
@@ -2203,7 +2223,7 @@ impl Database {
         // limit applies to each request, not to the whole fan-out.
         let provider = TimedMetadata::new(
             database_client.get_metadata_provider(),
-            self.metadata_timeout,
+            self.explicit_metadata_timeout,
         );
         let provider = &provider;
         let database_type = &database_client.get_connection_info().database_type;
@@ -2251,7 +2271,11 @@ impl Database {
     }
 
     pub fn new_for_test() -> Self {
-        let config = crate::config::Config::load();
+        Self::new_for_test_with_config(&crate::config::Config::load())
+    }
+
+    /// [`Database::new_for_test`] over a given config.
+    pub fn new_for_test_with_config(config: &crate::config::Config) -> Self {
         Self {
             database_client: None, // No database client in test mode
             connection_info_override: None,
@@ -2279,6 +2303,7 @@ impl Database {
             last_json_plan: None,
             frontend_mode: FrontendMode::Cli,
             metadata_timeout: effective_metadata_timeout(config.metadata_timeout_seconds),
+            explicit_metadata_timeout: explicit_metadata_timeout(config.metadata_timeout_seconds),
         }
     }
 
@@ -2304,6 +2329,24 @@ impl Database {
         &mut self,
         schema_filter: Option<&str>,
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.explicit_metadata_timeout;
+        self.get_tables_and_views_within(limit, schema_filter).await
+    }
+
+    /// Completion's table lookup: the configured metadata limit.
+    pub async fn get_tables_and_views_for_completion(
+        &mut self,
+        schema_filter: Option<&str>,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.metadata_timeout;
+        self.get_tables_and_views_within(limit, schema_filter).await
+    }
+
+    async fn get_tables_and_views_within(
+        &mut self,
+        limit: std::time::Duration,
+        schema_filter: Option<&str>,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let start_time = std::time::Instant::now();
         debug!(
             "[get_tables_and_views] Starting query for schema_filter: {:?}",
@@ -2313,12 +2356,9 @@ impl Database {
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             debug!("[get_tables_and_views] Using new database abstraction layer");
-            match TimedMetadata::new(
-                database_client.get_metadata_provider(),
-                self.metadata_timeout,
-            )
-            .get_tables(schema_filter)
-            .await
+            match TimedMetadata::new(database_client.get_metadata_provider(), limit)
+                .get_tables(schema_filter)
+                .await
             {
                 Ok(tables) => {
                     let duration = start_time.elapsed();
@@ -2343,18 +2383,31 @@ impl Database {
     }
 
     pub async fn get_schemas(&mut self) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.explicit_metadata_timeout;
+        self.get_schemas_within(limit).await
+    }
+
+    /// Completion's schema lookup: the configured metadata limit.
+    pub async fn get_schemas_for_completion(
+        &mut self,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.metadata_timeout;
+        self.get_schemas_within(limit).await
+    }
+
+    async fn get_schemas_within(
+        &mut self,
+        limit: std::time::Duration,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let start_time = std::time::Instant::now();
         debug!("[get_schemas] Starting query");
 
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             debug!("[get_schemas] Using new database abstraction layer");
-            match TimedMetadata::new(
-                database_client.get_metadata_provider(),
-                self.metadata_timeout,
-            )
-            .get_schemas()
-            .await
+            match TimedMetadata::new(database_client.get_metadata_provider(), limit)
+                .get_schemas()
+                .await
             {
                 Ok(schemas) => {
                     let duration = start_time.elapsed();
@@ -2383,7 +2436,7 @@ impl Database {
         if let Some(ref database_client) = self.database_client {
             let functions = TimedMetadata::new(
                 database_client.get_metadata_provider(),
-                self.metadata_timeout,
+                self.explicit_metadata_timeout,
             )
             .get_functions(schema_filter)
             .await?;
@@ -2402,7 +2455,7 @@ impl Database {
         if let Some(ref database_client) = self.database_client {
             let columns = TimedMetadata::new(
                 database_client.get_metadata_provider(),
-                self.metadata_timeout,
+                self.explicit_metadata_timeout,
             )
             .get_columns(table_name, schema)
             .await?;
@@ -2416,10 +2469,15 @@ impl Database {
     /// out of time.
     async fn columns_bounded(
         &self,
+        limit: std::time::Duration,
         table_name: &str,
         schema: Option<&str>,
     ) -> Result<Vec<String>, Bounded> {
-        match self.metadata_provider() {
+        match self
+            .database_client
+            .as_ref()
+            .map(|client| TimedMetadata::new(client.get_metadata_provider(), limit))
+        {
             Some(provider) => provider.columns_bounded(table_name, schema).await,
             None => Err(Bounded::Failed(
                 dbcrust_core::database::DatabaseError::ConnectionError(
@@ -2429,14 +2487,32 @@ impl Database {
         }
     }
 
-    /// Simplified column getter for the new completion system
+    /// Column names of `table_name`, which may be schema-qualified.
     pub async fn get_columns(
         &mut self,
         table_name: &str,
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.explicit_metadata_timeout;
+        self.get_columns_within(limit, table_name).await
+    }
+
+    /// Completion's column lookup: the configured metadata limit.
+    pub async fn get_columns_for_completion(
+        &mut self,
+        table_name: &str,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.metadata_timeout;
+        self.get_columns_within(limit, table_name).await
+    }
+
+    async fn get_columns_within(
+        &mut self,
+        limit: std::time::Duration,
+        table_name: &str,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let database_type = self.get_database_type();
         let (schema, table) = metadata_table_parts(table_name, &database_type);
-        let primary = self.columns_bounded(&table, schema.as_deref()).await;
+        let primary = self.columns_bounded(limit, &table, schema.as_deref()).await;
         let result = match primary {
             Ok(columns) if !columns.is_empty() => Ok(columns),
             // A request that timed out is not retried under another spelling
@@ -2446,7 +2522,7 @@ impl Database {
                 // A dot inside a bare table name parses as `schema.table`;
                 // retry the name verbatim in the default schema.
                 let verbatim = unquote_metadata_identifier(table_name);
-                match self.columns_bounded(&verbatim, None).await {
+                match self.columns_bounded(limit, &verbatim, None).await {
                     Ok(columns) if !columns.is_empty() => Ok(columns),
                     _ => primary_result,
                 }
@@ -3114,6 +3190,7 @@ mod tests {
         let mut db = Database::new_for_test();
         db.database_client = Some(Box::new(FakeClient::new(meta.clone())));
         db.metadata_timeout = SHORT;
+        db.explicit_metadata_timeout = SHORT;
         db
     }
 
@@ -3123,12 +3200,77 @@ mod tests {
             .expect("a stalled catalog request was not stopped by the metadata limit")
     }
 
-    #[test]
-    fn the_limit_comes_from_the_config_the_database_was_built_with() {
-        // Default config: 10 seconds
+    /// The setting is read from the config the database is built with, and
+    /// only completion uses it as it is: explicit commands never get less than
+    /// a minute.
+    #[rstest::rstest]
+    #[case(3, 3, 60)]
+    #[case(10, 10, 60)]
+    #[case(120, 120, 120)]
+    #[case(0, 10, 60)] // handwritten zero: the default, then the floor
+    fn the_limits_come_from_the_config_the_database_was_built_with(
+        #[case] configured: u64,
+        #[case] completion: u64,
+        #[case] explicit: u64,
+    ) {
+        let mut config = crate::config::Config::default();
+        config.metadata_timeout_seconds = configured;
+        let db = Database::new_for_test_with_config(&config);
         assert_eq!(
-            Database::new_for_test().metadata_timeout,
-            std::time::Duration::from_secs(10)
+            db.metadata_timeout,
+            std::time::Duration::from_secs(completion)
+        );
+        assert_eq!(
+            db.explicit_metadata_timeout,
+            std::time::Duration::from_secs(explicit)
+        );
+    }
+
+    /// A catalog that is slow but works: completion (short limit) gives up,
+    /// everything asked for explicitly waits for the answer.
+    #[tokio::test]
+    async fn a_slow_catalog_fails_completion_but_not_explicit_commands() {
+        let meta = FakeMeta {
+            delay: Some(std::time::Duration::from_millis(250)),
+            ..FakeMeta::default()
+        };
+        let mut db = database_over(&meta);
+        db.metadata_timeout = SHORT;
+        db.explicit_metadata_timeout = std::time::Duration::from_secs(5);
+
+        assert!(
+            bounded(db.get_tables_and_views_for_completion(None))
+                .await
+                .is_err()
+        );
+        assert!(bounded(db.get_schemas_for_completion()).await.is_err());
+        assert!(
+            bounded(db.get_columns_for_completion("orders"))
+                .await
+                .is_err()
+        );
+        assert!(
+            bounded(
+                db.completion_metadata_provider()
+                    .unwrap()
+                    .get_search_qualifiers()
+            )
+            .await
+            .is_err()
+        );
+
+        assert_eq!(
+            bounded(db.get_tables_and_views(None)).await.unwrap(),
+            ["orders"]
+        );
+        assert_eq!(bounded(db.get_schemas()).await.unwrap(), ["public"]);
+        assert_eq!(bounded(db.get_columns("orders")).await.unwrap(), ["id"]);
+        assert_eq!(bounded(db.list_tables()).await.unwrap().len(), 2);
+        assert!(bounded(db.get_table_details("orders")).await.is_ok());
+        let schema_browser = db.metadata_provider().unwrap();
+        assert_eq!(
+            bounded(schema_browser.get_tables(None)).await.unwrap(),
+            ["orders"]
         );
     }
 
@@ -3231,6 +3373,7 @@ mod tests {
         let meta = FakeMeta::stalling(&["*"]);
         let mut db = database_over(&meta);
         db.metadata_timeout = std::time::Duration::from_millis(1);
+        db.explicit_metadata_timeout = std::time::Duration::from_millis(1);
         let rows = bounded(db.execute_query("SELECT 1 AS one")).await.unwrap();
         assert_eq!(rows[0], ["one"]);
         assert!(meta.calls().is_empty(), "a query never reads the catalog");

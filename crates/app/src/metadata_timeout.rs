@@ -2,10 +2,13 @@
 //!
 //! `metadata_timeout_seconds` bounds every single metadata request (schemas,
 //! tables, columns, functions, table details, …) the app layer makes through
-//! [`TimedMetadata`]. It is **per request**: a traversal of a whole schema is
-//! many requests, each with its own budget; query execution, connecting and
-//! waiting for the connection mutex are not metadata requests and are not
-//! covered.
+//! [`TimedMetadata`]. Completion, which runs while the user types, uses the
+//! configured value; what the user asked for explicitly (`\d`, `\dt`, the
+//! schema browser, the desktop app) uses `max(configured, 60 s)`
+//! ([`explicit_metadata_timeout`]). It is **per request**: a traversal of a
+//! whole schema is many requests, each with its own budget; query execution,
+//! connecting and waiting for the connection mutex are not metadata requests
+//! and are not covered.
 //!
 //! When the limit expires the pending future is dropped, which ends the
 //! client's wait. Whether the server notices and stops its own work is up to
@@ -36,6 +39,21 @@ pub fn effective_metadata_timeout(seconds: u64) -> Duration {
     } else {
         Duration::from_secs(DEFAULT_METADATA_TIMEOUT_SECONDS)
     }
+}
+
+/// The floor of the limit for what the user asked for explicitly (`\d`,
+/// `\dt`, the schema browser, the desktop app's schema loading). Existing
+/// config files carry `metadata_timeout_seconds = 10`, written before the
+/// setting did anything, and a catalog that is slow but works must keep
+/// working there; only completion, which runs while the user types, uses the
+/// configured value as it is.
+pub const EXPLICIT_METADATA_TIMEOUT_SECONDS: u64 = 60;
+
+/// The limit for explicit requests: `max(configured, 60 s)`, with the same
+/// fallback for handwritten values as [`effective_metadata_timeout`].
+pub fn explicit_metadata_timeout(configured_seconds: u64) -> Duration {
+    effective_metadata_timeout(configured_seconds)
+        .max(Duration::from_secs(EXPLICIT_METADATA_TIMEOUT_SECONDS))
 }
 
 /// Why a bounded request failed, kept apart so a caller that would retry with
@@ -214,6 +232,8 @@ pub(crate) mod testing {
         pub dropped: DropCount,
         /// An error every request answers with, untouched
         pub fail_with: Option<String>,
+        /// A slow but working catalog: every request answers after this long
+        pub delay: Option<Duration>,
     }
 
     impl FakeMeta {
@@ -240,6 +260,9 @@ pub(crate) mod testing {
                 .push(format!("{operation}:{}.{table}", schema.unwrap_or("-")));
             if let Some(message) = &self.fail_with {
                 return Err(DatabaseError::MetadataError(message.clone()));
+            }
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
             }
             if self.stall.iter().any(|s| *s == "*" || *s == table) {
                 let _marker = DropMarker(self.dropped.0.clone());
@@ -434,6 +457,21 @@ mod tests {
     ) {
         assert_eq!(
             effective_metadata_timeout(configured),
+            Duration::from_secs(seconds)
+        );
+    }
+
+    #[rstest]
+    #[case(10, 60)] // the value existing config files carry
+    #[case(1, 60)]
+    #[case(60, 60)]
+    #[case(120, 120)]
+    #[case(86_400, 86_400)]
+    #[case(0, 60)] // handwritten: default 10, then the floor
+    #[case(90_000, 60)]
+    fn explicit_requests_get_at_least_a_minute(#[case] configured: u64, #[case] seconds: u64) {
+        assert_eq!(
+            explicit_metadata_timeout(configured),
             Duration::from_secs(seconds)
         );
     }

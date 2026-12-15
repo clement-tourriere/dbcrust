@@ -200,7 +200,7 @@ impl SqlCompleter {
                 let handle = tokio::runtime::Handle::current();
                 handle.block_on(async {
                     let mut db_guard = db_clone.lock().unwrap();
-                    db_guard.get_schemas().await.ok()
+                    db_guard.get_schemas_for_completion().await.ok()
                 })
             }),
             Err(_) => {
@@ -239,7 +239,7 @@ impl SqlCompleter {
                         // Table names, bounded by `metadata_timeout_seconds`
                         // (`None` when the lookup failed or timed out)
                         let table_names = db_guard
-                            .get_tables_and_views(schema_owned.as_deref())
+                            .get_tables_and_views_for_completion(schema_owned.as_deref())
                             .await
                             .ok()?;
 
@@ -518,7 +518,7 @@ impl SqlCompleter {
                     let handle = tokio::runtime::Handle::current();
                     handle.block_on(async {
                         let mut db_guard = db_clone.lock().unwrap();
-                        match db_guard.get_columns(&table_owned).await {
+                        match db_guard.get_columns_for_completion(&table_owned).await {
                             Ok(cols) => Some(cols),
                             Err(e) => {
                                 error!(
@@ -561,7 +561,7 @@ impl SqlCompleter {
             Ok(_) => tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let database = database.lock().unwrap();
-                    match database.metadata_provider() {
+                    match database.completion_metadata_provider() {
                         Some(provider) => {
                             provider.get_search_qualifiers().await.unwrap_or_default()
                         }
