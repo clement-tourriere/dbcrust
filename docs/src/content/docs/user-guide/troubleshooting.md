@@ -85,6 +85,15 @@ cat ~/.pgpass                    # PostgreSQL passwords
 cat ~/.my.cnf                   # MySQL configuration
 ```
 
+DBCrust offers a password lookup and prompt only when the server rejected the
+credentials itself (for example `password authentication failed`, MySQL
+`Access denied for user ... (using password: YES)`, SQL Server `Login failed`,
+Redis `WRONGPASS`/`NOAUTH`, HTTP 401). Network and authorization failures such
+as `connection refused`, `permission denied for table ...`, MySQL
+`Access denied ... to database ...`, SSH key errors, timeouts, DNS or TLS
+errors are reported as they are, without a password prompt: fix the host, port,
+privileges or network first.
+
 **Solutions:**
 1. **Verify credentials:** Ensure username/password are correct
 2. **Check .pgpass/.my.cnf:** Verify credential file format

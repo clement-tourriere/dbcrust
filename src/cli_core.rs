@@ -58,6 +58,34 @@ fn prompt_blocked_error(what: &str, hint: &str) -> CliError {
     ))
 }
 
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '@' | ':')
+}
+
+/// Whether `msg[at..]` ends a token: the next character is not part of a
+/// hostname, path or identifier. A `.` or `:` only closes it when whitespace
+/// or the end follows (`NOAUTH.`), so `noauth.example.com` does not match.
+fn token_ends_at(msg: &str, at: usize) -> bool {
+    let mut rest = msg[at..].chars();
+    match rest.next() {
+        None => true,
+        Some('.' | ':') => rest.next().is_none_or(char::is_whitespace),
+        Some(c) => !is_token_char(c),
+    }
+}
+
+/// Whether `token` occurs in `msg` as a whole token (not inside a hostname,
+/// path or longer word).
+fn contains_token(msg: &str, token: &str) -> bool {
+    msg.match_indices(token).any(|(at, _)| {
+        let before_ok = msg[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_token_char(c));
+        before_ok && token_ends_at(msg, at + token.len())
+    })
+}
+
 /// Per-run overrides from CLI flags, distinct from the persisted Config.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOverrides {
@@ -918,7 +946,7 @@ impl CliCore {
                 return Ok((database, None));
             }
             Err(e) => {
-                let error_msg = e.to_string().to_lowercase();
+                let error_msg = e.to_string();
 
                 // AWS connectors (S3, DynamoDB) with ambient credentials (profile,
                 // SSO, role, environment) have no password to look up or to
@@ -1122,31 +1150,66 @@ impl CliCore {
         }
     }
 
-    /// Check if an error message indicates an authentication failure
+    /// Whether a connection error means the server rejected the *credentials*,
+    /// the only failure a password lookup or prompt can fix.
+    ///
+    /// Matches on ASCII-lowercased text, so callers pass the error as written.
+    /// Network and authorization failures (`connection refused`, SSH publickey,
+    /// table or database privileges, timeouts, DNS/TLS, a bare 403) are not
+    /// credential failures and never reach the retry/prompt logic.
     fn is_authentication_error(error_msg: &str) -> bool {
-        let auth_indicators = [
+        let msg = error_msg.to_ascii_lowercase();
+
+        // Wording the drivers and servers use for a rejected login.
+        const AUTH_PHRASES: &[&str] = &[
             "authentication failed",
+            "authentication error",
+            "authentication required",
             "auth failed",
             "invalid credentials",
-            "password authentication failed",
-            "login failed",
-            "access denied",
-            "permission denied",
-            "unauthorized",
             "invalid username or password",
-            "authentication error",
             "wrong password",
             "invalid password",
             "login incorrect",
-            "noauth",
-            "authentication required",
-            "login failed for user",
-            "connection refused", // Some databases return this for bad auth
+            "login failed",
         ];
+        if AUTH_PHRASES.iter().any(|phrase| msg.contains(phrase)) {
+            return true;
+        }
 
-        auth_indicators
+        // Redis reply codes and the PostgreSQL SQLSTATE for a bad password.
+        if ["noauth", "wrongpass", "28p01"]
             .iter()
-            .any(|indicator| error_msg.contains(indicator))
+            .any(|code| contains_token(&msg, code))
+        {
+            return true;
+        }
+
+        // MySQL/MariaDB: `1045 (28000): Access denied for user 'u'@'h' (using
+        // password: YES)`. The same words with `to database` (1044) are an
+        // authorization failure after a successful login.
+        if msg.contains("access denied for user")
+            && !msg.contains(" to database")
+            && !contains_token(&msg, "1044")
+            && (msg.contains("using password") || contains_token(&msg, "1045"))
+        {
+            return true;
+        }
+
+        // HTTP: only an explicit 401, never 403 or a bare `unauthorized`.
+        msg.contains("401 unauthorized")
+            || [
+                "http 401",
+                "http status 401",
+                "status code 401",
+                "status: 401",
+                "status 401",
+            ]
+            .iter()
+            .any(|prefix| {
+                msg.match_indices(prefix)
+                    .any(|(at, _)| token_ends_at(&msg, at + prefix.len()))
+            })
     }
 
     /// Inject password into a connection URL
@@ -2077,7 +2140,7 @@ impl CliCore {
                     });
                 Box::new(
                     FileBackedHistory::with_file(50, history_path)
-                        .unwrap_or_else(|_| FileBackedHistory::default()),
+                    .unwrap_or_else(|_| FileBackedHistory::default()),
                 )
             }
         };
@@ -3011,6 +3074,84 @@ impl CliCore {
 mod tests {
     use super::*;
     use crate::config::NamedQueryScope;
+
+    #[rstest::rstest]
+    #[case::postgres(
+        "error returned from database: password authentication failed for user \"app\""
+    )]
+    #[case::postgres_sqlstate("db error: FATAL: 28P01 invalid_password")]
+    #[case::mysql_login(
+        "error returned from database: 1045 (28000): Access denied for user 'root'@'10.0.0.5' (using password: YES)"
+    )]
+    #[case::mysql_login_no_code("ERROR: Access denied for user 'root'@'h' (using password: NO)")]
+    #[case::mssql("Could not connect to SQL Server: Login failed for user 'sa'.")]
+    #[case::redis_wrongpass(
+        "Could not connect to Redis: authentication failed: wrong user or password (WRONGPASS)"
+    )]
+    #[case::redis_noauth("NOAUTH Authentication required.")]
+    #[case::redis_code_only("redis reply: wrongpass invalid username-password pair")]
+    #[case::libsql("authentication failed: host rejected the auth token (HTTP 403)")]
+    #[case::http_401("request failed: 401 Unauthorized")]
+    #[case::http_401_status("HTTP status 401 for url")]
+    #[case::mixed_case("Invalid Username Or Password")]
+    #[case::wrapped("Failed to connect: Connection error: Login Incorrect")]
+    fn authentication_errors_are_retried(#[case] message: &str) {
+        assert!(CliCore::is_authentication_error(message), "{message}");
+    }
+
+    #[rstest::rstest]
+    #[case::refused("error communicating with database: Connection refused (os error 111)")]
+    #[case::refused_mixed("Could not connect: CONNECTION REFUSED")]
+    #[case::mysql_database(
+        "error returned from database: 1044 (42000): Access denied for user 'app'@'%' to database 'orders'"
+    )]
+    #[case::mysql_database_with_password(
+        "Access denied for user 'app'@'%' (using password: YES) to database 'orders'"
+    )]
+    #[case::pg_schema("permission denied for schema private")]
+    #[case::pg_table("ERROR: permission denied for table users")]
+    #[case::file("failed to open /var/run/db.sock: Permission denied (os error 13)")]
+    #[case::ssh("SSH tunnel failed: Permission denied (publickey).")]
+    #[case::redis_noperm("NOPERM this user has no permissions to run the 'flushall' command")]
+    #[case::http_403("request failed: 403 Forbidden")]
+    #[case::bare_unauthorized("operation unauthorized by policy")]
+    #[case::timeout("connection timed out after 10s")]
+    #[case::dns("failed to lookup address information: Name or service not known")]
+    #[case::tls("invalid peer certificate: UnknownIssuer")]
+    #[case::hostname_noauth("could not connect to noauth.example.com:5432: no route to host")]
+    #[case::hostname_wrongpass("lookup wrongpass.internal: timeout")]
+    #[case::hostname_401("could not connect to 10.0.0.401:5432")]
+    #[case::port_28p01("host db-28p01.internal unreachable")]
+    fn network_and_authorization_failures_are_not_retried(#[case] message: &str) {
+        assert!(!CliCore::is_authentication_error(message), "{message}");
+    }
+
+    /// A refused connection must not reach the password lookup/prompt: the
+    /// failure is reported as is, never as a prompt (blocked or attempted).
+    #[tokio::test]
+    async fn refused_connection_does_not_enter_password_retry() {
+        if !crate::drivers::is_compiled(&crate::database::DatabaseType::Redis) {
+            return;
+        }
+        // Port 1 on loopback refuses immediately; Redis reports it verbatim
+        // (the SQL pools wrap it in a pool timeout instead).
+        let mut core = CliCore::new();
+        let error = core
+            .connect_with_password_management("redis://app@127.0.0.1:1/0", None)
+            .await
+            .map(|_| ())
+            .expect_err("nothing listens on port 1")
+            .to_string();
+        assert!(
+            error.to_lowercase().contains("refused"),
+            "test must really hit a refused connection: {error}"
+        );
+        assert!(
+            !error.contains("requires an interactive prompt")
+                && !error.contains("Password input error"),
+            "{error}"
+        );
+    }
 
     fn one_shot_args(url: &str, commands: Vec<String>) -> Args {
         Args {
