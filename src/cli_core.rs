@@ -134,6 +134,10 @@ pub struct CliCore {
     /// (see `build_schema_context`'s `cacheable` flag). Invalidated on DB switch.
     #[cfg(feature = "ai")]
     pub ai_schema_cache: Option<(String, String)>,
+    /// Test hook: when set, one-shot stdout/stderr lines are collected here
+    /// instead of printed, so tests can check the exact bytes a script emits.
+    #[cfg(test)]
+    captured: std::sync::Mutex<Option<CapturedOutput>>,
 }
 
 #[derive(Debug)]
@@ -265,8 +269,18 @@ impl Default for CliCore {
             agentic_conversation: crate::ai::conversation::AiConversation::new(ai_history_len),
             #[cfg(feature = "ai")]
             ai_schema_cache: None,
+            #[cfg(test)]
+            captured: std::sync::Mutex::new(None),
         }
     }
+}
+
+/// What a test run of the one-shot paths wrote, line by line.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedOutput {
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
 }
 
 /// SQL keywords that should never be intercepted as named query invocations.
@@ -414,7 +428,27 @@ impl CliCore {
     /// (`{"error":{"code":…,"message":…}}`) when the output format is
     /// json/jsonl, plain text otherwise.
     fn emit_one_shot_error(&self, code: &str, message: &str) {
-        eprintln!("{}", self.one_shot_error_text(code, message));
+        self.emit_stderr(&self.one_shot_error_text(code, message));
+    }
+
+    /// One line (or block) on standard output, the way a result is printed.
+    fn emit_stdout(&self, text: &str) {
+        #[cfg(test)]
+        if let Some(captured) = self.captured.lock().unwrap().as_mut() {
+            captured.stdout.push(text.to_string());
+            return;
+        }
+        println!("{text}");
+    }
+
+    /// One line (or block) on standard error.
+    fn emit_stderr(&self, text: &str) {
+        #[cfg(test)]
+        if let Some(captured) = self.captured.lock().unwrap().as_mut() {
+            captured.stderr.push(text.to_string());
+            return;
+        }
+        eprintln!("{text}");
     }
 
     /// What [`Self::emit_one_shot_error`] prints: a `{"error": …}` object under
@@ -1862,8 +1896,9 @@ impl CliCore {
                             results_with_info.column_info.as_ref(),
                             database.output_format(),
                             database.is_expanded_display(),
+                            &results_with_info.nulls,
                         );
-                        println!("{output}");
+                        self.emit_stdout(&output);
                     }
                 }
                 Err(e) => {
@@ -3477,6 +3512,90 @@ mod tests {
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4);
         let args = one_shot_args(&url, vec!["SELECT count(*) FROM t".into()]);
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+    }
+
+    /// Run `commands` against a fresh SQLite file holding `t` (NULL, an empty
+    /// string, the text `NULL` and the text `\N`) in the given output format;
+    /// returns what the run wrote.
+    async fn one_shot_output(
+        format: crate::cli::OutputFormat,
+        commands: &[&str],
+    ) -> (i32, CapturedOutput) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nulls.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        let setup = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE t(a int, b text); INSERT INTO t VALUES (1,NULL),(2,''),(3,'NULL'),(4,'\\N');"
+                    .into(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, commands.iter().map(|c| c.to_string()).collect());
+        let code = core.handle_command_mode(&args).await.unwrap();
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        (code, captured)
+    }
+
+    /// `-o json` and `-o jsonl` write a SQL NULL as `null`, for every
+    /// statement of a script, while an empty string and the text `NULL` or
+    /// `\N` stay strings.
+    #[tokio::test]
+    async fn test_json_formats_carry_sql_null_through_scripts() {
+        let script =
+            "SELECT a, b FROM t ORDER BY a; SELECT NULL AS n, '' AS e; SELECT b FROM t WHERE a = 1";
+
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &[script]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(
+            out.stdout,
+            vec![
+                r#"{"columns":["a","b"],"rows":[["1",null],["2",""],["3","NULL"],["4","\\N"]],"row_count":4,"truncated":false}"#,
+                r#"{"columns":["n","e"],"rows":[[null,""]],"row_count":1,"truncated":false}"#,
+                r#"{"columns":["b"],"rows":[[null]],"row_count":1,"truncated":false}"#,
+            ]
+        );
+
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Jsonl, &[script]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(
+            out.stdout,
+            vec![
+                "{\"a\":\"1\",\"b\":null}\n{\"a\":\"2\",\"b\":\"\"}\n{\"a\":\"3\",\"b\":\"NULL\"}\n{\"a\":\"4\",\"b\":\"\\\\N\"}",
+                "{\"n\":null,\"e\":\"\"}",
+                "{\"b\":null}",
+            ]
+        );
+    }
+
+    /// Table, expanded and CSV output are untouched by the NULL mask: SQLite
+    /// still shows NULL as an empty cell.
+    #[tokio::test]
+    async fn test_table_expanded_and_csv_output_are_unchanged() {
+        let query = "SELECT a, b FROM t ORDER BY a";
+
+        let (code, csv) = one_shot_output(crate::cli::OutputFormat::Csv, &[query]).await;
+        assert_eq!(code, 0);
+        assert_eq!(csv.stdout, vec!["a,b\n1,\n2,\n3,NULL\n4,\\N"]);
+
+        let (_, table) = one_shot_output(crate::cli::OutputFormat::Table, &[query]).await;
+        assert_eq!(
+            table.stdout,
+            vec!["a | b   \n--+-----\n1 |     \n2 |     \n3 | NULL\n4 | \\N  \n(4 rows)\n"]
+        );
+
+        let (_, expanded) = one_shot_output(crate::cli::OutputFormat::Expanded, &[query]).await;
+        assert_eq!(expanded.stdout.len(), 1);
+        assert!(expanded.stdout[0].contains("Record 1"), "{expanded:?}");
+        assert!(!expanded.stdout[0].contains("null"), "{expanded:?}");
     }
 
     /// -f files execute as pure SQL and missing files fail with exit 1.

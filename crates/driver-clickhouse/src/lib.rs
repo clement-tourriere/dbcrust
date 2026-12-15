@@ -6,7 +6,7 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, MetadataProvider, ServerInfo,
+    ConnectionInfo, DatabaseClient, DatabaseError, DisplayRows, MetadataProvider, ServerInfo,
     StructuredQueryResult, connection_read_only, connection_timeout_secs, escape_sql_string,
     is_hardened_connection,
 };
@@ -821,6 +821,11 @@ impl ClickHouseClient {
     /// Legacy display rows of a result: complex values (arrays, JSON, tuples)
     /// get the historical formatting, NULL renders as the raw `\N`.
     fn display_rows(&self, result: StructuredQueryResult) -> Vec<Vec<String>> {
+        self.display(result).rows
+    }
+
+    /// [`Self::display_rows`] with the mask of NULL cells.
+    fn display(&self, result: StructuredQueryResult) -> DisplayRows {
         let StructuredQueryResult { columns, rows } = result;
         let rows = rows
             .into_iter()
@@ -836,7 +841,7 @@ impl ClickHouseClient {
                     .collect()
             })
             .collect();
-        StructuredQueryResult { columns, rows }.into_display_rows(CLICKHOUSE_NULL_DISPLAY)
+        StructuredQueryResult { columns, rows }.into_display(CLICKHOUSE_NULL_DISPLAY)
     }
 
     /// Execute a raw query and return structured results (per-cell NULLs).
@@ -965,10 +970,14 @@ impl ClickHouseClient {
 
 #[async_trait]
 impl DatabaseClient for ClickHouseClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        // NULL cells render as the raw `\N` escape, exactly as before the
-        // structured conversion.
-        Ok(self.display_rows(self.execute_raw_query(sql).await?))
+    fn null_display(&self) -> &'static str {
+        CLICKHOUSE_NULL_DISPLAY
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        // NULL cells render as the raw `\N` escape in tables and CSV, and the
+        // mask says which cells they were.
+        Ok(self.display(self.execute_raw_query(sql).await?))
     }
 
     async fn execute_query_structured(

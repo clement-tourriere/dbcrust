@@ -5,8 +5,9 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    StructuredQueryResult, connection_read_only, connection_timeout_secs, escape_sql_string,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, connection_read_only, connection_timeout_secs,
+    escape_sql_string,
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
@@ -1017,14 +1018,16 @@ impl MySqlClient {
 
 #[async_trait]
 impl DatabaseClient for MySqlClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_query_structured_impl(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            // Legacy shape for empty results: no header row at all
-            return Ok(vec![]);
-        }
-        // Legacy NULL sentinel: SQL NULL has always rendered as ""
-        Ok(structured.into_display_rows(""))
+    fn null_display(&self) -> &'static str {
+        // SQL NULL has always rendered as "" in tables and CSV
+        ""
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self
+            .execute_query_structured_impl(sql)
+            .await?
+            .into_sql_display(self.null_display()))
     }
 
     async fn execute_query_structured(

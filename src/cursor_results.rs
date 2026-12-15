@@ -4,25 +4,36 @@
 //! splits `executescript` input with [`split_cursor_script`]. Both live here,
 //! outside the feature gate, so their tests run in every `cargo test`.
 
-use crate::database::{ConnectionInfo, DatabaseType, InfluxLanguage};
+use crate::database::{ConnectionInfo, DatabaseType, DisplayRows, InfluxLanguage};
 
 /// One statement's response as the cursor keeps it: its own header and its
 /// own data rows, so `nextset` can switch both together.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CursorSet {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    /// Data rows; `None` is a SQL NULL, an empty or `"NULL"` string is a string.
+    pub rows: Vec<Vec<Option<String>>>,
 }
 
 impl CursorSet {
     /// Split a display result (header row first, then data rows) into its
-    /// two parts. An empty response is a set with no columns and no rows.
-    pub fn from_display(display: Vec<Vec<String>>) -> Self {
-        let mut records = display.into_iter();
+    /// two parts, turning the cells its mask marks into `None`. An empty
+    /// response is a set with no columns and no rows.
+    pub fn from_display(display: DisplayRows) -> Self {
+        let DisplayRows { rows, nulls } = display;
+        let mut records = rows.into_iter();
         let columns = records.next().unwrap_or_default();
         Self {
             columns,
-            rows: records.collect(),
+            rows: records
+                .enumerate()
+                .map(|(r, row)| {
+                    row.into_iter()
+                        .enumerate()
+                        .map(|(c, cell)| (!nulls.is_null(r, c)).then_some(cell))
+                        .collect()
+                })
+                .collect(),
         }
     }
 }
@@ -59,7 +70,7 @@ impl CursorResults {
     }
 
     /// The next unread row of the current set with its columns.
-    pub fn fetch_one(&mut self) -> Option<(Vec<String>, Vec<String>)> {
+    pub fn fetch_one(&mut self) -> Option<(Vec<Option<String>>, Vec<String>)> {
         let set = self.sets.get(self.set_index)?;
         let data = set.rows.get(self.row_index)?.clone();
         let columns = set.columns.clone();
@@ -68,7 +79,7 @@ impl CursorResults {
     }
 
     /// Every unread row of the current set, each with its columns.
-    pub fn fetch_rest(&mut self) -> Vec<(Vec<String>, Vec<String>)> {
+    pub fn fetch_rest(&mut self) -> Vec<(Vec<Option<String>>, Vec<String>)> {
         let Some(set) = self.sets.get(self.set_index) else {
             return Vec::new();
         };
@@ -140,10 +151,14 @@ mod tests {
             .collect()
     }
 
+    fn cells(row: &[&str]) -> Vec<Option<String>> {
+        row.iter().map(|cell| Some(cell.to_string())).collect()
+    }
+
     fn set(columns: &[&str], rows: &[&[&str]]) -> CursorSet {
         CursorSet {
             columns: columns.iter().map(|c| c.to_string()).collect(),
-            rows: display(rows),
+            rows: rows.iter().map(|row| cells(row)).collect(),
         }
     }
 
@@ -162,7 +177,46 @@ mod tests {
         #[case] input: Vec<Vec<String>>,
         #[case] expected: CursorSet,
     ) {
-        assert_eq!(CursorSet::from_display(input), expected);
+        assert_eq!(
+            CursorSet::from_display(DisplayRows::without_nulls(input)),
+            expected
+        );
+    }
+
+    #[test]
+    fn from_display_turns_the_masked_cells_into_none() {
+        use crate::database::StructuredQueryResult;
+        // Whatever text stands for NULL in the display rows, only the masked
+        // cells become None: "", "NULL" and "\\N" strings stay strings
+        for null_text in ["", "NULL", "\\N"] {
+            let result = StructuredQueryResult {
+                columns: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                rows: vec![
+                    vec![
+                        None,
+                        Some("".into()),
+                        Some("NULL".into()),
+                        Some("\\N".into()),
+                    ],
+                    vec![Some("x".into()), None, None, None],
+                ],
+            };
+            let set = CursorSet::from_display(result.into_display(null_text));
+            assert_eq!(set.columns, vec!["a", "b", "c", "d"]);
+            assert_eq!(
+                set.rows,
+                vec![
+                    vec![
+                        None,
+                        Some("".into()),
+                        Some("NULL".into()),
+                        Some("\\N".into())
+                    ],
+                    vec![Some("x".into()), None, None, None],
+                ],
+                "null text {null_text:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -227,7 +281,7 @@ mod tests {
         assert_eq!(cursor.row_count(), 2);
 
         let (row, columns) = cursor.fetch_one().unwrap();
-        assert_eq!((row, columns), (vec!["1".into()], vec!["a".into()]));
+        assert_eq!((row, columns), (cells(&["1"]), vec!["a".to_string()]));
         // The unread second row does not stop the advance
         assert!(cursor.next_set());
         assert_eq!(cursor.position(), 0);
@@ -235,11 +289,11 @@ mod tests {
         assert_eq!(cursor.row_count(), 2);
 
         let (row, columns) = cursor.fetch_one().unwrap();
-        assert_eq!(row, vec!["3", "4"]);
+        assert_eq!(row, cells(&["3", "4"]));
         assert_eq!(columns, vec!["b", "c"]);
         let rest = cursor.fetch_rest();
         assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].0, vec!["5", "6"]);
+        assert_eq!(rest[0].0, cells(&["5", "6"]));
         assert!(cursor.fetch_rest().is_empty());
         assert!(cursor.fetch_one().is_none());
 
@@ -257,7 +311,7 @@ mod tests {
             set(&["a"], &[&["1"], &["2"], &["3"]]),
             set(&["b"], &[]),
         ]);
-        assert_eq!(cursor.fetch_one().unwrap().0, vec!["1"]);
+        assert_eq!(cursor.fetch_one().unwrap().0, cells(&["1"]));
         assert_eq!(cursor.fetch_rest().len(), 2);
         assert!(cursor.next_set());
         assert_eq!(cursor.description(), vec!["b"]);

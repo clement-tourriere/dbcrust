@@ -1278,7 +1278,13 @@ impl CommandParser {
 /// Render tabular command results honoring the session's output format
 /// (`-o/--format`) and the `\x` expanded toggle.
 fn render_command_results(db: &Database, results: &[Vec<String>]) -> String {
-    crate::format::render_query_results(results, None, db.output_format(), db.is_expanded_display())
+    crate::format::render_query_results(
+        results,
+        None,
+        db.output_format(),
+        db.is_expanded_display(),
+        &crate::database::NullMask::default(),
+    )
 }
 
 impl CommandExecutor for Command {

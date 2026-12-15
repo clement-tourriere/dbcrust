@@ -1079,10 +1079,6 @@ fn group_by_column(sql: &str) -> Option<String> {
 
 #[async_trait]
 impl DatabaseClient for WhiteDragonClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        Ok(self.execute(sql).await?.into_display_rows("NULL"))
-    }
-
     async fn execute_query_structured(
         &self,
         sql: &str,

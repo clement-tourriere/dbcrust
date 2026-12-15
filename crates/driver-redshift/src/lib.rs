@@ -36,7 +36,7 @@ mod tests;
 
 use async_trait::async_trait;
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, MetadataProvider, ServerInfo,
+    ConnectionInfo, DatabaseClient, DatabaseError, DisplayRows, MetadataProvider, ServerInfo,
     StructuredQueryResult,
 };
 use sqlx::{Executor, PgPool};
@@ -99,14 +99,16 @@ fn redshift_version(version: &str) -> Option<&str> {
 
 #[async_trait]
 impl DatabaseClient for RedshiftClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.query_structured(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            // Legacy shape for empty results: no header row at all
-            return Ok(vec![]);
-        }
-        // Legacy NULL sentinel: SQL NULL has always rendered as ""
-        Ok(structured.into_display_rows(""))
+    fn null_display(&self) -> &'static str {
+        // SQL NULL has always rendered as "" in tables and CSV
+        ""
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self
+            .query_structured(sql)
+            .await?
+            .into_sql_display(self.null_display()))
     }
 
     async fn execute_query_structured(

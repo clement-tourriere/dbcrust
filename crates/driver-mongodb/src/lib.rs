@@ -822,14 +822,6 @@ impl MongoDBClient {
 
 #[async_trait]
 impl DatabaseClient for MongoDBClient {
-    async fn execute_query(&self, query: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        // "NULL" is this backend's historical display sentinel for BSON Null.
-        Ok(self
-            .execute_query_structured(query)
-            .await?
-            .into_display_rows("NULL"))
-    }
-
     async fn execute_query_structured(
         &self,
         query: &str,

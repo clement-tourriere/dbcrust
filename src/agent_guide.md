@@ -77,8 +77,11 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 
     {"columns":["id","name"],"rows":[["1","Alice"]],"row_count":1,"truncated":false}
 
-- All values arrive as strings; NULL rendering is backend-dependent
-  (`"NULL"` on PostgreSQL, `""` on SQLite).
+- All values arrive as strings, and a SQL NULL is the JSON `null` on every
+  engine, in `json` and in `jsonl`. An empty string and the text `"NULL"` are
+  strings, never NULL. (`table` and `csv` still show the engine's own NULL text:
+  empty on PostgreSQL, MySQL, SQLite and libSQL, `NULL` elsewhere, `\N` on
+  ClickHouse. Use `json` or `jsonl` when it matters.)
 - `truncated:true` means the output guards dropped rows (10k rows / 32MB).
 - `-o jsonl` → one `{"col":"value"}` object per row; on truncation the final
   line is `{"_truncated":true,"_row_count":N}`.

@@ -399,14 +399,14 @@ pub mod testing {
 
     #[async_trait]
     impl DatabaseClient for FakeClient {
-        async fn execute_query(&self, _sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-            Ok(vec![vec!["one".into()], vec!["1".into()]])
-        }
         async fn execute_query_structured(
             &self,
             _sql: &str,
         ) -> Result<StructuredQueryResult, DatabaseError> {
-            Ok(StructuredQueryResult::default())
+            Ok(StructuredQueryResult::from_display_rows(vec![
+                vec!["one".into()],
+                vec!["1".into()],
+            ]))
         }
         async fn test_query(&self, _sql: &str) -> Result<(), DatabaseError> {
             Ok(())

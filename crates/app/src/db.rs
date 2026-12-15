@@ -5,7 +5,8 @@ use crate::metadata_timeout::{
 use crate::pgpass;
 use crate::terminal_ui::{self, TerminalUi};
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt, MetadataProvider,
+    ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt, DisplayRows, MetadataProvider,
+    NullMask,
 };
 #[cfg(feature = "docker")]
 use dbcrust_docker::docker::DockerPhase;
@@ -51,6 +52,22 @@ pub struct PoolStats {
 pub struct QueryResultsWithInfo {
     pub data: Vec<Vec<String>>,
     pub column_info: Option<ColumnFilteringInfo>,
+    /// Which data cells are SQL NULL (row 0 = first row after the header).
+    /// Only `-o json|jsonl` and the Python API read it; tables and CSV show
+    /// the engine's NULL text already in `data`. Empty when the result went
+    /// through column selection or EXPLAIN, which only tables display.
+    pub nulls: NullMask,
+}
+
+impl QueryResultsWithInfo {
+    /// A result with no NULL information.
+    pub fn plain(data: Vec<Vec<String>>) -> Self {
+        Self {
+            data,
+            column_info: None,
+            nulls: NullMask::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1689,10 +1706,7 @@ impl Database {
             }
 
             let results = self.execute_explain_query(query).await?;
-            return Ok(QueryResultsWithInfo {
-                data: results,
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(results));
         }
 
         // Use new database abstraction layer
@@ -1701,8 +1715,20 @@ impl Database {
             let query_with_limit = self.maybe_add_limit(query);
             debug!("[database_client] Original query: {}", query);
             debug!("[database_client] Query with limit: {}", query_with_limit);
-            let results = database_client.execute_query(&query_with_limit).await?;
-            self.apply_column_selection_if_needed_with_info(results, interrupt_flag)
+            let DisplayRows {
+                rows: results,
+                nulls,
+            } = database_client
+                .execute_query_display(&query_with_limit)
+                .await?;
+            let mut with_info =
+                self.apply_column_selection_if_needed_with_info(results, interrupt_flag)?;
+            // Column selection rewrites the columns the mask indexes: only
+            // an untouched result keeps its NULL information
+            if with_info.column_info.is_none() {
+                with_info.nulls = nulls;
+            }
+            Ok(with_info)
         } else {
             Err("No database client available".into())
         }
@@ -1714,10 +1740,7 @@ impl Database {
         interrupt_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         if results.is_empty() {
-            return Ok(QueryResultsWithInfo {
-                data: results,
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(results));
         }
 
         let column_count = results[0].len();
@@ -1740,17 +1763,11 @@ impl Database {
                 Err(e) => {
                     // For other errors, log and return original results
                     debug!("Column selection error: {e}");
-                    Ok(QueryResultsWithInfo {
-                        data: results,
-                        column_info: None,
-                    })
+                    Ok(QueryResultsWithInfo::plain(results))
                 }
             }
         } else {
-            Ok(QueryResultsWithInfo {
-                data: results,
-                column_info: None,
-            })
+            Ok(QueryResultsWithInfo::plain(results))
         }
     }
 
@@ -1781,19 +1798,15 @@ impl Database {
                 match ui.show_plan(&plan_json) {
                     Ok(_) => {
                         // TUI exited normally, return empty result to indicate success
-                        Ok(QueryResultsWithInfo {
-                            data: vec![vec!["Plan visualizer closed.".to_string()]],
-                            column_info: None,
-                        })
+                        Ok(QueryResultsWithInfo::plain(vec![vec![
+                            "Plan visualizer closed.".to_string(),
+                        ]]))
                     }
                     Err(e) => {
                         // TUI failed, fall back to formatted output
                         eprintln!("TUI error: {e}. Falling back to text output.");
                         let results = database_client.explain_query(query).await?;
-                        Ok(QueryResultsWithInfo {
-                            data: results,
-                            column_info: None,
-                        })
+                        Ok(QueryResultsWithInfo::plain(results))
                     }
                 }
             } else {
@@ -2579,10 +2592,7 @@ impl Database {
         interrupt_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<QueryResultsWithInfo, Box<dyn StdError>> {
         if data.is_empty() {
-            return Ok(QueryResultsWithInfo {
-                data: data.to_vec(),
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(data.to_vec()));
         }
 
         // Get the headers from the first row
@@ -2595,10 +2605,7 @@ impl Database {
         } else {
             // Without a terminal front end there is nobody to ask: show all
             let Some(ui) = self.frontend_mode.terminal_ui() else {
-                return Ok(QueryResultsWithInfo {
-                    data: data.to_vec(),
-                    column_info: None,
-                });
+                return Ok(QueryResultsWithInfo::plain(data.to_vec()));
             };
 
             // Build the prompt
@@ -2648,10 +2655,7 @@ impl Database {
 
         if column_indices.is_empty() {
             // If no valid columns found, return all data
-            return Ok(QueryResultsWithInfo {
-                data: data.to_vec(),
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(data.to_vec()));
         }
 
         // Filter the data to include only selected columns
@@ -2675,6 +2679,7 @@ impl Database {
         Ok(QueryResultsWithInfo {
             data: filtered_data,
             column_info,
+            nulls: NullMask::default(),
         })
     }
 }

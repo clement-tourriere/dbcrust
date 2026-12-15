@@ -28,8 +28,8 @@ mod value;
 use async_trait::async_trait;
 use conn::Session;
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    StructuredQueryResult, connection_read_only, quote_sql_ident,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, connection_read_only, quote_sql_ident,
 };
 use std::sync::Arc;
 
@@ -203,12 +203,11 @@ fn changes_current_database(statement: &str) -> bool {
 
 #[async_trait]
 impl DatabaseClient for DuckDbClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_checked(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            return Ok(vec![]);
-        }
-        Ok(structured.into_display_rows("NULL"))
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self
+            .execute_checked(sql)
+            .await?
+            .into_sql_display(self.null_display()))
     }
 
     async fn execute_query_structured(

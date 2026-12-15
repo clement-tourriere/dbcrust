@@ -3202,6 +3202,26 @@ impl StructuredQueryResult {
     /// Legacy display rows: header first, NULL cells rendered as `null_text`
     /// (each backend's historical encoding, so CLI output stays identical).
     pub fn into_display_rows(self, null_text: &str) -> Vec<Vec<String>> {
+        self.into_display(null_text).rows
+    }
+
+    /// [`StructuredQueryResult::into_display`] for the SQL engines, whose
+    /// empty result has always had no header row at all (`[]`, not `[[]]`).
+    pub fn into_sql_display(self, null_text: &str) -> DisplayRows {
+        if self.columns.is_empty() && self.rows.is_empty() {
+            return DisplayRows::default();
+        }
+        self.into_display(null_text)
+    }
+
+    /// Display rows (header first) **and** the cells that were NULL.
+    ///
+    /// Table, expanded and CSV output use `rows` alone: a NULL cell holds
+    /// `null_text`, as it always did. `-o json`, `-o jsonl` and the Python
+    /// API use `nulls` to tell a real NULL from a string that happens to
+    /// read like `null_text`, without parsing any text.
+    pub fn into_display(self, null_text: &str) -> DisplayRows {
+        let nulls = NullMask::from_cells(&self.rows, self.columns.len());
         let mut display = Vec::with_capacity(self.rows.len() + 1);
         display.push(self.columns);
         display.extend(self.rows.into_iter().map(|row| {
@@ -3209,21 +3229,133 @@ impl StructuredQueryResult {
                 .map(|cell| cell.unwrap_or_else(|| null_text.to_string()))
                 .collect()
         }));
-        display
+        DisplayRows {
+            rows: display,
+            nulls,
+        }
+    }
+}
+
+/// Which data cells of a display result are SQL NULL.
+///
+/// Rows are indexed from the first **data** row (the header is not counted),
+/// columns as in the header. An empty mask means "no NULL anywhere", which is
+/// also what a result built from legacy display rows carries. Stored as a
+/// bitset so a million-cell result costs a few kilobytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NullMask {
+    columns: usize,
+    bits: Vec<u64>,
+}
+
+impl NullMask {
+    /// The mask with no NULL cell.
+    pub const fn empty() -> Self {
+        Self {
+            columns: 0,
+            bits: Vec::new(),
+        }
+    }
+
+    /// Mask of `rows` (cells `None` are NULL); `columns` is the header width.
+    /// A short row is padded: the cells it does not have are never NULL.
+    pub fn from_cells(rows: &[Vec<Option<String>>], columns: usize) -> Self {
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns);
+        let mut mask = Self {
+            columns: width,
+            bits: Vec::new(),
+        };
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                if cell.is_none() {
+                    mask.set(r, c);
+                }
+            }
+        }
+        mask
+    }
+
+    fn set(&mut self, row: usize, column: usize) {
+        let index = row * self.columns + column;
+        let word = index / 64;
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= 1 << (index % 64);
+    }
+
+    /// Is the cell at data row `row`, column `column` a SQL NULL?
+    pub fn is_null(&self, row: usize, column: usize) -> bool {
+        if self.bits.is_empty() || column >= self.columns {
+            return false;
+        }
+        let index = row * self.columns + column;
+        self.bits
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    /// True when no cell is NULL.
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|word| *word == 0)
+    }
+}
+
+/// A result as the display path carries it: header row first, NULL cells
+/// holding the engine's historical text, and the mask that says which cells
+/// really were NULL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayRows {
+    pub rows: Vec<Vec<String>>,
+    pub nulls: NullMask,
+}
+
+impl DisplayRows {
+    /// Legacy display rows: nothing is known to be NULL.
+    pub fn without_nulls(rows: Vec<Vec<String>>) -> Self {
+        Self {
+            rows,
+            nulls: NullMask::default(),
+        }
     }
 }
 
 /// Trait for executing database queries and managing connections
 #[async_trait]
 pub trait DatabaseClient: Send + Sync {
-    /// Execute a query and return results as Vec<Vec<String>>
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError>;
+    /// Execute a query and return results as Vec<Vec<String>> (header row
+    /// first). The default is [`DatabaseClient::execute_query_display`]
+    /// without its NULL mask, so the two can never disagree.
+    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
+        Ok(self.execute_query_display(sql).await?.rows)
+    }
+
+    /// The text this engine's table and CSV output shows for a SQL NULL
+    /// (`NULL` unless the engine historically wrote something else). Only
+    /// display uses it; structured consumers read the mask instead.
+    fn null_display(&self) -> &'static str {
+        "NULL"
+    }
+
+    /// Execute a query and return the display rows together with the mask of
+    /// NULL cells. The default builds both from
+    /// [`DatabaseClient::execute_query_structured`] and
+    /// [`DatabaseClient::null_display`]; an engine whose display differs from
+    /// its structured result (ClickHouse's complex values) overrides it.
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self
+            .execute_query_structured(sql)
+            .await?
+            .into_display(self.null_display()))
+    }
 
     /// Execute a query preserving per-cell NULL-ness.
     ///
-    /// The default falls back to [`DatabaseClient::execute_query`] with no
-    /// NULL information (every cell `Some`); backends override it so NULL
-    /// and empty string stay distinguishable for structured consumers (GUI).
+    /// An implementor provides this or [`DatabaseClient::execute_query`]
+    /// (each defaults to the other, so overriding neither recurses forever).
+    /// The default falls back to `execute_query` with no NULL information
+    /// (every cell `Some`); every engine overrides it so NULL and empty
+    /// string stay distinguishable for structured consumers.
     async fn execute_query_structured(
         &self,
         sql: &str,

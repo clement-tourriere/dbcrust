@@ -1632,15 +1632,6 @@ impl MetadataProvider for DataFusionMetadataProvider {
 
 #[async_trait]
 impl DatabaseClient for DataFusionClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        // NULL cells render as the text "NULL", exactly as before the
-        // structured conversion.
-        Ok(self
-            .execute_datafusion_query(sql)
-            .await?
-            .into_display_rows(DATAFUSION_NULL_DISPLAY))
-    }
-
     async fn execute_query_structured(
         &self,
         sql: &str,

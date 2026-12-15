@@ -187,7 +187,8 @@ impl PyServerInfo {
 #[pyclass(skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyRow {
-    data: Vec<String>,
+    /// `None` is a SQL NULL (Python `None`); an empty string is a string.
+    data: Vec<Option<String>>,
     column_names: Vec<String>,
 }
 
@@ -627,7 +628,7 @@ impl PyConnection {
             .rt
             .block_on(async {
                 let mut db = self.inner.lock().await;
-                db.execute_query(query).await
+                db.execute_query_with_info_no_column_selection(query).await
             })
             .map_err(|e| {
                 DbcrustCommandError::new_err(format!(
@@ -636,30 +637,20 @@ impl PyConnection {
                 ))
             })?;
 
-        // Extract column names and data rows
-        if results.is_empty() {
-            return Ok(PyResultSet {
-                row_count: 0,
-                column_names: vec![],
-                rows: vec![],
-            });
-        }
-
-        // First row contains column names
-        let column_names = results[0].clone();
-
-        // Convert data rows to PyRow objects (skip header row)
-        let rows: Vec<PyRow> = if results.len() > 1 {
-            results[1..]
-                .iter()
-                .map(|row_data| PyRow {
-                    data: row_data.clone(),
-                    column_names: column_names.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // One set: its header, and its rows with NULL cells as None
+        let set = CursorSet::from_display(crate::database::DisplayRows {
+            rows: results.data,
+            nulls: results.nulls,
+        });
+        let column_names = set.columns;
+        let rows: Vec<PyRow> = set
+            .rows
+            .into_iter()
+            .map(|data| PyRow {
+                data,
+                column_names: column_names.clone(),
+            })
+            .collect();
 
         Ok(PyResultSet {
             row_count: rows.len(),
@@ -706,7 +697,8 @@ impl PyCursor {
             .rt
             .block_on(async {
                 let mut db = self.connection.lock().await;
-                db.execute_query(statement).await
+                db.execute_query_with_info_no_column_selection(statement)
+                    .await
             })
             .map_err(|e| {
                 DbcrustCommandError::new_err(format!(
@@ -714,7 +706,10 @@ impl PyCursor {
                     crate::password_sanitizer::redact_error(&e)
                 ))
             })?;
-        Ok(CursorSet::from_display(display))
+        Ok(CursorSet::from_display(crate::database::DisplayRows {
+            rows: display.data,
+            nulls: display.nulls,
+        }))
     }
 }
 
@@ -813,9 +808,9 @@ impl PyCursor {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyRow {
-    /// Get data by column index
-    pub fn __getitem__(&self, index: usize) -> PyResult<&str> {
-        self.data.get(index).map(|s| s.as_str()).ok_or_else(|| {
+    /// Get data by column index (`None` for a SQL NULL)
+    pub fn __getitem__(&self, index: usize) -> PyResult<Option<&str>> {
+        self.data.get(index).map(|s| s.as_deref()).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err(format!("Index {} out of range", index))
         })
     }
@@ -827,15 +822,15 @@ impl PyRow {
             .iter()
             .position(|name| name == column_name)
         {
-            Ok(self.data.get(pos).map(|s| s.as_str()))
+            Ok(self.data.get(pos).and_then(|s| s.as_deref()))
         } else {
             Ok(None)
         }
     }
 
-    /// Get all data as a list
-    pub fn values(&self) -> Vec<&str> {
-        self.data.iter().map(|s| s.as_str()).collect()
+    /// Get all data as a list (`None` for a SQL NULL)
+    pub fn values(&self) -> Vec<Option<&str>> {
+        self.data.iter().map(|s| s.as_deref()).collect()
     }
 
     /// Get column names
@@ -1256,11 +1251,11 @@ mod cursor_tests {
         cursor.results.install(vec![
             CursorSet {
                 columns: vec!["a".into()],
-                rows: vec![vec!["1".into()]],
+                rows: vec![vec![Some("1".into())]],
             },
             CursorSet {
                 columns: vec!["b".into(), "c".into()],
-                rows: vec![vec!["3".into(), "4".into()]],
+                rows: vec![vec![Some("3".into()), Some("4".into())]],
             },
         ]);
         let first = cursor.fetchone().unwrap().unwrap();
@@ -1270,7 +1265,7 @@ mod cursor_tests {
         assert_eq!(row.columns(), vec!["b", "c"]);
         assert_eq!(row.get("c").unwrap(), Some("4"));
         assert_eq!(row.get("a").unwrap(), None);
-        assert_eq!(row.__getitem__(1).unwrap(), "4");
+        assert_eq!(row.__getitem__(1).unwrap(), Some("4"));
         assert_eq!(cursor.fetchmany(None).unwrap().len(), 0);
     }
 
@@ -1299,7 +1294,7 @@ mod cursor_tests {
         assert_eq!(cursor.executescript("SELECT 'a;b' AS a").unwrap(), 1);
         assert_eq!(cursor.results.set_count(), 1);
         let row = cursor.fetchone().unwrap().unwrap();
-        assert_eq!(row.values(), vec!["a;b"]);
+        assert_eq!(row.values(), vec![Some("a;b")]);
     }
 
     #[test]
@@ -1313,7 +1308,10 @@ mod cursor_tests {
         assert_eq!(cursor.results.set_count(), 1);
         assert_eq!(cursor.description(), vec!["z"]);
         assert!(!cursor.nextset().unwrap());
-        assert_eq!(cursor.fetchone().unwrap().unwrap().values(), vec!["7"]);
+        assert_eq!(
+            cursor.fetchone().unwrap().unwrap().values(),
+            vec![Some("7")]
+        );
     }
 
     #[test]
@@ -1349,6 +1347,40 @@ mod cursor_tests {
         );
         assert_eq!(cursor.description(), vec!["a"]);
         assert_eq!(cursor.results.position(), 1);
-        assert_eq!(cursor.fetchone().unwrap().unwrap().values(), vec!["2"]);
+        assert_eq!(
+            cursor.fetchone().unwrap().unwrap().values(),
+            vec![Some("2")]
+        );
+    }
+
+    /// A SQL NULL is `None`; an empty string and the text NULL stay strings.
+    #[test]
+    fn sql_null_is_none_and_look_alikes_are_strings() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor
+            .execute("SELECT NULL AS n, '' AS e, 'NULL' AS t, '\\N' AS s, 0 AS z")
+            .unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(
+            row.values(),
+            vec![None, Some(""), Some("NULL"), Some("\\N"), Some("0")]
+        );
+        assert_eq!(row.__getitem__(0).unwrap(), None);
+        assert_eq!(row.get("n").unwrap(), None);
+        assert_eq!(row.get("e").unwrap(), Some(""));
+    }
+
+    #[test]
+    fn execute_immediate_carries_nulls_too() {
+        Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("immediate.db");
+        std::fs::File::create(&path).unwrap();
+        let connection =
+            PyConnection::new(&format!("sqlite://{}", path.display()), None, None).unwrap();
+        let result = connection
+            .execute_immediate("SELECT NULL AS n, '' AS e")
+            .unwrap();
+        assert_eq!(result.rows[0].values(), vec![None, Some("")]);
     }
 }

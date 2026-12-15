@@ -1458,14 +1458,6 @@ impl ElasticsearchClient {
 
 #[async_trait]
 impl DatabaseClient for ElasticsearchClient {
-    async fn execute_query(&self, query: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        // "NULL" is this backend's historical display sentinel for JSON null.
-        Ok(self
-            .execute_query_structured(query)
-            .await?
-            .into_display_rows("NULL"))
-    }
-
     async fn execute_query_structured(
         &self,
         query: &str,

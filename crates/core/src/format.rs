@@ -1,3 +1,4 @@
+use crate::database::NullMask;
 use crate::model::{ColumnFilteringInfo, TableDetails};
 use crate::output_format::OutputFormat;
 use chrono;
@@ -176,11 +177,16 @@ pub fn format_query_results_psql_with_info(
 /// This is the single dispatch point for query-result rendering. `Expanded`
 /// as a format is equivalent to `Table` with `expanded = true` (the `\x`
 /// toggle), so both spellings render identically.
+///
+/// `nulls` says which data cells are SQL NULL. Only `json` and `jsonl` read
+/// it (they write `null`); every other format prints the cell text as it
+/// always did.
 pub fn render_query_results(
     data: &[Vec<String>],
     column_info: Option<&ColumnFilteringInfo>,
     format: OutputFormat,
     expanded: bool,
+    nulls: &NullMask,
 ) -> String {
     match format {
         OutputFormat::Table | OutputFormat::Expanded => {
@@ -195,8 +201,8 @@ pub fn render_query_results(
             }
         }
         OutputFormat::Csv => format_query_results_csv(data),
-        OutputFormat::Json => format_query_results_json(data),
-        OutputFormat::Jsonl => format_query_results_jsonl(data),
+        OutputFormat::Json => format_query_results_json(data, nulls),
+        OutputFormat::Jsonl => format_query_results_jsonl(data, nulls),
     }
 }
 
@@ -205,7 +211,16 @@ fn json_string(value: &str) -> String {
     serde_json::Value::String(value.to_string()).to_string()
 }
 
-fn push_json_string_array(out: &mut String, cells: &[String]) {
+/// One cell as JSON: `null` for a SQL NULL, else the string.
+fn json_cell(cell: &str, is_null: bool) -> String {
+    if is_null {
+        "null".to_string()
+    } else {
+        json_string(cell)
+    }
+}
+
+fn push_json_header(out: &mut String, cells: &[String]) {
     out.push('[');
     for (i, cell) in cells.iter().enumerate() {
         if i > 0 {
@@ -216,25 +231,38 @@ fn push_json_string_array(out: &mut String, cells: &[String]) {
     out.push(']');
 }
 
+/// A data row; `data_row` is its index among the data rows (header not counted).
+fn push_json_row(out: &mut String, cells: &[String], data_row: usize, nulls: &NullMask) {
+    out.push('[');
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_cell(cell, nulls.is_null(data_row, i)));
+    }
+    out.push(']');
+}
+
 /// One compact JSON envelope per result set, on a single line:
 /// `{"columns":[…],"rows":[[…]],"row_count":n,"truncated":bool}`.
 ///
-/// Cells are the pre-stringified values as returned by the backend (SQL NULL
-/// arrives as the literal string "NULL"). `row_count` is the total number of
+/// Cells are the pre-stringified values as returned by the backend; a SQL
+/// NULL (per `nulls`) is the JSON `null`, never a string, so an empty string
+/// and the text `NULL` stay what they are. `row_count` is the total number of
 /// data rows in the result; `truncated` is true when the row/byte guards
 /// dropped rows from `rows`.
-pub fn format_query_results_json(data: &[Vec<String>]) -> String {
+pub fn format_query_results_json(data: &[Vec<String>], nulls: &NullMask) -> String {
     let total_rows = data.len().saturating_sub(1);
     let mut out = String::from("{\"columns\":");
     match data.first() {
-        Some(header) => push_json_string_array(&mut out, header),
+        Some(header) => push_json_header(&mut out, header),
         None => out.push_str("[]"),
     }
     out.push_str(",\"rows\":[");
     let mut emitted = 0usize;
-    for row in data.iter().skip(1).take(MAX_FORMAT_DATA_ROWS) {
+    for (data_row, row) in data.iter().skip(1).take(MAX_FORMAT_DATA_ROWS).enumerate() {
         let mut row_buf = String::new();
-        push_json_string_array(&mut row_buf, row);
+        push_json_row(&mut row_buf, row, data_row, nulls);
         if out.len() + row_buf.len() > MAX_FORMAT_OUTPUT_BYTES {
             break;
         }
@@ -254,8 +282,9 @@ pub fn format_query_results_json(data: &[Vec<String>]) -> String {
 /// One JSON object per data row (`{"col":"val",…}`), keys in column order.
 /// Duplicate column names get `_2`, `_3`, … suffixes. When the row/byte
 /// guards truncate the stream, the final line is
-/// `{"_truncated":true,"_row_count":n}` so consumers can detect it.
-pub fn format_query_results_jsonl(data: &[Vec<String>]) -> String {
+/// `{"_truncated":true,"_row_count":n}` so consumers can detect it. A SQL
+/// NULL (per `nulls`) is the JSON `null`.
+pub fn format_query_results_jsonl(data: &[Vec<String>], nulls: &NullMask) -> String {
     let Some(header) = data.first() else {
         return String::new();
     };
@@ -263,7 +292,7 @@ pub fn format_query_results_jsonl(data: &[Vec<String>]) -> String {
     let total_rows = data.len().saturating_sub(1);
     let mut lines: Vec<String> = Vec::new();
     let mut bytes = 0usize;
-    for row in data.iter().skip(1).take(MAX_FORMAT_DATA_ROWS) {
+    for (data_row, row) in data.iter().skip(1).take(MAX_FORMAT_DATA_ROWS).enumerate() {
         let mut line = String::from("{");
         for (i, (key, cell)) in keys.iter().zip(row.iter()).enumerate() {
             if i > 0 {
@@ -271,7 +300,7 @@ pub fn format_query_results_jsonl(data: &[Vec<String>]) -> String {
             }
             line.push_str(&json_string(key));
             line.push(':');
-            line.push_str(&json_string(cell));
+            line.push_str(&json_cell(cell, nulls.is_null(data_row, i)));
         }
         line.push('}');
         bytes += line.len() + 1;
@@ -999,6 +1028,7 @@ pub fn format_table_details(details: &TableDetails) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::{DisplayRows, StructuredQueryResult};
 
     #[test]
     fn test_format_with_inconsistent_columns() {
@@ -1525,6 +1555,8 @@ mod tests {
         );
     }
 
+    const NO_NULLS: NullMask = NullMask::empty();
+
     fn rows(data: &[&[&str]]) -> Vec<Vec<String>> {
         data.iter()
             .map(|row| row.iter().map(|cell| cell.to_string()).collect())
@@ -1534,7 +1566,7 @@ mod tests {
     #[test]
     fn test_json_envelope_basic() {
         let data = rows(&[&["id", "name"], &["1", "Alice"], &["2", "NULL"]]);
-        let out = format_query_results_json(&data);
+        let out = format_query_results_json(&data, &NO_NULLS);
         assert_eq!(
             out,
             r#"{"columns":["id","name"],"rows":[["1","Alice"],["2","NULL"]],"row_count":2,"truncated":false}"#
@@ -1547,7 +1579,7 @@ mod tests {
     #[test]
     fn test_json_escaping() {
         let data = rows(&[&["col"], &["he said \"hi\"\nline2\ttab\u{1}ctrl é✓"]]);
-        let out = format_query_results_json(&data);
+        let out = format_query_results_json(&data, &NO_NULLS);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             parsed["rows"][0][0].as_str().unwrap(),
@@ -1563,12 +1595,12 @@ mod tests {
     fn test_json_empty_and_header_only() {
         let empty: Vec<Vec<String>> = vec![];
         assert_eq!(
-            format_query_results_json(&empty),
+            format_query_results_json(&empty, &NO_NULLS),
             r#"{"columns":[],"rows":[],"row_count":0,"truncated":false}"#
         );
         let header_only = rows(&[&["a", "b"]]);
         assert_eq!(
-            format_query_results_json(&header_only),
+            format_query_results_json(&header_only, &NO_NULLS),
             r#"{"columns":["a","b"],"rows":[],"row_count":0,"truncated":false}"#
         );
     }
@@ -1579,7 +1611,7 @@ mod tests {
         for i in 0..(MAX_FORMAT_DATA_ROWS + 1) {
             data.push(vec![i.to_string()]);
         }
-        let out = format_query_results_json(&data);
+        let out = format_query_results_json(&data, &NO_NULLS);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             parsed["rows"].as_array().unwrap().len(),
@@ -1593,7 +1625,7 @@ mod tests {
     fn test_json_byte_budget_sets_truncated() {
         let huge = "a".repeat(MAX_FORMAT_OUTPUT_BYTES + 1024);
         let data = vec![vec!["c".to_string()], vec![huge]];
-        let out = format_query_results_json(&data);
+        let out = format_query_results_json(&data, &NO_NULLS);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["rows"].as_array().unwrap().len(), 0);
         assert_eq!(parsed["truncated"], true);
@@ -1602,7 +1634,7 @@ mod tests {
     #[test]
     fn test_jsonl_basic_and_duplicate_columns() {
         let data = rows(&[&["id", "v", "v"], &["1", "x", "y"], &["2", "a", "b"]]);
-        let out = format_query_results_jsonl(&data);
+        let out = format_query_results_jsonl(&data, &NO_NULLS);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], r#"{"id":"1","v":"x","v_2":"y"}"#);
@@ -1613,14 +1645,14 @@ mod tests {
     fn test_jsonl_ragged_rows_and_empty() {
         // Shorter row → fewer keys; longer row → extra cells dropped
         let data = rows(&[&["a", "b"], &["1"], &["1", "2", "3"]]);
-        let out = format_query_results_jsonl(&data);
+        let out = format_query_results_jsonl(&data, &NO_NULLS);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], r#"{"a":"1"}"#);
         assert_eq!(lines[1], r#"{"a":"1","b":"2"}"#);
 
         let empty: Vec<Vec<String>> = vec![];
-        assert_eq!(format_query_results_jsonl(&empty), "");
-        assert_eq!(format_query_results_jsonl(&rows(&[&["a"]])), "");
+        assert_eq!(format_query_results_jsonl(&empty, &NO_NULLS), "");
+        assert_eq!(format_query_results_jsonl(&rows(&[&["a"]]), &NO_NULLS), "");
     }
 
     #[test]
@@ -1629,7 +1661,7 @@ mod tests {
         for i in 0..(MAX_FORMAT_DATA_ROWS + 5) {
             data.push(vec![i.to_string()]);
         }
-        let out = format_query_results_jsonl(&data);
+        let out = format_query_results_jsonl(&data, &NO_NULLS);
         let last = out.lines().last().unwrap();
         assert_eq!(
             last,
@@ -1667,27 +1699,181 @@ mod tests {
     fn test_render_query_results_dispatch() {
         let data = rows(&[&["id"], &["1"]]);
         assert_eq!(
-            render_query_results(&data, None, OutputFormat::Json, false),
-            format_query_results_json(&data)
+            render_query_results(&data, None, OutputFormat::Json, false, &NO_NULLS),
+            format_query_results_json(&data, &NO_NULLS)
         );
         assert_eq!(
-            render_query_results(&data, None, OutputFormat::Csv, false),
+            render_query_results(&data, None, OutputFormat::Csv, false, &NO_NULLS),
             format_query_results_csv(&data)
         );
         assert_eq!(
-            render_query_results(&data, None, OutputFormat::Jsonl, false),
-            format_query_results_jsonl(&data)
+            render_query_results(&data, None, OutputFormat::Jsonl, false, &NO_NULLS),
+            format_query_results_jsonl(&data, &NO_NULLS)
         );
         assert_eq!(
-            render_query_results(&data, None, OutputFormat::Table, false),
+            render_query_results(&data, None, OutputFormat::Table, false, &NO_NULLS),
             format_query_results_psql_with_info(&data, None)
         );
         // Expanded as a format and expanded-as-toggle render identically
         assert_eq!(
-            render_query_results(&data, None, OutputFormat::Expanded, false),
-            render_query_results(&data, None, OutputFormat::Table, true)
+            render_query_results(&data, None, OutputFormat::Expanded, false, &NO_NULLS),
+            render_query_results(&data, None, OutputFormat::Table, true, &NO_NULLS)
         );
         // The expanded toggle also wins when a structured format is not requested
-        assert!(render_query_results(&data, None, OutputFormat::Table, true).contains("Record 1"));
+        assert!(
+            render_query_results(&data, None, OutputFormat::Table, true, &NO_NULLS)
+                .contains("Record 1")
+        );
+    }
+
+    /// A result whose cells are `Some(text)` or `None` (SQL NULL), as a driver
+    /// hands it over, with `null_text` standing for NULL in the display rows.
+    fn display(columns: &[&str], cells: &[&[Option<&str>]], null_text: &str) -> DisplayRows {
+        StructuredQueryResult {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows: cells
+                .iter()
+                .map(|row| row.iter().map(|c| c.map(str::to_string)).collect())
+                .collect(),
+        }
+        .into_display(null_text)
+    }
+
+    #[test]
+    fn json_writes_null_for_sql_null_and_strings_for_look_alikes() {
+        // One row, five cells: a real NULL, the text NULL, the text \N, an
+        // empty string and a normal value
+        let result = display(
+            &["a", "b", "c", "d", "e"],
+            &[&[None, Some("NULL"), Some("\\N"), Some(""), Some("x")]],
+            "NULL",
+        );
+        let out = format_query_results_json(&result.rows, &result.nulls);
+        assert_eq!(
+            out,
+            r#"{"columns":["a","b","c","d","e"],"rows":[[null,"NULL","\\N","","x"]],"row_count":1,"truncated":false}"#
+        );
+        serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
+    }
+
+    #[test]
+    fn jsonl_writes_null_for_sql_null_and_strings_for_look_alikes() {
+        let result = display(
+            &["a", "b", "c", "d"],
+            &[
+                &[None, Some("NULL"), Some(""), Some("\\N")],
+                &[Some("1"), None, None, None],
+            ],
+            "",
+        );
+        let out = format_query_results_jsonl(&result.rows, &result.nulls);
+        assert_eq!(
+            out,
+            "{\"a\":null,\"b\":\"NULL\",\"c\":\"\",\"d\":\"\\\\N\"}\n{\"a\":\"1\",\"b\":null,\"c\":null,\"d\":null}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_text("")]
+    #[case::null_text("NULL")]
+    #[case::clickhouse_text("\\N")]
+    fn null_text_of_the_engine_never_decides_json(#[case] null_text: &str) {
+        // The same cells with whichever text the engine shows for NULL: the
+        // JSON is identical, so it cannot depend on that text
+        let cells: &[&[Option<&str>]] = &[&[None, Some("NULL"), Some(""), Some("\\N")]];
+        let result = display(&["a", "b", "c", "d"], cells, null_text);
+        let out = format_query_results_json(&result.rows, &result.nulls);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["rows"][0],
+            serde_json::json!([null, "NULL", "", "\\N"])
+        );
+    }
+
+    #[test]
+    fn null_mask_follows_rows_past_the_first_word_and_ragged_rows() {
+        // 130 rows x 3 columns crosses several 64-bit words; NULL on the
+        // diagonal-ish cells only
+        let cells: Vec<Vec<Option<String>>> = (0..130)
+            .map(|r| {
+                (0..3)
+                    .map(|c| {
+                        if (r + c) % 7 == 0 {
+                            None
+                        } else {
+                            Some(format!("{r}:{c}"))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mask = NullMask::from_cells(&cells, 3);
+        for (r, row) in cells.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                assert_eq!(mask.is_null(r, c), cell.is_none(), "cell {r},{c}");
+            }
+        }
+        // Outside the result nothing is NULL, and a result without NULL is empty
+        assert!(!mask.is_null(500, 0) && !mask.is_null(0, 9));
+        assert!(NullMask::from_cells(&[vec![Some("a".to_string())]], 1).is_empty());
+        assert!(!mask.is_empty());
+    }
+
+    /// Table, expanded and CSV output are what they were before NULLs were
+    /// carried: the NULL cell shows the engine's own text, whatever the mask.
+    #[rstest::rstest]
+    #[case::sql_engines("")]
+    #[case::most_engines("NULL")]
+    #[case::clickhouse("\\N")]
+    fn table_expanded_and_csv_ignore_the_null_mask(#[case] null_text: &str) {
+        let result = display(
+            &["id", "note"],
+            &[
+                &[Some("1"), None],
+                &[Some("2"), Some("NULL")],
+                &[Some("3"), Some("")],
+            ],
+            null_text,
+        );
+        let plain = result.rows.clone();
+        for format in [
+            OutputFormat::Table,
+            OutputFormat::Expanded,
+            OutputFormat::Csv,
+        ] {
+            for expanded in [false, true] {
+                assert_eq!(
+                    render_query_results(&plain, None, format, expanded, &result.nulls),
+                    render_query_results(&plain, None, format, expanded, &NO_NULLS),
+                    "{format:?} expanded={expanded}"
+                );
+            }
+        }
+        assert_eq!(
+            format_query_results_csv(&plain),
+            format!("id,note\n1,{null_text}\n2,NULL\n3,"),
+        );
+    }
+
+    /// The exact bytes of the table, expanded and CSV renderings, pinned.
+    #[test]
+    fn table_expanded_and_csv_bytes_are_pinned() {
+        let result = display(
+            &["id", "note"],
+            &[&[Some("1"), None], &[Some("2"), Some("NULL")]],
+            "",
+        );
+        let data = &result.rows;
+        assert_eq!(
+            render_query_results(data, None, OutputFormat::Table, false, &result.nulls),
+            "id | note\n---+-----\n 1 |     \n 2 | NULL\n(2 rows)\n"
+        );
+        assert_eq!(
+            render_query_results(data, None, OutputFormat::Csv, false, &result.nulls),
+            "id,note\n1,\n2,NULL"
+        );
+        let expanded =
+            render_query_results(data, None, OutputFormat::Expanded, false, &result.nulls);
+        assert!(expanded.contains("Record 1") && expanded.contains("Record 2"));
     }
 }

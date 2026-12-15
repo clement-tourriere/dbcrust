@@ -101,14 +101,6 @@ impl InfluxClient {
 
 #[async_trait]
 impl DatabaseClient for InfluxClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        Ok(self
-            .execute_limited(sql)
-            .await?
-            .into_result()
-            .into_display_rows("NULL"))
-    }
-
     async fn execute_query_structured(
         &self,
         sql: &str,

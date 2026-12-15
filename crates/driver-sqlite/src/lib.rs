@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use dbcrust_core::database::{
     ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    StructuredQueryResult, connection_read_only, connection_timeout_secs, is_hardened_connection,
+    DisplayRows, StructuredQueryResult, connection_read_only, connection_timeout_secs, is_hardened_connection,
     quote_sql_ident,
 };
 use dbcrust_core::model::{ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencedByInfo, TableDetails};
@@ -825,14 +825,13 @@ impl SqliteClient {
 
 #[async_trait]
 impl DatabaseClient for SqliteClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_query_structured_impl(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            // Legacy shape for empty results: no header row at all
-            return Ok(vec![]);
-        }
-        // Legacy NULL sentinel: SQL NULL has always rendered as ""
-        Ok(structured.into_display_rows(""))
+    fn null_display(&self) -> &'static str {
+        // SQL NULL has always rendered as "" in tables and CSV
+        ""
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self.execute_query_structured_impl(sql).await?.into_sql_display(self.null_display()))
     }
 
     async fn execute_query_structured(
@@ -1666,6 +1665,48 @@ mod tests {
         // Legacy display rows: NULL keeps rendering as the historical ""
         let display = client.execute_query(sql).await.unwrap();
         assert_eq!(display, vec![vec!["a", "b", "c"], vec!["", "", "NULL"]]);
+
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    /// The display result says which cells are NULL and `execute_query` is the
+    /// same rows: tables and CSV keep the historical "" for NULL.
+    #[tokio::test]
+    async fn test_display_result_carries_the_null_mask() {
+        let db_path =
+            std::env::temp_dir().join(format!("dbcrust_mask_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::File::create(&db_path).unwrap();
+        let connection_info = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(db_path.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        let sql = "SELECT NULL AS a, '' AS b, 'NULL' AS c UNION ALL SELECT 1, NULL, '\\N'";
+
+        let display = client.execute_query_display(sql).await.unwrap();
+        assert_eq!(client.execute_query(sql).await.unwrap(), display.rows);
+        assert_eq!(
+            display.rows,
+            vec![
+                vec!["a", "b", "c"],
+                vec!["", "", "NULL"],
+                vec!["1", "", "\\N"],
+            ]
+        );
+        let null_cells: Vec<(usize, usize)> = (0..2)
+            .flat_map(|r| (0..3).map(move |c| (r, c)))
+            .filter(|&(r, c)| display.nulls.is_null(r, c))
+            .collect();
+        assert_eq!(null_cells, vec![(0, 0), (1, 1)]);
+
+        // An empty result keeps its historical shape: no header at all
+        let empty = client
+            .execute_query_display("SELECT 1 WHERE 0")
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty());
 
         std::fs::remove_file(&db_path).ok();
     }
