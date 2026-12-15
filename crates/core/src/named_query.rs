@@ -324,9 +324,22 @@ struct Param {
     region: Region,
 }
 
+thread_local! {
+    static TEMPLATES_LEXED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has lexed a saved query for its parameters
+/// (every [`Signature::of`], [`parameters`] and [`expand`] does). For tests
+/// that a view does not lex on every frame.
+#[doc(hidden)]
+pub fn templates_lexed() -> u64 {
+    TEMPLATES_LEXED.with(std::cell::Cell::get)
+}
+
 /// The parameters of `template`, left to right, in one pass. A `$` in a
 /// comment or a dollar-quoted body is text.
 fn params(template: &str) -> Vec<Param> {
+    TEMPLATES_LEXED.with(|n| n.set(n.get() + 1));
     let regions = byte_regions(template);
     let bytes = template.as_bytes();
     let mut found = Vec::new();
@@ -480,6 +493,14 @@ pub fn parse_call_block<'a>(
         calls.push((name, args));
     }
     (!calls.is_empty()).then_some(calls)
+}
+
+/// The sentence both front ends give when [`glued_call`] (or the app's
+/// splitting of a call into a statement of its own) refuses `name`.
+pub fn glued_call_message(name: &str) -> String {
+    format!(
+        "{name} is a saved query: its call must be a statement of its own. Put ; between it and the rest. If {name} was meant as a column or an alias in this SQL, only remove the blank line before it."
+    )
 }
 
 /// The one fail-closed check made over the exact text about to be sent to

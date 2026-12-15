@@ -293,6 +293,33 @@ fn resolve_named_query(
         .map(|_| (name.to_string(), args))
 }
 
+/// The saved query a statement of an interactive buffer would be glued to, if
+/// any: see [`dbcrust_core::named_query::glued_call`], which judges each
+/// statement as it is about to be sent. `None` at once when no saved query is
+/// available here. An unknown engine is judged as PostgreSQL (default-deny).
+fn glued_saved_call(
+    statements: &[String],
+    config: &DbCrustConfig,
+    db_type: Option<&DatabaseType>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    if config
+        .list_available_named_queries(db_type, session_id)
+        .is_empty()
+    {
+        return None;
+    }
+    let known = |name: &str| {
+        config
+            .get_available_named_query(name, db_type, session_id)
+            .is_some()
+    };
+    let engine = db_type.cloned().unwrap_or(DatabaseType::PostgreSQL);
+    statements
+        .iter()
+        .find_map(|statement| dbcrust_core::named_query::glued_call(statement, &engine, &known))
+}
+
 impl CliCore {
     /// Create a new CLI core instance
     pub fn new() -> Self {
@@ -2053,7 +2080,12 @@ impl CliCore {
                             );
                             let script = std::mem::take(&mut last_script);
                             match self
-                                .execute_sql_interactive(&script, &db_arc, &interrupt_flag)
+                                .execute_sql_interactive(
+                                    &script,
+                                    &db_arc,
+                                    &config_arc,
+                                    &interrupt_flag,
+                                )
                                 .await
                             {
                                 Ok(_) => {}
@@ -2185,7 +2217,7 @@ impl CliCore {
 
                     // Handle SQL queries (reedline handles multiline with Alt+Enter automatically)
                     match self
-                        .execute_sql_interactive(line, &db_arc, &interrupt_flag)
+                        .execute_sql_interactive(line, &db_arc, &config_arc, &interrupt_flag)
                         .await
                     {
                         Ok(_) => {}
@@ -2332,6 +2364,7 @@ impl CliCore {
         &mut self,
         sql: &str,
         db_arc: &Arc<Mutex<Database>>,
+        config_arc: &Arc<Mutex<DbCrustConfig>>,
         interrupt_flag: &Arc<AtomicBool>,
     ) -> Result<(), CliError> {
         // Mongo/ES/White Dragon input is not necessarily SQL — never split it
@@ -2371,6 +2404,25 @@ impl CliCore {
         } else {
             vec![sql.to_string()]
         };
+
+        // The one write check of saved-query calls, before anything is sent:
+        // interactive input only (`-c`/`-f` never read saved queries, so a
+        // script does not change meaning with the queries on this machine).
+        if let Some(name) = {
+            let session_id =
+                SessionId::from_database(&db_arc.lock().unwrap()).map(|sid| sid.identifier);
+            let config = config_arc.lock().unwrap();
+            glued_saved_call(
+                &statements,
+                &config,
+                database_type.as_ref(),
+                session_id.as_deref(),
+            )
+        } {
+            return Err(CliError::CommandError(
+                dbcrust_core::named_query::glued_call_message(&name),
+            ));
+        }
 
         let total = statements.len();
         for (idx, statement) in statements.iter().enumerate() {
@@ -3499,6 +3551,124 @@ mod tests {
                 vec!["x".to_string(), "select".to_string(), "2".to_string()]
             ))
         );
+    }
+
+    /// A SQLite file with `people` (3 rows), connected, as the interactive
+    /// loop holds it.
+    async fn interactive_over_people(
+        dir: &tempfile::TempDir,
+    ) -> (CliCore, Arc<Mutex<Database>>, String) {
+        let db_path = dir.path().join("glued.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec!["CREATE TABLE people(id int); INSERT INTO people VALUES (1),(2),(3);".into()],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+        let db = Arc::new(Mutex::new(core.database.take().unwrap()));
+        (core, db, url)
+    }
+
+    async fn people_left(db: &Arc<Mutex<Database>>) -> String {
+        let rows = db
+            .lock()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM people")
+            .await
+            .unwrap();
+        format!("{rows:?}")
+    }
+
+    /// The typed line is sent as one statement: `returning id count_people`
+    /// is a DELETE with an alias. With a saved query of that name, it does not
+    /// run: nothing is sent and every row is still there.
+    #[tokio::test]
+    async fn test_interactive_refuses_a_delete_glued_to_a_saved_call_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, db, _) = interactive_over_people(&dir).await;
+        let config = Arc::new(Mutex::new(make_test_config_with_query(
+            "count_people",
+            "select count(*) from people",
+            NamedQueryScope::Global,
+        )));
+        let flag = Arc::new(AtomicBool::new(false));
+        for text in [
+            "delete from people returning id\n\ncount_people",
+            "delete from people returning id\n\n/* note */\n\ncount_people",
+            "delete from people returning id\n\n/*! note */\n\ncount_people",
+            "delete from people returning id\n\ncount_people; -- note",
+            &format!(
+                "delete from people returning id\n{}\ncount_people",
+                " ".repeat(262_144)
+            ),
+        ] {
+            let result = core
+                .execute_sql_interactive(text, &db, &config, &flag)
+                .await;
+            let error = result.expect_err(text).to_string();
+            assert!(error.contains("count_people is a saved query"), "{error}");
+            assert!(people_left(&db).await.contains('3'), "rows of {text:?}");
+        }
+        // A read next to a call is still allowed through the same door, and
+        // so is the delete once it is on its own (no saved query is involved).
+        core.execute_sql_interactive("select 1\n\ncount_people", &db, &config, &flag)
+            .await
+            .ok();
+        core.execute_sql_interactive("delete from people where id = 1", &db, &config, &flag)
+            .await
+            .unwrap();
+        assert!(people_left(&db).await.contains('2'));
+    }
+
+    /// Without a saved query by that name nothing changes: the same text runs
+    /// as it always did.
+    #[tokio::test]
+    async fn test_interactive_text_runs_as_before_without_the_saved_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, db, _) = interactive_over_people(&dir).await;
+        let config = Arc::new(Mutex::new(DbCrustConfig::default()));
+        let flag = Arc::new(AtomicBool::new(false));
+        core.execute_sql_interactive(
+            "delete from people returning id\n\ncount_people",
+            &db,
+            &config,
+            &flag,
+        )
+        .await
+        .unwrap();
+        assert!(people_left(&db).await.contains('0'));
+    }
+
+    /// `-c`/`-f` never read saved queries for the text between statements: a
+    /// script means the same with or without queries on this machine.
+    #[tokio::test]
+    async fn test_one_shot_text_is_not_judged_by_saved_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, db, url) = interactive_over_people(&dir).await;
+        core.database = Arc::try_unwrap(db).ok().map(|m| m.into_inner().unwrap());
+        core.config = make_test_config_with_query(
+            "count_people",
+            "select count(*) from people",
+            NamedQueryScope::Global,
+        );
+        let args = one_shot_args(
+            &url,
+            vec!["delete from people returning id\n\ncount_people".into()],
+        );
+        // The same as without the saved query (an alias after a blank line
+        // is whatever SQL makes of it): exit code 0 and the rows gone.
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM people")
+            .await
+            .unwrap();
+        assert!(format!("{rows:?}").contains('0'), "{rows:?}");
     }
 
     /// Words v0.40.0 refused as a command name stay refused: a saved query
