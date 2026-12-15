@@ -43,13 +43,13 @@ The **Connections** page (`⇧⌘H`) is where every connection starts. On the le
 **New** (`⌘N`) opens the form:
 
 - **Engine**: a searchable list grouped into *Servers* (PostgreSQL, MySQL, ClickHouse, MongoDB, Elasticsearch, White Dragon, Redis, SQL Server, Redshift, libSQL, InfluxDB) and *Files* (SQLite, Parquet, CSV, JSON, and DuckDB when the build includes it). The form lists the engines compiled into the app; the opt-in connectors are not part of it unless built in (the AWS connectors S3, DynamoDB and CloudWatch Logs: use the CLI; DuckDB: `cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --features duckdb`). The fields start with real defaults: `localhost`, the engine's port and default user. File engines get **Browse…**, and CSV a delimiter and a header switch.
-- **Paste connection URL…** fills the form from any URL DBCrust understands (`postgres://…`, `docker://…`, `vault://…`, file paths), and keeps options the form has no field for.
+- **Paste connection URL…** fills the form from any URL DBCrust understands (`postgres://…`, `docker://…`, `vault://…`, file paths), and keeps options the form has no field for. A pasted password or token is hidden at once and goes back only where it was: move or rename its field and you are asked for it again. A `mongodb+srv://` URL that says nothing about TLS gets `tls=true`, which is what SRV implies.
 - **Name** is what the connection is called in the list when you save it.
 - **Encryption** summarises the TLS/SSL mode; open it for the details.
 - **Environment** (None, Local, Development, Staging, Production) labels the connection everywhere it appears, so production never looks like local.
 - **Read-only** blocks writes with DBCrust's statement guard, and opens the connection read-only where the engine supports it (PostgreSQL `default_transaction_read_only`, SQLite `query_only`). Read-only connections show a lock wherever they appear. If **Open connections read-only** is on in Settings, every connection is read-only.
 
-The footer shows the connection target (password masked) and three actions:
+The footer shows the connection target (password and secret options masked) and three actions:
 
 - **Test** runs the full connection setup, authentication included, then closes it. Nothing is opened or recorded.
 - **Save** keeps it in `sessions.toml` without connecting. Passwords are never written there: as in the CLI, DBCrust finds them in its [secret store](/dbcrust/user-guide/secret-storage/), `~/.pgpass` or `~/.my.cnf`, or runs your `password_command`.
@@ -67,7 +67,7 @@ DBCrust picks the route itself, fastest first: a published port, an OrbStack dom
 
 ### HashiCorp Vault
 
-**Connect with Vault…** (bottom of the list) opens a wizard — address, database, role — that asks Vault at each step what your token can use, then connects with dynamic credentials.
+**Connect with Vault…** (bottom of the list) opens a wizard — address, database, role — that asks Vault at each step what your token can use, then connects with dynamic credentials. Changing a choice while it connects drops that connection. An open Vault connection is reused, and restored drafts bind to it, only for the same Vault server.
 
 ### Several connections
 
@@ -94,7 +94,7 @@ Starting DBCrust a second time shows the running window instead of opening anoth
 
 ### Quitting
 
-`⌘Q` / `Ctrl+Q`, **Quit DBCrust** in the tray menu and **Quit** in the Dock menu quit. If a query is still running, DBCrust shows its window and asks first; then it saves your settings and open queries (unless **Reopen unsaved queries** is off), lets files still being saved or exported finish, and closes every connection. If that save fails, it says so and lets you keep working or quit anyway. With **Keep running** off, closing the window quits the same way.
+`⌘Q` / `Ctrl+Q`, **Quit DBCrust** in the tray menu and **Quit** in the Dock menu quit. If a query is still running, DBCrust shows its window and asks first; then it saves your settings and open queries (unless **Reopen unsaved queries** is off), lets files still being saved or exported finish, and closes every connection. If that save fails, or a query on the **Saved queries** page has unsaved edits, it says so and lets you keep working or quit anyway; quitting again while it asks only brings the question back. With **Keep running** off, closing the window quits the same way.
 
 On macOS the menu bar holds every command — File, View, Query and Window menus, each entry with its shortcut — and the Dock icon's menu offers **New Query** and **New Connection…**. On Linux and Windows there is no native menu bar: the command palette and the shortcuts are the same everywhere.
 
@@ -197,7 +197,7 @@ Press `⌘K` (`Ctrl+K`) to search, fuzzily, every command, open tab, connection 
 | `⌥⌘T` | `Ctrl+Alt+T` | Toggle light / dark |
 | `⌘Q` | `Ctrl+Q` | Quit |
 
-*Save connection as session…*, *Disconnect*, *Toggle read-only mode*, *Manage saved queries…* and *About DBCrust* have no shortcut: find them in the palette (and the menu bar on macOS).
+*Save connection as session…*, *Disconnect*, *Toggle read-only mode*, *Manage saved queries…* and *About DBCrust* have no shortcut: find them in the palette (and the menu bar on macOS). Saving a connection under the name of an existing session asks before replacing it.
 
 ## Settings
 
