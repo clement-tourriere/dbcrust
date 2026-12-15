@@ -388,6 +388,47 @@ pub struct ClickHouseClient {
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: ClickHouseMetadataProvider,
+    /// The server refused the process-wide `max_execution_time` we send
+    /// (read-only users, a lower per-user cap): stop sending it for the rest
+    /// of the session and let the client-side limit apply.
+    server_limit_refused: std::sync::atomic::AtomicBool,
+}
+
+/// `READONLY` / `SETTING_CONSTRAINT_VIOLATION`: the server rejects a request
+/// that sets `max_execution_time`. Raised before anything runs, so resending
+/// without the setting is safe.
+const SETTING_REFUSED_CODES: [&str; 2] = ["164", "452"];
+
+/// `TIMEOUT_EXCEEDED`
+const TIMEOUT_EXCEEDED_CODE: &str = "159";
+
+/// The code of a server message that starts `Code: N. DB::Exception: …`
+/// (what an exception written into an already-started response looks like).
+fn message_exception_code(message: &str) -> Option<&str> {
+    let rest = message.trim_start().strip_prefix("Code: ")?;
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    (end > 0).then(|| &rest[..end])
+}
+
+/// A failed request: the error, and the server's exception code when it sent one.
+struct HttpFailure {
+    error: DatabaseError,
+    code: Option<String>,
+}
+
+impl HttpFailure {
+    fn plain(error: DatabaseError) -> Self {
+        Self { error, code: None }
+    }
+
+    fn server(message: String, code: Option<String>) -> Self {
+        let error = if code.as_deref() == Some(TIMEOUT_EXCEEDED_CODE) {
+            DatabaseError::Timeout(message)
+        } else {
+            DatabaseError::QueryError(message)
+        };
+        Self { error, code }
+    }
 }
 
 impl ClickHouseClient {
@@ -514,7 +555,18 @@ impl ClickHouseClient {
             connection_info,
             current_database: database,
             metadata_provider,
+            server_limit_refused: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether this request carries the process-wide `max_execution_time`
+    /// (not a broker's own limit, which is part of the connection).
+    fn sends_global_limit(&self) -> bool {
+        connection_timeout_secs(&self.connection_info.options).is_none()
+            && !self
+                .server_limit_refused
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && dbcrust_core::database::query_timeout().is_some()
     }
 
     fn add_clickhouse_auth_headers(
@@ -536,7 +588,9 @@ impl ClickHouseClient {
         // timeout (`--timeout`): the server stops the statement itself, so a
         // timed-out query does not keep running after dbcrust gave up on it
         let limit_secs = connection_timeout_secs(options).or_else(|| {
-            dbcrust_core::database::query_timeout().map(|limit| limit.as_secs().max(1))
+            self.sends_global_limit().then(|| {
+                dbcrust_core::database::query_timeout().map_or(1, |limit| limit.as_secs().max(1))
+            })
         });
         if let Some(secs) = limit_secs {
             request = request.query(&[("max_execution_time", secs.to_string())]);
@@ -548,11 +602,38 @@ impl ClickHouseClient {
         request
     }
 
-    /// Execute HTTP query via ClickHouse HTTP interface
+    /// Execute HTTP query via ClickHouse HTTP interface. A server that
+    /// refuses the process-wide `max_execution_time` (a read-only user, a
+    /// per-user cap lower than ours) gets the statement once more without it,
+    /// and is not offered it again in this session; the client-side limit
+    /// still applies.
     async fn execute_http_user_query(
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        let sent_global_limit = self.sends_global_limit();
+        match self.execute_http_user_query_once(sql).await {
+            Err(failure)
+                if sent_global_limit
+                    && failure
+                        .code
+                        .as_deref()
+                        .is_some_and(|code| SETTING_REFUSED_CODES.contains(&code)) =>
+            {
+                self.server_limit_refused
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.execute_http_user_query_once(sql)
+                    .await
+                    .map_err(|failure| failure.error)
+            }
+            other => other.map_err(|failure| failure.error),
+        }
+    }
+
+    async fn execute_http_user_query_once(
+        &self,
+        sql: &str,
+    ) -> Result<StructuredQueryResult, HttpFailure> {
         // Build HTTP URL
         let host = self.connection_info.host.as_deref().unwrap_or("localhost");
         let port = self.connection_info.port.unwrap_or(8123);
@@ -583,7 +664,7 @@ impl ClickHouseClient {
             reqwest::Client::builder()
                 .no_proxy()
                 .build()
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
+                .map_err(|e| HttpFailure::plain(DatabaseError::ConnectionError(e.to_string())))?
         } else {
             reqwest::Client::new()
         };
@@ -611,7 +692,11 @@ impl ClickHouseClient {
             .body(formatted_sql.clone())
             .send()
             .await
-            .map_err(|e| DatabaseError::QueryError(format!("HTTP request failed: {e}")))?;
+            .map_err(|e| {
+                HttpFailure::plain(DatabaseError::QueryError(format!(
+                    "HTTP request failed: {e}"
+                )))
+            })?;
 
         let status = response.status();
         let exception_code = response
@@ -632,29 +717,33 @@ impl ClickHouseClient {
 
         if status.is_success() {
             // Parse TabSeparatedWithNames response
-            let text_response = response
-                .text()
-                .await
-                .map_err(|e| DatabaseError::QueryError(format!("Failed to read response: {e}")))?;
+            let text_response = response.text().await.map_err(|e| {
+                HttpFailure::plain(DatabaseError::QueryError(format!(
+                    "Failed to read response: {e}"
+                )))
+            })?;
 
             // An exception the server wrote after the rows had started.
             if let Some(tag) = &exception_tag {
                 if let Some(message) = streamed_exception(&text_response, tag) {
-                    return Err(DatabaseError::QueryError(format!(
-                        "ClickHouse HTTP error: {message}"
-                    )));
+                    // The server's own code, as in the header of an early failure:
+                    // a timeout that struck after rows had started is still one
+                    let code = message_exception_code(&message).map(str::to_string);
+                    return Err(HttpFailure::server(
+                        format!("ClickHouse HTTP error: {message}"),
+                        code,
+                    ));
                 }
             }
 
             // A statement that produced no output at all (not even a header)
-            // is a command, not a result set.
+            // is a command, not a result set: it has no result to print.
             if text_response.is_empty() {
-                return Ok(StructuredQueryResult::from_display_rows(vec![vec![
-                    "(no results)".to_string(),
-                ]]));
+                return Ok(StructuredQueryResult::default());
             }
 
             Self::parse_tab_separated_with_names(&text_response, result_rows)
+                .map_err(HttpFailure::plain)
         } else if exception_code
             .as_deref()
             .is_some_and(|code| code != SYNTAX_ERROR_CODE)
@@ -667,11 +756,7 @@ impl ClickHouseClient {
                 .unwrap_or_else(|_| "Unknown error".to_string());
             let message = format!("ClickHouse HTTP error: {}", error_text.trim_end());
             // 159 = TIMEOUT_EXCEEDED: `max_execution_time` stopped it
-            Err(if exception_code.as_deref() == Some("159") {
-                DatabaseError::Timeout(message)
-            } else {
-                DatabaseError::QueryError(message)
-            })
+            Err(HttpFailure::server(message, exception_code))
         } else {
             // A syntax error: the statement may be DDL/DML, which cannot carry
             // a FORMAT clause. Try without FORMAT.
@@ -690,26 +775,29 @@ impl ClickHouseClient {
             }
 
             // Execute without FORMAT
-            let response = request
-                .body(sql.to_string())
-                .send()
-                .await
-                .map_err(|e| DatabaseError::QueryError(format!("HTTP request failed: {e}")))?;
+            let response = request.body(sql.to_string()).send().await.map_err(|e| {
+                HttpFailure::plain(DatabaseError::QueryError(format!(
+                    "HTTP request failed: {e}"
+                )))
+            })?;
 
             if response.status().is_success() {
-                // DDL/DML query succeeded
-                Ok(StructuredQueryResult::from_display_rows(vec![
-                    vec!["Status".to_string()],
-                    vec!["Query executed successfully".to_string()],
-                ]))
+                // DDL/DML query succeeded: no result set
+                Ok(StructuredQueryResult::default())
             } else {
+                let code = response
+                    .headers()
+                    .get("X-ClickHouse-Exception-Code")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
                 let error_text = response
                     .text()
                     .await
                     .unwrap_or_else(|_| "Unknown error".to_string());
-                Err(DatabaseError::QueryError(format!(
-                    "ClickHouse HTTP error: {error_text}"
-                )))
+                Err(HttpFailure::server(
+                    format!("ClickHouse HTTP error: {error_text}"),
+                    code,
+                ))
             }
         }
     }
@@ -1350,6 +1438,7 @@ mod tests {
             connection_info,
             current_database: "default".to_string(),
             metadata_provider: ClickHouseMetadataProvider::new(client),
+            server_limit_refused: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1621,5 +1710,196 @@ mod tests {
             );
             assert!(!text.contains("malformed"), "{sql}: {text}");
         }
+    }
+
+    // -- a fake HTTP endpoint: the requests it saw, and a canned answer --------
+
+    type Reply = (u16, Vec<(&'static str, &'static str)>, String);
+
+    /// Serve `answer(request_head)` for every request; returns the port and
+    /// the request heads seen so far.
+    async fn fake_clickhouse(
+        answer: impl Fn(&str) -> Reply + Send + Sync + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break buffer.len();
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+                // drain the body announced by content-length
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut have = buffer.len().saturating_sub(head_end + 4);
+                while have < length {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    have += n;
+                }
+                recorded.lock().unwrap().push(head.clone());
+                let (status, headers, body) = answer(&head);
+                let mut response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                response.push_str(&body);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, seen)
+    }
+
+    fn client_on(port: u16) -> ClickHouseClient {
+        let mut client = test_client_with_auth(None, None);
+        client.connection_info.port = Some(port);
+        client.connection_info.host = Some("127.0.0.1".to_string());
+        client
+    }
+
+    /// A read-only user (code 164) or a lower per-user cap (code 452) refuses
+    /// the process-wide `max_execution_time`: the statement runs once more
+    /// without it and the setting is not offered again in the session.
+    #[rstest::rstest]
+    #[case::read_only("164")]
+    #[case::constraint("452")]
+    #[tokio::test]
+    async fn a_refused_server_limit_is_dropped_and_the_statement_runs(#[case] code: &'static str) {
+        let (port, seen) = fake_clickhouse(move |head| {
+            if head.contains("max_execution_time") {
+                (
+                    500,
+                    vec![("X-ClickHouse-Exception-Code", code)],
+                    "Code: 164. DB::Exception: Cannot modify 'max_execution_time' setting"
+                        .to_string(),
+                )
+            } else {
+                (
+                    200,
+                    vec![("X-ClickHouse-Summary", "{\"result_rows\":\"1\"}")],
+                    "n\n1\n".to_string(),
+                )
+            }
+        })
+        .await;
+        let client = client_on(port);
+        let result = client
+            .execute_query_structured("SELECT 1 AS n")
+            .await
+            .unwrap();
+        assert_eq!(result.rows, vec![cells(&[Some("1")])]);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "sent once with, once without"
+        );
+        // and not again: one request, without the setting
+        client
+            .execute_query_structured("SELECT 1 AS n")
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(!seen[2].contains("max_execution_time"), "{}", seen[2]);
+    }
+
+    /// A broker's own limit is part of the connection: its refusal is an
+    /// error, never silently dropped.
+    #[tokio::test]
+    async fn a_brokers_own_server_limit_is_not_retried_away() {
+        let (port, seen) = fake_clickhouse(|_| {
+            (
+                500,
+                vec![("X-ClickHouse-Exception-Code", "164")],
+                "Code: 164. DB::Exception: readonly".to_string(),
+            )
+        })
+        .await;
+        let mut client = client_on(port);
+        client.connection_info.options.insert(
+            dbcrust_core::options::OPT_HARDEN_TIMEOUT_SECS.to_string(),
+            "5".to_string(),
+        );
+        let error = client
+            .execute_query_structured("SELECT 1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Code: 164"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// `TIMEOUT_EXCEEDED` written into a response that had already started
+    /// (rows were streaming) is a timeout too, not a plain query error.
+    #[tokio::test]
+    async fn a_timeout_after_rows_started_is_a_timeout() {
+        let body = "n\r\n1\r\n__exception__\r\nTAG\r\nCode: 159. DB::Exception: Timeout exceeded: elapsed 2000 ms\r\n60 TAG\r\n__exception__\r\n";
+        let (port, _) = fake_clickhouse(move |_| {
+            (
+                200,
+                vec![("X-ClickHouse-Exception-Tag", "TAG")],
+                body.to_string(),
+            )
+        })
+        .await;
+        let error = client_on(port)
+            .execute_query_structured("SELECT slow")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+    }
+
+    /// A statement with no output (DDL, INSERT) has no result set at all.
+    #[tokio::test]
+    async fn a_statement_without_output_has_no_result_set() {
+        let (port, _) = fake_clickhouse(|_| (200, vec![], String::new())).await;
+        let result = client_on(port)
+            .execute_query_structured("CREATE TABLE t (a UInt8) ENGINE = Memory")
+            .await
+            .unwrap();
+        assert!(
+            result.columns.is_empty() && result.rows.is_empty(),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn the_exception_code_of_a_server_message() {
+        assert_eq!(
+            message_exception_code("Code: 159. DB::Exception: x"),
+            Some("159")
+        );
+        assert_eq!(
+            message_exception_code("  Code: 62. DB::Exception"),
+            Some("62")
+        );
+        assert_eq!(message_exception_code("boom"), None);
+        assert_eq!(message_exception_code("Code: . x"), None);
     }
 }
