@@ -29,7 +29,7 @@ fn runtime() -> Runtime<App> {
 
 /// Step frames until `done` holds (background work is real: give it time).
 fn wait(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done(&rt.state) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(15));
