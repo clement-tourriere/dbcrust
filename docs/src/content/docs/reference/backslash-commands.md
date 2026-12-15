@@ -252,6 +252,8 @@ Switches to a different database on the same server.
 You are now connected to database "production_db" as user "postgres".
 ```
 
+**SQLite:** a connection is one file, so `\c` cannot switch databases. `\c <name>` succeeds only for the database you are already on (its file name without extension, or `main`); any other name fails with an error and nothing is created or attached. Open the other file with `dbcrust <path>` or a saved session (`\s`).
+
 ### Configuration Management
 
 #### `\config` - Interactive Configuration Menu
