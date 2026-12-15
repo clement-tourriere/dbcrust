@@ -51,6 +51,16 @@ fn sqlite_url(dir: &tempfile::TempDir) -> String {
     format!("sqlite://{}", path.display())
 }
 
+/// `gui_state.toml` is one file for every test of the process: the tests that
+/// write it, and those that read it back, take turns.
+static STATE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn state_file() -> std::sync::MutexGuard<'static, ()> {
+    STATE_FILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn connect(rt: &mut Runtime<App>, url: String) -> TabId {
     rt.update(move |s, _| crate::conns::connect(s, ConnectRequest::url(url), "shop.db".into()));
     wait(rt, "the connection", |s| {
@@ -143,6 +153,13 @@ fn a_failing_statement_stops_the_batch_and_keeps_what_completed() {
     let f = failure.as_ref().expect("the failure is kept");
     assert!(matches!(f.error, GuiError::Query(_)), "{:?}", f.error);
     assert!(f.sql.contains("nope"));
+
+    // Once the text moves on, what is shown is said to be old, under the
+    // failure as well.
+    rt.update(move |s, _| s.query_mut(tab).unwrap().set_text("select 2;"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("failure-banner").is_some());
+    assert!(rt.find("stale").is_some());
 
     // A run that produces nothing keeps the results, still marked as coming
     // from the text that made them, and says why above them.
@@ -323,6 +340,7 @@ fn every_scene_renders() {
 
 #[test]
 fn the_form_saves_a_session_without_connecting_and_lists_it() {
+    let _file = state_file();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.db");
     std::fs::File::create(&path).unwrap();
@@ -991,6 +1009,213 @@ mod window {
         assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
     }
 
+    #[test]
+    fn a_later_manager_change_waits_for_an_earlier_tab_save() {
+        let mut rt = saved_queries_page();
+        // A change asked for before these, still in hand
+        let earlier = rt.state.writes.query();
+        rt.update(|s, tx| {
+            bound_tab(s, "global::alpha", "SELECT 9");
+            save_command(s, tx);
+            saved_queries::delete(s, "global::alpha".into());
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let held = rt.state.store.saved_query("global::alpha").map(|q| q.query);
+        assert_eq!(held.as_deref(), Some("SELECT $1"), "nothing overtakes");
+        drop(earlier);
+        wait(&mut rt, "both changes", |s| {
+            !s.settings.saved.saving && s.notices.items().iter().any(|n| n.title == "Saved “alpha”")
+        });
+        assert!(
+            rt.state.store.saved_query("global::alpha").is_none(),
+            "the delete was asked last"
+        );
+    }
+
+    #[test]
+    fn a_named_save_that_lands_late_does_not_rebind_a_moved_on_tab() {
+        let mut rt = explained();
+        let tab = draft(&mut rt, "select 1;");
+        let earlier = rt.state.writes.query();
+        let elsewhere = SaveTarget::File("/nowhere/other.sql".into());
+        let moved = elsewhere.clone();
+        rt.update(move |s, _| {
+            crate::files::save_named(s, tab, "late".into(), NamedQueryScope::Global)
+                .expect("a free name");
+            s.query_mut(tab).expect("a query tab").target = Some(moved);
+        });
+        drop(earlier);
+        wait(&mut rt, "the answer", |s| {
+            s.notices.items().iter().any(|n| n.title == "Saved “late”")
+        });
+        assert_eq!(rt.state.query(tab).unwrap().target, Some(elsewhere));
+    }
+
+    #[test]
+    fn a_save_asked_before_a_restored_file_was_read_wins() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("report.sql");
+        std::fs::write(&path, "select 1").expect("a file");
+        let mut rt = explained();
+        let earlier = rt.state.writes.query();
+        rt.update(move |s, _| {
+            s.prefs.state.restore_drafts = true;
+            s.prefs.state.drafts = vec![super::draft("select 2", DraftTarget::File { path })];
+            crate::tabs::restore_drafts(s);
+            let tab = s.tabs.last().expect("the restored tab").id;
+            s.active_tab = tab;
+            crate::files::save_named(s, tab, "instead".into(), NamedQueryScope::Global)
+                .expect("a free name");
+        });
+        let tab = rt.state.active_tab;
+        wait(&mut rt, "the file", move |s| {
+            s.query(tab).is_some_and(|q| q.pending_file.is_none())
+        });
+        drop(earlier);
+        wait(&mut rt, "the answer", |s| {
+            s.notices
+                .items()
+                .iter()
+                .any(|n| n.title == "Saved “instead”")
+        });
+        let target = &rt.state.query(tab).unwrap().target;
+        assert!(
+            matches!(target, Some(SaveTarget::Saved { name, .. }) if name == "instead"),
+            "{target:?}"
+        );
+    }
+
+    #[test]
+    fn a_quit_during_save_as_does_not_leave_the_draft_bound_to_the_old_place() {
+        let mut rt = explained();
+        rt.update(|s, _| {
+            s.prefs.state.restore_drafts = true;
+            crate::tabs::open_query(s, None, None, "select 42".into());
+            let tab = s.active_tab;
+            s.query_mut(tab).expect("a query tab").target =
+                Some(SaveTarget::File("/nowhere/a.sql".into()));
+        });
+        let writer = quit_during(&mut rt, |s, _| {
+            let tab = s.active_tab;
+            crate::files::save_named(s, tab, "other place".into(), NamedQueryScope::Global)
+                .expect("a free name");
+        });
+        assert!(rt.state.quitting);
+        let drafts = &rt.state.prefs.state.drafts;
+        let kept = drafts.iter().find(|d| d.sql == "select 42").expect("kept");
+        assert_eq!(kept.target, None);
+        writer.join().expect("the writer");
+    }
+
+    #[test]
+    fn a_second_quit_does_not_get_past_the_question() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut rt = explained();
+        rt.state
+            .writes
+            .file(&dir.path().join("no/such/q.sql"))
+            .run(String::new);
+        rt.update(lifecycle::request_quit);
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
+        rt.update(lifecycle::request_quit);
+        assert!(!rt.state.quitting);
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
+        rt.update(|s, tx| crate::tray::perform(s, TrayCommand::Quit, tx));
+        assert!(!rt.state.quitting);
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
+        rt.update(crate::dialogs::confirm);
+        assert!(rt.state.quitting);
+    }
+
+    fn edit_sql(s: &mut App, sql: &str) {
+        let draft = s.settings.saved.editing.as_mut().expect("an editor");
+        draft.sql.replace_text(sql.to_string());
+    }
+
+    #[test]
+    fn a_save_pressed_during_a_save_is_done_after_it() {
+        let mut rt = saved_queries_page();
+        let earlier = rt.state.writes.query();
+        rt.update(|s, tx| {
+            edit_sql(s, "SELECT 7");
+            save_command(s, tx);
+            edit_sql(s, "SELECT 8");
+            save_command(s, tx);
+        });
+        drop(earlier);
+        wait(&mut rt, "both saves", |s| !s.settings.saved.saving);
+        let stored = rt.state.store.saved_query("global::alpha").map(|q| q.query);
+        assert_eq!(stored.as_deref(), Some("SELECT 8"));
+    }
+
+    #[test]
+    fn quitting_with_unsaved_saved_query_edits_asks_first() {
+        let mut rt = saved_queries_page();
+        rt.update(|s, _| edit_sql(s, "SELECT 8"));
+        rt.update(lifecycle::request_quit);
+        assert!(!rt.state.quitting);
+        assert!(asks(
+            &rt.state,
+            &ConfirmAction::QuitWithoutEdits { running: 0 }
+        ));
+        rt.update(crate::dialogs::confirm);
+        assert!(rt.state.quitting);
+    }
+
+    #[test]
+    fn saving_a_session_over_an_existing_name_asks_first() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let url = sqlite_url(&dir);
+        let mut rt = explained();
+        connect(&mut rt, url.clone());
+        saved_session(&mut rt, "taken", ConnectionInfo::parse_url(&url).unwrap());
+        let id = rt.state.conns[0].id;
+        rt.update(move |s, _| {
+            s.dialog = Some(Dialog::SaveSession {
+                conn: id,
+                name: rune::TextEdit::new("taken"),
+                error: None,
+            });
+            crate::dialogs::submit_session(s);
+        });
+        assert!(asks(
+            &rt.state,
+            &ConfirmAction::ReplaceSession(id, "taken".into())
+        ));
+        assert_eq!(rt.state.conns[0].summary.session_name, None);
+    }
+
+    #[test]
+    fn quitting_waits_for_a_session_being_saved() {
+        let _file = state_file();
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut rt = explained();
+        connect(&mut rt, sqlite_url(&dir));
+        let id = rt.state.conns[0].id;
+        let writer = quit_during(&mut rt, move |s, _| {
+            crate::conns::save_session(s, id, "saved-at-quit".into());
+        });
+        let store = &rt.state.store;
+        let saved = store.read(|c| c.get_session("saved-at-quit").is_some());
+        assert!(rt.state.quitting && saved);
+        writer.join().expect("the writer");
+    }
+
+    #[test]
+    fn quitting_waits_for_a_session_being_removed() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let url = sqlite_url(&dir);
+        let mut rt = explained();
+        saved_session(&mut rt, "doomed", ConnectionInfo::parse_url(&url).unwrap());
+        let writer = quit_during(&mut rt, |s, _| {
+            let key = launcher::session_key("doomed");
+            crate::home::delete_session(s, "doomed".into(), key);
+        });
+        let left = rt.state.store.read(|c| c.get_session("doomed").is_some());
+        assert!(rt.state.quitting && !left);
+        writer.join().expect("the writer");
+    }
+
     #[rstest]
     #[case::about(true)]
     #[case::another_opener(false)]
@@ -1590,6 +1815,7 @@ fn toggle_read_only_changes_the_connection_the_front_tab_shows() {
 
 #[test]
 fn a_session_is_never_written_before_its_read_only_label() {
+    let _file = state_file();
     let dir = tempfile::tempdir().unwrap();
     let mut rt = runtime();
     connect(&mut rt, sqlite_url(&dir));
@@ -1834,4 +2060,152 @@ fn while_the_store_is_busy(rt: &mut Runtime<App>, what: &str, action: impl FnOnc
     release.send(()).unwrap();
     writer.join().unwrap();
     wait(rt, what, |s| !s.settings.saved.saving);
+}
+
+#[test]
+fn a_session_that_could_not_be_replaced_keeps_its_read_only_label() {
+    let _file = state_file();
+    let dir = tempfile::tempdir().unwrap();
+    let url = sqlite_url(&dir);
+    let mut rt = runtime();
+    connect(&mut rt, url.clone());
+    saved_session(&mut rt, "guarded", ConnectionInfo::parse_url(&url).unwrap());
+    let key = launcher::session_key("guarded");
+    mark_read_only(&mut rt, key.clone());
+    let id = rt.state.conns[0].id;
+    let labelled = key.clone();
+    rt.update(move |s, _| {
+        // The connection is gone under the save
+        s.conns[0].handle.as_ref().expect("a handle").close();
+        crate::conns::save_session(s, id, "guarded".into());
+        assert!(s.home.meta(&labelled).read_only, "only tightened so far");
+    });
+    wait(&mut rt, "the failure", |s| {
+        s.notices
+            .items()
+            .iter()
+            .any(|n| n.title == "Couldn't save the session")
+    });
+    assert!(rt.state.home.meta(&key).read_only);
+}
+
+#[test]
+fn an_older_state_snapshot_does_not_erase_a_session_label() {
+    let _file = state_file();
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    connect(&mut rt, sqlite_url(&dir));
+    let id = rt.state.conns[0].id;
+    // A change whose write is still to run
+    rt.update(|s, _| s.prefs.change(|g| g.tray_notice_shown = true));
+    let older = rt.state.prefs.write();
+    rt.update(move |s, _| {
+        crate::conns::set_read_only(s, id, true);
+        crate::conns::save_session(s, id, "ordered".into());
+    });
+    wait(&mut rt, "the session", |s| {
+        s.home.sessions.iter().any(|x| x.name == "ordered")
+    });
+    older().unwrap();
+    let saved = dbcrust_gui_core::gui_state::GuiState::load();
+    let meta = saved.launcher.meta(&launcher::session_key("ordered"));
+    assert!(meta.is_some_and(|m| m.read_only), "{meta:?}");
+}
+
+/// A live connection Vault at `server` issued the login of, without a
+/// backend.
+fn vault_connection(rt: &mut Runtime<App>, server: Option<&str>) -> dbcrust_gui_core::ConnectionId {
+    let id = dbcrust_gui_core::ConnectionId::next();
+    let url = "vault://ro@database/app";
+    let identity = launcher::TargetIdentity::from_url(url)
+        .expect("a Vault URL")
+        .with_actual_vault_server(server);
+    rt.update(move |s, _| {
+        let summary = dbcrust_gui_core::types::ConnectionSummary {
+            id,
+            db_type: DatabaseType::PostgreSQL,
+            database: "app".into(),
+            host: "db".into(),
+            port: 5432,
+            user: "v-ro".into(),
+            display_url: url.into(),
+            label: "app".into(),
+            session_name: None,
+            read_only: false,
+        };
+        crate::conns::register(s, None, summary, Some(identity), None);
+    });
+    id
+}
+
+#[test]
+fn one_vault_path_on_two_servers_is_two_targets() {
+    let mut rt = runtime();
+    let production = vault_connection(&mut rt, Some("https://vault-a"));
+    let tab = rt.state.active_tab;
+    let target = launcher::TargetIdentity::from_url("vault://ro@database/app").unwrap();
+    let find = |rt: &Runtime<App>, server: Option<&str>| {
+        let target = target.clone().with_vault_server(server);
+        crate::conns::find_open(&rt.state, &target, false)
+    };
+    assert_eq!(find(&rt, Some("https://vault-a/")), Some(production));
+    assert_eq!(find(&rt, Some("https://vault-b")), None);
+    assert_eq!(find(&rt, None), None, "which server is not known");
+
+    rt.update(move |s, _| {
+        s.query_mut(tab).unwrap().set_text("delete from t");
+        crate::conns::disconnect(s, production);
+    });
+    vault_connection(&mut rt, Some("https://vault-b"));
+    assert!(
+        rt.state.query(tab).unwrap().conn.is_none(),
+        "another server"
+    );
+    let again = vault_connection(&mut rt, Some("https://vault-a"));
+    assert_eq!(rt.state.query(tab).unwrap().conn, Some(again));
+
+    // Not even one unknown server stands for another
+    let unknown = vault_connection(&mut rt, None);
+    assert_eq!(find(&rt, None), None, "{unknown}");
+}
+
+#[test]
+fn opening_a_query_follows_the_engine_chosen_in_the_editor() {
+    let mut rt = saved_queries_page();
+    let dir = tempfile::tempdir().unwrap();
+    connect(&mut rt, sqlite_url(&dir));
+    let conn = rt.state.conns[0].id;
+    rt.update(|s, _| {
+        saved_queries::select(s, "postgresql::beta".into());
+        let draft = s.settings.saved.editing.as_mut().unwrap();
+        draft.scope = NamedQueryScope::Global;
+        saved_queries::open_in_tab(s, "postgresql::beta");
+    });
+    let q = rt.state.query(rt.state.active_tab).unwrap();
+    assert_eq!(q.conn, Some(conn));
+}
+
+#[test]
+fn editing_a_recent_srv_connection_shows_that_it_encrypts() {
+    let url = "mongodb+srv://app@cluster.example.net/shop";
+    let mut rt = runtime();
+    rt.update(move |s, _| {
+        s.store
+            .update_recents(|config| {
+                config.add_recent_connection(
+                    url.into(),
+                    "atlas".into(),
+                    DatabaseType::MongoDB,
+                    true,
+                )
+            })
+            .expect("remember the recent");
+        crate::home::reload_from_store(s);
+        crate::home::form::edit_entry(s, &launcher::recent_key(url), false);
+    });
+    let options = &rt.state.home.form.options;
+    assert!(
+        options.contains(&("tls".into(), "true".into())),
+        "{options:?}"
+    );
 }
