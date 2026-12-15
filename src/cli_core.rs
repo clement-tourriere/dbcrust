@@ -241,62 +241,6 @@ impl Default for CliCore {
     }
 }
 
-/// SQL keywords that should never be intercepted as named query invocations.
-const SQL_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "CREATE",
-    "ALTER",
-    "DROP",
-    "EXPLAIN",
-    "WITH",
-    "SHOW",
-    "SET",
-    "BEGIN",
-    "COMMIT",
-    "ROLLBACK",
-    "GRANT",
-    "REVOKE",
-    "TRUNCATE",
-    "COPY",
-    "VACUUM",
-    "ANALYZE",
-    "DO",
-    "CALL",
-    "EXECUTE",
-    "PREPARE",
-    "DEALLOCATE",
-    "DECLARE",
-    "FETCH",
-    "CLOSE",
-    "LISTEN",
-    "NOTIFY",
-    "UNLISTEN",
-    "LOAD",
-    "REINDEX",
-    "CLUSTER",
-    "COMMENT",
-    "LOCK",
-    "RESET",
-    "DISCARD",
-    "REFRESH",
-    "IMPORT",
-    "EXPORT",
-    "MERGE",
-    "REPLACE",
-    "UPSERT",
-    "DESCRIBE",
-    "USE",
-    "KILL",
-    "PRAGMA",
-    "ATTACH",
-    "DETACH",
-    "VALUES",
-    "TABLE",
-];
-
 /// Expand a leading `~` or `~user` to the matching home directory.
 ///
 /// Only a tilde that begins the path (optionally followed by a username and a
@@ -343,30 +287,10 @@ fn resolve_named_query(
     db_type: Option<&DatabaseType>,
     session_id: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
-    let first_word = input.split_whitespace().next()?;
-
-    // Reject SQL keywords to avoid false positives
-    if SQL_KEYWORDS
-        .iter()
-        .any(|kw| kw.eq_ignore_ascii_case(first_word))
-    {
-        return None;
-    }
-
-    // Check if first word matches a named query
-    if config
-        .get_available_named_query(first_word, db_type, session_id)
-        .is_some()
-    {
-        let args: Vec<String> = input
-            .split_whitespace()
-            .skip(1)
-            .map(|s| s.to_string())
-            .collect();
-        return Some((first_word.to_string(), args));
-    }
-
-    None
+    let (name, args) = dbcrust_core::named_query::parse_call(input)?;
+    config
+        .get_available_named_query(name, db_type, session_id)
+        .map(|_| (name.to_string(), args))
 }
 
 impl CliCore {
@@ -3360,6 +3284,36 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_named_query_quoted_arguments_stay_whole() {
+        let config = make_test_config_with_query(
+            "is_applied",
+            "SELECT applied FROM m WHERE app = '$1' AND name = '$2'",
+            NamedQueryScope::Global,
+        );
+        let result = resolve_named_query(r#"is_applied "accounts core" 001"#, &config, None, None);
+        assert_eq!(
+            result,
+            Some((
+                "is_applied".to_string(),
+                vec![r#""accounts core""#.to_string(), "001".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn test_resolve_named_query_trailing_semicolon() {
+        let config = make_test_config_with_query("show_users", "SELECT 1", NamedQueryScope::Global);
+        assert_eq!(
+            resolve_named_query("show_users;", &config, None, None),
+            Some(("show_users".to_string(), vec![]))
+        );
+        assert_eq!(
+            resolve_named_query("show_users 5;", &config, None, None),
+            Some(("show_users".to_string(), vec!["5".to_string()]))
+        );
+    }
+
+    #[test]
     fn test_resolve_named_query_match_no_args() {
         let config = make_test_config_with_query(
             "show_users",
@@ -3409,7 +3363,7 @@ mod tests {
     fn test_resolve_named_query_sql_keywords_all_rejected() {
         let config =
             make_test_config_with_query("placeholder", "SELECT 1", NamedQueryScope::Global);
-        for keyword in SQL_KEYWORDS {
+        for keyword in dbcrust_core::named_query::RESERVED_FIRST_WORDS {
             let input = format!("{keyword} something");
             let result = resolve_named_query(&input, &config, None, None);
             assert_eq!(result, None, "SQL keyword '{keyword}' should be rejected");
@@ -3530,7 +3484,7 @@ mod tests {
 
     #[test]
     fn test_sql_keywords_constant_is_uppercase() {
-        for keyword in SQL_KEYWORDS {
+        for keyword in dbcrust_core::named_query::RESERVED_FIRST_WORDS {
             assert_eq!(
                 *keyword,
                 keyword.to_uppercase(),

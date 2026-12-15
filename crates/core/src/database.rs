@@ -2412,6 +2412,48 @@ fn normalize_influxdb_connection(
 }
 
 impl ConnectionInfo {
+    /// The identifier a connection is known by in per-session history and in
+    /// session-scoped saved queries: `sqlite:<file>`, `docker:<container>:<db>`,
+    /// `vault:<mount>:<database>:<role>` or `<Engine>:<host>:<port>:<user>:<db>`.
+    pub fn session_identifier(&self) -> String {
+        if self.database_type.is_file_based() {
+            if let Some(file_path) = &self.file_path {
+                format!("sqlite:{file_path}")
+            } else {
+                "sqlite:memory".to_string()
+            }
+        } else {
+            let host = self.host.as_deref().unwrap_or("localhost");
+            let port = self
+                .port
+                .unwrap_or_else(|| self.database_type.default_port().unwrap_or(0));
+            let username = self.username.as_deref().unwrap_or("unknown");
+            let database = self.database.as_deref().unwrap_or("unknown");
+
+            // Check for special cases
+            if let Some(container) = &self.docker_container {
+                format!("docker:{container}:{database}")
+            } else if let (Some(vault_mount), Some(vault_database), Some(vault_role)) = (
+                self.options.get("vault_mount"),
+                self.options.get("vault_database"),
+                self.options.get("vault_role"),
+            ) {
+                format!("vault:{vault_mount}:{vault_database}:{vault_role}")
+            } else {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    self.database_type.display_name(),
+                    host,
+                    port,
+                    username,
+                    database
+                )
+            }
+        }
+    }
+}
+
+impl ConnectionInfo {
     /// Parse a database URL into connection information
     pub fn parse_url(url_str: &str) -> Result<Self, DatabaseError> {
         debug!(
@@ -3285,6 +3327,52 @@ pub trait DatabaseClient: Send + Sync {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn session_identifier_has_one_shape_per_kind_of_connection() {
+        let host = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            host: Some("db.example.com".into()),
+            username: Some("ann".into()),
+            database: Some("shop".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            host.session_identifier(),
+            "PostgreSQL:db.example.com:5432:ann:shop"
+        );
+        let bare = ConnectionInfo::default();
+        assert_eq!(
+            bare.session_identifier(),
+            "PostgreSQL:localhost:5432:unknown:unknown"
+        );
+        let docker = ConnectionInfo {
+            docker_container: Some("pg".into()),
+            database: Some("shop".into()),
+            ..Default::default()
+        };
+        assert_eq!(docker.session_identifier(), "docker:pg:shop");
+        let mut vault = ConnectionInfo::default();
+        for (k, v) in [
+            ("vault_mount", "database"),
+            ("vault_database", "shop"),
+            ("vault_role", "reader"),
+        ] {
+            vault.options.insert(k.into(), v.into());
+        }
+        assert_eq!(vault.session_identifier(), "vault:database:shop:reader");
+        let file = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some("/tmp/a.db".into()),
+            ..Default::default()
+        };
+        assert_eq!(file.session_identifier(), "sqlite:/tmp/a.db");
+        let memory = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            ..Default::default()
+        };
+        assert_eq!(memory.session_identifier(), "sqlite:memory");
+    }
 
     #[test]
     fn test_connector_not_built_names_the_engine() {

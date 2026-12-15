@@ -795,7 +795,7 @@ impl CommandParser {
                     let name = name_parts.next().unwrap().to_string();
                     let exec_args = name_parts
                         .next()
-                        .map(|s| s.split_whitespace().map(|s| s.to_string()).collect())
+                        .map(dbcrust_core::named_query::split_args)
                         .unwrap_or_default();
                     Ok(Command::ExecuteNamedQuery {
                         name,
@@ -1886,11 +1886,21 @@ impl CommandExecutor for Command {
                     current_session_id.as_deref(),
                 ) {
                     Some(named_query) => {
-                        let mut db = database.lock().unwrap();
-                        // Apply parameter substitution
-                        let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                        // Apply parameter substitution; a wrong number of arguments
+                        // never reaches the database.
                         let final_query =
-                            crate::named_queries::process_query(&named_query.query, &args_refs);
+                            match dbcrust_core::named_query::expand(&named_query.query, args) {
+                                Ok(sql) => sql,
+                                Err(e) => {
+                                    return Ok(CommandResult::Error(e.message(
+                                        name,
+                                        &dbcrust_core::named_query::Signature::of(
+                                            &named_query.query,
+                                        ),
+                                    )));
+                                }
+                            };
+                        let mut db = database.lock().unwrap();
 
                         // Execute the query
                         match db.execute_query(&final_query).await {
@@ -3779,6 +3789,15 @@ mod tests {
             }
         );
 
+        // Quoted arguments stay whole
+        assert_eq!(
+            CommandParser::parse("\\n show \"two words\" 3").unwrap(),
+            Command::ExecuteNamedQuery {
+                name: "show".to_string(),
+                args: vec!["\"two words\"".to_string(), "3".to_string()]
+            }
+        );
+
         // Test named query execution with args
         assert_eq!(
             CommandParser::parse("\\n get_user_by_id 123").unwrap(),
@@ -4847,6 +4866,96 @@ mod tests {
     #[tokio::test]
     async fn ecopy_says_the_clipboard_is_not_compiled() {
         assert_not_compiled(run_on_sqlite(Command::CopyExplainPlan).await, "clipboard");
+    }
+
+    /// `\n name args` against a SQLite file with one saved query; the table
+    /// shows whether anything reached the database.
+    #[cfg(feature = "sqlite")]
+    async fn call_saved_query(saved: &str, args: &[&str]) -> (CommandResult, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.db");
+        std::fs::File::create(&path).unwrap();
+        let mut database = Database::from_url(&format!("sqlite://{}", path.display()), None, None)
+            .await
+            .expect("sqlite database");
+        database
+            .execute_query("CREATE TABLE pets (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .expect("create table");
+        database
+            .execute_query("INSERT INTO pets (name) VALUES ('Rex'), ('Mia')")
+            .await
+            .expect("insert");
+        let database = Arc::new(Mutex::new(database));
+        let mut config = DbCrustConfig::default();
+        config
+            .add_named_query_with_scope("saved", saved, NamedQueryScope::Global)
+            .unwrap();
+        let mut script = String::new();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut prompt = DbPrompt::new("user".to_string(), "saved.db".to_string());
+        let result = Command::ExecuteNamedQuery {
+            name: "saved".to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        }
+        .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
+        .await
+        .expect("command runs");
+        let remaining = database
+            .lock()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM pets")
+            .await
+            .expect("count")
+            .pop()
+            .map(|rows| format!("{rows:?}"))
+            .unwrap_or_default();
+        (result, remaining)
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_saved_query_with_too_few_arguments_never_reaches_the_database() {
+        let (result, remaining) =
+            call_saved_query("DELETE FROM pets WHERE name = '$1' AND id > $2", &["Rex"]).await;
+        match result {
+            CommandResult::Error(message) => assert_eq!(
+                message,
+                "saved needs 2 arguments, got 1. Usage: saved <$1> <$2>"
+            ),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert!(
+            remaining.contains('2'),
+            "both pets are still there: {remaining}"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_saved_query_with_too_many_arguments_never_reaches_the_database() {
+        let (result, remaining) = call_saved_query("DELETE FROM pets", &["x"]).await;
+        match result {
+            CommandResult::Error(message) => {
+                assert_eq!(message, "saved takes no arguments, got 1.")
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert!(
+            remaining.contains('2'),
+            "both pets are still there: {remaining}"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_quoted_argument_reaches_a_quoted_parameter_as_its_value() {
+        let (result, _) =
+            call_saved_query("SELECT id FROM pets WHERE name = '$1'", &[r#""Rex""#]).await;
+        match result {
+            CommandResult::Output(out) => assert!(out.contains('1'), "{out}"),
+            other => panic!("expected rows, got {other:?}"),
+        }
     }
 
     /// `\ddl` is not an AI feature: it works without `ai` too.

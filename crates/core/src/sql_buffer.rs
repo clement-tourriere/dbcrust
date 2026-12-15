@@ -64,6 +64,70 @@ enum ScanEvent {
     Newline,
     /// A MySQL/MariaDB executable comment opens: `/*!…*/`, `/*M!…*/`.
     ExecutableComment,
+    /// A character read while inside something other than plain SQL, and
+    /// what it is inside of (a closing quote counts as inside).
+    Inside(Region),
+}
+
+/// What a byte of SQL text belongs to ([`byte_regions`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    /// Plain SQL (an opening quote or comment marker included).
+    Code,
+    /// A `'…'` string.
+    String,
+    /// A PostgreSQL `E'…'` string (a backslash escapes).
+    EscapeString,
+    /// A `"…"` identifier.
+    DoubleQuoted,
+    /// A backtick identifier.
+    Backtick,
+    /// A `--` or `/* */` comment.
+    Comment,
+    /// The body of a `$$…$$` or `$tag$…$tag$` string.
+    DollarBody,
+}
+
+impl LexState {
+    fn region(&self) -> Region {
+        match self {
+            LexState::Normal => Region::Code,
+            LexState::SingleQuote => Region::String,
+            LexState::EscapeQuote => Region::EscapeString,
+            LexState::DoubleQuote => Region::DoubleQuoted,
+            LexState::Backtick => Region::Backtick,
+            LexState::LineComment | LexState::BlockComment(_) => Region::Comment,
+            LexState::DollarQuote(_) => Region::DollarBody,
+        }
+    }
+}
+
+/// The [`Region`] of every byte of `input` (one entry per byte), from the
+/// same state machine that splits statements.
+pub fn byte_regions(input: &str) -> Vec<Region> {
+    let mut regions = vec![Region::Code; input.len()];
+    let mut set = vec![false; input.len()];
+    scan_events(input, |at, event| {
+        let region = match event {
+            ScanEvent::Inside(region) => region,
+            ScanEvent::Code(_) | ScanEvent::Newline | ScanEvent::Semicolon => Region::Code,
+            ScanEvent::ExecutableComment => return,
+        };
+        if let Some(c) = input[at..].chars().next() {
+            for i in at..at + c.len_utf8() {
+                regions[i] = region;
+                set[i] = true;
+            }
+        }
+    });
+    // A byte the lexer read ahead (the second quote of `''`, the escaped
+    // character after a backslash) belongs with the byte before it.
+    for i in 1..regions.len() {
+        if !set[i] && regions[i - 1] != Region::Code {
+            regions[i] = regions[i - 1];
+        }
+    }
+    regions
 }
 
 /// Scan `input`, invoking `on_statement_sep` with the byte index of every
@@ -88,6 +152,8 @@ fn scan_events(input: &str, mut on: impl FnMut(usize, ScanEvent)) -> LexState {
                 ';' => on(i, ScanEvent::Semicolon),
                 _ => on(i, ScanEvent::Code(c)),
             }
+        } else {
+            on(i, ScanEvent::Inside(state.region()));
         }
         match &state {
             LexState::Normal => match c {
@@ -140,7 +206,9 @@ fn scan_events(input: &str, mut on: impl FnMut(usize, ScanEvent)) -> LexState {
                     if opened {
                         // Consume the tag and the closing '$' of the opener
                         for _ in 0..=tag.chars().count() {
-                            chars.next();
+                            if let Some((at, _)) = chars.next() {
+                                on(at, ScanEvent::Inside(Region::DollarBody));
+                            }
                         }
                         state = LexState::DollarQuote(tag);
                     }
@@ -406,6 +474,17 @@ const SMART_REGION_LIMIT: usize = 256 * 1024;
 /// understood by the parser's statement entry point, so a region holding one
 /// stays whole.
 pub fn split_statement_spans_with(buffer: &str, mode: SplitMode) -> Vec<StatementSpan> {
+    split_statement_spans_calls(buffer, mode, &|_| false)
+}
+
+/// [`split_statement_spans_with`] where a blank-line-separated piece may also
+/// be a saved-query call: `is_call` is asked for the text of each piece
+/// (which is not SQL, so the parser would refuse it).
+pub fn split_statement_spans_calls(
+    buffer: &str,
+    mode: SplitMode,
+    is_call: &dyn Fn(&str) -> bool,
+) -> Vec<StatementSpan> {
     // Regions between top-level `;`
     let mut regions: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut start = 0usize;
@@ -428,7 +507,7 @@ pub fn split_statement_spans_with(buffer: &str, mode: SplitMode) -> Vec<Statemen
         let range = trim_range(buffer, start, end);
         let pieces = match mode {
             SplitMode::Semicolons => None,
-            SplitMode::Smart(dialect) => infer_pieces(buffer, &range, dialect),
+            SplitMode::Smart(dialect) => infer_pieces(buffer, &range, dialect, is_call),
         }
         .unwrap_or_else(|| vec![range]);
         let last = pieces.len() - 1;
@@ -532,7 +611,7 @@ fn region_facts(text: &str) -> RegionFacts {
             line_blank = true;
         }
         ScanEvent::ExecutableComment => facts.executable_comment = true,
-        ScanEvent::Semicolon => {}
+        ScanEvent::Semicolon | ScanEvent::Inside(_) => {}
     });
     facts
 }
@@ -628,6 +707,7 @@ fn infer_pieces(
     buffer: &str,
     range: &std::ops::Range<usize>,
     dialect: SqlDialect,
+    is_call: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<std::ops::Range<usize>>> {
     if range.len() > SMART_REGION_LIMIT {
         return None;
@@ -662,9 +742,11 @@ fn infer_pieces(
             comments_from.get_or_insert(piece.start);
             continue;
         }
-        let statement = parse_single(&text[piece.clone()], dialect)?;
-        if !is_plain_read_query(&statement) {
-            return None;
+        if !is_call(&text[piece.clone()]) {
+            let statement = parse_single(&text[piece.clone()], dialect)?;
+            if !is_plain_read_query(&statement) {
+                return None;
+            }
         }
         let from = comments_from.take().unwrap_or(piece.start);
         pieces.push((range.start + from)..(range.start + piece.end));
@@ -812,6 +894,65 @@ mod tests {
         assert!(!is_buffer_complete(r"SELECT E'a\'"));
         assert!(is_buffer_complete(r"SELECT E'a\''"));
         assert!(is_buffer_complete(r"SELECT 'a\'"));
+    }
+
+    // ----- Saved-query calls as pieces -----
+
+    fn is_a_call(piece: &str) -> bool {
+        crate::named_query::parse_call_block(piece, &|name| {
+            matches!(name, "table_size" | "count_people")
+        })
+        .is_some()
+    }
+
+    fn with_calls(buffer: &str, mode: SplitMode) -> Vec<&str> {
+        split_statement_spans_calls(buffer, mode, &is_a_call)
+            .into_iter()
+            .map(|span| &buffer[span.range])
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case("select 1\n\ntable_size users", vec!["select 1", "table_size users"])]
+    #[case("table_size users\n\nselect 2", vec!["table_size users", "select 2"])]
+    #[case("select 1\n\ntable_size users\n\nselect 2", vec!["select 1", "table_size users", "select 2"])]
+    #[case("count_people\n\ntable_size users", vec!["count_people", "table_size users"])]
+    #[case(
+        "-- how big\ntable_size users\n\nselect 2",
+        vec!["-- how big\ntable_size users", "select 2"]
+    )]
+    fn a_call_is_a_piece_between_blank_lines(#[case] buffer: &str, #[case] want: Vec<&str>) {
+        assert_eq!(
+            with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+            want
+        );
+    }
+
+    #[test]
+    fn calls_change_nothing_without_a_call_check_or_in_semicolon_mode() {
+        let buffer = "select 1\n\ntable_size users";
+        assert_eq!(smart(buffer, SqlDialect::Generic), vec![buffer]);
+        assert_eq!(with_calls(buffer, SplitMode::Semicolons), vec![buffer]);
+    }
+
+    #[test]
+    fn an_unfinished_query_beside_a_call_stays_whole() {
+        let buffer = "select a\nfrom\n\ntable_size users";
+        assert_eq!(
+            with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+            vec![buffer]
+        );
+    }
+
+    #[test]
+    fn a_valid_statement_with_a_blank_line_stays_whole_even_with_a_call_name() {
+        // `count_people` is a saved name, but here it is a column: the region
+        // parses as one statement.
+        let buffer = "select a,\n\ncount_people\nfrom t";
+        assert_eq!(
+            with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+            vec![buffer]
+        );
     }
 
     // ----- Smart splitting -----

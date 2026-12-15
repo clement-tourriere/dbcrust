@@ -19,6 +19,7 @@ pub mod format; // Query-result and metadata rendering
 pub mod geojson_display; // GeoJSON display implementation
 pub mod json_display; // JSON display implementation
 pub mod model; // Metadata DTOs (TableDetails, ColumnInfo, …)
+pub mod named_query; // Saved queries: call parsing (`name arg "arg 2"`) and `$1`/`$*`/`$@` substitution (shared by the CLI and the desktop app)
 pub mod options; // Connection-option keys DBCrust interprets (vault, password command, hardening)
 pub mod output_format; // `-o/--format` output format enum
 pub mod password_sanitizer; // Secret redaction for URLs, options and error text

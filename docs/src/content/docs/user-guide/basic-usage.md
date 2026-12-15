@@ -707,9 +707,9 @@ Save frequently used queries with parameters:
 -- Save a parameterized query
 \ns active_users SELECT * FROM users WHERE status = '$1' AND created_at > '$2';
 
--- Use the named query
-active_users premium '2024-01-01'
-active_users trial '2024-06-01'
+-- Use the named query: one line, arguments separated by spaces
+active_users premium 2024-01-01
+active_users trial "2024-06-01 12:00"   -- quotes keep an argument with spaces together
 
 -- List all named queries
 \n
@@ -732,6 +732,21 @@ Named queries support flexible parameter substitution:
 -- All remaining parameters
 \ns search_users SELECT * FROM users WHERE name ILIKE '%$*%';
 ```
+
+Where a parameter stands decides how its argument is written:
+
+- **Inside quotes in the saved SQL** (`'$1'`, `"$1"`, `` `$1` ``): the argument is a value, taken without the quotes you typed and escaped for the quote around it. `is_applied "accounts_core" 001` fills `'$1'` as `'accounts_core'`, and `O'Brien` becomes `O''Brien`.
+- **Bare** (`$1`): the argument goes in as typed, quotes included, so `user_by_id 123` and `by_name 'John'` both work, and `$1` can be an identifier or an expression.
+- **In a comment or a dollar-quoted body** (`$$ … $$`): not a parameter; it stays as written.
+
+A call must give the arguments the query asks for. Too few or too many is an error, and nothing is sent to the database:
+
+```
+is_django_migration_applied needs 2 arguments, got 1. Usage: is_django_migration_applied <$1> <$2>
+count_people takes no arguments, got 1.
+```
+
+A name that is also the first word of SQL (`select`, `insert`, `show`, …) is always SQL, never a call.
 
 ## 🎨 Customization
 
