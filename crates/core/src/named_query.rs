@@ -78,12 +78,25 @@ pub const RESERVED_FIRST_WORDS: &[&str] = &[
 /// a call gives back `name` and no arguments. A name with a space (`Active
 /// users`), a reserved word, one starting a comment or a quote, or ending in
 /// `;` is not callable: it can only be inserted as its SQL.
+///
+/// The statement splitter must also see the name as one whole statement that
+/// leaves no string, comment or dollar-quoted body open (`aaa;bbb`, `a'b`,
+/// `a--b`, `a/*b`, `a$$b` are not callable, nor is a name with a backslash):
+/// a name that the splitter cuts or that swallows the lines after it could
+/// never be one line of a block of calls.
 pub fn is_callable_name(name: &str) -> bool {
+    use crate::sql_buffer::{SplitMode, ends_in_code, split_statement_spans_with};
     !name.is_empty()
         && !name.starts_with("--")
         && !name.starts_with("/*")
         && !name.starts_with(['"', '\''])
+        && !name.contains('\\')
         && matches!(parse_call(name), Some((n, args)) if n == name && args.is_empty())
+        && ends_in_code(name)
+        && matches!(
+            split_statement_spans_with(name, SplitMode::Semicolons).as_slice(),
+            [span] if span.range == (0..name.len())
+        )
 }
 
 /// Whether `word` is one of [`RESERVED_FIRST_WORDS`].
@@ -92,11 +105,6 @@ pub fn is_reserved(word: &str) -> bool {
         .iter()
         .any(|kw| kw.eq_ignore_ascii_case(word))
 }
-
-/// The highest `$N` that is a parameter; `$123456789` is text (a template
-/// asking for that many arguments could never be called, and the hint and
-/// the check would be built for each of them).
-pub const MAX_POSITIONAL: usize = 99;
 
 /// How many `<$N>` a hint spells out before `…`.
 pub const HINT_PLACEHOLDERS: usize = 8;
@@ -334,12 +342,15 @@ fn params(template: &str) -> Vec<Param> {
             Some(b'*') => (1, Some(Kind::All)),
             Some(b'@') => (1, Some(Kind::Rest)),
             _ if digits > 0 => {
-                let n = template[i + 1..i + 1 + digits].parse::<usize>().ok();
-                (
-                    digits,
-                    n.filter(|n| (1..=MAX_POSITIONAL).contains(n))
-                        .map(Kind::Positional),
-                )
+                // Read by arithmetic, saturating: a number of any length costs
+                // its digits and nothing more (no string, no table, no loop
+                // over its value). `$0` is text; a position nobody can fill
+                // (`$99999999999999999999999`) asks for that many arguments
+                // like any other and is refused as missing.
+                let n = rest[..digits].iter().fold(0usize, |n, d| {
+                    n.saturating_mul(10).saturating_add(usize::from(d - b'0'))
+                });
+                (digits, (n > 0).then_some(Kind::Positional(n)))
             }
             _ => (0, None),
         };
@@ -471,6 +482,98 @@ pub fn parse_call_block<'a>(
     (!calls.is_empty()).then_some(calls)
 }
 
+/// The one fail-closed check made over the exact text about to be sent to
+/// the engine, for every way of sending it (run, run all, a selection,
+/// explain, a rerun, the interactive CLI).
+///
+/// A saved query is called by a paragraph of its own: the name alone, after a
+/// blank line. An engine that is sent that text as one statement does not see
+/// two statements, it sees `delete from people returning id count_people`, a
+/// `DELETE` with an alias. So: `text` is refused, with the name of the call
+/// paragraph, when it falls in blank-line paragraphs of which one is entirely
+/// calls (`known` names) and the whole is not a read-only statement for
+/// `db_type` ([`crate::safety::check_read_only`]). That is all it asks; how
+/// the front end would have split a read is a convenience and never what
+/// stands between a write and the engine.
+///
+/// Comments of every kind and the final `;` are not text for this purpose.
+/// Where comments cannot be told from text (see
+/// [`crate::sql_buffer::without_comments`]) the raw text is judged instead,
+/// and a paragraph that begins with a known name is a call. A false refusal
+/// (a real alias after a blank line) is accepted: the message says how to
+/// fix it. One text with no known name in it is never refused, and the cost
+/// is linear in the text, with no size limit.
+///
+/// A text that is only calls is not asked here: it is expanded, not sent.
+pub fn glued_call(
+    text: &str,
+    db_type: &crate::database::DatabaseType,
+    known: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    use crate::database::DatabaseType as Db;
+    use crate::sql_buffer::{CommentStyle, without_comments};
+    let sql_family = !matches!(
+        db_type,
+        Db::MongoDB
+            | Db::Elasticsearch
+            | Db::WhiteDragon
+            | Db::Redis
+            | Db::InfluxDB
+            | Db::S3
+            | Db::DynamoDB
+            | Db::CloudWatchLogs
+    );
+    let style = CommentStyle {
+        hash: matches!(db_type, Db::MySQL | Db::ClickHouse),
+        dash_needs_blank: matches!(db_type, Db::MySQL),
+    };
+    let stripped = if sql_family {
+        without_comments(text, style)
+    } else {
+        Some(text.to_string())
+    };
+    // `certain`: the comments are gone and a call is a paragraph that is one.
+    let certain = stripped.is_some();
+    let body = stripped.as_deref().unwrap_or(text);
+    let body = body.trim_end();
+    let body = body.strip_suffix(';').unwrap_or(body).trim();
+
+    // Paragraphs: the text between lines that hold nothing but whitespace.
+    let mut paragraphs: Vec<&str> = Vec::new();
+    let mut from = 0usize;
+    let mut line_start = 0usize;
+    for line in body.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            paragraphs.push(body[from..line_start].trim());
+            from = line_start + line.len();
+        }
+        line_start += line.len();
+    }
+    paragraphs.push(body[from..].trim());
+    paragraphs.retain(|p| !p.is_empty());
+    if paragraphs.len() < 2 {
+        return None;
+    }
+
+    let call_name = |paragraph: &str| -> Option<String> {
+        if certain {
+            parse_call_block(paragraph, known).map(|calls| calls[0].0.to_string())
+        } else {
+            let first = paragraph.split_whitespace().next()?;
+            let first = first.strip_suffix(';').unwrap_or(first);
+            known(first).then(|| first.to_string())
+        }
+    };
+    let names: Vec<Option<String>> = paragraphs.iter().map(|p| call_name(p)).collect();
+    let first_call = names.iter().flatten().next()?;
+    if names.iter().all(Option::is_some) {
+        return None;
+    }
+    crate::safety::check_read_only(body, db_type)
+        .is_err()
+        .then(|| first_call.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +651,19 @@ mod tests {
     #[case("/*x", false)]
     #[case("\"quoted", false)]
     #[case("name;", false)]
+    #[case("aaa;bbb", false)]
+    #[case(";", false)]
+    #[case("a'b", false)]
+    #[case("a\"b", false)]
+    #[case("a`b", false)]
+    #[case("a--b", false)]
+    #[case("a/*b", false)]
+    #[case("a$$b", false)]
+    #[case("a$t$b", false)]
+    #[case("a\\b", false)]
+    #[case("a\nb", false)]
+    #[case("a\rb;", false)]
+    #[case("a#b", true)]
     fn is_callable_name_means_typing_it_calls_that_query(#[case] name: &str, #[case] want: bool) {
         assert_eq!(is_callable_name(name), want, "{name:?}");
     }
@@ -560,18 +676,46 @@ mod tests {
         assert_eq!(split_args(text), args(want), "{text:?}");
     }
 
+    /// v0.40.0 filled any `$N`; only what is shown is bounded.
     #[test]
-    fn a_huge_placeholder_is_text_and_the_hint_stays_short() {
-        let template = "select $123456789, $99, $100";
+    fn placeholders_above_99_are_filled_and_only_the_hint_is_bounded() {
+        let template = "select $1, $99, $100, $250";
         let signature = Signature::of(template);
-        assert_eq!(signature.positional, 99);
+        assert_eq!(signature.positional, 250);
         let hint = signature.hint();
         assert!(hint.len() < 80, "{hint}");
         assert!(hint.ends_with('…'), "{hint}");
-        assert_eq!(Signature::of("select $123456789").positional, 0);
-        let many = vec!["1".to_string(); 99];
-        let sql = expand(template, &many).unwrap();
-        assert_eq!(sql, "select $123456789, 1, $100");
+        let many: Vec<String> = (1..=250).map(|n| n.to_string()).collect();
+        assert_eq!(expand(template, &many).unwrap(), "select 1, 99, 100, 250");
+        assert_eq!(expand("select $100", &many[..100]).unwrap(), "select 100");
+    }
+
+    /// A position that is not filled behaves like a missing `$5`: an error,
+    /// never SQL with the `$N` left in it.
+    #[test]
+    fn an_unfilled_position_is_a_missing_argument_however_large() {
+        let few = vec!["x".to_string(); 99];
+        assert_eq!(
+            expand("select $1, $100", &few),
+            Err(CallError::Missing {
+                needed: 100,
+                given: 99
+            })
+        );
+        let digits = "9".repeat(2_000_000);
+        let template = format!("select ${digits}");
+        assert_eq!(Signature::of(&template).positional, usize::MAX);
+        assert!(matches!(
+            expand(&template, &few),
+            Err(CallError::Missing { given: 99, .. })
+        ));
+        assert_eq!(
+            Signature::of(&template).hint().len(),
+            "<$1> <$2> <$3> <$4> <$5> <$6> <$7> <$8> …".len()
+        );
+        // `$0` and a run of zeros are text.
+        assert_eq!(Signature::of("select $0, $0000").positional, 0);
+        assert_eq!(expand("select $0", &[]).unwrap(), "select $0");
     }
 
     #[test]
@@ -581,9 +725,9 @@ mod tests {
             vec!["$1", "$2", "$10"]
         );
         assert_eq!(parameters("select $*, $@"), vec!["$*", "$@"]);
-        // Text, not parameters: a comment, a dollar-quoted body, a huge number.
+        // Text, not parameters: a comment, a dollar-quoted body, `$0`.
         assert_eq!(
-            parameters("select $1 -- $2\n, $$ $3 $$, $123456789, '$4'"),
+            parameters("select $1 -- $2\n, $$ $3 $$, $0, '$4'"),
             vec!["$1", "$4"]
         );
         assert!(parameters("select 1").is_empty());
@@ -877,5 +1021,154 @@ mod tests {
         assert_eq!(names(""), None);
         let calls = parse_call_block("a \"x y\" 3", &known).unwrap();
         assert_eq!(calls[0].1, args(&[r#""x y""#, "3"]));
+    }
+
+    // -- glued_call: the one write check over the text about to be sent ------
+
+    fn glued(text: &str, db: &crate::database::DatabaseType) -> Option<String> {
+        glued_call(text, db, &|name| name == "count_people" || name == "aaa")
+    }
+
+    fn engines() -> Vec<crate::database::DatabaseType> {
+        use crate::database::DatabaseType as Db;
+        vec![
+            Db::PostgreSQL,
+            Db::SQLite,
+            Db::MySQL,
+            Db::ClickHouse,
+            Db::SqlServer,
+            Db::Redshift,
+            Db::LibSql,
+            Db::DuckDB,
+        ]
+    }
+
+    /// Everything Astra found, and the same with other spellings. Each is a
+    /// write with a call paragraph after a blank line: one statement for the
+    /// engine (`returning id count_people`), refused for every engine.
+    #[rstest]
+    #[case("delete from people returning id\n\ncount_people")]
+    #[case("delete from people returning id\n\n/* note */\n\ncount_people")]
+    #[case("delete from people returning id\n\n/*! note */\n\ncount_people")]
+    #[case("delete from people returning id\n\n/*M! note */\n\ncount_people")]
+    #[case("delete from people returning id\n\ncount_people; -- note")]
+    #[case("delete from people returning id\n\ncount_people;")]
+    #[case("-- a\ndelete from people returning id -- b\n\n-- c\ncount_people -- d")]
+    #[case("delete from people returning id\r\n\r\ncount_people")]
+    #[case("delete from people returning id\n\r\ncount_people")]
+    #[case("delete from people returning id\n\t \ncount_people")]
+    #[case("delete from people returning id\n\u{a0}\ncount_people")]
+    #[case("delete from people returning id\n\u{2003}\n\n\ncount_people")]
+    #[case("DELETE FROM people RETURNING id\n\ncount_people")]
+    #[case("count_people\n\ndelete from people")]
+    #[case("update people set a = 1\n\ncount_people")]
+    #[case("insert into t values (1)\n\ncount_people")]
+    #[case("with d as (delete from people returning id) select * from d\n\ncount_people")]
+    #[case("create table t2 as select 1\n\ncount_people")]
+    #[case("drop table people\n\ncount_people\n\naaa")]
+    #[case("delete from people\n\n/* a /* nested */ */\n\ncount_people")]
+    #[case("delete from people\n\n/* open\n\ncount_people")]
+    #[case("delete from people where a = 'x\n\ncount_people")]
+    #[case("delete from people -- it's\n\ncount_people")]
+    #[case("delete from people where a = '\\'\n\ncount_people")]
+    #[case("delete from people /* \n\n */\n\ncount_people")]
+    fn a_write_next_to_a_call_paragraph_is_refused(#[case] text: &str) {
+        for db in engines() {
+            assert!(glued(text, &db).is_some(), "{db:?}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_write_followed_by_a_huge_blank_line_is_still_refused() {
+        // 262,144 spaces: past the size the paragraph judging used to read.
+        for n in [0, 262_143, 262_144, 262_145, 4_000_000] {
+            let text = format!(
+                "delete from people returning id\n{}\ncount_people",
+                " ".repeat(n)
+            );
+            assert_eq!(
+                glued(&text, &crate::database::DatabaseType::PostgreSQL).as_deref(),
+                Some("count_people"),
+                "{n} spaces"
+            );
+        }
+    }
+
+    /// `#` is a comment for MySQL and ClickHouse only, and `--` needs a blank
+    /// after it in MySQL.
+    #[test]
+    fn comments_are_read_the_way_of_the_engine() {
+        use crate::database::DatabaseType as Db;
+        let hash = "delete from people # note\n\ncount_people";
+        let hash_para = "delete from people\n\n# note\n\ncount_people";
+        for db in [Db::MySQL, Db::ClickHouse, Db::PostgreSQL, Db::SQLite] {
+            assert!(glued(hash, &db).is_some(), "{db:?}");
+            assert!(glued(hash_para, &db).is_some(), "{db:?}");
+        }
+        // The read next to a call still passes where the comment is real.
+        assert_eq!(glued("select 1 # note\n\ncount_people", &Db::MySQL), None);
+        assert_eq!(
+            glued("select 1 -- note\n\ncount_people", &Db::PostgreSQL),
+            None
+        );
+        // MySQL: `--x` is not a comment, so the write behind it is read.
+        assert!(
+            glued(
+                "select 1 --x\n delete from people\n\ncount_people",
+                &Db::MySQL
+            )
+            .is_some()
+        );
+    }
+
+    /// What is allowed: a read next to a call, one paragraph, only calls, no
+    /// known name, a name the check does not know.
+    #[rstest]
+    #[case("select 1\n\ncount_people")]
+    #[case("select 1 -- note\n\n-- more\ncount_people;")]
+    #[case("count_people")]
+    #[case("delete from people")]
+    #[case("delete from people\n\nreturning id")]
+    #[case("count_people\n\naaa")]
+    #[case("count_people\n\n-- note\n\naaa; -- last")]
+    #[case("delete from people returning id\n\nother_name")]
+    #[case("")]
+    #[case("   \n\n  ")]
+    fn reads_single_paragraphs_and_calls_alone_are_not_refused(#[case] text: &str) {
+        for db in engines() {
+            assert_eq!(glued(text, &db), None, "{db:?}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_when_no_saved_query_is_known() {
+        let none = |_: &str| false;
+        let text = "delete from people returning id\n\ncount_people";
+        assert_eq!(
+            glued_call(text, &crate::database::DatabaseType::PostgreSQL, &none),
+            None
+        );
+    }
+
+    #[test]
+    fn the_engines_without_sql_are_judged_by_their_own_classifier() {
+        use crate::database::DatabaseType as Db;
+        assert!(glued("set k v\n\ncount_people", &Db::Redis).is_some());
+        assert_eq!(glued("get k\n\ncount_people", &Db::Redis), None);
+    }
+
+    /// Where the comments cannot be told from text, the raw text is judged and
+    /// a paragraph starting with a known name is a call.
+    #[test]
+    fn when_comments_cannot_be_read_the_raw_text_is_judged() {
+        let db = crate::database::DatabaseType::PostgreSQL;
+        assert!(
+            glued(
+                "delete from people where a = 'x\\'\n\ncount_people -- why",
+                &db
+            )
+            .is_some()
+        );
+        assert!(glued("delete from people /* unterminated\n\ncount_people", &db).is_some());
     }
 }
