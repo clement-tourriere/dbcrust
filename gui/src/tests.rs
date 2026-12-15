@@ -6,6 +6,8 @@
 use crate::app::{self, App};
 use crate::query::{Outcome, Output};
 use crate::tabs::TabKind;
+use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
+use dbcrust_gui_core::launcher;
 use dbcrust_gui_core::{ConnectRequest, GuiError, TabId};
 use rune::{Env, Runtime};
 use std::sync::Arc;
@@ -386,6 +388,104 @@ fn editing_the_form_cancels_the_attempt_it_started() {
         Instant::now() > until
     });
     assert!(rt.state.conns.is_empty());
+}
+
+/// Save `url` as the session `name` and list it.
+fn saved_session(rt: &mut Runtime<App>, name: &str, info: ConnectionInfo) {
+    let name = name.to_string();
+    rt.update(move |s, _| {
+        s.store
+            .update_sessions(|config| config.save_session_from_connection_info(&name, &info))
+            .expect("save the session");
+        crate::home::reload_from_store(s);
+    });
+}
+
+fn mark_read_only(rt: &mut Runtime<App>, key: String) {
+    rt.update(move |s, _| {
+        let mut meta = s.home.meta(&key);
+        meta.read_only = true;
+        crate::home::set_meta(s, meta);
+    });
+}
+
+#[test]
+fn the_palette_connects_entries_with_their_own_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = sqlite_url(&dir);
+    let mut rt = runtime();
+    saved_session(&mut rt, "audit", ConnectionInfo::parse_url(&url).unwrap());
+    mark_read_only(&mut rt, launcher::session_key("audit"));
+    // A search that hides the entry does not change what the palette opens
+    rt.update(|s, _| s.home.search.replace_text("nothing matches this"));
+    rt.update(|s, tx| crate::palette::run_label(s, "Connect to audit", tx));
+    wait(&mut rt, "the session", |s| s.conns.len() == 1);
+    assert!(
+        rt.state.conns[0].summary.read_only,
+        "the session is read-only"
+    );
+
+    // And a recent connection the same way
+    let recent = format!("sqlite:///{}", &url["sqlite://".len()..]);
+    let added = recent.clone();
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| {
+        crate::conns::disconnect(s, id);
+        s.store
+            .update_recents(|config| {
+                config.add_recent_connection(
+                    added,
+                    "the file".into(),
+                    dbcrust_gui_core::DatabaseType::SQLite,
+                    true,
+                )
+            })
+            .expect("remember the recent");
+        crate::home::reload_from_store(s);
+    });
+    wait(&mut rt, "the disconnect", |s| s.conns.is_empty());
+    mark_read_only(&mut rt, launcher::recent_key(&recent));
+    rt.update(|s, tx| crate::palette::run_label(s, "Connect to the file", tx));
+    wait(&mut rt, "the recent connection", |s| s.conns.len() == 1);
+    assert!(
+        rt.state.conns[0].summary.read_only,
+        "the recent is read-only"
+    );
+}
+
+#[test]
+fn a_docker_session_finds_its_open_connection() {
+    let mut rt = runtime();
+    let target = dbcrust_gui_core::dbcrust_docker::docker::DockerTarget::parse("docker://pg")
+        .expect("a container");
+    saved_session(&mut rt, "local-pg", target.to_connection_info());
+    let pin = launcher::current_docker_pin();
+    assert!(pin.is_some(), "the current Docker context resolves");
+    let id = dbcrust_gui_core::ConnectionId::next();
+    rt.update(move |s, _| {
+        // As a live connection records it: with the daemon it went through
+        let identity = launcher::TargetIdentity::container("pg", pin.as_deref());
+        let summary = dbcrust_gui_core::types::ConnectionSummary {
+            id,
+            db_type: dbcrust_gui_core::DatabaseType::PostgreSQL,
+            database: String::new(),
+            host: "pg".into(),
+            port: 5432,
+            user: String::new(),
+            display_url: "docker://pg".into(),
+            label: "pg".into(),
+            session_name: None,
+            read_only: false,
+        };
+        crate::conns::register(s, None, summary, Some(identity), None);
+        crate::tabs::show_home(s);
+        crate::home::connect_key(s, &launcher::session_key("local-pg"), None);
+    });
+    wait(&mut rt, "the open connection's tab", |s| {
+        !matches!(s.tab(s.active_tab).map(|t| &t.kind), Some(TabKind::Home))
+            || !s.home.attempts.is_empty()
+    });
+    assert!(rt.state.home.attempts.is_empty(), "no second connection");
 }
 
 #[test]

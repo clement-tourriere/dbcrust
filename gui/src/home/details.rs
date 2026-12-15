@@ -35,6 +35,9 @@ pub fn live_for(s: &App, key: &str) -> Option<ConnectionId> {
             TargetIdentity::container(&containers.get(i)?.name, pin.as_deref())
         }
     };
+    // Docker sessions and recents open on the current context's daemon
+    let pin = s.home.daemon.as_ref().and_then(launcher::daemon_pin);
+    let identity = identity.with_docker_daemon(pin.as_deref());
     s.conns
         .iter()
         .find(|c| c.identity.as_ref() == Some(&identity))

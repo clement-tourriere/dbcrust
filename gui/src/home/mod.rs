@@ -99,10 +99,14 @@ impl Home {
     }
 
     pub fn listing(&self) -> Listing {
+        self.listing_of(self.filter, self.search.text.trim())
+    }
+
+    fn listing_of(&self, filter: Filter, query: &str) -> Listing {
         let now = chrono::Utc::now().timestamp();
         launcher::build_listing(
-            self.filter,
-            self.search.text.trim(),
+            filter,
+            query,
             &Sources {
                 sessions: &self.sessions,
                 recents: &self.recents,
@@ -121,8 +125,11 @@ impl Home {
 
     /// The environment a target was labelled with on this page.
     pub fn env_for(&self, identity: &TargetIdentity) -> Option<EnvTag> {
+        // A saved Docker target opens on whichever daemon is current: the
+        // one `identity` went through
+        let daemon = identity.docker_daemon();
         for (name, id) in &self.session_identities {
-            if id == identity {
+            if id.clone().with_docker_daemon(daemon) == *identity {
                 if let Some(tag) = self
                     .launcher
                     .meta(&launcher::session_key(name))
@@ -133,7 +140,11 @@ impl Home {
             }
         }
         for r in &self.recents {
-            if TargetIdentity::from_url(&r.url).as_ref() == Some(identity) {
+            if TargetIdentity::from_url(&r.url)
+                .map(|id| id.with_docker_daemon(daemon))
+                .as_ref()
+                == Some(identity)
+            {
                 if let Some(tag) = self
                     .launcher
                     .meta(&launcher::recent_key(&r.url))
@@ -290,47 +301,63 @@ pub struct Plan {
     pub subject: String,
 }
 
+/// How to connect the entry `key`, listed or not (a search or the list's
+/// de-duplication may hide it from the page).
 pub fn plan_for(s: &App, key: &str, read_only: bool) -> Option<Plan> {
-    let listing = s.home.listing();
-    let entry = listing.entry(key)?;
-    let (request, identity) = match entry.source {
-        Source::Session(i) => {
-            let session = s.home.sessions.get(i)?;
-            let identity = s.store.read(|c| {
-                c.get_session(&session.name)
-                    .map(TargetIdentity::from_session)
-            });
-            (ConnectRequest::session(session.name.clone()), identity)
-        }
-        Source::Recent(i) => {
-            let recent = s.home.recents.get(i)?.clone();
-            let identity = TargetIdentity::from_url(&recent.url);
-            (ConnectRequest::recent(recent), identity)
-        }
-        Source::Docker(i) => {
-            let DockerListState::Ready { containers, .. } = &s.home.docker else {
-                return None;
-            };
-            let container = containers.get(i)?;
-            if !container.running {
-                return None;
-            }
-            let pin = s.home.daemon.as_ref().and_then(launcher::daemon_pin);
-            let request = match &s.home.daemon {
-                Some(d) => d.connect_request(&container.name),
-                None => ConnectRequest::url(container.connection_url()),
-            };
-            (
-                request,
-                Some(TargetIdentity::container(&container.name, pin.as_deref())),
-            )
-        }
+    let session = s
+        .home
+        .sessions
+        .iter()
+        .find(|x| launcher::session_key(&x.name) == key);
+    let recent = s
+        .home
+        .recents
+        .iter()
+        .find(|r| launcher::recent_key(&r.url) == key);
+    let (request, identity, subject) = if let Some(session) = session {
+        let identity = s.store.read(|c| {
+            c.get_session(&session.name)
+                .map(TargetIdentity::from_session)
+        });
+        (
+            ConnectRequest::session(session.name.clone()),
+            identity,
+            session.name.clone(),
+        )
+    } else if let Some(recent) = recent {
+        (
+            ConnectRequest::recent(recent.clone()),
+            TargetIdentity::from_url(&recent.url),
+            recent.display_name.clone(),
+        )
+    } else {
+        let DockerListState::Ready { containers, .. } = &s.home.docker else {
+            return None;
+        };
+        let container = containers
+            .iter()
+            .find(|c| c.running && launcher::docker_key(&c.name) == key)?;
+        let pin = s.home.daemon.as_ref().and_then(launcher::daemon_pin);
+        let request = match &s.home.daemon {
+            Some(d) => d.connect_request(&container.name),
+            None => ConnectRequest::url(container.connection_url()),
+        };
+        (
+            request,
+            Some(TargetIdentity::container(&container.name, pin.as_deref())),
+            container.name.clone(),
+        )
     };
+    let subject = s
+        .home
+        .listing_of(Filter::All, "")
+        .entry(key)
+        .map_or(subject, |entry| entry.title.clone());
     let vault_addr = s.home.vault_addr.clone();
     Some(Plan {
         request: request.read_only(read_only).vault_addr(vault_addr),
         identity,
-        subject: entry.title.clone(),
+        subject,
     })
 }
 
@@ -348,6 +375,27 @@ pub fn connect_key(s: &mut App, key: &str, read_only: Option<bool>) {
     let Some(plan) = plan_for(s, key, read_only) else {
         return;
     };
+    let key = key.to_string();
+    let env = meta.env_tag();
+    if plan
+        .identity
+        .as_ref()
+        .is_some_and(TargetIdentity::needs_docker_daemon)
+    {
+        // Reads the Docker configuration files: not on the UI thread
+        s.tasks
+            .blocking(launcher::current_docker_pin, move |s, pin, _| {
+                let mut plan = plan;
+                plan.identity = plan.identity.map(|i| i.with_docker_daemon(pin.as_deref()));
+                open_or_connect(s, key, plan, read_only, env);
+            });
+    } else {
+        open_or_connect(s, key, plan, read_only, env);
+    }
+}
+
+/// Show the open connection on the plan's target and mode, else connect.
+fn open_or_connect(s: &mut App, key: String, plan: Plan, read_only: bool, env: Option<EnvTag>) {
     if let Some(identity) = &plan.identity {
         if let Some(id) = crate::conns::find_open(s, identity, read_only) {
             crate::tabs::open_workspace(s, id);
@@ -357,12 +405,36 @@ pub fn connect_key(s: &mut App, key: &str, read_only: Option<bool>) {
     attempts::start(
         s,
         AttemptKind::Connect,
-        key.to_string(),
+        key,
         plan.subject,
         plan.request,
         plan.identity,
-        meta.env_tag(),
+        env,
     );
+}
+
+/// Connect a list entry from outside the page (palette, tray menu): exactly
+/// that entry with its own preferences, shown on the page when it is listed.
+pub fn connect_entry(s: &mut App, key: &str) {
+    if s.home.listing_of(Filter::All, "").entry(key).is_some() {
+        crate::tabs::show_home(s);
+        if s.home.listing().entry(key).is_none() {
+            s.home.filter = Filter::All;
+            s.home.search.replace_text("");
+        }
+        select(s, key.to_string());
+    }
+    connect_key(s, key, None);
+}
+
+/// [`connect_entry`] for the recent connection stored as `url`.
+pub fn connect_recent(s: &mut App, url: &str) {
+    connect_entry(s, &launcher::recent_key(url));
+}
+
+/// Whether the page has a row for `key`, whatever is filtered or searched.
+pub(crate) fn is_listed(s: &App, key: &str) -> bool {
+    s.home.listing_of(Filter::All, "").entry(key).is_some()
 }
 
 pub fn test_key(s: &mut App, key: &str) {

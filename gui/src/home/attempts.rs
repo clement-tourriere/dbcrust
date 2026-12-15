@@ -209,6 +209,13 @@ fn finish(
                 .strip_prefix("Connection failed: ")
                 .unwrap_or(&message)
                 .to_string();
+            // A recent the list does not show has no panel to fail in
+            if target.starts_with("recent:") && !super::is_listed(s, target) {
+                let subject = s.home.attempts.remove(pos).subject;
+                s.notices
+                    .error(format!("Couldn't connect to {subject}"), message);
+                return;
+            }
             s.home.attempts[pos].state = State::Failed {
                 message,
                 docker: failure.docker,

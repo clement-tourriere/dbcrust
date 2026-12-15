@@ -437,6 +437,16 @@ impl TargetIdentity {
     pub fn is_docker(&self) -> bool {
         self.scheme == "docker"
     }
+
+    /// The daemon pin of a container identity.
+    pub fn docker_daemon(&self) -> Option<&str> {
+        self.daemon.as_deref()
+    }
+
+    /// A container identity that does not say which daemon yet.
+    pub fn needs_docker_daemon(&self) -> bool {
+        self.is_docker() && self.daemon.is_none()
+    }
 }
 
 /// The daemon the current Docker context selects, as a pin comparable with
