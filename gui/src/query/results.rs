@@ -63,8 +63,11 @@ pub fn view(
         .w_full()
         .grow(1.0)
         .min_h(super::editor::MIN_RESULTS)
-        .fill(surf.panel)
-        .child(body);
+        .fill(surf.panel);
+    if let Some(f) = &q.failed {
+        panel = panel.child(failure_banner(tab, f, Kept::Previous, k));
+    }
+    panel = panel.child(body);
     // A run over previous output: keep it on screen, dimmed, under a bar.
     if let (Some(r), false) = (&q.running, matches!(q.output, Output::Nothing)) {
         panel = col()
@@ -408,13 +411,23 @@ fn stale_banner(_s: &App, q: &QueryTab, k: &Kit, what: &str) -> El {
         )
 }
 
-fn failure_banner(tab: TabId, f: &Failure, kept: usize, k: &Kit) -> El {
+/// What is shown under a failure's banner.
+#[derive(Clone, Copy)]
+enum Kept {
+    /// The results of the run before: this one produced nothing.
+    Previous,
+    /// This many statements of the batch completed.
+    Completed(usize),
+}
+
+fn failure_banner(tab: TabId, f: &Failure, kept: Kept, k: &Kit) -> El {
     let c = &k.c;
     let copy = error_copy(&f.error);
     let (ink, fill, _) = tone_colors(k, copy.tone);
     let note = match kept {
-        1 => "Showing the results of the statement that completed".to_string(),
-        n => format!("Showing the results of the {n} statements that completed"),
+        Kept::Previous => "Showing the previous results".to_string(),
+        Kept::Completed(1) => "Showing the results of the statement that completed".to_string(),
+        Kept::Completed(n) => format!("Showing the results of the {n} statements that completed"),
     };
     let message = f.error.to_string();
     let to_copy = message.clone();
@@ -466,10 +479,11 @@ fn failure_banner(tab: TabId, f: &Failure, kept: usize, k: &Kit) -> El {
             &icons::X,
             "Dismiss",
             move |s: &mut App, _| {
-                if let Some(q) = s.query_mut(tab) {
-                    if let Output::Results { failure, .. } = &mut q.output {
-                        *failure = None;
-                    }
+                let Some(q) = s.query_mut(tab) else { return };
+                match (kept, &mut q.output) {
+                    (Kept::Previous, _) => q.failed = None,
+                    (_, Output::Results { failure, .. }) => *failure = None,
+                    _ => {}
                 }
             },
         ))
@@ -686,7 +700,7 @@ fn results_body(
         .child(bar)
         .child(widgets::rule(k));
     if let Some(f) = failure {
-        body = body.child(failure_banner(tab, f, outcomes.len(), k));
+        body = body.child(failure_banner(tab, f, Kept::Completed(outcomes.len()), k));
     } else {
         body = body.child(stale_banner(s, q, k, "results"));
     }

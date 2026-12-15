@@ -7,7 +7,7 @@ use super::{Failure, Outcome, Output, QueryTab, RunKind, Running};
 use crate::app::App;
 use crate::tabs::TabKind;
 use dbcrust_gui_core::history::{HistoryEntry, HistoryOutcome};
-use dbcrust_gui_core::{GuiError, RequestId, TabId};
+use dbcrust_gui_core::{ConnectionId, GuiError, RequestId, TabId};
 use rune::Tx;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +144,7 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
     q.generation += 1;
     let generation = q.generation;
     q.completion.close();
+    q.failed = None;
     q.running = Some(Running {
         kind,
         started: Instant::now(),
@@ -166,7 +167,6 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                         return;
                     };
                     q.running = None;
-                    q.ran = Some((text, Some(conn)));
                     let (outcome, elapsed) = match &result {
                         Ok(raw) => (HistoryOutcome::Ok, raw.elapsed),
                         Err(e) if e.is_cancelled() => (HistoryOutcome::Cancelled, Duration::ZERO),
@@ -176,12 +176,14 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                         Ok(raw) => {
                             q.plan = super::explain::PlanState::for_raw(&raw);
                             q.output = Output::Plan(Arc::new(raw));
+                            q.ran = Some((text, Some(conn)));
                         }
                         Err(error) => {
-                            q.output = Output::Failed(Failure {
+                            let failure = Failure {
                                 error,
                                 sql: sql.clone(),
-                            })
+                            };
+                            fail(q, failure, (text, Some(conn)));
                         }
                     }
                     s.history.push(HistoryEntry::finished(
@@ -269,22 +271,49 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                         return;
                     };
                     q.running = None;
-                    q.ran = Some((text, Some(conn)));
-                    finish(q, outcomes, failure, total);
+                    finish(q, outcomes, failure, total, (text, Some(conn)));
                 });
         }
     }
 }
 
-fn finish(q: &mut QueryTab, outcomes: Vec<Outcome>, failure: Option<Failure>, total: Duration) {
-    q.inspect_row = None;
+/// A run that produced nothing: earlier results stay on screen, still marked
+/// with what they came from, and the error shows above them.
+fn fail(q: &mut QueryTab, failure: Failure, ran: (String, Option<ConnectionId>)) {
+    match &mut q.output {
+        Output::Results { failure: old, .. } => {
+            *old = None;
+            q.failed = Some(failure);
+        }
+        Output::Plan(_) => q.failed = Some(failure),
+        Output::Nothing | Output::Failed(_) => {
+            q.inspect_row = None;
+            q.output = Output::Failed(failure);
+            q.ran = Some(ran);
+        }
+    }
+}
+
+fn finish(
+    q: &mut QueryTab,
+    outcomes: Vec<Outcome>,
+    failure: Option<Failure>,
+    total: Duration,
+    ran: (String, Option<ConnectionId>),
+) {
     if outcomes.is_empty() {
         match failure {
-            Some(f) => q.output = Output::Failed(f),
-            None => q.output = Output::Nothing,
+            Some(f) => fail(q, f, ran),
+            None => {
+                q.inspect_row = None;
+                q.output = Output::Nothing;
+                q.ran = Some(ran);
+            }
         }
         return;
     }
+    q.inspect_row = None;
+    q.ran = Some(ran);
     // Show the last statement that returned rows.
     let shown = outcomes
         .iter()

@@ -99,6 +99,9 @@ pub struct QueryTab {
     pub renaming: Option<TextEdit>,
     pub running: Option<Running>,
     pub output: Output,
+    /// The last run failed and produced nothing: `output` (and `ran`) are
+    /// still those of the run before.
+    pub failed: Option<Failure>,
     /// The text and connection the output came from (stale when they differ).
     pub ran: Option<(String, Option<ConnectionId>)>,
     pub target: Option<SaveTarget>,
@@ -141,6 +144,7 @@ impl QueryTab {
             renaming: None,
             running: None,
             output: Output::Nothing,
+            failed: None,
             ran: None,
             target: None,
             saved_text: None,

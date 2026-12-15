@@ -137,10 +137,26 @@ fn a_failing_statement_stops_the_batch_and_keeps_what_completed() {
     assert!(matches!(f.error, GuiError::Query(_)), "{:?}", f.error);
     assert!(f.sql.contains("nope"));
 
-    // A single failing statement is a full error page.
+    // A run that produces nothing keeps the results, still marked as coming
+    // from the text that made them, and says why above them.
     run_all(&mut rt, tab, "select nope from t;");
+    let q = rt.state.query(tab).unwrap();
+    assert!(matches!(q.output, Output::Results { .. }), "{:?}", q.output);
+    assert!(q.is_stale());
+    assert!(q.failed.as_ref().is_some_and(|f| f.sql.contains("nope")));
+    assert!(rt.find("failure-banner").is_some());
+
+    // With nothing to keep, a failure is a full error page.
+    rt.update(move |s, _| {
+        crate::tabs::open_query(s, None, None, String::new());
+        let conn = s.conns[0].id;
+        let other = s.active_tab;
+        s.query_mut(other).unwrap().conn = Some(conn);
+    });
+    let other = rt.state.active_tab;
+    run_all(&mut rt, other, "select nope from t;");
     assert!(matches!(
-        rt.state.query(tab).unwrap().output,
+        rt.state.query(other).unwrap().output,
         Output::Failed(_)
     ));
     assert!(rt.find("error").is_some());
