@@ -215,7 +215,7 @@ Guides: [Python API](https://clement-tourriere.github.io/dbcrust/python-api/over
 
 ## Desktop GUI
 
-A native, GPU-accelerated desktop app built with [GPUI Kit](https://gpui-kit.com), pure Rust on the same core as the CLI (built from source for now). See the [GUI guide](https://clement-tourriere.github.io/dbcrust/user-guide/gui/).
+A native, GPU-rendered desktop app built with [Rune](https://github.com/anomalyco/rune) in the OpenCode design language, pure Rust on the same core as the CLI (built from source for now). See the [GUI guide](https://clement-tourriere.github.io/dbcrust/user-guide/gui/).
 
 ![DBCrust desktop app](docs/public/screenshots/gui-query.png)
 
@@ -224,8 +224,8 @@ A native, GPU-accelerated desktop app built with [GPUI Kit](https://gpui-kit.com
 - **Edit:** a SQL editor with schema-aware completion (aliases and CTEs resolved). Run the statement under the caret, run all, really cancel, format, keep history, and use named queries and `.sql` files.
 - **Results:** a virtualized results grid with distinct NULLs and numeric sorting, copy/export as CSV, TSV, JSON or Markdown, and a row inspector.
 - **Plans:** an EXPLAIN visualizer with plan tree, cost shares, row-estimate checks and recommendations.
-- **Navigate:** a command palette (`⌘K`), native menus, full keyboard shortcuts, light/dark themes following the OS plus bundled themes, and drafts that are autosaved and restored.
-- **Stays at hand:** closing the window keeps DBCrust in the menu bar / system tray with its connections and running queries; reopen or connect from there.
+- **Navigate:** a command palette (`⌘K`), a native macOS menu bar built from the same command catalogue, full keyboard shortcuts, light and dark themes that follow the OS, and drafts that are autosaved and restored.
+- **Stays at hand:** closing the window keeps DBCrust in the macOS menu bar, the Windows notification area or the Linux system tray, with its connections and running queries; reopen or connect from there.
 
 <p>
   <img src="docs/public/screenshots/gui-home.png" alt="Connect page" width="49%">
@@ -234,7 +234,7 @@ A native, GPU-accelerated desktop app built with [GPUI Kit](https://gpui-kit.com
 
 ```bash
 mise run gui:dev                       # run the app
-mise run gui:build                     # optimised build (target/gui-release/dbcrust-gui)
+mise run gui:build                     # optimised build (gui/target/gui-release/dbcrust-gui)
 mise run gui:bundle                    # macOS DBCrust.app
 ```
 
@@ -282,7 +282,7 @@ src/                Rust core — CLI, REPL, database backends, AI assistant
 ├── commands.rs     backslash command system (enum + strum)
 ├── database_*.rs   per-database implementations
 └── explain_tui/    interactive EXPLAIN visualizer (ratatui)
-gui/                desktop app (GPUI Kit) — core/ is the GPUI-free backend
+gui/                desktop app (Rune), its own Cargo workspace — core/ is the backend, with no UI framework
 python/             Python bindings (PyO3 + maturin) and Django integration
 docs/               documentation site (Astro Starlight)
 ```

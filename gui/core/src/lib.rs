@@ -1,5 +1,5 @@
-//! Backend of the DBCrust desktop app. No GPUI here: everything in this
-//! crate is plain Rust, unit-tested with `cargo test -p dbcrust-gui-core`
+//! Backend of the DBCrust desktop app. No UI framework here: everything in this
+//! crate is plain Rust, unit-tested by `mise run gui:test`
 //! on any OS.
 //!
 //! - [`worker`]: one thread + runtime per live connection
@@ -20,6 +20,8 @@ pub mod gui_state;
 pub mod history;
 pub mod ids;
 pub mod launcher;
+#[cfg(test)]
+mod manifest_sync;
 pub mod rt;
 pub mod schema;
 pub mod sql_format;

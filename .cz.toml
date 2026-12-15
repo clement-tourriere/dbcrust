@@ -13,17 +13,22 @@ gpg_sign = true
 # Files to update with new version
 # Use anchored regexes so Commitizen only bumps the package version lines,
 # not dependency declarations like `pyo3 = { version = "..." }`.
-# Cargo.toml: the only `^version = ` line is `[workspace.package] version`;
-# every member (root, gui, gui/core, crates/*) inherits it with
-# `version.workspace = true`, which the anchored regex does not match.
+# Cargo.toml and gui/Cargo.toml (the desktop app's own workspace): the only
+# `^version = ` line in each is `[workspace.package] version`; every member
+# inherits it with `version.workspace = true`, which the anchored regex does not
+# match.
 version_files = [
     "Cargo.toml:^version = ",
+    "gui/Cargo.toml:^version = ",
     "pyproject.toml:^version = "
 ]
 
-# Pre-bump hooks to update Cargo.lock and run checks before commit
+# Pre-bump hooks to update both Cargo.lock files and run checks before commit
 pre_bump_hooks = [
     "cargo check", # Update Cargo.lock
+    # gui/Cargo.lock records the versions of its own members and of ../crates;
+    # this rewrites those entries only, without compiling the app
+    "cargo update --workspace --manifest-path gui/Cargo.toml",
     "hk run fix", # Fix before tagging
 ]
 

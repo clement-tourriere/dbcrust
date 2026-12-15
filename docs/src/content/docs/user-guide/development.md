@@ -60,16 +60,42 @@ The binary is named `dbcrust`. A short alias `dbc` is also built (see `src/bin/d
 
 ### Desktop app
 
+The desktop app is built with [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI framework (pinned Git dependency, see [The Rune pin](#the-rune-pin)).
+
 ```bash
 mise run gui:dev            # run the app (dev build, optimised dependencies)
-mise run gui:build          # release build
-mise run gui:test           # backend tests (dbcrust-gui-core, no GPUI needed)
-mise run gui:lint           # clippy on both GUI crates
+mise run gui:build          # release build → gui/target/gui-release/dbcrust-gui
+mise run gui:test           # dbcrust-gui-core tests + dbcrust-gui end-to-end tests (headless)
+mise run gui:lint           # clippy -D warnings on both GUI crates
 mise run gui:screenshots    # regenerate the docs/README screenshots headlessly
 mise run gui:bundle         # macOS DBCrust.app
 ```
 
-The app is two crates: `gui/core` (`dbcrust-gui-core`, plain Rust — workers, storage, models) and `gui` (`dbcrust-gui`, the GPUI Kit views). See `gui/ARCHITECTURE.md`.
+The app is two crates: `gui/core` (`dbcrust-gui-core`, plain Rust with no UI framework — workers, storage, models) and `gui` (`dbcrust-gui`, the Rune app). See `gui/ARCHITECTURE.md` for the module map, the rules and the design language.
+
+**Its own workspace.** `gui/` is a separate Cargo workspace, with its own `gui/Cargo.lock` and `gui/target/`: Rune is a Git dependency, and Cargo fetches the Git sources of a whole workspace for any build in it, so keeping the app apart means installs and builds of the CLI never download it. At the root, `cargo build`/`test`/`clippy`/`fmt` and `-p` do not see the app: use the `gui:*` tasks, or `--manifest-path gui/Cargo.toml`. The shared crates in `crates/` are path dependencies of both workspaces and take their versions, features and lints from the root `Cargo.toml`, so a change to a root dependency or a `crates/*/Cargo.toml` usually has to be reflected in `gui/Cargo.lock` too (`mise exec -- cargo update --workspace --manifest-path gui/Cargo.toml`, or `cargo update -p … --precise …` there for a version change); CI's `--locked` GUI jobs fail when it is stale. `gui/Cargo.toml` repeats the root's `[workspace.package]`, lints, `release`/`dev` profiles and the dependency declarations the app uses; a `dbcrust-gui-core` test checks that they match.
+
+**System requirements per OS** (CI builds and tests the app on both):
+
+| OS | To build | To run a window |
+|---|---|---|
+| macOS | nothing beyond the Rust toolchain (and the Xcode command-line tools it already needs) | Metal |
+| Linux | `libxkbcommon-dev libwayland-dev` (Debian/Ubuntu names; pkg-config finds them) | `libxkbcommon-x11-0` and a Vulkan driver |
+
+Nothing else is needed: Rune ships its own fonts and text stack, so there are no fontconfig or X11 development packages to install. `dbcrust-gui-core` needs none of these and builds anywhere.
+
+**Tests.** `cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui` runs end-to-end tests that drive the real app state and view in Rune's headless `Runtime` against a real SQLite file: no GPU, no display, no window. `-p dbcrust-gui-core` covers the backend. CI runs both on Linux and macOS, with clippy `-D warnings` on both crates.
+
+**Headless scenes and screenshots.** The binary renders any of its demo scenes offscreen:
+
+```bash
+gui/target/gui-release/dbcrust-gui --list-scenes
+gui/target/gui-release/dbcrust-gui --snap out.png --scene query --size 1440x900 --theme dark --scale 2
+```
+
+Scenes: `home`, `home-new`, `home-first-run`, `home-docker-failed`, `query`, `query-statements`, `query-error`, `explorer`, `explain`, `inspector`, `settings`, `saved-queries`, `palette`. A headless run (`--snap`, `--tree`, `--script`…) points `DBCRUST_CONFIG_DIR` at an empty temporary directory and uses demo data, so it never reads or writes your sessions, recents or secrets. Rendering needs a GPU driver (Metal on macOS, Vulkan elsewhere); on a Linux machine without a GPU install Mesa's lavapipe (`mesa-vulkan-drivers`) and set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
+
+`mise run gui:screenshots` builds the release binary and renders every image in `docs/public/screenshots/gui-*.png` at `--scale 2` (`gui/scripts/screenshots.sh`). Pass scene or image names to render only those, e.g. `mise run gui:screenshots -- query explain`.
 
 See [Desktop GUI](gui.md) for full details.
 
@@ -203,7 +229,7 @@ mise run check   # fmt + lint + test in sequence
 Cargo commands run through mise — for the CLI, the desktop app and the Python bindings alike — go through [Mr Boxington](https://mr-boxington.jdx.dev/) (`mbx`), the Cargo build cache by mise's author. `mise.toml` installs a pinned `mbx` and declares a project-scoped `cargo` wrapper (`[wrappers.cargo]`, mise 2026.8.16 or newer — `./bin/mise` already is), so you keep typing plain `cargo` commands:
 
 - Compilations are cached in one store and reused across worktrees and branches: building one checkout warms the next.
-- `target/` becomes a link to a managed directory with a disk budget; old targets and cache entries are collected automatically, and more aggressively when the disk runs low.
+- `target/` (and the desktop app's `gui/target/`) becomes a link to a managed directory with a disk budget; old targets and cache entries are collected automatically, and more aggressively when the disk runs low.
 - Builds running at the same time share one CPU and memory budget.
 
 Cargo uses mbx when it runs through mise: `mise run` tasks, `mise exec -- cargo …`, or a shell with mise activation or shims on `PATH`. Check with `mise exec -- mbx doctor`. Editors and coding agents that call `~/.cargo/bin/cargo` directly bypass the cache: point them at `mise exec`, and see [rust-analyzer setup](https://mr-boxington.jdx.dev/setup#rust-analyzer) to route editor checks through mbx.
@@ -227,8 +253,10 @@ cannot prove a package is safe.
 Every new release must be **at least 24 hours old**, including security fixes.
 Weekly Dependabot version PRs have a one-day cooldown and are not auto-merged.
 Because Dependabot exempts security PRs, CI also checks every new external
-`Cargo.lock` entry against the PR base (or the previous push), including
-transitive, optional, and platform-specific dependencies. The guard verifies
+entry of both lockfiles (`Cargo.lock` and `gui/Cargo.lock`) against the PR base
+(or the previous push), including transitive, optional, and platform-specific
+dependencies. A lockfile missing from the base is compared with the base's root
+lockfile, and the reviewed Git sources are accepted in `gui/Cargo.lock` only. The guard verifies
 crates.io publication timestamps, checksums, and yank status; missing metadata
 or new non-crates.io sources fail closed. Retry a failed check after the cooldown
 expires or the registry recovers. Make **Rust · dependency audit** a required
@@ -241,16 +269,54 @@ From the project root, using Python 3.11+ for the stdlib-only guard:
 cargo update -p CRATE --precise VERSION
 python3 .github/scripts/check_cargo_cooldown.py --base HEAD
 cargo audit
+cargo audit --file gui/Cargo.lock
 cargo machete --with-metadata
 cargo +nightly udeps --workspace --all-targets --all-features --locked
 cargo test --all-features --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
 ```
 
+For the desktop app, run `cargo update`, `udeps` and the tests again with
+`--manifest-path gui/Cargo.toml`.
+
 For committed changes use `--base origin/main` (fetch that ref first). Use
 `--locked` when validating/building so Cargo cannot silently resolve newer,
-unreviewed versions. Both workspace members share the root lockfile. The guard
+unreviewed versions. Each workspace has its own lockfile. The guard
 does not replace review or constrain arbitrary local `cargo update` commands.
+
+### The Rune pin
+
+[Rune](https://github.com/anomalyco/rune), the desktop app's UI framework, is pre-release and published only as a Git repository, so it is the one Git dependency, in `gui/Cargo.lock` only. `gui/Cargo.toml` pins a single revision of its fast-forward-only `dev` branch (never rewritten) for `rune`, `rune-kit` and `rune-theme-opencode`. The cooldown guard allow-lists exactly that source string — repository **and** commit — in `REVIEWED_GIT_SOURCES` (`.github/scripts/check_cargo_cooldown.py`); any other Git or non-crates.io source still fails closed, and the crates.io dependencies Rune brings in are checked like any other.
+
+Moving the pin is a reviewed change:
+
+1. Pick a `dev` commit at least a day old and review what changed since the current pin.
+2. Update the three `rev`s in `gui/Cargo.toml`, the five forks in its `[patch.crates-io]` (Cargo does not inherit a dependency's `[patch]`) and the matching `REVIEWED_GIT_SOURCES` entry together.
+3. Run the cooldown check, `cargo audit --file gui/Cargo.lock`, and `cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all -i aws-lc-rs` (must stay empty).
+4. Run `mise run gui:test` and re-render the screenshots (`mise run gui:screenshots`).
+
+### Review snapshot — 2026-12-14
+
+The desktop app's lockfile, on Rune `45d57f46` (`dev`, 2026-12-13):
+
+- The five forks Rune needs are patched in the root `Cargo.toml` at the same
+  revision, so the same allow-listed source string covers them.
+- Turning on Rune's `x11`, `wayland-csd-frame`, `png` and `tooling` features
+  added 14 registry crates and the forked `sctk-adwaita`.
+- `gpu-allocator` 0.28.0 had resolved to `windows` 0.61.3 while the forked
+  `wgpu-hal` uses 0.62.2, so the Windows build did not compile. Its lockfile
+  entry now points at 0.62.2 (inside the range it declares), which also drops the
+  unused 0.61 `windows-*` crates. CI does not build the desktop app for Windows.
+- The tray and window lifecycle work added no crate. The GUI's direct `png`
+  dependency is gone (Rune still brings it), and `rstest`, already locked, is a
+  GUI dev-dependency.
+- The cooldown guard passes against `main` (139 new external entries), and
+  `aws-lc-rs` is not in the tree.
+- `cargo audit` (cargo-audit 0.22.1, 1645 advisories) reports no
+  vulnerability. It warns about `parquet` 58.4.1 (RUSTSEC-2026-0595) and
+  `rustix` 1.1.4 (RUSTSEC-2026-0486) as unsound, eight unmaintained crates, and
+  four yanked versions (`serde`, `serde_core`, `serde_derive` 1.0.229,
+  `pin-project-lite` 0.2.16).
 
 ### Review snapshot — 2026-11-06
 
@@ -404,13 +470,13 @@ All tasks are defined in `mise.toml`. Run `mise tasks` to list them.
 | `fmt` | `cargo fmt` |
 | `check` | fmt → lint → test |
 | `check:features` | `cargo check` of the zero-engine build, `standard` and each feature alone |
-| `gui:dev` | Run the desktop app (dev build, optimised dependencies) |
-| `gui:build` | Optimised build of the desktop app (`target/gui-release`) |
+| `gui:dev` | Run the desktop app (Rune; dev build, optimised dependencies) |
+| `gui:build` | Optimised build of the desktop app (`gui/target/gui-release`) |
 | `gui:install` | Install `dbcrust-gui` into `~/.cargo/bin` |
 | `gui:bundle` | macOS `DBCrust.app` bundle |
-| `gui:test` | Backend tests (`dbcrust-gui-core`) |
-| `gui:lint` | Clippy on both GUI crates |
-| `gui:screenshots` | Render docs screenshots headlessly |
+| `gui:test` | Backend tests (`dbcrust-gui-core`) + headless end-to-end tests (`dbcrust-gui`) |
+| `gui:lint` | Clippy `-D warnings` on both GUI crates |
+| `gui:screenshots` | Render the docs screenshots from headless scenes (`gui/scripts/screenshots.sh`) |
 | `gui:clean` | Remove GUI build artifacts |
 | `cache:stats` | Build-cache savings and disk use (`mbx stats`) |
 | `cache:gc` | Reclaim build-cache disk space (`mbx gc`) |
@@ -461,15 +527,17 @@ All tasks are defined in `mise.toml`. Run `mise tasks` to list them.
 │   ├── broker/                # dbcrust-broker: credential broker core (registry, admin, gateway, audit, socket server)
 │   ├── agent-protocol/        # wire protocol shared by the broker and the thin agent client
 │   └── agent/                 # dbcrust-agent: credential-free client for AI coding agents
-├── gui/                       # desktop app (GPUI Kit)
-│   ├── core/                  # dbcrust-gui-core: workers, storage, models (no GPUI)
-│   ├── src/                   # dbcrust-gui: views, workspace, commands
+├── gui/                       # desktop app (Rune)
+│   ├── core/                  # dbcrust-gui-core: workers, storage, models (no UI framework)
+│   ├── src/                   # dbcrust-gui: app state, views, commands, headless scenes, end-to-end tests
+│   ├── scripts/screenshots.sh # renders docs/public/screenshots/gui-*.png
+│   ├── Cargo.toml, Cargo.lock # the app's own workspace
 │   └── ARCHITECTURE.md        # module map and design language
 ├── python/                    # Python package (PyO3 + maturin)
 ├── docs/                      # MkDocs Material documentation
 ├── mise.toml                  # tool + task definitions
 ├── bin/mise                   # mise wrapper: runs a pinned mise without installing it (bin/mise.cmd on Windows)
-├── Cargo.toml                 # workspace root
+├── Cargo.toml                 # workspace root (CLI, Python bindings, shared crates)
 ├── pyproject.toml             # Python package metadata
 └── mkdocs.yml                 # docs site config
 ```
@@ -479,7 +547,7 @@ All tasks are defined in `mise.toml`. Run `mise tasks` to list them.
 - **Command system**: All backslash commands are variants of a `Command` enum. The `CommandShortcut` enum (with `strum::EnumIter`) auto-generates help text, completion, and dispatch. Never use hardcoded arrays for command lists.
 - **Database abstraction**: The `DatabaseClient` and `MetadataProvider` traits in `database.rs` define the interface. Each database has its own implementation file.
 - **Async**: Database operations use `tokio` + `async-trait`. Shared state uses `Arc<Mutex<T>>`.
-- **Desktop app**: `gui/core` (`dbcrust-gui-core`) runs each connection on its own thread with a current-thread runtime + `LocalSet` (DBCrust futures are `!Send` and sqlx pools must stay on their runtime); the GPUI views in `gui/src` await its `Send` futures. Cancellation is per request via `dbcrust_core::database::set_thread_interrupt_flag`. The app depends on the shared crates (`dbcrust-app`, `dbcrust-core`, `dbcrust-drivers`, `dbcrust-docker`, `dbcrust-secrets`), never on the CLI crate: logic both front ends need goes in those crates.
+- **Desktop app**: `gui/core` (`dbcrust-gui-core`) runs each connection on its own thread with a current-thread runtime + `LocalSet` (DBCrust futures are `!Send` and sqlx pools must stay on their runtime); the Rune app in `gui/src` runs its `Send` futures on a small tokio runtime (`bridge::Tasks`) and lands the results on the UI thread, so nothing blocks a frame. Cancellation is per request via `dbcrust_core::database::set_thread_interrupt_flag`. The app depends on the shared crates (`dbcrust-app`, `dbcrust-core`, `dbcrust-drivers`, `dbcrust-docker`, `dbcrust-secrets`), never on the CLI crate: logic both front ends need goes in those crates.
 - **Error handling**: `thiserror` for custom error types. User-facing prompts use `inquire`.
 - **Config**: `serde` with `#[serde(default)]` for backward compatibility. Separate TOML files for settings, sessions, named queries, and recent connections.
 

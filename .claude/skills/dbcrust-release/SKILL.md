@@ -26,7 +26,7 @@ The helper does the full safe path:
 5. Runs release checks:
    - `mise run check` (fmt, clippy, tests)
    - `mise run release:dry-run` (Commitizen bump preview; exits early with "No release needed" if no eligible conventional commits exist)
-6. Runs `mise run release` to let Commitizen update `Cargo.toml`, `pyproject.toml`, `CHANGELOG.md`, commit the bump, and create the annotated tag. The bump runs the pre-bump hooks from `.cz.toml` (`cargo check` to refresh `Cargo.lock`, `hk run fix`) and GPG-signs the commit and tag (`gpg_sign = true`), so it must run where the user's GPG key is available.
+6. Runs `mise run release` to let Commitizen update `Cargo.toml`, `gui/Cargo.toml`, `pyproject.toml`, `CHANGELOG.md`, commit the bump, and create the annotated tag. The bump runs the pre-bump hooks from `.cz.toml` (`cargo check` to refresh `Cargo.lock`, `cargo update --workspace --manifest-path gui/Cargo.toml` for the desktop app's `gui/Cargo.lock`, `hk run fix`) and GPG-signs the commit and tag (`gpg_sign = true`), so it must run where the user's GPG key is available.
 7. Pushes `main` and the new `v*` tag.
 8. Waits for the GitHub Actions Release workflow for the new tag (this covers binary builds, GitHub Release creation, and PyPI publishing).
 9. Waits for the GitHub Release to exist and prints its URL.

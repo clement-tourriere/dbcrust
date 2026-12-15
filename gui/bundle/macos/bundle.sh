@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Build DBCrust.app (macOS) from the optimised desktop build.
-#   mise run gui:bundle   →   target/gui-release/bundle/DBCrust.app
+#   mise run gui:bundle   →   gui/target/gui-release/bundle/DBCrust.app
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
-# gui/ inherits the version from [workspace.package] in the root manifest
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' gui/Cargo.toml | head -1)
+target="${CARGO_TARGET_DIR:-gui/target}"
 
-cargo build -p dbcrust-gui --profile gui-release
+cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release
 
-app=target/gui-release/bundle/DBCrust.app
+app="$target/gui-release/bundle/DBCrust.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/gui-release/dbcrust-gui "$app/Contents/MacOS/DBCrust"
+cp "$target/gui-release/dbcrust-gui" "$app/Contents/MacOS/DBCrust"
 cp gui/bundle/macos/DBCrust.icns "$app/Contents/Resources/DBCrust.icns"
 sed "s/__VERSION__/$version/g" gui/bundle/macos/Info.plist > "$app/Contents/Info.plist"
 

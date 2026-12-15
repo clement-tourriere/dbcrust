@@ -1,6 +1,6 @@
 //! Which SQL to run for "Run" / "Run all" / Explain / Format: the selection,
 //! the statement under the caret, or every statement. Ranges are UTF-8 byte
-//! offsets into the editor text, as used by GPUI Kit's editor.
+//! offsets into the editor text, as used by the editor (Rune's `TextEdit`).
 //!
 //! Everything that needs statement boundaries (the run commands, the toolbar
 //! hint, the highlight of the statement under the caret, the provenance of

@@ -17,6 +17,11 @@ macro_rules! define_id {
                 Self(NEXT.fetch_add(1, Ordering::Relaxed))
             }
 
+            /// A chosen id, for tests that depend on how ids are spelled.
+            pub const fn fixed(n: u64) -> Self {
+                Self(n)
+            }
+
             pub fn as_u64(self) -> u64 {
                 self.0
             }

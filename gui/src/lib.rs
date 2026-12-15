@@ -1,152 +1,145 @@
-//! DBCrust desktop app (GPUI Kit). `main.rs` and the screenshot harness
-//! (`bin/screenshots.rs`) share [`init`] and [`open_main_window`].
+//! DBCrust desktop app: a native, GPU-rendered database workbench built
+//! with Rune (github.com/anomalyco/rune) on the crates the CLI shares
+//! (`dbcrust-gui-core` → `dbcrust-app`, `dbcrust-core`, the drivers).
+//!
+//! The whole window is a function of [`app::App`] ([`shell::view`]);
+//! handlers change the state on the UI thread and backend futures land
+//! through [`bridge::Tasks`]. See `gui/ARCHITECTURE.md`.
 
-pub mod about;
-pub mod actions;
-pub mod app_state;
-pub mod assets;
-pub mod clipboard;
+pub mod app;
+pub mod bridge;
 pub mod commands;
+pub mod conns;
+pub mod dialogs;
 pub mod explorer;
+pub mod files;
 pub mod home;
+pub mod icons;
 pub mod inspector;
+pub mod lifecycle;
+pub mod menubar;
+pub mod menus;
+pub mod notices;
 pub mod palette;
-pub mod preferences;
+pub mod prefs;
 pub mod query;
+pub mod scenes;
 pub mod settings;
-#[cfg(test)]
-mod test_support;
+pub mod shell;
+pub mod tabs;
 pub mod theme;
 pub mod tray;
 pub mod widgets;
-pub mod workspace;
+pub mod writes;
 
-use app_state::AppState;
-pub use assets::assets;
-use dbcrust_gui_core::ConfigStore;
-use dbcrust_gui_core::gui_state::GuiState;
-use gpui_kit::*;
-use preferences::Preferences;
-use workspace::Workspace;
+#[cfg(test)]
+mod tests;
 
-/// Default main window size.
-pub const WINDOW_SIZE: Size<Pixels> = Size {
-    width: px(1440.),
-    height: px(900.),
-};
+use app::App;
+use rune::{AppSpec, Chrome, KeyEvent, Tx};
 
-/// The desktop state of the previous session (drafts, sidebar), read once at
-/// startup and consumed by the workspace.
-#[derive(Clone)]
-pub(crate) struct RestoredState(pub GuiState);
+pub const TITLE: &str = "DBCrust";
 
-impl Global for RestoredState {}
-
-/// The main window and its workspace: how the global `Quit` action reaches the
-/// quit coordinator, and what the tray shows and brings back.
-#[derive(Clone)]
-pub(crate) struct MainWindow {
-    pub(crate) handle: AnyWindowHandle,
-    pub(crate) workspace: WeakEntity<Workspace>,
+/// Keys nothing focused took (and global shortcuts).
+fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.palette.is_none()
+        && dialogs::shown(s).is_none()
+        && matches!(s.front().map(|t| &t.kind), Some(tabs::TabKind::Home))
+        && home::key(s, ev, tx)
+    {
+        return true;
+    }
+    if let Some(n) = commands::tab_number(ev) {
+        tabs::go_to(s, n);
+        return true;
+    }
+    if let Some(cmd) = commands::for_key(ev) {
+        commands::run(s, cmd, tx);
+        return true;
+    }
+    if matches!(ev.key, rune::Key::Escape) && s.menu.is_some() {
+        s.menu = None;
+        return true;
+    }
+    false
 }
 
-impl Global for MainWindow {}
-
-/// Everything the app registers before opening a window: GPUI Kit, themes,
-/// key bindings, menus, global state. Call once, first thing in `run`; the
-/// asset source passed to the application must be [`assets()`].
-pub fn init(store: ConfigStore, cx: &mut App) {
-    init_with_state(store, GuiState::load(), cx);
+/// The window's spec: size, fonts, view, hooks and the headless scenes.
+pub fn spec() -> AppSpec<App> {
+    AppSpec {
+        min_size: Some((960.0, 600.0)),
+        scenes: scenes::SCENES,
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        setup: Some(app::setup),
+        poll: Some(app::poll),
+        on_key: Some(on_key),
+        ..AppSpec::new(TITLE, (1440.0, 900.0), App::demo, shell::view)
+    }
 }
 
-/// [`init`] with `gui_state.toml` already read (`main` reads it while the
-/// login shell's `PATH` is being imported).
-pub fn init_with_state(store: ConfigStore, gui_state: GuiState, cx: &mut App) {
-    gpui_kit::init(cx);
-    theme::init(&gui_state, cx);
-    Preferences::init(&gui_state, cx);
-    cx.set_global(RestoredState(gui_state));
-    AppState::init(store, cx);
-
-    commands::bind_keys(cx);
-    // Copy and cut shortcuts in any window count as copies (see `clipboard`)
-    clipboard::observe_copy_keys(cx);
-    cx.set_menus(commands::menus());
-    cx.set_dock_menu(commands::dock_menu());
-
-    // Windows come and go (the main window hides in the tray, a closed one is
-    // reopened from it): only `Quit` ends the app
-    cx.set_quit_mode(QuitMode::Explicit);
-    tray::init(cx);
-    // One quit path: confirm if a query runs, save, disconnect, quit
-    cx.on_action(|_: &actions::Quit, cx| quit(cx));
-    // The last window went away without the quit path (closing normally
-    // either hides it or quits): without a tray there is no way back, so end
-    // the app instead of leaving it running invisibly
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() && !tray::keeps_running(cx) {
-            cx.quit();
-        }
-    })
-    .detach();
+/// The hooks of the window's life: closing hides to the tray or quits, and
+/// every quit goes through one coordinator ([`lifecycle`]). `keep_running`
+/// makes an allowed close hide the window instead of ending the app.
+pub fn lifecycle_hooks(app: rune::App<App>) -> rune::App<App> {
+    app.keep_running()
+        .on_close_request(lifecycle::close_requested)
+        .on_quit_request_with_reason(lifecycle::quit_requested)
+        .on_quit(lifecycle::on_quit)
+        .on_reopen(lifecycle::reopen)
 }
 
-/// Quit through the workspace's coordinator: confirm running queries, final
-/// save, disconnect, `cx.quit()`.
-pub(crate) fn quit(cx: &mut App) {
-    quit_with(true, cx);
-}
-
-fn quit_with(may_retry: bool, cx: &mut App) {
-    let Some(main) = cx.try_global::<MainWindow>().cloned() else {
-        quit_without_window(cx);
-        return;
+/// Which running app a launch belongs to: one per config directory, and
+/// debug builds apart from installed ones. `config_dir` is the directory in
+/// effect; naming the `default` one (in `DBCRUST_CONFIG_DIR`) is the same
+/// instance as naming none. A valid D-Bus name.
+pub fn instance_id(
+    config_dir: &std::path::Path,
+    default: Option<&std::path::Path>,
+    debug: bool,
+) -> String {
+    let resolve = |dir: &std::path::Path| {
+        std::fs::canonicalize(dir)
+            .or_else(|_| std::path::absolute(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
     };
-    let requested = main.handle.update(cx, |_, window, cx| {
-        main.workspace
-            .update(cx, |workspace, cx| workspace.request_quit(window, cx))
-    });
-    if matches!(requested, Ok(Ok(()))) {
-        return;
+    let mut id = "dev.dbcrust.DBCrust".to_string();
+    if debug {
+        id.push_str(".dev");
     }
-    if may_retry && cx.windows().contains(&main.handle) {
-        // Called from inside the window's own update (the global handler of
-        // the ⌘Q action runs there): the window is busy, not gone
-        cx.defer(|cx| quit_with(false, cx));
-    } else {
-        quit_without_window(cx);
+    let dir = resolve(config_dir);
+    if default.map(resolve).as_deref() != Some(&dir) {
+        let key = tray::model::recent_key(&dir.to_string_lossy());
+        id.push_str(&format!(".c{key:016x}"));
     }
+    id
 }
 
-/// No workspace is left to coordinate (the window was destroyed while the
-/// tray kept the app alive; its drafts were saved when it closed).
-fn quit_without_window(cx: &mut App) {
-    AppState::global(cx).update(cx, |state, cx| state.disconnect_all(cx));
-    cx.quit();
-}
-
-/// Window options of the main window.
-pub fn main_window_options(cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(960.), px(600.))),
-        // Our own title bar: transparent native one, inset traffic lights
-        ..gpui_kit::component::TitleBar::window_options()
+/// The window frame: content under a transparent titlebar on macOS, the
+/// traffic lights centred on the toolbar band.
+pub fn chrome() -> Chrome {
+    Chrome {
+        full_size_content: true,
+        traffic_lights: Some((18.0, 25.0)),
+        drag_regions: true,
     }
 }
 
-/// Open the main window with the workspace.
-pub fn open_main_window(
-    options: WindowOptions,
-    cx: &mut App,
-) -> Result<(AnyWindowHandle, Entity<Workspace>)> {
-    let (handle, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workspace::new(window, cx))
-    })?;
-    cx.set_global(MainWindow {
-        handle,
-        workspace: workspace.downgrade(),
-    });
-    Ok((handle, workspace))
+/// Is this a headless tooling run (`--snap`, `--tree`, scripts, video)?
+pub fn is_headless(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap"
+                | "--tree"
+                | "--script"
+                | "--trace"
+                | "--video"
+                | "--out"
+                | "--strip"
+                | "--list-scenes"
+                | "--first-pixels"
+                | "--desktop"
+        )
+    })
 }

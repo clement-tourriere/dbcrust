@@ -43,6 +43,8 @@ enum Command {
     Execute {
         request: RequestId,
         sql: String,
+        /// A batch's cancel flag, checked as the statement is about to start.
+        stop: Option<Arc<AtomicBool>>,
         reply: Reply<ResultSet>,
     },
     Explain {
@@ -104,6 +106,8 @@ struct Control {
     route: Mutex<Option<DockerRoute>>,
     /// The Docker daemon a container connection was made through (its pin).
     daemon_pin: Mutex<Option<String>>,
+    /// The Vault server that issued a `vault://` connection's login.
+    vault_server: Mutex<Option<String>>,
 }
 
 /// Guarded by one mutex so "is it running?" and "remember it for later"
@@ -124,6 +128,7 @@ impl Control {
             closing: AtomicBool::new(false),
             route: Mutex::new(None),
             daemon_pin: Mutex::new(None),
+            vault_server: Mutex::new(None),
         }
     }
 
@@ -357,6 +362,15 @@ impl ConnectionHandle {
             .clone()
     }
 
+    /// For a `vault://` connection: the server that issued its login.
+    pub fn vault_server(&self) -> Option<String> {
+        self.control
+            .vault_server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     pub fn id(&self) -> ConnectionId {
         self.id
     }
@@ -372,6 +386,25 @@ impl ConnectionHandle {
         self.call(move |reply| Command::Execute {
             request,
             sql,
+            stop: None,
+            reply,
+        })
+    }
+
+    /// [`Self::execute`] for one statement of a batch: it does not start once
+    /// `stop` is set. Set the flag *before* calling [`Self::cancel`]; then a
+    /// statement submitted while the batch was being cancelled cannot run.
+    pub fn execute_unless(
+        &self,
+        request: RequestId,
+        sql: impl Into<String>,
+        stop: Arc<AtomicBool>,
+    ) -> impl Future<Output = GuiResult<ResultSet>> + Send + 'static {
+        let sql = sql.into();
+        self.call(move |reply| Command::Execute {
+            request,
+            sql,
+            stop: Some(stop),
             reply,
         })
     }
@@ -595,6 +628,9 @@ fn run_worker(
         if let Ok(mut pin) = control.daemon_pin.lock() {
             *pin = opened.database.docker_daemon_pin().map(str::to_string);
         }
+        if let Ok(mut server) = control.vault_server.lock() {
+            *server = opened.vault_server.clone();
+        }
         if ready
             .send(Ok((opened.summary.clone(), opened.route.clone())))
             .is_err()
@@ -658,9 +694,10 @@ impl Worker {
             Command::Execute {
                 request,
                 sql,
+                stop,
                 reply,
             } => {
-                let result = self.execute(request, sql).await;
+                let result = self.execute(request, sql, stop.as_deref()).await;
                 let _ = reply.send(result);
             }
             Command::Explain {
@@ -718,7 +755,7 @@ impl Worker {
 
     /// Start `request` with a fresh cancel token, installed as this
     /// thread's interrupt flag. Fails if it was cancelled while queued.
-    fn begin(&self, request: RequestId) -> GuiResult<Arc<AtomicBool>> {
+    fn begin(&self, request: RequestId, stop: Option<&AtomicBool>) -> GuiResult<Arc<AtomicBool>> {
         let mut cancellation = self.control.cancellation();
         // Checked under the cancellation lock: `close()` sets `closing` and
         // then takes this lock, so either we see the flag here, or `close()`
@@ -726,7 +763,9 @@ impl Worker {
         if self.control.closing.load(Ordering::SeqCst) {
             return Err(GuiError::Disconnected);
         }
-        if cancellation.cancelled_before_start.remove(&request) {
+        // Also under the lock: a canceller sets `stop` and then takes it
+        let stopped = stop.is_some_and(|s| s.load(Ordering::SeqCst));
+        if cancellation.cancelled_before_start.remove(&request) || stopped {
             return Err(GuiError::Cancelled { abandoned: false });
         }
         let token = Arc::new(AtomicBool::new(false));
@@ -735,8 +774,13 @@ impl Worker {
         Ok(token)
     }
 
-    async fn execute(&mut self, request: RequestId, sql: String) -> GuiResult<ResultSet> {
-        let cancel = self.begin(request)?;
+    async fn execute(
+        &mut self,
+        request: RequestId,
+        sql: String,
+        stop: Option<&AtomicBool>,
+    ) -> GuiResult<ResultSet> {
+        let cancel = self.begin(request, stop)?;
         let started = Instant::now();
         let auto_limit = (self.database.maybe_add_limit(&sql) != sql).then_some(self.default_limit);
         let server_cancel = self.summary.supports_server_cancel();
@@ -773,7 +817,7 @@ impl Worker {
         sql: String,
         analyze: bool,
     ) -> GuiResult<ExplainRaw> {
-        let cancel = self.begin(request)?;
+        let cancel = self.begin(request, None)?;
         let started = Instant::now();
         let db_type = self.summary.db_type.clone();
 
@@ -1032,6 +1076,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_batch_starts_no_further_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = sqlite_url(&dir);
+        block_on(async {
+            let (handle, _) = ConnectionHandle::connect(ConnectRequest::url(url), test_store())
+                .await
+                .unwrap();
+            handle
+                .execute(RequestId::next(), "CREATE TABLE audit (note TEXT)")
+                .await
+                .unwrap();
+            // Cancel landed between the batch's check and its submission:
+            // `cancel` found nothing to cancel, only the flag remembers it.
+            let stop = Arc::new(AtomicBool::new(false));
+            let request = RequestId::next();
+            stop.store(true, Ordering::SeqCst);
+            handle.cancel(request);
+            let late = handle
+                .execute_unless(request, "INSERT INTO audit VALUES ('must not run')", stop)
+                .await;
+            assert_eq!(late, Err(GuiError::Cancelled { abandoned: false }));
+            let rows = handle
+                .execute(RequestId::next(), "SELECT count(*) FROM audit")
+                .await
+                .unwrap();
+            assert_eq!(rows.rows[0][0].as_deref(), Some("0"));
+        });
+    }
+
+    #[test]
     fn close_cancels_running_work_and_refuses_queued_commands() {
         let dir = tempfile::tempdir().unwrap();
         let url = sqlite_url(&dir);
@@ -1286,7 +1360,7 @@ mod tests {
     }
 
     /// Needs a running, unpublished postgres container:
-    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_CONTAINER=<name> cargo test -p dbcrust-gui-core docker_container_end_to_end`
+    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_CONTAINER=<name> cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core docker_container_end_to_end`
     #[test]
     fn docker_container_end_to_end() {
         let Some(container) = std::env::var("DBCRUST_DOCKER_IT_CONTAINER")
@@ -1425,7 +1499,7 @@ mod tests {
     }
 
     /// Destructive for the named container (it is restarted):
-    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_RESTART=<disposable container> cargo test -p dbcrust-gui-core docker_container_restart`
+    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_RESTART=<disposable container> cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core docker_container_restart`
     #[test]
     fn docker_container_restart_surfaces_an_error_and_reconnecting_works() {
         let Some(container) = std::env::var("DBCRUST_DOCKER_IT_RESTART")

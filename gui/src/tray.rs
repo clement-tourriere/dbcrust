@@ -1,505 +1,439 @@
-//! Staying in the menu bar / notification area while the window is closed.
-//!
-//! - `tray/model.rs`: the pure half — menu content, command ids, the
-//!   close-button decision, wording. Unit-tested without a tray.
-//! - `tray/system.rs`: the OS icon (`tray-icon`, macOS and Windows only).
-//! - `tray/native.rs`: hiding / showing the main window through its raw
-//!   handle.
-//! - this file: the glue — the icon's lifetime, rebuilding its menu when the
-//!   app state changes, running its commands, and hiding / revealing the
-//!   main window.
-//!
-//! How it fits together:
-//!
-//! - The window's close button asks [`close_action`]. [`CloseAction::Hide`]
-//!   (setting on, tray icon alive, platform able to hide a window) saves the
-//!   drafts and hides the window instead of destroying it, so tabs, editors,
-//!   results, running queries and connections all stay as they are.
-//!   Otherwise closing quits, through the one quit coordinator.
-//! - [`show_main_window`] undoes it: from the tray, the Dock (reopen), or any
-//!   tray entry that needs the window. If the window is gone anyway it opens
-//!   a new one that restores the drafts from `gui_state.toml`.
-//! - The tray menu is rebuilt only when its content (a [`TraySnapshot`])
-//!   changes, a moment after the app state or a query's status changed.
-//!   Native callbacks never touch GPUI: they push into a channel that a
-//!   foreground task drains.
-//! - If the icon cannot be created (or on Linux, where GPUI cannot hide a
-//!   window and `tray-icon` needs a GTK main loop) closing the window quits,
-//!   as before.
+//! The tray icon (macOS menu bar, Windows notification area, Linux
+//! StatusNotifierItem): closing the window keeps DBCrust running there, with
+//! its connections and queries. What the menu says and what closing does are
+//! pure ([`model`]); this module talks to Rune.
 
-mod model;
-mod native;
-mod system;
+pub mod model;
 
-pub use model::{CloseAction, MAX_RECENTS, MAX_SESSIONS, TrayCommand, Wording};
+use crate::app::App;
+use crate::commands::{self, Command};
+use dbcrust_gui_core::DatabaseTypeExt;
+use dbcrust_gui_core::launcher::{self, Filter};
+use model::{
+    HostGrace, MenuEntry, TrayCommand, TrayConnection, TrayRecent, TraySession, TraySnapshot,
+};
+use rune::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
 
-use crate::MainWindow;
-use crate::RestoredState;
-use crate::actions as act;
-use crate::app_state::AppState;
-use crate::preferences::Preferences;
-use dbcrust_gui_core::gui_state::GuiState;
-use dbcrust_gui_core::{ConnectRequest, ConnectionId};
-use gpui_kit::*;
-use model::{TrayConnection, TrayRecent, TraySnapshot, build_menu, recent_key, status_text};
-use std::cell::{Cell, RefCell};
-use std::time::Duration;
-use system::{SystemTray, TrayEvent};
+const TEMPLATE_18: &[u8] = include_bytes!("../assets/brand/dbcrust-tray-template-18.png");
+const TEMPLATE_36: &[u8] = include_bytes!("../assets/brand/dbcrust-tray-template-36.png");
+const COLOR: [&[u8]; 5] = [
+    include_bytes!("../assets/brand/dbcrust-tray-color-16.png"),
+    include_bytes!("../assets/brand/dbcrust-tray-color-20.png"),
+    include_bytes!("../assets/brand/dbcrust-tray-color-24.png"),
+    include_bytes!("../assets/brand/dbcrust-tray-color-32.png"),
+    include_bytes!("../assets/brand/dbcrust-tray-color-48.png"),
+];
 
-/// How long state changes are collected before the menu is compared and,
-/// when it differs, rebuilt.
-const REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
-
-/// This build has a tray implementation (macOS and Windows).
-pub const SUPPORTED: bool = system::SUPPORTED;
-
-/// Whether closing to the tray can work on this machine, for the settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Availability {
-    /// No tray in this build (Linux).
-    Unsupported,
-    /// The icon exists or has not been needed yet.
-    Available,
-    /// The system refused the icon; closing quits.
-    Failed(String),
-}
-
-enum TrayState {
-    Active(Tray),
-    Failed(String),
-}
-
-impl Global for TrayState {}
-
-/// A tray icon exists (set by [`install`]; tests set it directly, since they
-/// have no system tray).
-struct TrayReady;
-
-impl Global for TrayReady {}
-
-struct Tray {
-    system: SystemTray,
-    /// The content of the menu on screen.
-    shown: RefCell<Option<TraySnapshot>>,
-    refresh_pending: Cell<bool>,
-    _app_state: Subscription,
-    _events: Task<()>,
-}
-
-/// Where the main window is right now.
 #[derive(Default)]
-struct WindowPresence {
-    /// Hidden by the close button (not minimized, not destroyed).
-    hidden: bool,
-    /// macOS: the Dock icon was removed while hidden.
-    dock_icon_hidden: bool,
+pub struct TrayState {
+    tray: Option<Tray>,
+    /// What the menu and tooltip were last built from.
+    shown: TraySnapshot,
+    status: String,
+    /// Why there is no icon although one was asked for.
+    pub error: Option<String>,
+    /// The window is hidden behind the icon.
+    pub hidden: bool,
+    /// The wait for a lost tray host.
+    pub grace: HostGrace,
+    /// Scenes and tests: an icon no platform draws, with this
+    /// [`TrayState::host_shown`].
+    pub stand_in: Option<Option<bool>>,
 }
 
-impl Global for WindowPresence {}
-
-// ----- Setup -----
-
-/// Register the app-level commands that must work while the window is hidden
-/// (the Dock menu's entries). Call from [`crate::init`].
-pub fn init(cx: &mut App) {
-    // The window's own handlers take these first; they only get here when no
-    // window handles them, e.g. from the Dock menu while the window is hidden
-    cx.on_action(|_: &act::NewQuery, cx| perform(TrayCommand::NewQuery, cx));
-    cx.on_action(|_: &act::NewConnection, cx| perform(TrayCommand::NewConnection, cx));
-    cx.on_action(|_: &act::OpenSettings, cx| perform(TrayCommand::Settings, cx));
-}
-
-/// Create the tray icon. Call on the main thread from the `Application::run`
-/// callback, after the main window opened (the event loop is running by
-/// then). A failure is logged and remembered; the app then behaves as if the
-/// tray did not exist.
-pub fn install(cx: &mut App) {
-    if !SUPPORTED || cx.has_global::<TrayState>() {
-        return;
+impl TrayState {
+    fn exists(&self) -> bool {
+        self.stand_in.is_some() || self.tray.is_some()
     }
-    let snapshot = snapshot(cx, None);
-    let (sender, receiver) = async_channel::unbounded();
-    let system = match SystemTray::create(sender, &build_menu(&snapshot)) {
-        Ok(system) => system,
-        Err(error) => {
-            tracing::warn!("no tray icon: {error}");
-            cx.set_global(TrayState::Failed(error));
-            return;
+
+    /// Whether something draws the icon (`None`: not known yet).
+    pub fn host_shown(&self) -> Option<bool> {
+        match self.stand_in {
+            Some(shown) => shown,
+            None => self.tray.as_ref().and_then(Tray::host_shown),
         }
-    };
-    system.set_tooltip(&tooltip(&snapshot));
+    }
 
-    let events = cx.spawn(async move |cx| {
-        while let Ok(event) = receiver.recv().await {
-            cx.update(|cx| handle_event(event, cx));
-        }
-    });
-    let app_state = AppState::global(cx);
-    let observer = cx.observe(&app_state, |_, cx| state_changed(cx));
-    cx.set_global(TrayState::Active(Tray {
-        system,
-        shown: RefCell::new(Some(snapshot)),
-        refresh_pending: Cell::new(false),
-        _app_state: observer,
-        _events: events,
-    }));
-    cx.set_global(TrayReady);
+    /// A hidden window would have a way back.
+    pub fn ready(&self) -> bool {
+        model::ready(self.exists(), self.host_shown())
+    }
 }
 
-/// A tray icon exists, so the window can be hidden without losing the app.
-pub fn is_active(cx: &App) -> bool {
-    cx.has_global::<TrayReady>()
+/// The platform has a tray Rune can draw in.
+pub fn supported() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))
 }
 
-/// Whether the (fake) native main window is shown.
-#[cfg(test)]
-pub(crate) fn test_window_visible() -> bool {
-    native::fake::is_visible()
+/// The macOS template glyph (tinted by the menu bar), 18 pt.
+fn template_icon() -> Result<TrayIcon, TrayError> {
+    Ok(TrayIcon::from_png(TEMPLATE_18)?
+        .with_representation(TrayIcon::from_png(TEMPLATE_36)?)
+        .point_size(18.0, 18.0)
+        .template(true))
 }
 
-/// Make the (fake) native main window visible again.
-#[cfg(test)]
-pub(crate) fn test_reset_window() {
-    native::fake::set_visible(true);
+/// The colour icon, one representation per size a notification area draws.
+fn color_icon() -> Result<TrayIcon, TrayError> {
+    let [first, rest @ ..] = COLOR;
+    let mut icon = TrayIcon::from_png(first)?;
+    for png in rest {
+        icon = icon.with_representation(TrayIcon::from_png(png)?);
+    }
+    Ok(icon)
 }
 
-/// Behave as if a tray icon had been created.
-#[cfg(test)]
-pub(crate) fn pretend_active(cx: &mut App) {
-    cx.set_global(TrayReady);
-}
-
-pub fn availability(cx: &App) -> Availability {
-    if !SUPPORTED {
-        Availability::Unsupported
-    } else if let Some(TrayState::Failed(error)) = cx.try_global::<TrayState>() {
-        Availability::Failed(error.clone())
+fn icon() -> Result<TrayIcon, TrayError> {
+    if cfg!(target_os = "macos") {
+        template_icon()
     } else {
-        Availability::Available
+        color_icon()
     }
 }
 
-/// What the window's close button does now.
-pub fn close_action(cx: &App) -> CloseAction {
-    model::close_action(
-        Preferences::get(cx).keep_running_in_tray,
-        is_active(cx),
-        native::CAN_HIDE,
-    )
-}
-
-/// The app would keep running without a window.
-pub(crate) fn keeps_running(cx: &App) -> bool {
-    close_action(cx) == CloseAction::Hide
-}
-
-// ----- The main window: hide and show -----
-
-/// The main window is hidden in the tray.
-pub fn window_hidden(cx: &App) -> bool {
-    cx.try_global::<WindowPresence>()
-        .is_some_and(|presence| presence.hidden)
-}
-
-/// Hide the main window (and, on macOS with the setting on, the Dock icon).
-/// Returns `false` when the platform refused; the caller must then do
-/// something else with the close click.
-pub(crate) fn hide_main_window(window: &Window, cx: &mut App) -> bool {
-    if !native::hide(window) {
-        tracing::warn!("could not hide the main window; closing it instead");
-        return false;
-    }
-    let hide_dock_icon =
-        cfg!(target_os = "macos") && Preferences::get(cx).hide_dock_icon_when_closed;
-    if hide_dock_icon {
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-    }
-    let presence = cx.default_global::<WindowPresence>();
-    presence.hidden = true;
-    presence.dock_icon_hidden = hide_dock_icon;
-    true
-}
-
-/// Bring `window` back in front: the Dock icon returns, the app activates,
-/// the window un-hides and takes focus.
-pub(crate) fn reveal_window(window: &Window, cx: &mut App) {
-    let presence = cx.default_global::<WindowPresence>();
-    presence.hidden = false;
-    if std::mem::take(&mut presence.dock_icon_hidden) {
-        cx.set_activation_policy(ActivationPolicy::Regular);
-    }
-    cx.activate(true);
-    native::show(window);
-    window.activate_window();
-}
-
-/// Show the main window: from the tray, the Dock, a second launch. Opens a
-/// new one (restoring the drafts from disk) if the window no longer exists.
-pub fn show_main_window(cx: &mut App) {
-    show_main_window_with(true, cx);
-}
-
-fn show_main_window_with(may_retry: bool, cx: &mut App) {
-    let Some(main) = cx.try_global::<MainWindow>().cloned() else {
-        return;
-    };
-    let shown = main
-        .handle
-        .update(cx, |_, window, cx| reveal_window(window, cx));
-    if shown.is_ok() {
-        return;
-    }
-    if cx.windows().contains(&main.handle) {
-        // Busy: this runs inside one of the window's own updates (a global
-        // action handler). Try again once it is over
-        if may_retry {
-            cx.defer(|cx| show_main_window_with(false, cx));
-        }
-    } else {
-        reopen_main_window(cx);
-    }
-}
-
-fn reopen_main_window(cx: &mut App) {
-    // What the closed window last saved, not the state of the launch
-    cx.set_global(RestoredState(GuiState::load()));
-    let options = crate::main_window_options(cx);
-    match crate::open_main_window(options, cx) {
-        Ok((handle, _)) => {
-            handle
-                .update(cx, |_, window, cx| reveal_window(window, cx))
-                .ok();
-        }
-        Err(error) => tracing::error!("could not reopen the DBCrust window: {error}"),
-    }
-}
-
-// ----- The menu -----
-
-/// Something the menu shows may have changed: the app state, a query's
-/// status. The menu is compared and rebuilt shortly after, only if its
-/// content differs.
-pub fn state_changed(cx: &mut App) {
-    let Some(TrayState::Active(tray)) = cx.try_global::<TrayState>() else {
-        return;
-    };
-    if tray.refresh_pending.replace(true) {
-        return;
-    }
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(REFRESH_DEBOUNCE).await;
-        cx.update(refresh_menu);
-    })
-    .detach();
-}
-
-fn refresh_menu(cx: &mut App) {
-    let Some(TrayState::Active(tray)) = cx.try_global::<TrayState>() else {
-        return;
-    };
-    tray.refresh_pending.set(false);
-    let snapshot = snapshot(cx, tray.shown.borrow().as_ref());
-    if tray.shown.borrow().as_ref() == Some(&snapshot) {
-        return;
-    }
-    tray.system.set_menu(&build_menu(&snapshot));
-    tray.system.set_tooltip(&tooltip(&snapshot));
-    *tray.shown.borrow_mut() = Some(snapshot);
-}
-
-fn tooltip(snapshot: &TraySnapshot) -> String {
-    format!("DBCrust — {}", status_text(snapshot))
-}
-
-/// Copy what the menu shows out of the app. `previous` stands in for the
-/// saved and recent connections while the store is busy writing (the UI
-/// thread never waits for it; the write ends with a storage change anyway).
-fn snapshot(cx: &App, previous: Option<&TraySnapshot>) -> TraySnapshot {
-    let app_state = AppState::global(cx);
-    let state = app_state.read(cx);
-    let (sessions, recents) = state
-        .store()
-        .try_read(|config| {
-            let sessions = config
-                .list_sessions()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-            let recents = config
-                .get_recent_connections()
-                .iter()
-                .map(|recent| TrayRecent {
-                    key: recent_key(&recent.connection_url),
-                    label: recent.display_name.clone(),
-                })
-                .collect();
-            (sessions, recents)
-        })
-        .unwrap_or_else(|| {
-            previous
-                .map(|previous| (previous.sessions.clone(), previous.recents.clone()))
-                .unwrap_or_default()
-        });
-    TraySnapshot {
-        connections: state
-            .connections()
+/// Everything the menu shows, copied out of the app state. Names only.
+pub fn snapshot(s: &App) -> TraySnapshot {
+    let open = |name: &str| {
+        s.conns
             .iter()
-            .map(|live| TrayConnection {
-                id: live.id().as_u64(),
-                label: live.summary.label.clone(),
-                engine: live.summary.type_name().to_string(),
-                read_only: live.summary.read_only,
+            .any(|c| c.summary.session_name.as_deref() == Some(name))
+    };
+    TraySnapshot {
+        connections: s
+            .conns
+            .iter()
+            .map(|c| TrayConnection {
+                id: c.id.as_u64(),
+                label: model::safe_label(
+                    c.summary.session_name.as_deref(),
+                    &c.summary.database,
+                    c.summary.type_name(),
+                ),
+                engine: c.summary.type_name().to_string(),
+                read_only: c.summary.read_only,
             })
             .collect(),
-        running_queries: running_queries(cx),
-        connecting: state.is_connecting(),
-        sessions,
-        recents,
+        running_queries: s.running_queries(),
+        connecting: s.home.has_running_attempt(),
+        quitting: s.quitting,
+        sessions: s
+            .home
+            .sessions
+            .iter()
+            .map(|x| TraySession {
+                name: x.name.clone(),
+                label: model::safe_label(Some(&x.name), &x.database, x.db_type.display_name()),
+                open: open(&x.name),
+            })
+            .collect(),
+        recents: s
+            .home
+            .recents
+            .iter()
+            // The Connections page lists these under their session.
+            .filter(|r| {
+                !s.home
+                    .sessions
+                    .iter()
+                    .any(|x| x.db_type == r.db_type && x.target == r.display_name)
+            })
+            .map(|r| TrayRecent {
+                key: model::recent_key(&r.url),
+                label: model::safe_label(
+                    None,
+                    &model::url_database(&r.url),
+                    r.db_type.display_name(),
+                ),
+            })
+            .collect(),
     }
 }
 
-fn running_queries(cx: &App) -> usize {
-    cx.try_global::<MainWindow>()
-        .and_then(|main| main.workspace.upgrade())
-        .map_or(0, |workspace| workspace.read(cx).running_queries(cx))
-}
-
-// ----- Commands -----
-
-fn handle_event(event: TrayEvent, cx: &mut App) {
-    match event {
-        TrayEvent::Menu(command) => perform(command, cx),
-        TrayEvent::IconClicked => show_main_window(cx),
-    }
-}
-
-fn live_connection(id: u64, cx: &App) -> Option<ConnectionId> {
-    AppState::global(cx)
-        .read(cx)
-        .connections()
+/// The model's menu as Rune draws it, chords from the command catalogue.
+fn native(entries: &[MenuEntry]) -> Vec<TrayItem> {
+    entries
         .iter()
-        .map(|live| live.id())
-        .find(|live| live.as_u64() == id)
-}
-
-fn connect(request: ConnectRequest, cx: &mut App) {
-    // Failures surface through `AppEvent::ConnectFailed`, in the window we
-    // just showed
-    AppState::global(cx)
-        .update(cx, |state, cx| state.connect(request, cx))
-        .detach();
-}
-
-/// Disconnect through the workspace, which asks first when a query runs on
-/// one of `targets` (and shows the window for the question). Without a
-/// workspace no query can be running, so they just close.
-pub(crate) fn request_disconnect(targets: Vec<ConnectionId>, cx: &mut App) {
-    request_disconnect_with(true, targets, cx);
-}
-
-fn request_disconnect_with(may_retry: bool, targets: Vec<ConnectionId>, cx: &mut App) {
-    let Some(main) = cx.try_global::<MainWindow>().cloned() else {
-        return disconnect_all_of(&targets, cx);
-    };
-    let asked = main.handle.update(cx, |_, window, cx| {
-        main.workspace.update(cx, |workspace, cx| {
-            workspace.request_disconnect(targets.clone(), window, cx)
+        .enumerate()
+        .map(|(i, entry)| match entry {
+            // An id no command parses.
+            MenuEntry::Label(label) => {
+                TrayItem::action(format!("label:{i}"), label.clone()).enabled(false)
+            }
+            MenuEntry::Action {
+                command,
+                label,
+                enabled,
+                checked,
+            } => {
+                let item = if *checked {
+                    TrayItem::check(command.id(), label.clone(), true)
+                } else {
+                    TrayItem::action(command.id(), label.clone())
+                }
+                .enabled(*enabled);
+                match command.command().and_then(crate::menubar::equivalent) {
+                    Some(shortcut) => item.key_equivalent(shortcut),
+                    None => item,
+                }
+            }
+            MenuEntry::Submenu {
+                label,
+                enabled,
+                items,
+            } => TrayItem::submenu(label.clone(), native(items)).enabled(*enabled),
+            MenuEntry::Separator => TrayItem::Separator,
         })
-    });
-    if matches!(asked, Ok(Ok(()))) {
+        .collect()
+}
+
+fn tooltip(status: &str) -> String {
+    format!("DBCrust — {status}")
+}
+
+/// Create the icon (from `setup`, or Settings), when the preference asks for
+/// it.
+pub fn install(s: &mut App) {
+    if s.demo || !supported() || !s.prefs.state.keep_running_in_tray || s.tray.exists() {
         return;
     }
-    if may_retry && cx.windows().contains(&main.handle) {
-        // Inside one of the window's own updates: try again once it is over
-        cx.defer(move |cx| request_disconnect_with(false, targets, cx));
-    } else {
-        disconnect_all_of(&targets, cx);
+    let Some(handle) = s.handle.clone() else {
+        return;
+    };
+    let shown = snapshot(s);
+    let status = model::status_text(&shown);
+    let result = icon().and_then(|icon| {
+        let spec = TraySpec::new("dev.dbcrust.DBCrust", "DBCrust", icon)
+            .tooltip(tooltip(&status))
+            .menu(native(&model::build_menu(&shown)))
+            // The macOS habit; elsewhere a click brings the window up.
+            .menu_on_primary_click(cfg!(target_os = "macos"));
+        // Linux and Windows call this on the tray's own thread.
+        Tray::new(spec, move |event| match event {
+            TrayEvent::Activate { token } => {
+                handle.update(move |s: &mut App, _| crate::lifecycle::reveal(s, token))
+            }
+            TrayEvent::MenuOpened => handle.wake(),
+            TrayEvent::Menu(id) => handle.update(move |s: &mut App, tx: &mut Tx| {
+                if let Some(command) = TrayCommand::parse(&id) {
+                    perform(s, command, tx);
+                }
+            }),
+            TrayEvent::HostChanged(shown) => handle.update(move |s: &mut App, tx: &mut Tx| {
+                crate::lifecycle::host_changed(s, shown, tx)
+            }),
+            _ => {}
+        })
+    });
+    match result {
+        Ok(tray) => {
+            tray.set_accessibility_label(format!("DBCrust, {status}"));
+            s.tray.tray = Some(tray);
+            s.tray.shown = shown;
+            s.tray.status = status;
+            s.tray.error = None;
+        }
+        Err(e) => {
+            tracing::warn!("no tray icon: {e}");
+            s.tray.error = Some(e.to_string());
+        }
     }
 }
 
-fn disconnect_all_of(targets: &[ConnectionId], cx: &mut App) {
-    AppState::global(cx).update(cx, |state, cx| {
-        for id in targets {
-            state.disconnect(*id, cx);
-        }
-    });
+/// Take the icon down.
+pub fn remove(s: &mut App) {
+    s.tray.tray = None;
+    s.tray.grace.cancel();
+    s.tray.stand_in = None;
 }
 
-/// Run a tray command (also the Dock menu's entries while no window is
-/// active). Everything goes through `AppState` and the existing actions.
-pub fn perform(command: TrayCommand, cx: &mut App) {
-    let app_state = AppState::global(cx);
+/// The preference was turned off: a hidden window comes back first.
+pub fn uninstall(s: &mut App) {
+    if s.tray.hidden {
+        crate::lifecycle::reveal(s, None);
+    }
+    remove(s);
+    s.tray.error = None;
+}
+
+/// A menu pick. An entry whose target is gone only brings the window up.
+pub fn perform(s: &mut App, command: TrayCommand, tx: &mut Tx) {
+    if s.quitting {
+        return;
+    }
+    // Asked about quitting: show the question instead of acting behind it.
+    if s.question.is_some() && !matches!(command, TrayCommand::Open | TrayCommand::Quit) {
+        crate::lifecycle::reveal(s, None);
+        return;
+    }
+    if command.shows_window() {
+        crate::lifecycle::reveal(s, None);
+        s.menu = None;
+        s.palette = None;
+    }
+    let live = |s: &App, id: u64| s.conns.iter().find(|c| c.id.as_u64() == id).map(|c| c.id);
     match command {
-        TrayCommand::Open => show_main_window(cx),
-        TrayCommand::NewQuery => {
-            show_main_window(cx);
-            app_state.update(cx, |state, cx| match state.active_id() {
-                Some(connection) => state.open_query(connection, None, String::new(), false, cx),
-                None => state.open_home(cx),
-            });
-        }
-        TrayCommand::NewConnection => {
-            show_main_window(cx);
-            if let Some(main) = cx.try_global::<MainWindow>().cloned() {
-                // Deferred by GPUI until the window is front and rendered
-                main.handle
-                    .update(cx, |_, window, cx| {
-                        window.dispatch_action(Box::new(act::NewConnection), cx)
-                    })
-                    .ok();
-            }
-        }
-        TrayCommand::ConnectSession(name) => {
-            show_main_window(cx);
-            connect(ConnectRequest::session(name), cx);
-        }
-        TrayCommand::ConnectRecent(key) => {
-            let entry = app_state
-                .read(cx)
-                .store()
-                .recent_connections()
-                .into_iter()
-                .find(|recent| recent_key(&recent.url) == key);
-            show_main_window(cx);
-            if let Some(entry) = entry {
-                connect(ConnectRequest::recent(entry), cx);
-            }
-        }
+        TrayCommand::Open => {}
+        TrayCommand::NewQuery => commands::run(s, Command::NewQuery, tx),
+        TrayCommand::NewConnection => commands::run(s, Command::NewConnection, tx),
+        TrayCommand::AllConnections => show_list(s),
+        TrayCommand::ConnectSession(name) => connect_session(s, &name),
+        TrayCommand::ConnectRecent(key) => connect_recent(s, key),
         TrayCommand::OpenConnection(id) => {
-            if let Some(id) = live_connection(id, cx) {
-                show_main_window(cx);
-                // Its own workspace: the query tab used last, not only the
-                // active connection
-                app_state.update(cx, |state, cx| state.open_workspace(id, cx));
+            if let Some(id) = live(s, id) {
+                crate::tabs::open_workspace(s, id);
             }
         }
         TrayCommand::ConnectionNewQuery(id) => {
-            if let Some(id) = live_connection(id, cx) {
-                show_main_window(cx);
-                app_state.update(cx, |state, cx| {
-                    state.set_active(Some(id), cx);
-                    state.open_query(id, None, String::new(), false, cx);
-                });
+            if let Some(id) = live(s, id) {
+                crate::conns::set_active(s, id);
+                commands::run(s, Command::NewQuery, tx);
             }
         }
         TrayCommand::Disconnect(id) => {
-            if let Some(id) = live_connection(id, cx) {
-                request_disconnect(vec![id], cx);
+            if let Some(id) = live(s, id) {
+                crate::lifecycle::request_disconnect(s, vec![id]);
             }
         }
         TrayCommand::DisconnectAll => {
-            let all = app_state
-                .read(cx)
-                .connections()
-                .iter()
-                .map(|live| live.id())
-                .collect();
-            request_disconnect(all, cx);
+            let ids = s.conns.iter().map(|c| c.id).collect();
+            crate::lifecycle::request_disconnect(s, ids);
         }
-        TrayCommand::Settings => {
-            show_main_window(cx);
-            app_state.update(cx, |state, cx| state.open_settings(cx));
+        TrayCommand::Settings => commands::run(s, Command::OpenSettings, tx),
+        TrayCommand::Quit => crate::lifecycle::request_quit(s, tx),
+    }
+}
+
+/// The Connections page with nothing filtered out.
+fn show_list(s: &mut App) {
+    crate::tabs::show_home(s);
+    s.home.pane = crate::home::Pane::Details;
+    s.home.filter = Filter::All;
+    s.home.search = rune::TextEdit::new("");
+}
+
+/// Connect a list entry where its progress and failure show.
+fn connect_entry(s: &mut App, key: String) {
+    show_list(s);
+    crate::home::select(s, key.clone());
+    crate::home::connect_key(s, &key, None);
+}
+
+fn connect_session(s: &mut App, name: &str) {
+    let open = s
+        .conns
+        .iter()
+        .find(|c| c.summary.session_name.as_deref() == Some(name))
+        .map(|c| c.id);
+    if let Some(id) = open {
+        crate::tabs::open_workspace(s, id);
+    } else if s.home.sessions.iter().any(|x| x.name == name) {
+        connect_entry(s, launcher::session_key(name));
+    }
+}
+
+fn connect_recent(s: &mut App, key: u64) {
+    let Some(url) = s
+        .home
+        .recents
+        .iter()
+        .find(|r| model::recent_key(&r.url) == key)
+        .map(|r| r.url.clone())
+    else {
+        return;
+    };
+    show_list(s);
+    crate::home::connect_recent(s, &url);
+}
+
+/// From `poll`: keep the menu and tooltip in step with the state.
+pub fn sync(s: &mut App) {
+    if !s.tray.exists() {
+        return;
+    }
+    let shown = snapshot(s);
+    if shown == s.tray.shown {
+        return;
+    }
+    let status = model::status_text(&shown);
+    if let Some(tray) = &s.tray.tray {
+        tray.set_menu(native(&model::build_menu(&shown)));
+        if status != s.tray.status {
+            tray.set_tooltip(tooltip(&status));
+            tray.set_accessibility_label(format!("DBCrust, {status}"));
         }
-        TrayCommand::Quit => crate::quit(cx),
+    }
+    s.tray.shown = shown;
+    s.tray.status = status;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    /// The size a PNG declares in its header.
+    fn declared(png: &[u8]) -> (u32, u32) {
+        let word =
+            |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().expect("a PNG header"));
+        (word(16), word(20))
+    }
+
+    #[rstest]
+    #[case(TEMPLATE_18, 18)]
+    #[case(TEMPLATE_36, 36)]
+    #[case(COLOR[0], 16)]
+    #[case(COLOR[1], 20)]
+    #[case(COLOR[2], 24)]
+    #[case(COLOR[3], 32)]
+    #[case(COLOR[4], 48)]
+    fn icons_decode_at_their_declared_size(#[case] png: &[u8], #[case] size: u32) {
+        assert_eq!(declared(png), (size, size));
+        TrayIcon::from_png(png).expect("decodes");
+    }
+
+    #[test]
+    fn both_platform_icons_load() {
+        template_icon().expect("the macOS template");
+        color_icon().expect("the colour icon");
+    }
+
+    #[test]
+    fn menu_chords_are_the_catalogue_s() {
+        fn chords(items: &[TrayItem], out: &mut Vec<String>) {
+            for item in items {
+                if let Some(shortcut) = item.key_equivalent_shortcut() {
+                    out.push(shortcut.to_string());
+                }
+                if let TrayItem::Submenu { items, .. } = item {
+                    chords(items, out);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        chords(
+            &native(&model::build_menu(&TraySnapshot::default())),
+            &mut found,
+        );
+        let expected: Vec<String> = [
+            Command::NewQuery,
+            Command::NewConnection,
+            Command::OpenSettings,
+            Command::Quit,
+        ]
+        .into_iter()
+        .map(|c| crate::menubar::equivalent(c).expect("a chord").to_string())
+        .collect();
+        assert_eq!(found, expected);
+        // Ctrl off macOS, never the Windows key.
+        let primary = if cfg!(target_os = "macos") {
+            "super+"
+        } else {
+            "ctrl+"
+        };
+        assert!(found.iter().all(|c| c.starts_with(primary)), "{found:?}");
     }
 }

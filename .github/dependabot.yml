@@ -2,7 +2,15 @@ version: 2
 
 updates:
   - package-ecosystem: cargo
-    directory: "/"
+    # Two workspaces, two lockfiles: the CLI's and the desktop app's
+    directories:
+      - "/"
+      - "/gui"
+    # The Rune pin moves by hand (gui/ARCHITECTURE.md, "The pin")
+    ignore:
+      - dependency-name: "rune"
+      - dependency-name: "rune-kit"
+      - dependency-name: "rune-theme-opencode"
     schedule:
       interval: weekly
       day: monday

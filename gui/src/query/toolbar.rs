@@ -1,672 +1,453 @@
-//! The slim toolbar above the editor: connection picker, Run/Cancel,
-//! Run all, Explain, saved queries, history, file menu, and the execution
-//! target of the next Run.
+//! The bar above the editor: which connection the tab runs on, Run /
+//! Cancel, Run all, Explain, and the tab's saved queries, history and file.
 
-use super::{QueryTab, history};
-use crate::actions::{
-    CancelQuery, ExplainAnalyze, ExplainStatement, FormatSql, NewConnection, OpenSqlFile, RunAll,
-    RunStatement, SaveNamedQuery, SaveSqlFile,
-};
-use crate::app_state::AppState;
-use crate::widgets::{connection_accent, db_badge};
-use dbcrust_gui_core::history::{HistoryEntry, HistoryOutcome, format_duration, preview_sql};
-use dbcrust_gui_core::{ConnectionId, ConnectionSummary, DatabaseType};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _, DropdownButton},
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    separator::Separator,
-    tooltip::Tooltip,
-    v_flex,
-};
-use gpui_kit::prelude::*;
-use gpui_kit::*;
+use super::QueryTab;
+use crate::app::App;
+use crate::commands::Command;
+use crate::icons;
+use crate::menus::{self, Entry};
+use crate::widgets;
+use dbcrust_gui_core::TabId;
+use dbcrust_gui_core::history::preview_sql;
+use rune::{Cx, El, Tx, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
-/// How many history rows the menu lists.
-const HISTORY_ROWS: usize = 60;
-/// Characters of a statement shown in menus.
-const PREVIEW_CHARS: usize = 96;
-
-/// How much of the toolbar fits: labels while there is room, icons when it
-/// narrows, and the lesser menus folded into "⋯" when it is narrow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Density {
-    Full,
-    Compact,
-    Narrow,
-}
-
-impl Density {
-    /// Width of the toolbar needed for every label.
-    const FULL_FROM: f32 = 980.;
-    /// Width below which Saved queries and History move into "⋯".
-    const NARROW_BELOW: f32 = 740.;
-
-    /// `width` is what the last frame measured (zero before the first).
-    pub(super) fn of(width: Pixels) -> Self {
-        let width = width.as_f32();
-        if width <= 0. || width >= Self::FULL_FROM {
-            Density::Full
-        } else if width >= Self::NARROW_BELOW {
-            Density::Compact
-        } else {
-            Density::Narrow
+pub fn view(
+    s: &App,
+    tab: TabId,
+    q: &QueryTab,
+    k: &Kit,
+    cx: &mut Cx<App>,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = &k.c;
+    let narrow = cx.layout_size("query-bar").is_some_and(|[w, _]| w < 760.0);
+    let mut bar = row()
+        .key("query-bar")
+        .w_full()
+        .h(44.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y();
+    bar = bar.child(connection_picker(s, tab, q, k, layer));
+    if let Some(live) = q.conn.and_then(|id| s.conn(id)) {
+        if let Some(env) = &live.env {
+            bar = bar.child(widgets::env_tag(k, env));
+        }
+        if live.summary.read_only {
+            bar = bar.child(widgets::read_only_chip(k));
         }
     }
-}
+    bar = bar.child(el().grow(1.0));
 
-impl QueryTab {
-    pub(super) fn render_toolbar(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let live = self.cached_summary.clone();
-        let bound = live.is_some();
-        let running = self.is_running();
-        let cancelling = self.is_cancelling();
-        let blank = self.is_blank(cx);
-        let can_run = bound && !blank;
-        let supports_analyze = live.as_ref().is_some_and(|s| s.supports_explain_analyze());
-        let db_type = live.as_ref().map(|s| s.db_type.clone());
-        let view = cx.entity().downgrade();
-        let density = Density::of(self.toolbar_width.get());
-        let full = density == Density::Full;
-        let narrow = density == Density::Narrow;
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let border = theme.border;
-        let background = theme.background;
-
-        let run_button = if running {
-            Button::new("query-cancel")
-                .danger()
-                .small()
-                .icon(IconName::Square)
-                .label(if cancelling {
-                    "Cancelling…"
-                } else {
-                    "Cancel"
-                })
-                .loading(cancelling)
-                .disabled(cancelling)
-                .tooltip_with_action(
-                    "Cancel the running statement",
-                    &CancelQuery,
-                    Some("QueryTab"),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+    // Run / Cancel, then Run all and Explain.
+    let target = super::run::target(s, q);
+    if let Some(r) = &q.running {
+        bar = bar.child(
+            Button::new(if r.cancel_requested {
+                "Cancelling…"
+            } else {
+                "Cancel"
+            })
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::STOP)
+            .disabled(r.cancel_requested)
+            .shortcut(Command::CancelQuery.shortcut().unwrap_or_default())
+            .on_press(move |s: &mut App| super::run::cancel(s, tab))
+            .build(k),
+        );
+    } else {
+        if let Some(detail) = &target.detail {
+            bar = bar.child(
+                text(detail.clone())
+                    .font(k.ty.text_small)
+                    .color(c.text_faint)
+                    .mr(2.0),
+            );
+        }
+        let help = if q.conn.is_none() {
+            "Choose a connection to run queries".to_string()
+        } else if q.text().trim().is_empty() {
+            "Write a statement to run".into()
         } else {
-            // The label says what runs: the statement under the cursor, or
-            // the selection
-            Button::new("query-run")
-                .primary()
-                .small()
-                .icon(IconName::Play)
-                .label(self.hint.run_label())
-                .disabled(!can_run)
-                .tooltip_with_action(
-                    if bound {
-                        self.hint.tooltip()
-                    } else {
-                        "Choose a connection to run queries".to_string()
-                    },
-                    &RunStatement,
-                    Some("QueryTab"),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.run_current(window, cx)))
+            target.label.to_string()
         };
-        let run_detail = self.hint.detail().filter(|_| !running && bound);
-
-        let run_all = Button::new("query-run-all")
-            .ghost()
-            .small()
-            .icon(IconName::ListVideo)
-            .label(self.hint.run_all_label(narrow))
-            .disabled(!can_run || running)
-            .tooltip_with_action(
-                "Run every statement of the selection (or the editor), stopping at the first error",
-                &RunAll,
-                Some("QueryTab"),
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.run_all(window, cx)));
-
-        let explain = DropdownButton::new("query-explain")
-            .button(
-                Button::new("query-explain-run")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ScanSearch)
-                    .when(full, |button| button.label("Explain"))
-                    .disabled(!can_run || running)
-                    .tooltip_with_action("Show the query plan", &ExplainStatement, Some("QueryTab"))
-                    .on_click(cx.listener(|this, _, window, cx| this.explain(false, window, cx))),
-            )
-            .disabled(!can_run || running)
-            .dropdown_menu(move |menu, _, _| {
-                menu.min_w(px(250.))
-                    .menu_with_icon("Explain", IconName::ScanSearch, Box::new(ExplainStatement))
-                    .menu_with_icon_and_disabled(
-                        if supports_analyze {
-                            "Explain Analyze (runs the statement)"
-                        } else {
-                            "Explain Analyze (PostgreSQL only)"
-                        },
-                        IconName::Activity,
-                        Box::new(ExplainAnalyze),
-                        !supports_analyze,
-                    )
-            });
-
-        let save = Button::new("query-save")
-            .ghost()
-            .small()
-            .icon(IconName::Save)
-            .when(!narrow, |button| button.label("Save"))
-            .disabled(blank && self.baseline.is_none())
-            .tooltip_with_action(
-                match self.target_description() {
-                    Some(target) => format!("Save to {target}"),
-                    None => "Save this query…".to_string(),
-                },
-                &SaveNamedQuery,
-                Some("QueryTab"),
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.save_query(window, cx)));
-
-        let saved = Button::new("query-saved")
-            .ghost()
-            .small()
-            .icon(IconName::Bookmark)
-            .when(full, |button| {
-                button.label("Saved queries").dropdown_caret(true)
-            })
-            .tooltip("Saved queries")
-            .dropdown_menu({
-                let view = view.clone();
-                let db_type = db_type.clone();
-                move |menu, _, cx| saved_queries_menu(menu, &view, db_type.as_ref(), cx)
-            });
-
-        let history_button = Button::new("query-history")
-            .ghost()
-            .small()
-            .icon(IconName::Clock)
-            .when(full, |button| button.label("History").dropdown_caret(true))
-            .tooltip("History")
-            .dropdown_menu({
-                let view = view.clone();
-                move |menu, _, cx| history_menu(menu, &view, cx)
-            });
-
-        let more = Button::new("query-files")
-            .ghost()
-            .small()
-            .icon(IconName::Ellipsis)
-            .tooltip("More: format, open and save files")
-            .dropdown_menu({
-                let view = view.clone();
-                let db_type = db_type.clone();
-                move |menu, window, cx| {
-                    let to_file = view.clone();
-                    let mut menu = menu
-                        .min_w(px(230.))
-                        .menu_with_icon("Format SQL", IconName::WandSparkles, Box::new(FormatSql))
-                        .separator();
-                    if narrow {
-                        menu = menu
-                            .submenu_with_icon(
-                                Some(IconName::Bookmark.into()),
-                                "Saved queries",
-                                window,
-                                cx,
-                                {
-                                    let view = view.clone();
-                                    let db_type = db_type.clone();
-                                    move |menu, _, cx| {
-                                        saved_queries_menu(menu, &view, db_type.as_ref(), cx)
-                                    }
-                                },
-                            )
-                            .submenu_with_icon(
-                                Some(IconName::Clock.into()),
-                                "History",
-                                window,
-                                cx,
-                                {
-                                    let view = view.clone();
-                                    move |menu, _, cx| history_menu(menu, &view, cx)
-                                },
-                            )
-                            .separator();
-                    }
-                    menu.menu_with_icon(
-                        "Open SQL file…",
-                        IconName::FolderOpen,
-                        Box::new(OpenSqlFile),
-                    )
-                    .menu_with_icon("Save as…", IconName::Save, Box::new(SaveSqlFile))
-                    .item(
-                        PopupMenuItem::new("Save to a .sql file…")
-                            .icon(IconName::FileDown)
-                            .on_click(move |_, window, cx| {
-                                to_file
-                                    .update(cx, |tab, cx| tab.save_sql_file(true, window, cx))
-                                    .ok();
-                            }),
-                    )
-                }
-            });
-
-        // Measures the toolbar so the next frame knows which labels fit.
-        // When they change, the tab repaints right after this frame (a
-        // notify during a draw would only wait for some later frame; a
-        // window refresh would repaint every view, cached or not)
-        let measured = self.toolbar_width.clone();
-        let tab = cx.entity().downgrade();
-        let ruler = canvas(
-            move |bounds, _, cx| {
-                let before = Density::of(measured.get());
-                measured.set(bounds.size.width);
-                if Density::of(bounds.size.width) != before {
-                    let tab = tab.clone();
-                    cx.defer(move |cx| {
-                        tab.update(cx, |_, cx| cx.notify()).ok();
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-
-        h_flex()
-            .relative()
-            .flex_none()
-            .w_full()
-            .h(px(36.))
-            .px_2()
-            .gap_1()
-            .items_center()
-            .border_b_1()
-            .border_color(border)
-            .bg(background)
-            .child(ruler)
-            .child(self.connection_picker(live.as_deref(), view, cx))
-            // Which environment this runs against, in words and colour
-            .children(live.as_ref().and_then(|s| environment_chip(s.id, cx)))
-            .when(live.as_ref().is_some_and(|s| s.read_only), |this| {
-                this.child(read_only_chip(cx))
-            })
-            .child(Separator::vertical().h_4().mx_1())
-            .child(run_button)
-            .when_some(run_detail, |this, detail| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .px_0p5()
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .child(detail),
-                )
-            })
-            .child(run_all)
-            .child(explain)
-            .child(Separator::vertical().h_4().mx_1())
-            .child(save)
-            .when(!narrow, |this| this.child(saved).child(history_button))
-            .child(more)
-            .into_any_element()
+        bar = bar.child(
+            Button::new(target.label)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::PLAY)
+                .disabled(!target.enabled)
+                .help(help)
+                .shortcut(Command::RunStatement.shortcut().unwrap_or_default())
+                .on_press(move |s: &mut App, tx: &mut Tx| super::run::run_current(s, tab, tx))
+                .build(k)
+                .key("run"),
+        );
     }
+    let idle = q.running.is_none() && q.conn.is_some() && !q.text().trim().is_empty();
+    if !narrow {
+        bar = bar.child(
+            Button::new("Run all")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::PLAY_ALL)
+                .disabled(!idle)
+                .help("Run every statement of the selection (or the editor), stopping at the first error")
+                .shortcut(Command::RunAll.shortcut().unwrap_or_default())
+                .on_press(move |s: &mut App, tx: &mut Tx| super::run::run_all(s, tab, tx))
+                .build(k),
+        );
+    }
+    bar = bar.child(explain_menu(s, tab, q, idle, narrow, k, layer));
+    bar = bar.child(widgets::vrule(k, 18.0).mx(4.0));
+    bar = bar.child(saved_menu(s, tab, q, k, layer));
+    bar = bar.child(history_menu(s, tab, k, layer));
+    bar = bar.child(save_button(tab, q, k));
+    bar = bar.child(more_menu(s, tab, k, layer));
+    bar
+}
 
-    fn connection_picker(
-        &self,
-        summary: Option<&ConnectionSummary>,
-        view: WeakEntity<QueryTab>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let current = self.connection;
-        let (content, tooltip) = match summary {
-            Some(summary) => {
-                let accent = AppState::global(cx)
-                    .read(cx)
-                    .connection(summary.id)
-                    .map_or(0, |live| live.accent);
-                (
-                    connection_label(summary, accent, cx).into_any_element(),
-                    format!(
-                        "This tab runs on “{}” ({}) · {}. Click to run it on another connection.",
-                        summary.label,
-                        summary.type_name(),
-                        summary.target()
-                    ),
-                )
-            }
-            None => (
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .text_color(cx.theme().warning)
-                    .child(Icon::new(IconName::Unplug).small())
-                    .child("Choose a connection")
-                    .into_any_element(),
-                "This tab is not connected. Choose where it runs.".to_string(),
+fn connection_picker(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let id = format!("conn-picker:{}", tab.as_u64());
+    let live = q.conn.and_then(|id| s.conn(id));
+    let face = match live {
+        Some(l) => row()
+            .gap(8.0)
+            .center_y()
+            .child(widgets::accent_dot(k, l.accent, 7.0))
+            .child(widgets::engine_badge(k, &l.summary.db_type, 18.0))
+            .child(
+                text(l.summary.label.clone())
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base)
+                    .truncate()
+                    .max_w(220.0),
             ),
-        };
-        Button::new("query-connection")
-            .ghost()
-            .small()
-            .tooltip(tooltip)
-            .child(content)
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, cx| connection_menu(menu, &view, current, cx))
-            .into_any_element()
-    }
-}
-
-/// The environment label of a live connection (`Production`, red), as the
-/// Connections page set it: always text with its colour.
-fn environment_chip(connection: ConnectionId, cx: &App) -> Option<impl IntoElement + use<>> {
-    let tag = crate::app_state::AppState::global(cx)
-        .read(cx)
-        .environment_of(connection)?;
-    Some(
-        div()
-            .id("query-environment")
-            .flex_none()
-            .child(crate::widgets::env_tag(&tag, cx))
-            .tooltip(|window, cx| {
-                Tooltip::new("Environment of this connection (set on the Connections page)")
-                    .build(window, cx)
-            }),
-    )
-}
-
-/// "Read-only" next to the execution target: statements that change data
-/// are blocked.
-fn read_only_chip(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .id("query-read-only")
-        .flex_none()
-        .h(px(20.))
-        .px_1p5()
-        .gap_1()
-        .items_center()
-        .rounded(theme.radius)
-        .bg(theme.warning.opacity(0.14))
-        .text_color(theme.warning)
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .child(Icon::new(IconName::Lock).size_3())
-        .child("Read-only")
-        .tooltip(|window, cx| {
-            Tooltip::new("Read-only connection: statements that change data are blocked")
-                .build(window, cx)
-        })
-}
-
-/// Accent dot, engine badge and label.
-fn connection_label(summary: &ConnectionSummary, accent: usize, cx: &App) -> Div {
-    h_flex()
-        .gap_1p5()
-        .items_center()
-        .child(
-            div()
-                .size_2()
-                .flex_none()
-                .rounded_full()
-                .bg(connection_accent(accent, cx)),
-        )
-        .child(db_badge(&summary.db_type, cx))
-        .child(
-            div()
-                .max_w(px(220.))
-                .truncate()
-                .text_color(cx.theme().foreground)
-                .child(summary.label.clone()),
-        )
-}
-
-struct ConnectionRow {
-    id: ConnectionId,
-    summary: ConnectionSummary,
-    accent: usize,
-}
-
-fn connection_menu(
-    menu: PopupMenu,
-    view: &WeakEntity<QueryTab>,
-    current: Option<ConnectionId>,
-    cx: &App,
-) -> PopupMenu {
-    let rows: Vec<ConnectionRow> = AppState::global(cx)
-        .read(cx)
-        .connections()
+        None => row()
+            .gap(8.0)
+            .center_y()
+            .child(icon(&icons::UNPLUG, 14.0).color(c.warning.icon))
+            .child(
+                text("Choose a connection")
+                    .font(k.ty.ui_medium)
+                    .color(c.warning.fg),
+            ),
+    };
+    let help = match live {
+        Some(l) => format!(
+            "This tab runs on “{}” ({}) · {}. Click to run it on another connection.",
+            l.summary.label,
+            l.summary.type_name(),
+            l.summary.target()
+        ),
+        None => "Choose the connection this tab runs on".to_string(),
+    };
+    let trigger = row()
+        .key("picker")
+        .role("button")
+        .label("Connection")
+        .h(30.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(6.0)
+        .radius(7.0)
+        .center_y()
+        .cursor(rune::Cursor::Pointer)
+        .hover(c.hover)
+        .help(help)
+        .child(face)
+        .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.icon_faint))
+        .on_press({
+            let id = id.clone();
+            move |s: &mut App| s.toggle_menu(&id)
+        });
+    let current = q.conn;
+    let busy = q.is_running();
+    let conns: Vec<_> = s
+        .conns
         .iter()
-        .map(|live| ConnectionRow {
-            id: live.id(),
-            summary: live.summary.clone(),
-            accent: live.accent,
+        .map(|l| {
+            (
+                l.id,
+                l.summary.label.clone(),
+                l.summary.target(),
+                l.summary.read_only,
+                l.accent,
+            )
         })
         .collect();
-    let mut menu = menu.min_w(px(280.)).max_w(px(480.));
-    if rows.is_empty() {
-        menu = menu.item(PopupMenuItem::label("No open connections"));
-    }
-    for row in rows {
-        let id = row.id;
-        let view = view.clone();
-        menu = menu.item(
-            PopupMenuItem::element(move |_, cx| {
-                v_flex()
-                    .gap_0p5()
-                    .child(connection_label(&row.summary, row.accent, cx).when(
-                        row.summary.read_only,
-                        |this| {
-                            this.child(
-                                Icon::new(IconName::Lock)
-                                    .xsmall()
-                                    .text_color(cx.theme().warning),
-                            )
-                        },
-                    ))
-                    .child(
-                        div()
-                            .pl_4()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(row.summary.target()),
-                    )
-            })
-            .checked(current == Some(id))
-            .on_click(move |_, window, cx| {
-                view.update(cx, |tab, cx| tab.set_connection(Some(id), window, cx))
-                    .ok();
-                // Connection commands (disconnect, read-only, …) follow the
-                // tab in front
-                AppState::global(cx).update(cx, |state, cx| state.set_active(Some(id), cx));
-            }),
-        );
-    }
-    menu.separator()
-        .menu_with_icon("New connection…", IconName::Plus, Box::new(NewConnection))
-}
-
-fn saved_queries_menu(
-    menu: PopupMenu,
-    view: &WeakEntity<QueryTab>,
-    db_type: Option<&DatabaseType>,
-    cx: &App,
-) -> PopupMenu {
-    let queries = AppState::global(cx).read(cx).store().named_queries(db_type);
-    let mut menu = menu
-        .min_w(px(320.))
-        .max_w(px(560.))
-        .max_h(px(380.))
-        .scrollable(true);
-    if queries.is_empty() {
-        return menu
-            .item(PopupMenuItem::label("No saved queries yet"))
-            .item(PopupMenuItem::label(
-                "Use Save to keep the current query here",
-            ))
-            .separator()
-            .menu_with_icon(
-                "Manage saved queries…",
-                IconName::Settings,
-                Box::new(crate::actions::ManageSavedQueries),
-            );
-    }
-    menu = menu.item(PopupMenuItem::label(
-        "Saved queries · click to insert or open",
-    ));
-    for query in queries {
-        let view = view.clone();
-        let (name, sql, scope) = (
-            query.name.clone(),
-            query.query.clone(),
-            query.scope_label.clone(),
-        );
-        let preview = preview_sql(&sql, PREVIEW_CHARS);
-        menu = menu.item(
-            PopupMenuItem::element(move |_, cx| {
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_baseline()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(query.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(query.scope_label.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(preview.clone()),
-                    )
-            })
-            .on_click(move |_, window, cx| {
-                let (name, sql, scope) = (name.clone(), sql.clone(), scope.clone());
-                view.update(cx, |tab, cx| {
-                    tab.apply_named_query(name, sql, &scope, window, cx)
-                })
-                .ok();
-            }),
-        );
-    }
-    menu.separator().menu_with_icon(
-        "Manage saved queries…",
-        IconName::Settings,
-        Box::new(crate::actions::ManageSavedQueries),
+    let dark = k.dark;
+    menus::dropdown(
+        s,
+        k,
+        &id,
+        trigger,
+        move || {
+            let mut entries: Vec<Entry> = Vec::new();
+            if conns.is_empty() {
+                entries.push(Entry::Label("No open connections".into()));
+            } else if busy {
+                entries.push(Entry::Label(
+                    "Cancel the running statement to switch".into(),
+                ));
+            } else {
+                entries.push(Entry::Label("Run this tab on".into()));
+            }
+            for (cid, label, target, ro, accent) in conns {
+                let mut item = menus::item(
+                    if ro {
+                        format!("{label}  ·  read-only")
+                    } else {
+                        label
+                    },
+                    move |s, _| {
+                        let key = s
+                            .conns
+                            .iter()
+                            .find(|c| c.id == cid)
+                            .map(|c| c.summary.display_url.clone());
+                        let switched = s
+                            .query_mut(tab)
+                            .is_some_and(|q| q.switch_connection(cid, key));
+                        if switched {
+                            crate::conns::set_active(s, cid);
+                        }
+                    },
+                )
+                .lead(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(crate::theme::accent(accent, dark)),
+                )
+                .shortcut(target)
+                .disabled(busy)
+                .checked(current == Some(cid));
+                if current == Some(cid) {
+                    item = item.checked(true);
+                }
+                entries.push(item.into());
+            }
+            entries.push(Entry::Separator);
+            entries.push(menus::command(Command::NewConnection, true).into());
+            entries
+        },
+        380.0,
+        layer,
     )
 }
 
-fn history_menu(menu: PopupMenu, view: &WeakEntity<QueryTab>, cx: &App) -> PopupMenu {
-    let entries = history::recent(HISTORY_ROWS, cx);
-    let mut menu = menu
-        .min_w(px(420.))
-        .max_w(px(640.))
-        .max_h(px(420.))
-        .scrollable(true);
-    if entries.is_empty() {
-        return menu.item(PopupMenuItem::label("Nothing run yet"));
-    }
-    menu = menu.item(PopupMenuItem::label("Recent statements · click to load"));
-    for entry in entries {
-        let view = view.clone();
-        let sql = entry.sql.clone();
-        menu = menu.item(
-            PopupMenuItem::element(move |_, cx| history_row(&entry, cx)).on_click(
-                move |_, window, cx| {
-                    let sql = sql.clone();
-                    view.update(cx, |tab, cx| tab.load_text(sql, window, cx))
-                        .ok();
-                },
-            ),
-        );
-    }
-    menu
-}
-
-fn history_row(entry: &HistoryEntry, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let (icon, color) = match &entry.outcome {
-        HistoryOutcome::Ok => (IconName::CircleCheck, theme.success),
-        HistoryOutcome::Error(_) => (IconName::CircleX, theme.danger),
-        HistoryOutcome::Cancelled => (IconName::Ban, theme.muted_foreground),
-    };
-    let mut meta = vec![entry.age(), format_duration(entry.elapsed)];
-    if let Some(rows) = entry.rows {
-        meta.push(if rows == 1 {
-            "1 row".to_string()
-        } else {
-            format!("{rows} rows")
-        });
-    }
-    if let HistoryOutcome::Error(message) = &entry.outcome {
-        meta.push(message.lines().next().unwrap_or_default().to_string());
-    }
-    if !entry.connection_label.is_empty() {
-        meta.push(entry.connection_label.clone());
-    }
-    h_flex()
-        .w_full()
-        .gap_2()
-        .items_start()
-        .child(Icon::new(icon).xsmall().text_color(color).mt_0p5())
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .font_family(theme.mono_font_family.clone())
-                        .child(entry.preview(PREVIEW_CHARS)),
+fn explain_menu(
+    s: &App,
+    tab: TabId,
+    q: &QueryTab,
+    idle: bool,
+    narrow: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let id = format!("explain:{}", tab.as_u64());
+    let analyze_ok = q
+        .conn
+        .and_then(|c| s.conn(c))
+        .is_some_and(|l| l.summary.supports_explain_analyze());
+    let trigger = Button::new(if narrow { "" } else { "Explain" })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .icon(&icons::PLAN)
+        .disabled(!idle)
+        .help("Show the query plan")
+        .shortcut(Command::ExplainStatement.shortcut().unwrap_or_default())
+        .on_press({
+            let id = id.clone();
+            move |s: &mut App| s.toggle_menu(&id)
+        })
+        .build(k)
+        .key("explain-button");
+    menus::dropdown(
+        s,
+        k,
+        &id,
+        trigger,
+        move || {
+            vec![
+                menus::command(Command::ExplainStatement, true).into(),
+                menus::item(
+                    if analyze_ok {
+                        "Explain analyze (runs the statement)"
+                    } else {
+                        "Explain analyze (PostgreSQL only)"
+                    },
+                    move |s, tx| super::run::explain(s, tab, true, tx),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(10.))
-                        .text_color(theme.muted_foreground)
-                        .child(meta.join(" · ")),
-                ),
-        )
-        .into_any_element()
+                .icon(&icons::GAUGE)
+                .shortcut(Command::ExplainAnalyze.shortcut().unwrap_or_default())
+                .disabled(!analyze_ok)
+                .into(),
+            ]
+        },
+        260.0,
+        layer,
+    )
 }
 
-#[cfg(test)]
-mod tests {
-    // GPUI's `test` macro (glob-imported through `super::*`) would shadow
-    // the built-in `#[test]`
-    use std::prelude::v1::test;
+fn saved_menu(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec<El>) -> El {
+    let id = format!("saved:{}", tab.as_u64());
+    let trigger = widgets::icon_button(k, &icons::BOOKMARK, "Saved queries", {
+        let id = id.clone();
+        move |s: &mut App, _| s.toggle_menu(&id)
+    })
+    .key("saved-button");
+    let db = super::db_type(s, q);
+    let open = s.menu_open(&id);
+    let queries = if open {
+        s.store.named_queries(db.as_ref())
+    } else {
+        Vec::new()
+    };
+    menus::dropdown(
+        s,
+        k,
+        &id,
+        trigger,
+        move || {
+            let mut entries: Vec<Entry> = Vec::new();
+            if queries.is_empty() {
+                entries.push(Entry::Label(
+                    "No saved queries yet — Save keeps the current query here".into(),
+                ));
+            } else {
+                entries.push(Entry::Label(
+                    "Saved queries · click to insert or open".into(),
+                ));
+            }
+            for nq in queries.into_iter().take(40) {
+                let sql = nq.query.clone();
+                let name = nq.name.clone();
+                let key = nq.key.clone();
+                entries.push(
+                    menus::item(nq.name.clone(), move |s, _| {
+                        crate::files::apply_named_query(s, tab, &key, &name, &sql)
+                    })
+                    .badge(preview_sql(&nq.query, 48))
+                    .into(),
+                );
+            }
+            entries.push(Entry::Separator);
+            entries.push(menus::command(Command::ManageSavedQueries, true).into());
+            entries
+        },
+        360.0,
+        layer,
+    )
+}
 
-    use super::Density;
-    use gpui_kit::px;
-    use rstest::rstest;
+fn history_menu(s: &App, tab: TabId, k: &Kit, layer: &mut Vec<El>) -> El {
+    let id = format!("history:{}", tab.as_u64());
+    let trigger = widgets::icon_button(k, &icons::HISTORY, "History", {
+        let id = id.clone();
+        move |s: &mut App, _| s.toggle_menu(&id)
+    })
+    .key("history-button");
+    let open = s.menu_open(&id);
+    let entries_data = if open {
+        s.history.recent(60)
+    } else {
+        Vec::new()
+    };
+    menus::dropdown(
+        s,
+        k,
+        &id,
+        trigger,
+        move || {
+            let mut entries: Vec<Entry> = Vec::new();
+            if entries_data.is_empty() {
+                entries.push(Entry::Label("Nothing run yet".into()));
+            } else {
+                entries.push(Entry::Label("Recent statements · click to load".into()));
+            }
+            let now = chrono::Local::now();
+            for h in entries_data {
+                let sql = h.sql.clone();
+                let mut detail = format!(
+                    "{} · {}",
+                    h.age_label(now),
+                    dbcrust_gui_core::history::format_duration(h.elapsed)
+                );
+                if let Some(rows) = h.rows {
+                    detail.push_str(&format!(" · {rows} rows"));
+                }
+                let glyph = match &h.outcome {
+                    dbcrust_gui_core::history::HistoryOutcome::Ok => &icons::CIRCLE_CHECK,
+                    dbcrust_gui_core::history::HistoryOutcome::Error(_) => &icons::CIRCLE_X,
+                    dbcrust_gui_core::history::HistoryOutcome::Cancelled => &icons::BAN,
+                };
+                entries.push(
+                    menus::icon_item(glyph, h.preview(60), move |s, _| {
+                        if let Some(q) = s.query_mut(tab) {
+                            q.set_text(sql.clone());
+                        }
+                    })
+                    .badge(detail)
+                    .into(),
+                );
+            }
+            entries
+        },
+        420.0,
+        layer,
+    )
+}
 
-    #[rstest]
-    #[case(0., Density::Full)]
-    #[case(1400., Density::Full)]
-    #[case(980., Density::Full)]
-    #[case(979., Density::Compact)]
-    #[case(740., Density::Compact)]
-    #[case(739., Density::Narrow)]
-    #[case(520., Density::Narrow)]
-    fn labels_give_way_as_the_toolbar_narrows(#[case] width: f32, #[case] density: Density) {
-        assert_eq!(Density::of(px(width)), density);
-    }
+fn save_button(tab: TabId, q: &QueryTab, k: &Kit) -> El {
+    let help = match &q.target {
+        Some(super::SaveTarget::File(p)) => format!("Save to {}", p.display()),
+        Some(super::SaveTarget::Saved { name, .. }) => format!("Save to the saved query “{name}”"),
+        None => "Save this query…".into(),
+    };
+    let _ = tab;
+    rune_kit::IconButton::new(&icons::SAVE)
+        .variant(rune_kit::IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(help.clone())
+        .help(help)
+        .shortcut(Command::SaveQuery.shortcut().unwrap_or_default())
+        .disabled(q.text().trim().is_empty() && q.target.is_none())
+        .on_press(move |s: &mut App, tx: &mut Tx| crate::files::save(s, tx))
+        .build(k)
+}
+
+fn more_menu(s: &App, tab: TabId, k: &Kit, layer: &mut Vec<El>) -> El {
+    let id = format!("more:{}", tab.as_u64());
+    let trigger = widgets::icon_button(k, &icons::MORE, "More", {
+        let id = id.clone();
+        move |s: &mut App, _| s.toggle_menu(&id)
+    })
+    .key("more-button");
+    menus::dropdown(
+        s,
+        k,
+        &id,
+        trigger,
+        move || {
+            vec![
+                menus::command(Command::FormatSql, true).into(),
+                Entry::Separator,
+                menus::command(Command::OpenSqlFile, true).into(),
+                menus::command(Command::SaveQueryAs, true).into(),
+                menus::item("Save to a .sql file…", move |s, tx| {
+                    crate::files::save_to_file(s, tab, tx)
+                })
+                .icon(&icons::FILE_TEXT)
+                .into(),
+                Entry::Separator,
+                menus::command(Command::RenameTab, true).into(),
+            ]
+        },
+        240.0,
+        layer,
+    )
 }

@@ -1,3 +1,44 @@
+# The desktop app is its own Cargo workspace (with its own Cargo.lock), so that
+# Rune's Git repository is only fetched by builds of the app: Cargo resolves every
+# `[patch]` source of a workspace, and the CLI's installs, sdist and lockfile must
+# not depend on it. The shared crates in ../crates are path dependencies that
+# still inherit from the root workspace; only this workspace's own members
+# (`dbcrust-gui`, `dbcrust-gui-core`) inherit from the tables below.
+[workspace]
+resolver = "3"
+members = [".", "core"]
+
+# Kept equal to the root's [workspace.package] and [workspace.lints]; Commitizen
+# (.cz.toml) bumps both versions. `core/src/manifest_sync.rs` checks all three
+# tables against the root manifest.
+[workspace.package]
+version = "0.39.3"
+edition = "2024"
+rust-version = "1.91"
+authors = ["dbcrust authors"]
+license = "MIT"
+repository = "https://github.com/clement-tourriere/dbcrust"
+
+# Same versions and `default-features` choices as the root [workspace.dependencies]
+[workspace.dependencies]
+serde = { version = "1.0", default-features = false }
+serde_json = { version = "1.0.149", default-features = false }
+tokio = { version = "1.52", default-features = false }
+thiserror = { version = "2.0.18", default-features = false }
+tracing = { version = "0.1.44", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false }
+chrono = { version = "0.4.44", default-features = false, features = ["clock", "std"] }
+toml = { version = "0.9.12", default-features = false }
+tempfile = { version = "3.27", default-features = false }
+futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
+strum = { version = "0.28", default-features = false }
+rstest = { version = "0.27", default-features = false }
+dbcrust-app = { path = "../crates/app", default-features = false }
+dbcrust-core = { path = "../crates/core", default-features = false }
+dbcrust-docker = { path = "../crates/docker" }
+dbcrust-drivers = { path = "../crates/drivers", default-features = false }
+dbcrust-secrets = { path = "../crates/secrets" }
+
 [package]
 name = "dbcrust-gui"
 version.workspace = true
@@ -7,7 +48,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
-description = "DBCrust desktop app — a native GPU-accelerated database workbench built with GPUI Kit"
+description = "DBCrust desktop app — a native GPU-rendered database workbench built with Rune"
 default-run = "dbcrust-gui"
 
 [lib]
@@ -18,54 +59,50 @@ path = "src/lib.rs"
 name = "dbcrust-gui"
 path = "src/main.rs"
 
-[[bin]]
-name = "dbcrust-gui-screenshots"
-path = "src/bin/screenshots.rs"
-required-features = ["screenshots"]
-
 [features]
 default = []
-# Headless renderer + capture used by `mise run gui:screenshots`
-screenshots = ["gpui-kit/test-support", "dep:tempfile", "dep:chrono"]
 # The opt-in DuckDB engine in the connection form (a C++ build, +20 MB)
 duckdb = ["dbcrust-gui-core/duckdb"]
 
 [dependencies]
 dbcrust-gui-core = { path = "core" }
-# Pinned: implement against the published 0.7.1 sources (the upstream main
-# branch has diverged under the same version number)
-gpui-kit = { version = "=0.7.1", features = ["tree-sitter-sql"] }
-# Types of GPUI Kit's LSP-style completion provider (same version as gpui-base)
-lsp-types = "0.97"
-serde = { workspace = true, features = ["derive", "std"] }
+# Rune is pre-release and published only as a Git repository: pin a revision of
+# its fast-forward-only `dev` branch (never rewritten), at least a day old, and
+# move it deliberately (see gui/ARCHITECTURE.md, "Rune").
+#
+# Features (upstream's defaults are off; what stays off: media/video, PDF,
+# web, GIF/WebP/JPEG decoders, spell checking):
+# - `x11` / `wayland-csd-frame`: Linux windows on X11, and Adwaita frames on
+#   compositors that draw none (GNOME Wayland). Wayland itself is built in.
+# - `metal-backend`: macOS draws with Rune's Metal renderer.
+# - `dbus`, `native-file-dialog`: desktop light/dark, tray, and the native
+#   Open/Save dialogs (XDG portal on Linux) for `.sql` files and exports.
+# - `png`: compressed `--snap` output (off, screenshots are stored uncompressed).
+# - `tooling`: `--snap`/`--scene`/`--list-scenes` in release builds, which
+#   `mise run gui:screenshots` uses.
+rune = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a", default-features = false, features = [
+    "accessibility",
+    "dbus",
+    "embedded-fonts",
+    "metal-backend",
+    "native-file-dialog",
+    "png",
+    "svg",
+    "tooling",
+    "wayland-csd-frame",
+    "x11",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+# Drives the backend's `Send` futures (connections, discovery) off the UI thread
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 serde_json = { workspace = true, features = ["std"] }
 strum = { workspace = true, features = ["derive", "std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 tracing-subscriber = { workspace = true, features = ["std", "fmt", "env-filter"] }
-# Wakes GPUI from the tray's native callbacks (already in the tree through GPUI)
-async-channel = "2"
-# Decodes the bundled tray icons (the screenshot harness encodes PNGs with it too)
-image = { version = "0.25", default-features = false, features = ["png"] }
-# Raw NSView / HWND of the main window, to hide it without destroying it
-raw-window-handle = "0.6"
-tempfile = { workspace = true, features = ["getrandom"], optional = true }
-chrono = { workspace = true, optional = true }
-
-# The menu bar / notification area icon. Linux has no tray this round (GPUI
-# cannot hide a window there and tray-icon needs a GTK main loop), so nothing
-# of this is compiled or linked on Linux.
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-tray-icon = { version = "0.26", default-features = false }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+chrono = { workspace = true }
 
 [dev-dependencies]
-gpui-kit = { version = "=0.7.1", features = ["tree-sitter-sql", "test-support"] }
 # Enables the secrets crate's `test-mode` switch for this crate's tests: the
 # `cfg!(test)` heuristic is only true inside the crate that owns the code, so
 # threads a test spawns would otherwise reach the real config dir and keychain.
@@ -79,3 +116,58 @@ ignored = ["dbcrust-secrets"]
 
 [lints]
 workspace = true
+
+[workspace.lints.clippy]
+# Structural lints acknowledged in AUDIT.md — allowed so CI's `-D warnings`
+# gates real regressions. Remove entries as the corresponding code is
+# refactored.
+only_used_in_recursion = "allow"
+# Enabled wholesale by the rust-version 1.91 bump (clippy now suggests
+# let-chains): 135 pre-existing sites, to be collapsed in a dedicated pass
+collapsible_if = "allow"
+type_complexity = "allow"
+enum_variant_names = "allow"
+too_many_arguments = "allow"
+should_implement_trait = "allow"
+
+# Profiles and `[patch]` only apply at a workspace root. `release` and `dev` are
+# the root workspace's, so the app is built the way it was before the split.
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+debug = false
+
+[profile.dev]
+opt-level = 0
+debug = true
+split-debuginfo = "unpacked"
+
+# Desktop app builds (`mise run gui:*`). Rune lays out and shapes text on the
+# CPU, and the editor highlights SQL whenever the view is built: size-optimised
+# (`release`) or unoptimised (`dev`) code makes typing and scrolling lag.
+[profile.gui-release]
+inherits = "release"
+opt-level = 3
+
+# `mise run gui:dev`: dependencies (Rune, wgpu, parley, taffy…) optimised once
+# and cached; the app's own crates stay quick to rebuild and debuggable.
+[profile.gui-dev]
+inherits = "dev"
+opt-level = 1
+
+[profile.gui-dev.package."*"]
+opt-level = 3
+debug = false
+
+# Rune needs these five forks of crates.io crates, and Cargo does not inherit
+# `[patch]` from a dependency. Same URL and revision as `rune` above: move them
+# together.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }

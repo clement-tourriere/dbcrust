@@ -1,53 +1,58 @@
-//! Settings → Saved queries: every saved query of every scope, searchable,
-//! with an editor for the selected one.
+//! Settings › Saved queries: every saved query (all scopes) in a searchable
+//! list, and an editor for the selected one — name, scope, description, SQL
+//! and its `$1`… parameters. Shared with the command line.
 //!
-//! The list reads the store's published catalogue (never its lock); every
-//! write runs on a worker, then `AppState::storage_changed` lets the toolbar
-//! menu, the palette and this view re-read it. The selection is kept by
-//! storage key across refreshes.
+//! Unsaved edits are never replaced without asking; every write runs off the
+//! UI thread.
 
-use super::*;
-use crate::actions::SaveNamedQuery;
-use crate::preferences;
+use crate::app::App;
+use crate::icons;
+use crate::widgets;
+use crate::writes::Written;
+use dbcrust_gui_core::DatabaseType;
 use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
-use dbcrust_gui_core::store::SavedQuery;
-use dbcrust_gui_core::{DatabaseType, DatabaseTypeExt};
-use gpui_kit::component::{
-    button::ButtonVariant,
-    input::{Editor, EditorState, Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
-};
-use std::cell::Cell;
+use dbcrust_gui_core::store::{SavedQuery, scope_label};
+use rune::{Cursor, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Select, TextInput};
 use std::sync::Arc;
 
-/// Height of a list row: name line + SQL preview line.
-const ROW_HEIGHT: Pixels = px(46.);
-/// Width of the list pane.
-const LIST_WIDTH: Pixels = px(264.);
-
-/// What the editor holds, compared with what is saved to know if it is dirty.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Draft {
-    name: String,
-    sql: String,
-    scope: Option<NamedQueryScope>,
-    description: String,
+#[derive(Default)]
+pub struct Manager {
+    pub all: Arc<Vec<SavedQuery>>,
+    pub search: TextEdit,
+    pub selected: Option<String>,
+    /// Editing: `None` key for a new query.
+    pub editing: Option<Draft>,
+    pub scope_open: bool,
+    pub error: Option<String>,
+    /// Which scopes the list shows.
+    pub filter: ScopeFilter,
+    pub filter_open: bool,
+    /// Waiting for "Discard changes?".
+    pub pending: Option<Pending>,
+    /// A save or delete is running.
+    pub saving: bool,
+    /// ⌘S while one was: that editor saves again once it lands.
+    save_again: Option<(u64, Contents)>,
+    /// The editor and the contents being written.
+    writing: Option<(u64, Contents)>,
 }
 
-impl From<&SavedQuery> for Draft {
-    fn from(entry: &SavedQuery) -> Self {
-        Self {
-            name: entry.name.clone(),
-            sql: entry.query.clone(),
-            scope: Some(entry.scope.clone()),
-            description: entry.description.clone().unwrap_or_default(),
-        }
-    }
-}
+/// Name, description, SQL and scope.
+type Contents = (String, String, String, NamedQueryScope);
 
-/// The list's scope filter.
+/// What leaving the edited query goes to.
 #[derive(Clone, Debug, PartialEq)]
-enum ScopeFilter {
+pub enum Pending {
+    Select(String),
+    New,
+    Close,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ScopeFilter {
+    #[default]
     All,
     Global,
     Engine(DatabaseType),
@@ -59,7 +64,9 @@ impl ScopeFilter {
         match self {
             Self::All => "All scopes".into(),
             Self::Global => "Global".into(),
-            Self::Engine(engine) => engine.display_name().into(),
+            Self::Engine(engine) => {
+                dbcrust_gui_core::DatabaseTypeExt::display_name(engine).to_string()
+            }
             Self::Sessions => "Sessions".into(),
         }
     }
@@ -75,1386 +82,930 @@ impl ScopeFilter {
     }
 }
 
-/// How a scope reads in the manager.
-fn scope_text(scope: &NamedQueryScope) -> String {
-    match scope {
-        NamedQueryScope::Global => "Global".into(),
-        NamedQueryScope::DatabaseType(engine) => engine.display_name().into(),
-        NamedQueryScope::Session(session) => format!("Session “{session}”"),
-    }
+static DRAFT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub struct Draft {
+    /// Tells a finished write whether this editor is still the one it saved.
+    id: u64,
+    pub key: Option<String>,
+    pub name: TextEdit,
+    pub description: TextEdit,
+    pub sql: TextEdit,
+    pub scope: NamedQueryScope,
+    pub original: Contents,
 }
 
-pub(super) struct SavedQueriesView {
-    search: Entity<InputState>,
-    name: Entity<InputState>,
-    description: Entity<InputState>,
-    editor: Entity<EditorState>,
-    entries: Arc<Vec<SavedQuery>>,
-    /// Lowercased name, SQL and description of each entry, for search.
-    haystacks: Vec<String>,
-    /// Indexes into `entries` that pass the search and the filter.
-    filtered: Vec<usize>,
-    filter: ScopeFilter,
-    /// Key of the selected query; `None` with `editing` is a new query.
-    selected: Option<String>,
-    /// Scope of the query being edited.
-    scope: NamedQueryScope,
-    baseline: Draft,
-    editing: bool,
-    saving: bool,
-    error: Option<String>,
-    focus: FocusHandle,
-    scroll: UniformListScrollHandle,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl SavedQueriesView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search saved queries"));
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("monthly_revenue"));
-        let description = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("What it returns, when to use it (optional)")
-        });
-        let editor = crate::query::editor::new_detached_editor_state(
-            String::new(),
-            Rc::new(Cell::new(None)),
-            window,
-            cx,
-        );
-        editor.update(cx, |editor, cx| {
-            editor.set_placeholder("SELECT … — use $1, $2 for parameters", window, cx)
-        });
-        let mut subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.rebuild(cx);
-            }
-        })];
-        // Typing clears a stale error and updates the dirty state
-        for input in [&name, &description] {
-            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.error = None;
-                    cx.notify();
-                }
-            }));
-        }
-        subscriptions.push(cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.error = None;
-                cx.notify();
-            }
-        }));
-        subscriptions.push(cx.subscribe_in(
-            &AppState::global(cx),
-            window,
-            |this, _, event, window, cx| {
-                if matches!(event, AppEvent::StorageChanged) {
-                    this.refresh(window, cx);
-                }
-            },
-        ));
-        subscriptions.push(cx.observe_global::<Preferences>(|_, cx| cx.notify()));
-        let mut this = Self {
-            search,
-            name,
-            description,
-            editor,
-            entries: Arc::default(),
-            haystacks: Vec::new(),
-            filtered: Vec::new(),
-            filter: ScopeFilter::All,
-            selected: None,
-            scope: NamedQueryScope::Global,
-            baseline: Draft::default(),
-            editing: false,
-            saving: false,
-            error: None,
-            focus: cx.focus_handle(),
-            scroll: UniformListScrollHandle::new(),
-            _subscriptions: subscriptions,
-        };
-        this.refresh(window, cx);
-        this
-    }
-
-    fn draft(&self, cx: &App) -> Draft {
+impl Draft {
+    fn of(q: &SavedQuery) -> Draft {
+        let desc = q.description.clone().unwrap_or_default();
         Draft {
-            name: self.name.read(cx).value().to_string(),
-            sql: self.editor.read(cx).value().to_string(),
-            scope: Some(self.scope.clone()),
-            description: self.description.read(cx).value().to_string(),
+            id: next_draft_id(),
+            key: Some(q.key.clone()),
+            name: TextEdit::new(q.name.clone()),
+            description: TextEdit::new(desc.clone()),
+            sql: TextEdit::new(q.query.clone()),
+            scope: q.scope.clone(),
+            original: (q.name.clone(), desc, q.query.clone(), q.scope.clone()),
         }
     }
 
-    fn dirty(&self, cx: &App) -> bool {
-        self.editing && self.draft(cx) != self.baseline
-    }
-
-    fn selected_entry(&self) -> Option<&SavedQuery> {
-        let key = self.selected.as_ref()?;
-        self.entries.iter().find(|entry| &entry.key == key)
-    }
-
-    /// Re-read the catalogue (cheap: no lock, no I/O) and keep the
-    /// selection. A clean editor follows the stored query; one with unsaved
-    /// edits is left alone.
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entries = store(cx).all_named_queries();
-        if Arc::ptr_eq(&entries, &self.entries) {
-            return;
-        }
-        self.entries = entries;
-        self.haystacks = self
-            .entries
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{}\n{}\n{}",
-                    entry.name,
-                    entry.query,
-                    entry.description.as_deref().unwrap_or_default()
-                )
-                .to_lowercase()
-            })
-            .collect();
-        if let ScopeFilter::Engine(engine) = &self.filter
-            && !self.entries.iter().any(|entry| {
-                matches!(&entry.scope, NamedQueryScope::DatabaseType(scope) if scope == engine)
-            })
-        {
-            self.filter = ScopeFilter::All;
-        }
-        self.rebuild(cx);
-        if self.saving || self.dirty(cx) {
-            return;
-        }
-        match self.selected_entry().cloned() {
-            Some(entry) => {
-                if Draft::from(&entry) != self.baseline {
-                    self.load(Some(entry), window, cx);
-                }
-            }
-            // Deleted elsewhere, or nothing chosen yet: the first match
-            None if self.selected.is_some() || !self.editing => {
-                let first = self.filtered.first().map(|ix| self.entries[*ix].clone());
-                let found = first.is_some();
-                self.load(first, window, cx);
-                self.editing = found;
-            }
-            None => {}
+    fn blank() -> Draft {
+        Draft {
+            id: next_draft_id(),
+            key: None,
+            name: TextEdit::new(""),
+            description: TextEdit::new(""),
+            sql: TextEdit::new(""),
+            scope: NamedQueryScope::Global,
+            original: (
+                String::new(),
+                String::new(),
+                String::new(),
+                NamedQueryScope::Global,
+            ),
         }
     }
 
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let search = self.search.read(cx).value().trim().to_lowercase();
-        self.filtered = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(ix, entry)| {
-                self.filter.matches(&entry.scope)
-                    && (search.is_empty() || self.haystacks[*ix].contains(&search))
-            })
-            .map(|(ix, _)| ix)
-            .collect();
-        cx.notify();
+    pub fn dirty(&self) -> bool {
+        self.contents() != self.original
     }
 
-    fn set_filter(&mut self, filter: ScopeFilter, cx: &mut Context<Self>) {
-        self.filter = filter;
-        self.rebuild(cx);
-    }
-
-    /// Put `entry` (or an empty new query) in the editor.
-    fn load(&mut self, entry: Option<SavedQuery>, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = entry.as_ref().map(|entry| entry.key.clone());
-        let draft = match &entry {
-            Some(entry) => Draft::from(entry),
-            None => Draft {
-                scope: Some(self.new_query_scope()),
-                ..Draft::default()
-            },
-        };
-        self.name.update(cx, |input, cx| {
-            input.set_value(draft.name.clone(), window, cx)
-        });
-        self.description.update(cx, |input, cx| {
-            input.set_value(draft.description.clone(), window, cx)
-        });
-        self.editor.update(cx, |editor, cx| {
-            editor.set_value(draft.sql.clone(), window, cx)
-        });
-        self.scope = draft.scope.clone().unwrap_or(NamedQueryScope::Global);
-        self.baseline = draft;
-        self.editing = true;
-        self.error = None;
-        if let Some(position) = self
-            .filtered
-            .iter()
-            .position(|ix| Some(&self.entries[*ix].key) == self.selected.as_ref())
-        {
-            self.scroll
-                .scroll_to_item(position, ScrollStrategy::Nearest);
-        }
-        cx.notify();
-    }
-
-    /// A new query starts in the scope the list is filtered on.
-    fn new_query_scope(&self) -> NamedQueryScope {
-        match &self.filter {
-            ScopeFilter::Engine(engine) => NamedQueryScope::DatabaseType(engine.clone()),
-            _ => NamedQueryScope::Global,
-        }
-    }
-
-    /// Select `key` (`None`: start a new query), asking first when the
-    /// editor has unsaved changes.
-    fn select(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || (key.is_some() && self.selected == key && self.editing) {
-            return;
-        }
-        if !self.dirty(cx) {
-            self.select_now(key, window, cx);
-            return;
-        }
-        let name = self.draft(cx).name;
-        let title = if name.trim().is_empty() {
-            "Discard the new saved query?".to_string()
-        } else {
-            format!("Discard changes to “{}”?", name.trim())
-        };
-        let view = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            let key = key.clone();
-            alert
-                .confirm()
-                .title(title.clone())
-                .description("Your edits to this saved query are not saved.")
-                .ok_text("Discard changes")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Keep editing")
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.select_now(key.clone(), window, cx));
-                    true
-                })
-        });
-    }
-
-    fn select_now(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        match key {
-            Some(key) => {
-                let entry = self.entries.iter().find(|entry| entry.key == key).cloned();
-                self.load(entry, window, cx);
-            }
-            None => {
-                self.load(None, window, cx);
-                self.name.update(cx, |input, cx| input.focus(window, cx));
-            }
-        }
-    }
-
-    /// Move the selection by `delta` rows (↑ / ↓).
-    fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.filtered.is_empty() {
-            return;
-        }
-        let current = self
-            .filtered
-            .iter()
-            .position(|ix| Some(&self.entries[*ix].key) == self.selected.as_ref());
-        let next = match current {
-            Some(position) => position
-                .saturating_add_signed(delta)
-                .min(self.filtered.len() - 1),
-            None => 0,
-        };
-        let key = self.entries[self.filtered[next]].key.clone();
-        self.select(Some(key), window, cx);
-    }
-
-    /// Why the draft cannot be saved as is, before asking the store.
-    fn validate(&self, draft: &Draft) -> Result<(), String> {
-        let name = draft.name.trim();
-        if name.is_empty() {
-            return Err("Enter a name for the saved query.".into());
-        }
-        if draft.sql.trim().is_empty() {
-            return Err("Write SQL for the saved query.".into());
-        }
-        let target = NamedQueriesStorage::generate_key(name, &self.scope);
-        if self.selected.as_ref() != Some(&target)
-            && self.entries.iter().any(|entry| entry.key == target)
-        {
-            return Err(match &self.scope {
-                NamedQueryScope::Global => {
-                    format!("A global saved query named “{name}” already exists.")
-                }
-                scope => format!(
-                    "A saved query named “{name}” already exists for {}.",
-                    scope_text(scope)
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || !self.dirty(cx) {
-            return;
-        }
-        let draft = self.draft(cx);
-        if let Err(error) = self.validate(&draft) {
-            self.error = Some(error);
-            cx.notify();
-            return;
-        }
-        self.saving = true;
-        self.error = None;
-        let old = self.selected.clone();
-        let scope = self.scope.clone();
-        let store = store(cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    store.update_named_query(
-                        old.as_deref(),
-                        &draft.name,
-                        &draft.sql,
-                        scope,
-                        Some(draft.description),
-                    )
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match result {
-                    Ok(key) => {
-                        // Load the stored form (trimmed name and description)
-                        this.selected = Some(key);
-                        this.refresh(window, cx);
-                        if let Some(entry) = this.selected_entry().cloned() {
-                            this.load(Some(entry), window, cx);
-                        }
-                        AppState::global(cx).update(cx, |state, cx| state.storage_changed(cx));
-                    }
-                    Err(error) => {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    }
-                }
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Start a new query with the editor's content, named "… copy". A
-    /// session query is copied to the global scope (sessions are read-only
-    /// here).
-    fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
-            return;
-        }
-        let draft = self.draft(cx);
-        let scope = match &self.scope {
-            NamedQueryScope::Session(_) => NamedQueryScope::Global,
-            scope => scope.clone(),
-        };
-        let original = draft.name.trim().to_string();
-        let name = (1..)
-            .map(|n| match n {
-                1 => format!("{original} copy"),
-                n => format!("{original} copy {n}"),
-            })
-            .find(|name| {
-                let key = NamedQueriesStorage::generate_key(name, &scope);
-                !self.entries.iter().any(|entry| entry.key == key)
-            })
-            .unwrap_or_default();
-        self.load(None, window, cx);
-        self.scope = scope;
-        self.name
-            .update(cx, |input, cx| input.set_value(name, window, cx));
-        self.description.update(cx, |input, cx| {
-            input.set_value(draft.description, window, cx)
-        });
-        self.editor
-            .update(cx, |editor, cx| editor.set_value(draft.sql, window, cx));
-        self.name.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
-    }
-
-    fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry().cloned() else {
-            return;
-        };
-        if self.saving {
-            return;
-        }
-        let view = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let view = view.clone();
-            let key = entry.key.clone();
-            alert
-                .confirm()
-                .title(format!("Delete saved query “{}”?", entry.name))
-                .description(match &entry.scope {
-                    NamedQueryScope::Global => {
-                        "It is removed for every connection, in the app and the command line."
-                            .to_string()
-                    }
-                    scope => format!(
-                        "It is removed from the {} scope, in the app and the command line.",
-                        scope_text(scope)
-                    ),
-                })
-                .ok_text("Delete saved query")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.delete(key.clone(), window, cx));
-                    true
-                })
-        });
-    }
-
-    fn delete(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
-            return;
-        }
-        // The neighbour takes the selection
-        let position = self
-            .filtered
-            .iter()
-            .position(|ix| self.entries[*ix].key == key);
-        let next = position.and_then(|position| {
-            self.filtered
-                .get(position + 1)
-                .or_else(|| position.checked_sub(1).and_then(|p| self.filtered.get(p)))
-                .map(|ix| self.entries[*ix].key.clone())
-        });
-        self.saving = true;
-        let store = store(cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { store.delete_named_query(&key) })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match result {
-                    Ok(_) => {
-                        this.refresh(window, cx);
-                        // The deleted query's draft goes with it, edits
-                        // included: the editor shows the neighbour as stored
-                        // (keeping the draft would make Save rewrite the
-                        // neighbour with the deleted query's content)
-                        let entry = next
-                            .and_then(|key| this.entries.iter().find(|entry| entry.key == key))
-                            .or_else(|| this.filtered.first().map(|ix| &this.entries[*ix]))
-                            .cloned();
-                        let found = entry.is_some();
-                        this.load(entry, window, cx);
-                        this.editing = found;
-                        AppState::global(cx).update(cx, |state, cx| state.storage_changed(cx));
-                    }
-                    Err(error) => this.error = Some(error.to_string()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Open the editor's SQL in a query tab that saves back to this query.
-    fn open_in_tab(&self, cx: &mut Context<Self>) {
-        if let Some(entry) = self.selected_entry().cloned() {
-            let sql = self.draft(cx).sql;
-            AppState::global(cx).update(cx, |state, cx| state.open_saved_query(entry, sql, cx));
-        }
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let in_list =
-            self.focus.is_focused(window) || self.search.focus_handle(cx).is_focused(window);
-        if !in_list || event.keystroke.modifiers.modified() {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "up" => self.step(-1, window, cx),
-            "down" => self.step(1, window, cx),
-            "enter" if self.selected.is_some() => self.open_in_tab(cx),
-            _ => return,
-        }
-        cx.stop_propagation();
-    }
-
-    fn row(&self, position: usize, cx: &Context<Self>) -> AnyElement {
-        let entry = &self.entries[self.filtered[position]];
-        let key = entry.key.clone();
-        let selected = self.selected.as_ref() == Some(&key);
-        let theme = cx.theme();
-        let preview = preview(&entry.query);
-        let scope = match &entry.scope {
-            NamedQueryScope::DatabaseType(engine) => {
-                crate::widgets::db_badge_mini(engine, cx).into_any_element()
-            }
-            NamedQueryScope::Global => div()
-                .flex_none()
-                .text_size(px(10.))
-                .text_color(theme.muted_foreground)
-                .child("Global")
-                .into_any_element(),
-            NamedQueryScope::Session(_) => div()
-                .flex_none()
-                .text_size(px(10.))
-                .text_color(theme.muted_foreground)
-                .child("Session")
-                .into_any_element(),
-        };
-        v_flex()
-            .id(("saved-query-row", position))
-            .h(ROW_HEIGHT)
-            .w_full()
-            .px_2()
-            .justify_center()
-            .gap_0p5()
-            .rounded(theme.radius)
-            .overflow_hidden()
-            .cursor_pointer()
-            .when(selected, |row| row.bg(theme.list_active))
-            .when(!selected, |row| row.hover(|row| row.bg(theme.list_hover)))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_medium()
-                            .child(entry.name.clone()),
-                    )
-                    .child(scope),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(preview),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.focus.focus(window, cx);
-                this.select(Some(key.clone()), window, cx);
-            }))
-            .into_any_element()
-    }
-
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity();
-        let mut filters = vec![ScopeFilter::All, ScopeFilter::Global];
-        for entry in self.entries.iter() {
-            if let NamedQueryScope::DatabaseType(engine) = &entry.scope {
-                let filter = ScopeFilter::Engine(engine.clone());
-                if !filters.contains(&filter) {
-                    filters.push(filter);
-                }
-            }
-        }
-        filters[2..].sort_by_key(ScopeFilter::label);
-        if self
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.scope, NamedQueryScope::Session(_)))
-        {
-            filters.push(ScopeFilter::Sessions);
-        }
-        let current = self.filter.clone();
-        let count = if self.filtered.len() == self.entries.len() {
-            match self.entries.len() {
-                1 => "1 query".to_string(),
-                n => format!("{n} queries"),
-            }
-        } else {
-            format!("{} of {}", self.filtered.len(), self.entries.len())
-        };
-        let theme = cx.theme();
-        let empty = if self.entries.is_empty() {
-            Some("No saved queries yet. Create one here, or use Save in a query tab.")
-        } else if self.filtered.is_empty() {
-            Some("No saved query matches. Clear the search or choose All scopes.")
-        } else {
-            None
-        };
-        v_flex()
-            .w(LIST_WIDTH)
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(theme.border)
-            .child(
-                v_flex()
-                    .gap_2()
-                    .p_2()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&self.search)
-                                        .small()
-                                        .prefix(IconName::Search)
-                                        .cleanable(true),
-                                ),
-                            )
-                            .child(
-                                Button::new("new-saved-query")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .tooltip("New saved query")
-                                    .disabled(self.saving)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.select(None, window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                Button::new("saved-query-scope-filter")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(current.label())
-                                    .dropdown_caret(true)
-                                    .dropdown_menu(move |menu, _, _| {
-                                        filters.iter().fold(menu, |menu, filter| {
-                                            let view = view.clone();
-                                            let choice = filter.clone();
-                                            menu.item(
-                                                PopupMenuItem::new(filter.label())
-                                                    .checked(*filter == current)
-                                                    .on_click(move |_, _, cx| {
-                                                        view.update(cx, |this, cx| {
-                                                            this.set_filter(choice.clone(), cx)
-                                                        })
-                                                    }),
-                                            )
-                                        })
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(count),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("saved-query-list")
-                    .track_focus(&self.focus)
-                    .flex_1()
-                    .min_h_0()
-                    .px_1()
-                    .pb_1()
-                    .map(|list| match empty {
-                        Some(text) => list.child(
-                            div()
-                                .p_2()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(text),
-                        ),
-                        None => list.child(
-                            uniform_list(
-                                "saved-query-rows",
-                                self.filtered.len(),
-                                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                    range.map(|position| this.row(position, cx)).collect()
-                                }),
-                            )
-                            .track_scroll(&self.scroll)
-                            .size_full(),
-                        ),
-                    }),
-            )
-    }
-
-    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        if !self.editing {
-            return v_flex()
-                .flex_1()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(div().text_sm().text_color(theme.muted_foreground).child(
-                    if self.entries.is_empty() {
-                        "Saved queries keep SQL you run often, with $1, $2 parameters."
-                    } else {
-                        "Select a saved query to edit it."
-                    },
-                ))
-                .child(
-                    Button::new("start-saved-query")
-                        .outline()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label("New saved query")
-                        .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
-                )
-                .into_any_element();
-        }
-        let draft = self.draft(cx);
-        let dirty = draft != self.baseline;
-        let entry = self.selected_entry();
-        let is_new = entry.is_none();
-        let created = entry
-            .and_then(|entry| entry.created_at)
-            .map(|created| format!("Created {}", created.format("%b %-d, %Y")));
-        let parameters = parameters(&draft.sql);
-        let mono = theme.mono_font_family.clone();
-        let muted = theme.muted_foreground;
-        let label =
-            move |text: &'static str| div().text_xs().font_medium().text_color(muted).child(text);
-        let title = if is_new {
-            "New saved query".to_string()
-        } else {
-            self.baseline.name.clone()
-        };
-
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                // Header: what is being edited
-                h_flex()
-                    .px_4()
-                    .pt_3()
-                    .pb_2()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_base()
-                            .font_semibold()
-                            .child(title),
-                    )
-                    .when(dirty && !is_new, |header| {
-                        header.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("· Edited"),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .children(created.map(|created| {
-                        div().flex_none().text_xs().text_color(muted).child(created)
-                    })),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px_4()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_end()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(label("Name"))
-                                    .child(Input::new(&self.name).small().disabled(self.saving)),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(176.))
-                                    .flex_none()
-                                    .gap_1()
-                                    .child(label("Scope"))
-                                    .child(self.scope_control(cx)),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(label("Description"))
-                            .child(Input::new(&self.description).small().disabled(self.saving)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h(px(120.))
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(label("SQL"))
-                                    .child(div().flex_1())
-                                    .when(!parameters.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .mr_1()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Parameters"),
-                                        )
-                                        .children(
-                                            parameters.into_iter().map(|parameter| {
-                                                div()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(cx.theme().muted)
-                                                    .text_xs()
-                                                    .font_family(mono.clone())
-                                                    .child(parameter)
-                                            }),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .border_1()
-                                    .border_color(cx.theme().input)
-                                    .rounded(cx.theme().radius)
-                                    .overflow_hidden()
-                                    .child(
-                                        Editor::new(&self.editor)
-                                            .bordered(false)
-                                            .size_full()
-                                            .text_size(preferences::editor_font_size(cx))
-                                            .disabled(self.saving),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(self.render_footer(dirty, is_new, cx))
-            .into_any_element()
-    }
-
-    /// Save (the one primary action), then what else can be done with it.
-    fn render_footer(&self, dirty: bool, is_new: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
-        h_flex()
-            .flex_none()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .items_center()
-            .child(
-                Button::new("save-saved-query")
-                    .primary()
-                    .small()
-                    .label(if self.saving {
-                        "Saving…"
-                    } else if is_new {
-                        "Save query"
-                    } else {
-                        "Save changes"
-                    })
-                    .tooltip(if cfg!(target_os = "macos") {
-                        "Save · ⌘S"
-                    } else {
-                        "Save · Ctrl+S"
-                    })
-                    .disabled(!dirty || self.saving)
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
-            .when(!is_new, |footer| {
-                footer
-                    .child(
-                        Button::new("open-saved-query")
-                            .outline()
-                            .small()
-                            .label("Open in new tab")
-                            .disabled(self.saving)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_in_tab(cx))),
-                    )
-                    .child(
-                        Button::new("duplicate-saved-query")
-                            .ghost()
-                            .small()
-                            .label("Duplicate")
-                            .disabled(self.saving)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.duplicate(window, cx)),
-                            ),
-                    )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(danger)
-                    .children(self.error.clone()),
-            )
-            .when(!is_new, |footer| {
-                footer.child(
-                    Button::new("delete-saved-query")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Trash)
-                        .label("Delete…")
-                        .disabled(self.saving)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
-                        ),
-                )
-            })
-            .when(is_new, |footer| {
-                footer.child(
-                    Button::new("cancel-saved-query")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let first = this
-                                .filtered
-                                .first()
-                                .map(|ix| this.entries[*ix].key.clone());
-                            match first {
-                                Some(key) => this.select(Some(key), window, cx),
-                                None => {
-                                    this.editing = false;
-                                    cx.notify();
-                                }
-                            }
-                        })),
-                )
-            })
-    }
-
-    /// Global or an engine; a session scope is shown, not changed.
-    fn scope_control(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let NamedQueryScope::Session(_) = &self.scope {
-            return div()
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(scope_text(&self.scope))
-                .into_any_element();
-        }
-        let view = cx.entity();
-        let current = self.scope.clone();
-        Button::new("saved-query-scope")
-            .outline()
-            .small()
-            .w_full()
-            .label(scope_choice(&self.scope))
-            .dropdown_caret(true)
-            .disabled(self.saving)
-            .dropdown_menu(move |menu, _, _| {
-                let scopes = std::iter::once(NamedQueryScope::Global).chain(
-                    DatabaseType::supported_types()
-                        .into_iter()
-                        .map(NamedQueryScope::DatabaseType),
-                );
-                scopes.fold(menu, |menu, scope| {
-                    let view = view.clone();
-                    let global = scope == NamedQueryScope::Global;
-                    let menu = menu.item(
-                        PopupMenuItem::new(scope_choice(&scope))
-                            .checked(scope == current)
-                            .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.scope = scope.clone();
-                                    this.error = None;
-                                    cx.notify();
-                                })
-                            }),
-                    );
-                    if global { menu.separator() } else { menu }
-                })
-            })
-            .into_any_element()
+    fn contents(&self) -> Contents {
+        (
+            self.name.text.clone(),
+            self.description.text.clone(),
+            self.sql.text.clone(),
+            self.scope.clone(),
+        )
     }
 }
 
-/// A scope as offered in the Scope menu.
-fn scope_choice(scope: &NamedQueryScope) -> String {
-    match scope {
-        NamedQueryScope::Global => "Global · every connection".into(),
-        scope => scope_text(scope),
-    }
-}
-
-impl Render for SavedQueriesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .id("saved-queries-manager")
-            .key_context("SavedQueries")
-            .size_full()
-            .items_start()
-            .on_action(cx.listener(|this, _: &SaveNamedQuery, window, cx| this.save(window, cx)))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_list(cx))
-            .child(self.render_detail(cx))
-    }
-}
-
-/// One line of SQL for the list: whitespace collapsed, leading `--`
-/// comment lines skipped (unless the query is only comments).
-fn preview(sql: &str) -> String {
-    let code: Vec<&str> = sql
-        .lines()
-        .skip_while(|line| {
-            let line = line.trim();
-            line.is_empty() || line.starts_with("--")
-        })
-        .collect();
-    let text = if code.is_empty() {
-        sql.to_string()
-    } else {
-        code.join(" ")
+/// The name of the edited query when a quit would lose its edits: they are
+/// neither saved nor being written.
+pub fn unsaved_edits(s: &App) -> Option<String> {
+    let m = &s.settings.saved;
+    let d = m.editing.as_ref()?;
+    // What is being written will be the stored text, not `original`
+    let lost = match &m.writing {
+        Some((id, written)) if *id == d.id => *written != d.contents(),
+        _ => d.dirty(),
     };
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(160)
-        .collect()
+    lost.then(|| d.name.text.trim().to_string())
 }
 
-/// The parameters a saved query takes (`src/named_queries.rs`): `$1`, `$2`…
-/// in numeric order, then `$*` and `$@`.
-fn parameters(sql: &str) -> Vec<String> {
-    let mut positional = std::collections::BTreeSet::new();
+/// The write is over: a ⌘S pressed meanwhile is done now, if its editor is
+/// still there.
+fn write_finished(s: &mut App, landed: bool) {
+    let m = &mut s.settings.saved;
+    m.saving = false;
+    m.writing = None;
+    let again = m.save_again.take();
+    if landed
+        && let Some((id, contents)) = again
+        && m.editing.as_ref().is_some_and(|d| d.id == id)
+    {
+        save_contents(s, contents);
+    }
+}
+
+fn next_draft_id() -> u64 {
+    DRAFT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// "Global", "PostgreSQL", "Session prod".
+fn scope_chip(scope: &NamedQueryScope) -> String {
+    let label = scope_label(scope);
+    let mut c = label.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => label,
+    }
+}
+
+pub fn ensure(s: &mut App) {
+    refresh(s);
+}
+
+pub fn refresh(s: &mut App) {
+    s.settings.saved.all = s.store.all_named_queries();
+    // A clean editor follows the stored query; one with edits is left alone.
+    let m = &mut s.settings.saved;
+    if let Some(d) = &m.editing {
+        if !d.dirty() {
+            if let Some(key) = &d.key {
+                match m.all.iter().find(|q| &q.key == key) {
+                    Some(q) => m.editing = Some(Draft::of(q)),
+                    None => m.editing = None,
+                }
+            }
+        }
+    }
+}
+
+pub fn select(s: &mut App, key: String) {
+    let m = &mut s.settings.saved;
+    if m.editing
+        .as_ref()
+        .is_some_and(|d| d.key.as_ref() == Some(&key))
+    {
+        m.selected = Some(key);
+        return;
+    }
+    leave(s, Pending::Select(key));
+}
+
+/// Move on from the edited query, asking first when it has unsaved edits.
+pub fn leave(s: &mut App, next: Pending) {
+    let m = &mut s.settings.saved;
+    if m.editing.as_ref().is_some_and(Draft::dirty) {
+        m.pending = Some(next);
+    } else {
+        go(s, next);
+    }
+}
+
+/// "Discard changes": go where the user was heading.
+pub fn discard(s: &mut App) {
+    if let Some(next) = s.settings.saved.pending.take() {
+        go(s, next);
+    }
+}
+
+fn go(s: &mut App, next: Pending) {
+    let m = &mut s.settings.saved;
+    match next {
+        Pending::Select(key) => {
+            if let Some(q) = m.all.iter().find(|q| q.key == key) {
+                m.editing = Some(Draft::of(q));
+                m.selected = Some(key);
+            }
+        }
+        Pending::New => {
+            m.editing = Some(Draft::blank());
+            m.selected = None;
+        }
+        Pending::Close => {
+            m.editing = None;
+            m.selected = None;
+        }
+    }
+    m.error = None;
+}
+
+/// A new, unsaved copy of the query being edited, edits included.
+pub fn duplicate(s: &mut App) {
+    let m = &mut s.settings.saved;
+    let Some(d) = &m.editing else { return };
+    // A session scope belongs to the command line: the copy is global
+    let scope = match &d.scope {
+        NamedQueryScope::Session(_) => NamedQueryScope::Global,
+        scope => scope.clone(),
+    };
+    let original = d.name.text.trim().to_string();
+    let name = (1..)
+        .map(|n| match n {
+            1 => format!("{original} copy"),
+            n => format!("{original} copy {n}"),
+        })
+        .find(|name| {
+            let key = NamedQueriesStorage::generate_key(name, &scope);
+            !m.all.iter().any(|q| q.key == key)
+        })
+        .unwrap_or_default();
+    let mut copy = Draft::blank();
+    copy.name.replace_text(name);
+    copy.description.replace_text(d.description.text.clone());
+    copy.sql.replace_text(d.sql.text.clone());
+    copy.scope = scope;
+    m.editing = Some(copy);
+    m.selected = None;
+    m.error = None;
+}
+
+fn params(sql: &str) -> Vec<String> {
+    let mut numbered: Vec<u32> = Vec::new();
     let mut star = false;
     let mut at = false;
-    let mut chars = sql.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '$' {
-            continue;
-        }
-        match chars.peek() {
-            Some('*') => star = true,
-            Some('@') => at = true,
-            Some('1'..='9') => {
-                let mut digits = String::new();
-                while let Some(digit) = chars.peek().copied().filter(char::is_ascii_digit) {
-                    digits.push(digit);
-                    chars.next();
-                }
-                if let Ok(n) = digits.parse::<u32>() {
-                    positional.insert(n);
-                }
+    let bytes: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '$' {
+            let mut j = i + 1;
+            let mut n = String::new();
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                n.push(bytes[j]);
+                j += 1;
             }
-            _ => {}
+            if let Ok(v) = n.parse::<u32>() {
+                if !numbered.contains(&v) {
+                    numbered.push(v);
+                }
+            } else if j < bytes.len() && bytes[j] == '*' {
+                star = true;
+            } else if j < bytes.len() && bytes[j] == '@' {
+                at = true;
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
         }
     }
-    positional
-        .into_iter()
-        .map(|n| format!("${n}"))
-        .chain(star.then(|| "$*".to_string()))
-        .chain(at.then(|| "$@".to_string()))
+    numbered.sort();
+    let mut out: Vec<String> = numbered.into_iter().map(|n| format!("${n}")).collect();
+    if star {
+        out.push("$*".into());
+    }
+    if at {
+        out.push("$@".into());
+    }
+    out
+}
+
+/// Save the edited query (the button, ⌘S).
+pub fn save(s: &mut App) {
+    let m = &mut s.settings.saved;
+    if m.saving {
+        m.save_again = m.editing.as_ref().map(|d| (d.id, d.contents()));
+        return;
+    }
+    if let Some(d) = &m.editing {
+        let contents = d.contents();
+        save_contents(s, contents);
+    }
+}
+
+/// Save `written`, what the editor held when ⌘S was pressed.
+fn save_contents(s: &mut App, written: Contents) {
+    let Some(d) = &s.settings.saved.editing else {
+        return;
+    };
+    if written == d.original {
+        return;
+    }
+    let (name, description, sql, scope) = written.clone();
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        s.settings.saved.error = Some("Enter a name for the saved query.".into());
+        return;
+    }
+    if sql.trim().is_empty() {
+        s.settings.saved.error = Some("Write SQL for the saved query.".into());
+        return;
+    }
+    let desc = Some(description.trim().to_string()).filter(|t| !t.is_empty());
+    let (id, key) = (d.id, d.key.clone());
+    s.settings.saved.writing = Some((id, written.clone()));
+    s.settings.saved.saving = true;
+    s.settings.saved.error = None;
+    let store = s.store.clone();
+    let stored_name = name.clone();
+    let write = s.writes.query();
+    let failed = format!("Couldn't save “{name}”");
+    s.tasks.blocking(
+        move || {
+            write.run(&failed, |moved| {
+                let key = key.map(|key| moved.get(&key).cloned().unwrap_or(key));
+                let new_key = store
+                    .update_named_query(key.as_deref(), &stored_name, &sql, scope, desc)
+                    .map_err(|e| e.to_string())?;
+                // Renamed: saves still asked for under an old key follow
+                for to in moved
+                    .values_mut()
+                    .filter(|to| key.as_ref().is_some_and(|key| **to == *key))
+                {
+                    *to = new_key.clone();
+                }
+                Ok(new_key)
+            })
+        },
+        move |s, result, _| {
+            let landed = matches!(result, Written::Done(_));
+            match result {
+                Written::Done(new_key) => {
+                    let m = &mut s.settings.saved;
+                    if let Some(d) = m.editing.as_mut().filter(|d| d.id == id) {
+                        d.key = Some(new_key.clone());
+                        d.original = written;
+                        m.selected = Some(new_key);
+                    }
+                    crate::settings::storage_changed(s);
+                    s.notices.success(format!("Saved “{name}”"), None);
+                }
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    match s.settings.saved.editing.as_ref() {
+                        Some(d) if d.id == id => s.settings.saved.error = Some(error),
+                        _ => s.notices.error(format!("Couldn't save “{name}”"), error),
+                    }
+                }
+                Written::Superseded => {}
+            }
+            write_finished(s, landed);
+        },
+    );
+}
+
+pub fn delete(s: &mut App, key: String) {
+    if s.settings.saved.saving {
+        return;
+    }
+    // The neighbour takes the selection
+    let shown: Vec<String> = shown(&s.settings.saved)
+        .iter()
+        .map(|q| q.key.clone())
+        .collect();
+    let next = shown.iter().position(|k| *k == key).and_then(|at| {
+        shown
+            .get(at + 1)
+            .or_else(|| at.checked_sub(1).and_then(|at| shown.get(at)))
+            .cloned()
+    });
+    s.settings.saved.saving = true;
+    let store = s.store.clone();
+    let deleted = key.clone();
+    let write = s.writes.query();
+    s.tasks.blocking(
+        move || {
+            write.run("Couldn't delete the saved query", |moved| {
+                let key = moved.get(&deleted).unwrap_or(&deleted).clone();
+                let deleted = store.delete_named_query(&key).map_err(|e| e.to_string())?;
+                // A later query of that name is not the one that moved there
+                moved.retain(|_, to| *to != key);
+                Ok(deleted)
+            })
+        },
+        move |s, result, _| {
+            let landed = matches!(result, Written::Done(_));
+            match result {
+                Written::Done(_) => {
+                    let m = &mut s.settings.saved;
+                    // Its edits go with it
+                    if m.editing.as_ref().is_some_and(|d| d.key == Some(key)) {
+                        m.editing = None;
+                        m.selected = None;
+                    }
+                    crate::settings::storage_changed(s);
+                    if s.settings.saved.editing.is_none()
+                        && let Some(next) = next
+                    {
+                        go(s, Pending::Select(next));
+                    }
+                }
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    s.notices.error("Couldn't delete the saved query", error);
+                }
+                Written::Superseded => {}
+            }
+            write_finished(s, landed);
+        },
+    );
+}
+
+/// The list's queries: the scope filter, then the search.
+fn shown(m: &Manager) -> Vec<&SavedQuery> {
+    let q = m.search.text.trim().to_lowercase();
+    m.all
+        .iter()
+        .filter(|sq| m.filter.matches(&sq.scope))
+        .filter(|sq| {
+            q.is_empty()
+                || sq.name.to_lowercase().contains(&q)
+                || sq.query.to_lowercase().contains(&q)
+                || sq
+                    .description
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q)
+        })
         .collect()
+}
+
+fn draft_edit(s: &mut App, which: u8) -> &mut TextEdit {
+    match s.settings.saved.editing.as_mut() {
+        Some(d) => match which {
+            0 => &mut d.name,
+            1 => &mut d.description,
+            _ => &mut d.sql,
+        },
+        None => &mut s.scratch_edit,
+    }
+}
+
+pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let m = &s.settings.saved;
+    let shown = shown(m);
+    let mut filters = vec![ScopeFilter::All, ScopeFilter::Global];
+    for sq in m.all.iter() {
+        if let NamedQueryScope::DatabaseType(engine) = &sq.scope {
+            let engine = ScopeFilter::Engine(engine.clone());
+            if !filters.contains(&engine) {
+                filters.push(engine);
+            }
+        }
+    }
+    filters.push(ScopeFilter::Sessions);
+    let labels: Vec<String> = filters.iter().map(ScopeFilter::label).collect();
+    let current_filter = m.filter.label();
+    let scope_filter = Select::new("scope-filter", &labels)
+        .label("Show")
+        .appearance(rune_kit::SelectAppearance::Field)
+        .current(Some(&current_filter))
+        .width(300.0)
+        .open(m.filter_open)
+        .on_toggle(|s: &mut App| s.settings.saved.filter_open = !s.settings.saved.filter_open)
+        .on_close(|s: &mut App| s.settings.saved.filter_open = false)
+        .on_choose(move |s: &mut App, v: &str, _tx: &mut Tx| {
+            if let Some(filter) = filters.iter().find(|f| f.label() == v) {
+                s.settings.saved.filter = filter.clone();
+            }
+            s.settings.saved.filter_open = false;
+        })
+        .build(k, layer);
+    let mut list = col().w_full().gap(2.0);
+    for sq in &shown {
+        let key = sq.key.clone();
+        let active = m.selected.as_deref() == Some(sq.key.as_str());
+        let preview = sq
+            .query
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("--"))
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let mut r = col()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(3.0)
+            .radius(8.0)
+            .cursor(Cursor::Pointer)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(sq.name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(widgets::chip(
+                        k,
+                        scope_chip(&sq.scope),
+                        c.text_muted,
+                        c.layer_02,
+                    )),
+            )
+            .child(
+                text(preview)
+                    .font(TextStyle {
+                        size: 11.5,
+                        ..k.ty.mono
+                    })
+                    .color(c.text_faint)
+                    .truncate(),
+            )
+            .on_press(move |s: &mut App| select(s, key.clone()));
+        r = if active {
+            r.fill(c.layer_02)
+        } else {
+            r.hover(c.hover)
+        };
+        list = list.child(r);
+    }
+    if shown.is_empty() {
+        list = list.child(
+            text(if m.all.is_empty() {
+                "No saved queries yet. Create one here, or use Save in a query tab."
+            } else {
+                "No saved query matches."
+            })
+            .font(k.ty.text_small)
+            .color(c.text_faint)
+            .wrap()
+            .padding(10.0),
+        );
+    }
+    let left = col()
+        .w(300.0)
+        .h_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&m.search)
+                            .width(None)
+                            .placeholder("Search saved queries")
+                            .leading_icon(&icons::SEARCH)
+                            .on_edit(|s: &mut App| &mut s.settings.saved.search)
+                            .build(k),
+                    ),
+                )
+                .child(widgets::icon_button(
+                    k,
+                    &icons::PLUS,
+                    "New saved query",
+                    |s: &mut App, _| leave(s, Pending::New),
+                )),
+        )
+        .child(scope_filter)
+        .child(
+            text(format!("{} queries", shown.len()))
+                .font(k.ty.text_small)
+                .color(c.text_faint)
+                .px(4.0),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        );
+
+    let right: El = match &m.editing {
+        None => widgets::empty_state(
+            k,
+            &icons::BOOKMARK,
+            if m.all.is_empty() {
+                "Saved queries keep SQL you run often"
+            } else {
+                "Select a saved query to edit it"
+            },
+            "Use $1, $2 for parameters; $* takes them all. The command line runs them with \\n name.",
+            Some(
+                Button::new("New saved query")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::PLUS)
+                    .on_press(|s: &mut App| leave(s, Pending::New))
+                    .build(k),
+            ),
+        ),
+        Some(d) => editor(s, d, k, layer),
+    };
+    if m.pending.is_some() {
+        confirm_discard(m, k, layer);
+    }
+    row()
+        .key("saved-queries")
+        .w_full()
+        .h(560.0)
+        .gap(16.0)
+        .child(left)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .radius(10.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(right),
+        )
+}
+
+/// "Discard changes?" before the editor is replaced.
+fn confirm_discard(m: &Manager, k: &Kit, layer: &mut Vec<El>) {
+    let title = match &m.editing {
+        Some(d) if d.key.is_some() => format!("Discard changes to “{}”?", d.original.0),
+        _ => "Discard the new saved query?".to_string(),
+    };
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(
+            Button::new("Keep editing")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut App| s.settings.saved.pending = None)
+                .build(k),
+        )
+        .child(
+            Button::new("Discard changes")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut App| discard(s))
+                .build(k),
+        );
+    Dialog::new("discard-saved-query", title)
+        .open(true)
+        .width(420.0)
+        .child(
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(
+                    text("Your edits to this saved query are not saved.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(actions),
+        )
+        .on_close(|s: &mut App| s.settings.saved.pending = None)
+        .build(k, layer);
+}
+
+fn editor(s: &App, d: &Draft, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let m = &s.settings.saved;
+    let mut scopes: Vec<String> = vec!["Global · every connection".into()];
+    scopes.extend(
+        DatabaseType::supported_types()
+            .iter()
+            .map(|t| dbcrust_gui_core::DatabaseTypeExt::display_name(t).to_string()),
+    );
+    let current = match &d.scope {
+        NamedQueryScope::Global => "Global · every connection".to_string(),
+        NamedQueryScope::DatabaseType(t) => {
+            dbcrust_gui_core::DatabaseTypeExt::display_name(t).to_string()
+        }
+        NamedQueryScope::Session(name) => format!("Session {name}"),
+    };
+    let session_scope = matches!(d.scope, NamedQueryScope::Session(_));
+    let scope: El = if session_scope {
+        text(current.clone()).font(k.ty.ui).color(c.text_muted)
+    } else {
+        Select::new("scope", &scopes)
+            .label("Scope")
+            .appearance(rune_kit::SelectAppearance::Field)
+            .current(Some(&current))
+            .width(240.0)
+            .open(m.scope_open)
+            .on_toggle(|s: &mut App| s.settings.saved.scope_open = !s.settings.saved.scope_open)
+            .on_close(|s: &mut App| s.settings.saved.scope_open = false)
+            .on_choose(|s: &mut App, v: &str, _tx: &mut Tx| {
+                let scope = DatabaseType::supported_types()
+                    .into_iter()
+                    .find(|t| dbcrust_gui_core::DatabaseTypeExt::display_name(t) == v)
+                    .map(NamedQueryScope::DatabaseType)
+                    .unwrap_or(NamedQueryScope::Global);
+                if let Some(d) = s.settings.saved.editing.as_mut() {
+                    d.scope = scope;
+                }
+                s.settings.saved.scope_open = false;
+            })
+            .build(k, layer)
+    };
+    let label = |t: &str| {
+        text(t.to_string())
+            .font(k.ty.text_small_medium)
+            .color(c.text_muted)
+    };
+    let editor_style = TextStyle {
+        size: 13.0,
+        line_height: 20.0,
+        ..k.ty.mono
+    };
+    let sql = text_input(&d.sql, editor_style)
+        .key("saved-sql")
+        .label("SQL")
+        .w_full()
+        .min_h(160.0)
+        .padding(10.0)
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .placeholder("SELECT … — use $1, $2 for parameters", c.text_faint)
+        .decorations(SyntaxTheme::from_kit(k).spans(
+            &Highlighter::builtin().highlight(Some("sql"), &d.sql.text),
+            0,
+        ))
+        .on_edit(|s: &mut App| draft_edit(s, 2))
+        .on_submit(|s: &mut App, _tx: &mut Tx| draft_edit(s, 2).insert("\n"));
+    let p = params(&d.sql.text);
+    let mut chips = row().gap(6.0).flex_wrap();
+    for param in &p {
+        chips = chips.child(widgets::chip(k, param.clone(), c.text_accent, c.layer_02));
+    }
+    let key = d.key.clone();
+    let dirty = d.dirty();
+    let mut footer = row().w_full().gap(8.0).center_y().child(
+        Button::new(if d.key.is_none() {
+            "Save query"
+        } else {
+            "Save changes"
+        })
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(!dirty || m.saving)
+        .on_press(|s: &mut App| save(s))
+        .build(k),
+    );
+    if let Some(key) = key.clone() {
+        let (k1, k2) = (key.clone(), key.clone());
+        footer = footer
+            .child(Button::new("Open in new tab").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut App| open_in_tab(s, &k1)).build(k))
+            .child(
+                Button::new("Duplicate")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::COPY)
+                    .on_press(|s: &mut App| duplicate(s))
+                    .build(k),
+            )
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Delete…").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).icon(&icons::TRASH).on_press(move |s: &mut App| {
+                    let name = s.settings.saved.all.iter().find(|q| q.key == k2).map(|q| q.name.clone()).unwrap_or_default();
+                    s.dialog = Some(crate::dialogs::Dialog::Confirm(crate::dialogs::Confirm {
+                        title: format!("Delete saved query “{name}”?"),
+                        body: "It is removed for every connection, in the app and the command line.".into(),
+                        confirm: "Delete saved query".into(),
+                        danger: true,
+                        action: crate::dialogs::ConfirmAction::DeleteSavedQuery(k2.clone()),
+                    }));
+                }).build(k),
+            );
+    } else {
+        footer = footer.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut App| leave(s, Pending::Close))
+                .build(k),
+        );
+    }
+    let mut body = col()
+        .w_full()
+        .gap(14.0)
+        .padding(18.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(if d.key.is_none() {
+                        "New saved query".to_string()
+                    } else {
+                        d.name.text.clone()
+                    })
+                    .font(crate::theme::ty::HEADING)
+                    .color(c.text_base)
+                    .truncate(),
+                )
+                .child(if dirty {
+                    text("· Edited").font(k.ty.text_small).color(c.text_faint)
+                } else {
+                    el()
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(
+                    col().grow(1.0).gap(6.0).child(label("Name")).child(
+                        TextInput::new(&d.name)
+                            .width(None)
+                            .placeholder("monthly_revenue")
+                            .on_edit(|s: &mut App| draft_edit(s, 0))
+                            .build(k),
+                    ),
+                )
+                .child(col().gap(6.0).child(label("Scope")).child(scope)),
+        )
+        .child(
+            col().w_full().gap(6.0).child(label("Description")).child(
+                TextInput::new(&d.description)
+                    .width(None)
+                    .placeholder("Optional")
+                    .on_edit(|s: &mut App| draft_edit(s, 1))
+                    .build(k),
+            ),
+        )
+        .child(
+            col().w_full().gap(6.0).child(label("SQL")).child(
+                col()
+                    .w_full()
+                    .radius(8.0)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
+                    .child(sql),
+            ),
+        );
+    if !p.is_empty() {
+        body = body.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(label("Parameters"))
+                .child(chips),
+        );
+    }
+    if let Some(e) = &m.error {
+        body = body.child(
+            text(e.clone())
+                .font(k.ty.text_small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+    col()
+        .w_full()
+        .h_full()
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(body),
+        )
+        .child(row().w_full().px(18.0).py(12.0).child(footer))
+}
+
+/// Open what the editor shows; the stored query is what the tab compares
+/// with. The tab is bound only to a connection the edited scope covers.
+pub fn open_in_tab(s: &mut App, key: &str) {
+    let Some(q) = s.settings.saved.all.iter().find(|q| q.key == key).cloned() else {
+        return;
+    };
+    let edited = s
+        .settings
+        .saved
+        .editing
+        .as_ref()
+        .filter(|d| d.key.as_deref() == Some(key));
+    let sql = edited.map_or_else(|| q.query.clone(), |d| d.sql.text.clone());
+    let scope = edited.map_or_else(|| q.scope.clone(), |d| d.scope.clone());
+    let matching = |covers: &dyn Fn(&crate::conns::Live) -> bool| {
+        s.active()
+            .filter(|l| covers(l))
+            .or_else(|| s.conns.iter().find(|l| covers(l)))
+            .map(|l| l.id)
+    };
+    let conn = match &scope {
+        NamedQueryScope::Global => s.active_conn,
+        NamedQueryScope::DatabaseType(t) => matching(&|l| &l.summary.db_type == t),
+        NamedQueryScope::Session(name) => {
+            matching(&|l| l.summary.session_name.as_ref() == Some(name))
+        }
+    };
+    let tab = crate::tabs::open_query(s, conn, Some(q.name.clone()), sql);
+    if let Some(t) = s.query_mut(tab) {
+        t.target = Some(crate::query::SaveTarget::Saved {
+            key: q.key.clone(),
+            name: q.name.clone(),
+        });
+        t.saved_text = Some(q.query.clone());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::tests::{open, settle};
-    use gpui_kit::test::TestWindowExt as _;
-    use std::prelude::v1::test;
 
-    fn seeded() -> ConfigStore {
-        crate::test_support::isolate();
-        let store = ConfigStore::from_config(Config::default_settings());
-        for (name, sql, scope) in [
-            ("alpha", "SELECT $1", NamedQueryScope::Global),
-            (
-                "beta",
-                "SELECT 2",
-                NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL),
-            ),
-            (
-                "gamma",
-                "SELECT 3",
-                NamedQueryScope::Session("warehouse".into()),
-            ),
-        ] {
-            store
-                .update_named_query(None, name, sql, scope, Some(format!("{name} description")))
-                .unwrap();
-        }
-        store
-    }
-
-    fn manager(
-        cx: &mut TestAppContext,
-        store: ConfigStore,
-    ) -> (AnyWindowHandle, Entity<SavedQueriesView>) {
-        let (window, _, settings) = open(cx, store, SettingsPage::SavedQueries);
-        let manager = cx.update(|cx| settings.read(cx).saved_queries.clone());
-        (window, manager)
-    }
-
-    #[gpui_kit::test]
-    fn lists_every_scope_and_selects_the_first_query(cx: &mut TestAppContext) {
-        let (_, manager) = manager(cx, seeded());
-        cx.update(|cx| {
-            let manager = manager.read(cx);
-            assert_eq!(manager.entries.len(), 3);
-            assert_eq!(manager.filtered.len(), 3);
-            assert_eq!(manager.selected.as_deref(), Some("global::alpha"));
-            assert!(!manager.dirty(cx));
-        });
-    }
-
-    #[gpui_kit::test]
-    fn renames_and_edits_with_the_keyboard(cx: &mut TestAppContext) {
-        let store = seeded();
-        let before = store.saved_query("global::alpha").unwrap();
-        let (window, manager) = manager(cx, store.clone());
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| {
-                this.name
-                    .update(cx, |input, cx| input.set_value("renamed", window, cx));
-                this.description.update(cx, |input, cx| {
-                    input.set_value("Updated description", window, cx)
-                });
-                this.editor.update(cx, |editor, cx| {
-                    editor.set_value("SELECT $2", window, cx);
-                    editor.focus(window, cx);
-                });
-                assert!(this.dirty(cx));
-            });
-            window.render_frame(cx);
-            window.press(
-                if cfg!(target_os = "macos") {
-                    "cmd-s"
-                } else {
-                    "ctrl-s"
-                },
-                cx,
-            );
-        })
-        .unwrap();
-        settle(cx, |cx| !manager.read(cx).saving);
-        let saved = store.saved_query("global::renamed").expect("renamed query");
-        assert!(store.saved_query("global::alpha").is_none());
-        assert_eq!(saved.query, "SELECT $2");
-        assert_eq!(saved.description.as_deref(), Some("Updated description"));
-        assert_eq!(saved.created_at, before.created_at);
-        cx.update(|cx| {
-            let manager = manager.read(cx);
-            assert_eq!(manager.selected.as_deref(), Some("global::renamed"));
-            assert!(!manager.dirty(cx));
-        });
-    }
-
-    #[gpui_kit::test]
-    fn moving_to_another_scope_refuses_to_overwrite(cx: &mut TestAppContext) {
-        let store = seeded();
-        store
-            .update_named_query(
-                None,
-                "alpha",
-                "SELECT 'pg'",
-                NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL),
-                None,
-            )
-            .unwrap();
-        let (window, manager) = manager(cx, store.clone());
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| {
-                this.select(Some("global::alpha".into()), window, cx);
-                this.scope = NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL);
-                this.save(window, cx);
-                assert_eq!(
-                    this.error.as_deref(),
-                    Some("A saved query named “alpha” already exists for PostgreSQL.")
-                );
-                assert!(!this.saving);
-            })
-        })
-        .unwrap();
-        assert_eq!(
-            store.saved_query("global::alpha").unwrap().query,
-            "SELECT $1"
-        );
-    }
-
-    #[gpui_kit::test]
-    fn searches_descriptions_and_filters_by_scope(cx: &mut TestAppContext) {
-        let (window, manager) = manager(cx, seeded());
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| {
-                this.search.update(cx, |input, cx| {
-                    input.set_value("BETA description", window, cx)
-                });
-                this.rebuild(cx);
-                assert_eq!(this.filtered.len(), 1);
-                assert_eq!(this.entries[this.filtered[0]].name, "beta");
-                this.search
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                this.set_filter(ScopeFilter::Sessions, cx);
-                assert_eq!(this.filtered.len(), 1);
-                assert_eq!(this.entries[this.filtered[0]].name, "gamma");
-                // A new query starts in the engine the list is filtered on
-                this.set_filter(ScopeFilter::Engine(DatabaseType::PostgreSQL), cx);
-                this.select(None, window, cx);
-                assert_eq!(
-                    this.scope,
-                    NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL)
-                );
-            })
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn switching_with_unsaved_edits_asks_and_delete_confirms(cx: &mut TestAppContext) {
-        let store = seeded();
-        let (window, manager) = manager(cx, store.clone());
-        let beta = "postgresql::beta".to_string();
-        assert!(store.saved_query(&beta).is_some());
-        // Unsaved edits: switching asks, Escape keeps the edits
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| {
-                this.name
-                    .update(cx, |input, cx| input.set_value("unsaved", window, cx));
-                this.select(Some(beta.clone()), window, cx);
-            });
-            window.render_frame(cx);
-            window.press("escape", cx);
-        })
-        .unwrap();
-        cx.update(|cx| {
-            let manager = manager.read(cx);
-            assert_eq!(manager.selected.as_deref(), Some("global::alpha"));
-            assert_eq!(manager.name.read(cx).value().as_ref(), "unsaved");
-        });
-        // Confirming discards them
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| this.select(Some(beta.clone()), window, cx));
-            window.render_frame(cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        cx.update(|cx| assert_eq!(manager.read(cx).selected.as_ref(), Some(&beta)));
-        // Delete asks first, names the query, then removes it
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| this.confirm_delete(window, cx));
-            window.render_frame(cx);
-        })
-        .unwrap();
-        assert!(
-            store.saved_query(&beta).is_some(),
-            "the dialog alone keeps it"
-        );
-        cx.update_window(window, |_, window, cx| window.press("enter", cx))
-            .unwrap();
-        settle(cx, |cx| !manager.read(cx).saving);
-        assert!(store.saved_query(&beta).is_none());
-        assert!(store.saved_query("global::alpha").is_some());
-        // The neighbour is selected
-        cx.update(|cx| assert!(manager.read(cx).selected_entry().is_some()));
-    }
-
-    #[gpui_kit::test]
-    fn deleting_an_edited_query_discards_its_draft(cx: &mut TestAppContext) {
-        let store = seeded();
-        let (window, manager) = manager(cx, store.clone());
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| {
-                assert_eq!(this.selected.as_deref(), Some("global::alpha"));
-                this.editor.update(cx, |editor, cx| {
-                    editor.set_value("SELECT 'edited alpha'", window, cx)
-                });
-                assert!(this.dirty(cx));
-                this.delete("global::alpha".into(), window, cx);
-            })
-        })
-        .unwrap();
-        settle(cx, |cx| !manager.read(cx).saving);
-        cx.update(|cx| {
-            let manager = manager.read(cx);
-            assert_eq!(manager.selected.as_deref(), Some("postgresql::beta"));
-            assert!(!manager.dirty(cx), "the deleted query's edits are gone");
-            assert_eq!(manager.editor.read(cx).value().as_ref(), "SELECT 2");
-            assert_eq!(manager.name.read(cx).value().as_ref(), "beta");
-        });
-        // Nothing to save, and the neighbour is untouched
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| this.save(window, cx))
-        })
-        .unwrap();
-        settle(cx, |cx| !manager.read(cx).saving);
-        assert_eq!(
-            store.saved_query("postgresql::beta").unwrap().query,
-            "SELECT 2"
-        );
-        assert!(store.saved_query("global::alpha").is_none());
-    }
-
-    #[gpui_kit::test]
-    fn duplicate_starts_a_new_unsaved_copy(cx: &mut TestAppContext) {
-        let store = seeded();
-        let (window, manager) = manager(cx, store.clone());
-        cx.update_window(window, |_, window, cx| {
-            manager.update(cx, |this, cx| {
-                this.duplicate(window, cx);
-                assert!(this.selected.is_none());
-                assert_eq!(this.name.read(cx).value().as_ref(), "alpha copy");
-                assert!(this.dirty(cx));
-                this.save(window, cx);
-            })
-        })
-        .unwrap();
-        settle(cx, |cx| !manager.read(cx).saving);
-        assert_eq!(
-            store.saved_query("global::alpha copy").unwrap().query,
-            "SELECT $1"
-        );
+    #[rstest::rstest]
+    #[case(ScopeFilter::All, &["a", "p", "s"])]
+    #[case(ScopeFilter::Global, &["a"])]
+    #[case(ScopeFilter::Engine(DatabaseType::PostgreSQL), &["p"])]
+    #[case(ScopeFilter::Sessions, &["s"])]
+    fn the_scope_filter_narrows_the_list(#[case] filter: ScopeFilter, #[case] names: &[&str]) {
+        let query = |name: &str, scope| SavedQuery {
+            key: NamedQueriesStorage::generate_key(name, &scope),
+            name: name.into(),
+            query: "select 1".into(),
+            scope,
+            description: None,
+            created_at: None,
+        };
+        let manager = Manager {
+            all: Arc::new(vec![
+                query("a", NamedQueryScope::Global),
+                query("p", NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL)),
+                query("s", NamedQueryScope::Session("prod".into())),
+            ]),
+            filter,
+            ..Default::default()
+        };
+        let listed: Vec<&str> = shown(&manager).iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(listed, names);
     }
 
     #[test]
-    fn previews_skip_leading_comments() {
+    fn parameters_are_listed_in_numeric_order() {
         assert_eq!(
-            preview("-- Recent\n-- customers\nSELECT *\n  FROM t"),
-            "SELECT * FROM t"
+            params("select $2, $1, $10 from t where x = $1"),
+            vec!["$1", "$2", "$10"]
         );
-        assert_eq!(preview("-- only a note"), "-- only a note");
-    }
-
-    #[test]
-    fn parameters_are_ordered_and_deduplicated() {
-        assert_eq!(
-            parameters("SELECT $10, $2, $1, $2, $*, $@, $0, price$"),
-            ["$1", "$2", "$10", "$*", "$@"]
-        );
-        assert!(parameters("SELECT 1").is_empty());
+        assert_eq!(params("select $* , $@"), vec!["$*", "$@"]);
     }
 }

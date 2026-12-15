@@ -1,434 +1,606 @@
-//! Connect and test attempts on the page: inline progress with the real
-//! phases and elapsed time, results and failures attached to the attempt's
-//! target, and the "Connection details" dialog.
+//! Connection attempts and their panels. An attempt belongs to the list
+//! entry (or the form) that started it: it shows its phases while it runs,
+//! and its test result or failure stays there until retried or dismissed.
 
-use super::ui::mono;
-use crate::app_state::{
-    AppState, AttemptFailure, AttemptKind, AttemptSpec, AttemptState, ConnectAttempt,
-};
-use dbcrust_gui_core::docker::{DockerRoute, RouteKind};
-use dbcrust_gui_core::launcher::{ConnectPhase, elapsed_label, phase_label};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    notification::Notification,
-    spinner::Spinner,
-    v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
-use std::rc::Rc;
+use crate::app::App;
+use crate::icons;
+use crate::widgets;
+use dbcrust_gui_core::docker::DockerFailure;
+use dbcrust_gui_core::launcher::{self, EnvTag, PhaseLog, TargetIdentity};
+use dbcrust_gui_core::worker::{ConnectCancel, ConnectPhase};
+use dbcrust_gui_core::{ConnectRequest, ConnectionHandle, GuiError};
+use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Spinner};
+use std::time::{Duration, Instant};
 
-/// The attempt key under which the test of `key` is filed (a test and a
-/// connect of the same target run independently).
-pub(super) fn test_target(key: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptKind {
+    Connect,
+    Test,
+}
+
+pub enum State {
+    Running {
+        phases: PhaseLog,
+        cancel: ConnectCancel,
+    },
+    Tested {
+        server: String,
+        route: Option<String>,
+        elapsed: Duration,
+    },
+    Failed {
+        message: String,
+        docker: Option<DockerFailure>,
+    },
+}
+
+pub struct Attempt {
+    pub target: String,
+    pub kind: AttemptKind,
+    pub subject: String,
+    pub started: Instant,
+    pub state: State,
+    pub request: ConnectRequest,
+    pub identity: Option<TargetIdentity>,
+    pub env: Option<EnvTag>,
+    generation: u64,
+}
+
+impl Attempt {
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, State::Running { .. })
+    }
+}
+
+/// A failed attempt on `target`, without a backend (headless scenes).
+pub fn preview_failed(
+    s: &mut App,
+    target: &str,
+    subject: &str,
+    message: String,
+    docker: Option<DockerFailure>,
+) {
+    s.home.attempts.retain(|a| a.target != target);
+    s.home.attempts.push(Attempt {
+        target: target.to_string(),
+        kind: AttemptKind::Connect,
+        subject: subject.to_string(),
+        started: Instant::now(),
+        state: State::Failed { message, docker },
+        request: ConnectRequest::url(String::new()),
+        identity: None,
+        env: None,
+        generation: 0,
+    });
+}
+
+/// The attempt key of a test of `key`.
+pub fn test_target(key: &str) -> String {
     format!("{key}#test")
 }
 
-/// How the caller lets the user go back to the connection's settings.
-pub(super) type EditHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The panels for everything the attempts of `key` (connect, then test) have
-/// to say. Empty when there is nothing to show.
-pub(super) fn attempt_panels(key: &str, edit: Option<EditHandler>, cx: &App) -> Vec<AnyElement> {
-    let state = AppState::global(cx);
-    let state = state.read(cx);
-    [key.to_string(), test_target(key)]
+pub fn start(
+    s: &mut App,
+    kind: AttemptKind,
+    target: String,
+    subject: String,
+    request: ConnectRequest,
+    identity: Option<TargetIdentity>,
+    env: Option<EnvTag>,
+) {
+    if s.home
+        .attempts
         .iter()
-        .filter_map(|target| state.attempt_for(target))
-        .map(|attempt| render_attempt(attempt, edit.clone(), cx))
-        .collect()
-}
-
-/// Is an attempt of `key` (either kind) running?
-pub(super) fn is_busy(key: &str, cx: &App) -> bool {
-    let state = AppState::global(cx);
-    let state = state.read(cx);
-    [key.to_string(), test_target(key)].iter().any(|target| {
-        state
-            .attempt_for(target)
-            .is_some_and(ConnectAttempt::is_running)
-    })
-}
-
-/// `Published port · 127.0.0.1:5432`, `Through Docker · perl relay`.
-pub(super) fn route_text(route: &DockerRoute) -> String {
-    match route.kind {
-        RouteKind::ExecTunnel => match &route.helper {
-            Some(helper) => format!("{} · {helper} relay", route.kind.label()),
-            None => route.kind.label().to_string(),
+        .any(|a| a.target == target && a.is_running())
+    {
+        return;
+    }
+    s.home.attempts.retain(|a| a.target != target);
+    let store = s.store.clone();
+    let attempt = match kind {
+        AttemptKind::Connect => ConnectionHandle::start_connect(request.clone(), store),
+        AttemptKind::Test => ConnectionHandle::start_test(request.clone(), store),
+    };
+    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = attempt.started;
+    let mut phases_rx = attempt.phases;
+    s.home.attempts.push(Attempt {
+        target: target.clone(),
+        kind,
+        subject,
+        started,
+        state: State::Running {
+            phases: PhaseLog::default(),
+            cancel: attempt.cancel,
         },
-        kind => format!("{} · {}:{}", kind.label(), route.host, route.port),
+        request,
+        identity,
+        env,
+        generation,
+    });
+    // Phases as they change.
+    let poster = s.tasks.poster();
+    let t = target.clone();
+    s.tasks.spawn(
+        async move {
+            loop {
+                let phase: ConnectPhase = *phases_rx.borrow_and_update();
+                let at = started.elapsed();
+                let t2 = t.clone();
+                poster.post(move |s: &mut App, _| {
+                    if let Some(a) = s
+                        .home
+                        .attempts
+                        .iter_mut()
+                        .find(|a| a.target == t2 && a.generation == generation)
+                    {
+                        if let State::Running { phases, .. } = &mut a.state {
+                            phases.record(phase, at);
+                        }
+                    }
+                });
+                if phases_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        },
+        |_, (), _| {},
+    );
+    s.tasks.spawn(attempt.outcome, move |s, outcome, _| {
+        finish(s, &target, generation, outcome)
+    });
+}
+
+fn finish(
+    s: &mut App,
+    target: &str,
+    generation: u64,
+    outcome: Result<dbcrust_gui_core::worker::Connected, dbcrust_gui_core::worker::ConnectFailure>,
+) {
+    let Some(pos) = s
+        .home
+        .attempts
+        .iter()
+        .position(|a| a.target == target && a.generation == generation)
+    else {
+        // Dismissed meanwhile: close what opened.
+        if let Ok(c) = outcome {
+            if let Some(h) = c.handle {
+                h.close();
+            }
+        }
+        return;
+    };
+    let elapsed = s.home.attempts[pos].started.elapsed();
+    match outcome {
+        Ok(connected) => match connected.handle {
+            Some(handle) => {
+                let a = s.home.attempts.remove(pos);
+                // The form did its job: ⌘N starts a fresh one
+                if a.target == s.home.form.attempt_key() {
+                    s.home.form.touched = false;
+                }
+                crate::conns::register(s, Some(handle), connected.summary, a.identity, a.env);
+            }
+            None => {
+                let server = format!(
+                    "{} · {}",
+                    connected.summary.type_name(),
+                    connected.summary.target()
+                );
+                let route = connected.route.map(|r| route_text(&r));
+                s.home.attempts[pos].state = State::Tested {
+                    server,
+                    route,
+                    elapsed,
+                };
+            }
+        },
+        Err(failure) => {
+            if matches!(failure.error, GuiError::Cancelled { .. }) {
+                s.home.attempts.remove(pos);
+                return;
+            }
+            let message = failure.error.to_string();
+            let message = message
+                .strip_prefix("Connection failed: ")
+                .unwrap_or(&message)
+                .to_string();
+            // A recent the list does not show has no panel to fail in
+            if target.starts_with("recent:") && !super::is_listed(s, target) {
+                let subject = s.home.attempts.remove(pos).subject;
+                s.notices
+                    .error(format!("Couldn't connect to {subject}"), message);
+                return;
+            }
+            s.home.attempts[pos].state = State::Failed {
+                message,
+                docker: failure.docker,
+            };
+        }
     }
 }
 
-fn render_attempt(attempt: &ConnectAttempt, edit: Option<EditHandler>, cx: &App) -> AnyElement {
-    match &attempt.state {
-        AttemptState::Running => render_running(attempt, cx),
-        AttemptState::Tested(outcome) => {
-            let theme = cx.theme();
-            let id = attempt.id;
-            let mut detail = vec![outcome.server.clone()];
-            if let Some(route) = &outcome.route {
-                detail.push(route_text(route));
+fn route_text(r: &dbcrust_gui_core::dbcrust_docker::docker_route::DockerRoute) -> String {
+    match &r.helper {
+        Some(helper) => format!("{} · {helper} relay", r.kind.label()),
+        None => format!("{} · {}:{}", r.kind.label(), r.host, r.port),
+    }
+}
+
+/// Cancel the running attempt of `target`; true if there was one.
+pub fn cancel_running(s: &mut App, target: &str) -> bool {
+    let mut any = false;
+    for a in &s.home.attempts {
+        if (a.target == target || a.target == test_target(target)) && a.is_running() {
+            if let State::Running { cancel, .. } = &a.state {
+                cancel.cancel();
+                any = true;
             }
-            detail.push(elapsed_label(outcome.elapsed));
-            panel(theme.success, cx)
-                .child(
-                    Icon::new(IconName::CircleCheck)
-                        .size(px(16.))
-                        .text_color(theme.success)
-                        .flex_none(),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(div().text_sm().font_medium().child("Connection works"))
+        }
+    }
+    any
+}
+
+pub fn dismiss(s: &mut App, target: &str) {
+    s.home
+        .attempts
+        .retain(|a| a.target != target || a.is_running());
+}
+
+pub fn retry(s: &mut App, target: &str) {
+    let Some(a) = s.home.attempts.iter().find(|a| a.target == target) else {
+        return;
+    };
+    let (kind, subject, request, identity, env) = (
+        a.kind,
+        a.subject.clone(),
+        a.request.clone(),
+        a.identity.clone(),
+        a.env.clone(),
+    );
+    start(s, kind, target.to_string(), subject, request, identity, env);
+}
+
+/// Cancel running attempts under `prefix` except `keep` (the form changed).
+pub fn retire(s: &mut App, prefix: &str, keep: &[String]) {
+    for a in &s.home.attempts {
+        if a.target.starts_with(prefix) && !keep.contains(&a.target) {
+            if let State::Running { cancel, .. } = &a.state {
+                cancel.cancel();
+            }
+        }
+    }
+    // Forgetting a cancelled attempt makes `finish` close what it still opens
+    s.home
+        .attempts
+        .retain(|a| !a.target.starts_with(prefix) || keep.contains(&a.target));
+}
+
+/// The panels of the attempts of `key` (and its test).
+pub fn panels(s: &App, key: &str, k: &Kit, on_edit: Option<String>) -> El {
+    let mut column = col().w_full().gap(10.0);
+    for target in [key.to_string(), test_target(key)] {
+        if let Some(a) = s.home.attempt(&target) {
+            column = column.child(panel(a, k, on_edit.clone()));
+        }
+    }
+    column
+}
+
+fn panel(a: &Attempt, k: &Kit, on_edit: Option<String>) -> El {
+    let c = &k.c;
+    let target = a.target.clone();
+    let card = |e: El, fill: rune::Color, border: rune::Color| {
+        e.w_full()
+            .padding(14.0)
+            .gap(10.0)
+            .radius(10.0)
+            .fill(fill)
+            .border(1.0, border)
+    };
+    match &a.state {
+        State::Running { phases, .. } => {
+            let verb = if a.kind == AttemptKind::Test {
+                "Testing"
+            } else {
+                "Connecting to"
+            };
+            let elapsed = a.started.elapsed();
+            let t = target.clone();
+            let mut steps = col().gap(4.0).pl(26.0);
+            for step in phases.steps(elapsed) {
+                if step.phase == ConnectPhase::Starting {
+                    continue;
+                }
+                steps = steps.child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(detail.join(" · ")),
+                            icon(
+                                if step.done {
+                                    &icons::CIRCLE_CHECK
+                                } else {
+                                    &icons::CHEVRON_RIGHT
+                                },
+                                12.0,
+                            )
+                            .color(if step.done {
+                                c.success.icon
+                            } else {
+                                c.icon_muted
+                            }),
+                        )
+                        .child(
+                            text(launcher::phase_label(step.phase))
+                                .font(k.ty.text_small)
+                                .color(if step.done { c.text_muted } else { c.text_base })
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(launcher::elapsed_label(step.took))
+                                .font(TextStyle {
+                                    size: 11.5,
+                                    ..k.ty.mono
+                                })
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+            card(col(), c.layer_01, c.border_weak)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(Spinner::new().size(16.0).build(k))
+                        .child(
+                            text(format!("{verb} {}…", a.subject))
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(launcher::elapsed_label(elapsed))
+                                .font(TextStyle {
+                                    size: 12.0,
+                                    ..k.ty.mono
+                                })
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            Button::new("Cancel")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .help("Esc")
+                                .on_press(move |s: &mut App| {
+                                    cancel_running(s, &t);
+                                })
+                                .build(k),
                         ),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("dismiss-{}", attempt.target)))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::X)
-                        .tooltip("Dismiss")
-                        .on_click(move |_, _, cx| {
-                            AppState::global(cx)
-                                .update(cx, |state, cx| state.dismiss_attempt(id, cx));
-                        }),
-                )
-                .into_any_element()
+                .child(steps)
         }
-        AttemptState::Failed(failure) => render_failure(attempt, failure, edit, cx),
+        State::Tested {
+            server,
+            route,
+            elapsed,
+        } => {
+            let mut detail = server.clone();
+            if let Some(r) = route {
+                detail.push_str(&format!(" · {r}"));
+            }
+            detail.push_str(&format!(" · {}", launcher::elapsed_label(*elapsed)));
+            let t = target.clone();
+            card(row(), c.success.bg, c.success.border)
+                .center_y()
+                .child(icon(&icons::CIRCLE_CHECK, 16.0).color(c.success.icon))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text("Connection works")
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text(detail)
+                                .font(k.ty.text_small)
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(widgets::icon_button(
+                    k,
+                    &icons::X,
+                    "Dismiss",
+                    move |s: &mut App, _| dismiss(s, &t),
+                ))
+        }
+        State::Failed { message, docker } => {
+            let title = match docker {
+                Some(d) => d.headline.clone(),
+                None if a.kind == AttemptKind::Test => format!("Test of {} failed", a.subject),
+                None => format!("Couldn't connect to {}", a.subject),
+            };
+            let body = docker
+                .as_ref()
+                .map(|d| d.explanation.clone())
+                .unwrap_or_else(|| message.clone());
+            let (t1, t2, t3) = (target.clone(), target.clone(), target.clone());
+            let mut actions = row().gap(6.0).child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::REFRESH)
+                    .on_press(move |s: &mut App| retry(s, &t1))
+                    .build(k),
+            );
+            if let Some(key) = on_edit {
+                actions = actions.child(
+                    Button::new("Edit connection")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut App| super::form::edit_entry(s, &key, false))
+                        .build(k),
+                );
+            }
+            if docker.is_some() {
+                actions = actions.child(
+                    Button::new("Connection details")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut App| s.home.details_of = Some(t3.clone()))
+                        .build(k),
+                );
+            }
+            let copy_message = message.clone();
+            actions = actions.child(el().grow(1.0)).child(
+                Button::new("Copy error")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        tx.copy(copy_message.clone());
+                        s.notices.copied("Copied the error");
+                    })
+                    .build(k),
+            );
+            card(col(), c.danger.bg, c.danger.border)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_start()
+                        .child(icon(&icons::CIRCLE_X, 16.0).color(c.danger.icon).mt(1.0))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(text(title).font(k.ty.ui_medium).color(c.text_base).wrap())
+                                .child(
+                                    text(body)
+                                        .font(k.ty.text_small)
+                                        .color(c.text_muted)
+                                        .wrap()
+                                        .selectable(true),
+                                ),
+                        )
+                        .child(widgets::icon_button(
+                            k,
+                            &icons::X,
+                            "Dismiss",
+                            move |s: &mut App, _| dismiss(s, &t2),
+                        )),
+                )
+                .child(actions.pl(26.0))
+        }
     }
 }
 
-/// The bordered, tinted box all attempt panels share.
-fn panel(accent: Hsla, cx: &App) -> Div {
-    let theme = cx.theme();
-    h_flex()
-        .w_full()
-        .items_start()
-        .gap_3()
-        .p_3()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(accent.opacity(0.45))
-        .bg(accent.opacity(0.07))
-}
-
-fn render_running(attempt: &ConnectAttempt, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let elapsed = attempt.elapsed();
-    let id = attempt.id;
-    let verb = match attempt.kind {
-        AttemptKind::Connect => "Connecting to",
-        AttemptKind::Test => "Testing",
+/// "Connection details" of a Docker failure: the routes tried and how to
+/// publish the port.
+pub fn details_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let Some(target) = &s.home.details_of else {
+        return;
     };
-    // The steps reached so far. "Preparing" is not worth a line of its own
-    // once something more specific followed.
-    let steps: Vec<_> = attempt
-        .phases
-        .steps(elapsed)
-        .into_iter()
-        .filter(|step| step.phase != ConnectPhase::Starting)
-        .collect();
-    v_flex()
-        .w_full()
-        .gap_2()
-        .p_3()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted.opacity(0.35))
-        .child(
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(Spinner::new().small())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_medium()
-                        .child(format!("{verb} {}…", attempt.subject)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .font_family(theme.mono_font_family.clone())
-                        .child(elapsed_label(elapsed)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("cancel-{}", attempt.target)))
-                        .xsmall()
-                        .outline()
-                        .label("Cancel")
-                        .tooltip("Esc")
-                        .on_click(move |_, _, cx| {
-                            AppState::global(cx)
-                                .update(cx, |state, cx| state.cancel_attempt(id, cx));
-                        }),
-                ),
-        )
-        .when(!steps.is_empty(), |this| {
-            this.child(
-                v_flex()
-                    .pl(px(28.))
-                    .gap(px(3.))
-                    .children(steps.into_iter().map(|step| {
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .text_color(if step.done {
-                                theme.muted_foreground
-                            } else {
-                                theme.foreground
-                            })
-                            .child(
-                                Icon::new(if step.done {
-                                    IconName::Check
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size(px(12.))
-                                .flex_none(),
-                            )
-                            .child(phase_label(step.phase))
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(elapsed_label(step.took)),
-                            )
-                    })),
-            )
-        })
-        .into_any_element()
-}
-
-fn render_failure(
-    attempt: &ConnectAttempt,
-    failure: &AttemptFailure,
-    edit: Option<EditHandler>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let id = attempt.id;
-    let spec = AttemptSpec {
-        kind: attempt.kind,
-        target: attempt.target.clone(),
-        subject: attempt.subject.clone(),
-        request: attempt.request.clone(),
-        identity: attempt.identity.clone(),
-        environment: attempt.environment.clone(),
+    let Some(a) = s.home.attempt(target) else {
+        return;
     };
-    // A container no route reaches says so in its own words
-    let (title, body) = match &failure.docker {
-        Some(docker) => (docker.headline.clone(), docker.explanation.clone()),
-        None => (
-            match attempt.kind {
-                AttemptKind::Test => format!("Test of {} failed", attempt.subject),
-                AttemptKind::Connect => format!("Couldn’t connect to {}", attempt.subject),
-            },
-            failure.message.clone(),
-        ),
+    let State::Failed {
+        docker: Some(d), ..
+    } = &a.state
+    else {
+        return;
     };
-    let details_failure = failure.clone();
-    let details_title = title.clone();
-    let has_details = failure.docker.is_some();
-
-    panel(theme.danger, cx)
-        .child(
-            Icon::new(IconName::CircleAlert)
-                .size(px(16.))
-                .text_color(theme.danger)
-                .flex_none()
-                .mt(px(1.)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1p5()
-                .child(div().text_sm().font_semibold().child(title))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.foreground.opacity(0.9))
-                        .child(body),
-                )
-                .child(
-                    h_flex()
-                        .mt_1()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new(SharedString::from(format!("retry-{}", attempt.target)))
-                                .small()
-                                .outline()
-                                .icon(IconName::RefreshCw)
-                                .label("Retry")
-                                .on_click(move |_, _, cx| {
-                                    let spec = AttemptSpec {
-                                        kind: spec.kind,
-                                        target: spec.target.clone(),
-                                        subject: spec.subject.clone(),
-                                        request: spec.request.clone(),
-                                        identity: spec.identity.clone(),
-                                        environment: spec.environment.clone(),
-                                    };
-                                    AppState::global(cx).update(cx, |state, cx| {
-                                        state.start_attempt(spec, cx);
-                                    });
-                                }),
-                        )
-                        .children(edit.map(|edit| {
-                            Button::new(SharedString::from(format!("edit-{}", attempt.target)))
-                                .small()
-                                .ghost()
-                                .label("Edit connection")
-                                .on_click(move |_, window, cx| edit(window, cx))
-                        }))
-                        .when(has_details, |this| {
-                            this.child(
-                                Button::new(SharedString::from(format!(
-                                    "details-{}",
-                                    attempt.target
-                                )))
-                                .small()
-                                .ghost()
-                                .label("Connection details")
-                                .on_click(
-                                    move |_, window, cx| {
-                                        open_details(
-                                            details_title.clone(),
-                                            details_failure.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ),
-                            )
-                        }),
-                ),
-        )
-        .child(
-            Button::new(SharedString::from(format!("dismiss-{}", attempt.target)))
-                .ghost()
-                .xsmall()
-                .icon(IconName::X)
-                .tooltip("Dismiss")
-                .on_click(move |_, _, cx| {
-                    AppState::global(cx).update(cx, |state, cx| state.dismiss_attempt(id, cx));
-                }),
-        )
-        .into_any_element()
-}
-
-/// The routes that were tried, and the line that publishes a container's
-/// port on localhost only.
-fn open_details(title: String, failure: AttemptFailure, window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme();
-        let block = |text: String| {
-            mono(text, cx)
-                .w_full()
-                .p_2p5()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted.opacity(0.4))
-                .whitespace_normal()
-        };
-        let label = |text: &'static str| {
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(theme.muted_foreground)
-                .child(text)
-        };
-        let docker = failure.docker.clone();
-        let routes: Vec<String> = match &docker {
-            Some(docker) if !docker.attempts.is_empty() => docker
-                .attempts
-                .iter()
-                .map(|attempt| {
-                    format!(
-                        "{} · {}\n{}",
-                        attempt.route.label(),
-                        attempt.target,
-                        attempt.reason
-                    )
-                })
-                .collect(),
-            _ => vec!["No route detail was reported for this attempt.".to_string()],
-        };
-        let body = v_flex()
-            .gap_3()
-            .child(div().text_sm().font_medium().child(title.clone()))
+    let mono = TextStyle {
+        size: 12.0,
+        line_height: 18.0,
+        ..k.ty.mono
+    };
+    let mut tried = col()
+        .gap(8.0)
+        .child(crate::widgets::eyebrow(k, "What was tried", None));
+    if d.attempts.is_empty() {
+        tried = tried.child(
+            text("No route detail was reported for this attempt.")
+                .font(k.ty.text_small)
+                .color(c.text_muted),
+        );
+    }
+    for r in &d.attempts {
+        tried = tried.child(
+            text(format!("{} · {}\n{}", r.route.label(), r.target, r.reason))
+                .font(mono)
+                .color(c.text_base)
+                .wrap()
+                .padding(10.0)
+                .radius(6.0)
+                .fill(c.layer_01)
+                .w_full(),
+        );
+    }
+    let compose = d.compose_example.clone();
+    let body = col().w_full().gap(16.0).child(tried).child(
+        col()
+            .gap(8.0)
+            .child(crate::widgets::eyebrow(
+                k,
+                "Publish the port on localhost only",
+                None,
+            ))
             .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(label("WHAT WAS TRIED"))
-                    .children(routes.into_iter().map(&block)),
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .padding(10.0)
+                    .radius(6.0)
+                    .fill(c.layer_01)
+                    .child(
+                        text(d.compose_example.clone())
+                            .font(mono)
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .selectable(true),
+                    )
+                    .child(crate::widgets::icon_button(
+                        k,
+                        &icons::COPY,
+                        "Copy",
+                        move |s: &mut App, tx: &mut Tx| {
+                            tx.copy(compose.clone());
+                            s.notices.copied("Copied the ports line");
+                        },
+                    )),
             )
-            .children(docker.map(|docker| {
-                let copied = docker.compose_example.clone();
-                v_flex()
-                    .gap_1p5()
-                    .child(label("PUBLISH THE PORT ON LOCALHOST ONLY"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(block(docker.compose_example)),
-                            )
-                            .child(
-                                Button::new("copy-compose-snippet")
-                                    .small()
-                                    .outline()
-                                    .icon(IconName::Copy)
-                                    .label("Copy")
-                                    .on_click(move |_, window, cx| {
-                                        crate::clipboard::write(copied.clone(), cx);
-                                        window.push_notification(
-                                            Notification::success("Copied the ports line"),
-                                            cx,
-                                        );
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "Add it to the database service in compose.yaml. {}",
-                                docker.compose_note
-                            )),
-                    )
-            }));
-        dialog
-            .title("Connection details")
-            .width(px(560.))
-            .child(body)
-    });
+            .child(
+                text(format!(
+                    "Add it to the database service in compose.yaml. {}",
+                    d.compose_note
+                ))
+                .font(k.ty.text_small)
+                .color(c.text_muted)
+                .wrap(),
+            ),
+    );
+    Dialog::new("docker-details", d.headline.clone())
+        .open(true)
+        .width(560.0)
+        .child(
+            col()
+                .max_h(480.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(body),
+        )
+        .on_close(|s: &mut App| s.home.details_of = None)
+        .build(k, layer);
 }

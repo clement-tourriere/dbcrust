@@ -5,7 +5,7 @@
 //! colour, read-only preference) the page keeps per connection in
 //! `gui_state.toml`.
 //!
-//! No GPUI here: the view renders what [`build_listing`] returns.
+//! No UI here: the view renders what [`build_listing`] returns.
 
 use crate::docker::{DockerContainer, DockerDaemon, ReachHint};
 use crate::store::{RecentEntry, SessionEntry};
@@ -236,6 +236,14 @@ pub struct TargetIdentity {
     options: BTreeMap<String, String>,
     /// The Docker daemon a container connection is pinned to.
     daemon: Option<String>,
+    /// The address of the Vault server, which a `vault://` URL does not say.
+    server: Option<String>,
+}
+
+/// One spelling per Vault address; `None` for an empty one.
+fn vault_address(addr: &str) -> Option<String> {
+    let addr = addr.trim().trim_end_matches('/');
+    (!addr.is_empty()).then(|| addr.to_string())
 }
 
 fn kept_options<'a>(
@@ -263,6 +271,7 @@ impl TargetIdentity {
             path: String::new(),
             options: BTreeMap::new(),
             daemon: None,
+            server: None,
         }
     }
 
@@ -270,17 +279,25 @@ impl TargetIdentity {
     pub fn from_target(target: &Target, daemon: Option<&str>) -> Self {
         match target {
             Target::Database(spec) => {
-                let mut identity = Self::empty(spec.engine.url_scheme());
-                if spec.engine.is_file_based() {
+                let srv = spec.scheme.as_deref() == Some("mongodb+srv");
+                let mut identity = Self::empty(if srv {
+                    "mongodb+srv"
+                } else {
+                    spec.engine.url_scheme()
+                });
+                if spec.engine.is_file_based() || spec.is_unix_socket() {
                     identity.path = spec.path.trim().to_string();
                 } else {
                     identity.host = spec.host.trim().to_lowercase();
                     identity.port = spec.port.or_else(|| spec.engine.default_port());
+                }
+                if !spec.engine.is_file_based() {
                     identity.user = spec.user.trim().to_string();
                     identity.database = spec.database.trim().to_string();
                 }
                 identity.options =
                     kept_options(spec.options.iter().map(|(key, value)| (key, value)));
+                identity.note_transport(spec);
                 identity
             }
             Target::Docker(spec) => {
@@ -337,8 +354,16 @@ impl TargetIdentity {
         }
         let engine = &session.database_type;
         let mut identity = Self::empty(engine.url_scheme());
+        let socket = session
+            .file_path
+            .as_ref()
+            .filter(|_| *engine == DatabaseType::Redis);
         if engine.is_file_based() {
             identity.path = session.file_path.clone().unwrap_or_default();
+        } else if let Some(socket) = socket {
+            identity.path = socket.clone();
+            identity.user = session.user.clone();
+            identity.database = session.dbname.clone();
         } else {
             identity.host = session.host.trim().to_lowercase();
             identity.port = Some(session.port)
@@ -348,7 +373,42 @@ impl TargetIdentity {
             identity.database = session.dbname.clone();
         }
         identity.options = kept_options(&session.options);
+        let mut spec = urls::ConnectionSpec::new(engine.clone());
+        spec.options = session.options.clone().into_iter().collect();
+        identity.note_transport(&spec);
         identity
+    }
+
+    /// TLS and the API generation may be spelled in the scheme (`rediss`,
+    /// `influxdb2`) or as options (what a session keeps): write them one way.
+    fn note_transport(&mut self, spec: &urls::ConnectionSpec) {
+        let engine = &spec.engine;
+        if !matches!(
+            engine,
+            DatabaseType::Redis | DatabaseType::InfluxDB | DatabaseType::LibSql
+        ) {
+            return;
+        }
+        self.options.retain(|key, _| {
+            !matches!(key.to_ascii_lowercase().as_str(), "ssl" | "tls" | "secure")
+        });
+        let tls = spec.tls_enabled();
+        if tls || *engine == DatabaseType::LibSql {
+            self.options.insert("tls".into(), tls.to_string());
+        }
+        if *engine == DatabaseType::InfluxDB {
+            let version = match spec.scheme.as_deref() {
+                Some(scheme) if scheme.starts_with("influxdb2") => Some("2"),
+                Some(scheme) if scheme.starts_with("influxdb3") => Some("3"),
+                _ => None,
+            };
+            if let Some(version) = version {
+                self.options.insert("version".into(), version.into());
+            }
+            self.options
+                .entry("version".into())
+                .or_insert_with(|| "1".into());
+        }
     }
 
     /// A container listed by Docker: no explicit user, database or options
@@ -385,6 +445,48 @@ impl TargetIdentity {
 
     pub fn is_docker(&self) -> bool {
         self.scheme == "docker"
+    }
+
+    /// The daemon pin of a container identity.
+    pub fn docker_daemon(&self) -> Option<&str> {
+        self.daemon.as_deref()
+    }
+
+    /// A container identity that does not say which daemon yet.
+    pub fn needs_docker_daemon(&self) -> bool {
+        self.is_docker() && self.daemon.is_none()
+    }
+
+    fn is_vault(&self) -> bool {
+        self.scheme == "vault"
+    }
+
+    /// A Vault identity that does not say which server yet gets `addr`, the
+    /// one it is expected to ask ([`crate::vault::planned_server`]).
+    pub fn with_vault_server(mut self, addr: Option<&str>) -> Self {
+        if self.is_vault() && self.server.is_none() {
+            self.server = addr.and_then(vault_address);
+        }
+        self
+    }
+
+    /// The server a Vault connection really asked replaces what was assumed.
+    pub fn with_actual_vault_server(mut self, addr: Option<&str>) -> Self {
+        if let Some(actual) = addr.and_then(vault_address).filter(|_| self.is_vault()) {
+            self.server = Some(actual);
+        }
+        self
+    }
+
+    /// The Vault server of this identity, when it is known.
+    pub fn vault_server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
+    /// Whether an open connection may stand for this target. Not for a Vault
+    /// target that could be on any server.
+    pub fn may_reuse(&self) -> bool {
+        !self.is_vault() || self.server.is_some()
     }
 }
 
@@ -1020,6 +1122,23 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use rstest::rstest;
+
+    #[rstest::rstest]
+    #[case::tls("rediss://cache", "redis://cache")]
+    #[case::generation("influxdb2://metrics/b", "influxdb://metrics/b")]
+    #[case::srv("mongodb+srv://cluster/shop", "mongodb://cluster/shop")]
+    #[case::socket("redis+unix:///run/a.sock", "redis+unix:///run/b.sock")]
+    fn what_the_scheme_says_is_part_of_the_identity(#[case] a: &str, #[case] b: &str) {
+        assert_ne!(TargetIdentity::from_url(a), TargetIdentity::from_url(b));
+    }
+
+    #[test]
+    fn a_scheme_and_the_option_a_session_keeps_are_the_same_identity() {
+        assert_eq!(
+            TargetIdentity::from_url("rediss://cache"),
+            TargetIdentity::from_url("redis://cache?tls=true")
+        );
+    }
 
     fn session(name: &str, target: &str, db_type: DatabaseType) -> SessionEntry {
         SessionEntry {
@@ -1711,5 +1830,22 @@ mod tests {
         // An older file without the table
         let empty: LauncherState = toml::from_str("").expect("empty");
         assert_eq!(empty, LauncherState::default());
+    }
+
+    #[test]
+    fn a_vault_target_is_only_reused_when_its_server_is_known() {
+        let vault = TargetIdentity::from_url("vault://ro@database/app").expect("vault");
+        assert!(!vault.may_reuse());
+        let a = vault.clone().with_vault_server(Some("https://a:8200/"));
+        assert!(a.may_reuse());
+        assert_eq!(a, vault.clone().with_vault_server(Some("https://a:8200")));
+        assert_ne!(a, vault.clone().with_vault_server(Some("https://b:8200")));
+        // What the connection really asked replaces what was assumed
+        let actual = a.with_actual_vault_server(Some("https://b:8200"));
+        assert_eq!(actual.vault_server(), Some("https://b:8200"));
+        // Nothing else is touched
+        let direct = TargetIdentity::from_url("postgres://u@h/db").expect("postgres");
+        let same = direct.clone().with_actual_vault_server(Some("https://a"));
+        assert!(same == direct && same.may_reuse());
     }
 }
