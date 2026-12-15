@@ -46,6 +46,8 @@ pub struct GridState {
     /// The header follows the body's horizontal scroll through this.
     pub scroll: Live<[f32; 2]>,
     pub version: u64,
+    /// The row sheet's values, as last prepared.
+    pub(crate) sheet: std::cell::RefCell<Option<crate::query::row_inspector::Sheet>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,7 @@ impl Default for GridState {
             whole: None,
             scroll: Live::new([0.0, 0.0]),
             version: 0,
+            sheet: Default::default(),
         }
     }
 }

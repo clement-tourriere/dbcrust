@@ -6,8 +6,12 @@ use crate::app::App;
 use crate::icons;
 use crate::widgets;
 use dbcrust_gui_core::export;
+use dbcrust_gui_core::types::ResultSet;
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
 const VALUE_CAP: usize = 20_000;
 
@@ -31,6 +35,57 @@ fn cap(v: &str) -> String {
     )
 }
 
+/// A field's value as the sheet shows it.
+pub(crate) struct Shown {
+    text: Rc<str>,
+    json: bool,
+}
+
+/// One row's values, ready to show: parsing and pretty-printing JSON is too
+/// slow to redo every frame.
+pub(crate) struct Sheet {
+    rs: Arc<ResultSet>,
+    row: usize,
+    fields: Rc<Vec<Option<Shown>>>,
+}
+
+/// The values of row `row` of `rs` (`None` for NULL), prepared once.
+fn sheet(
+    cache: &RefCell<Option<Sheet>>,
+    rs: &Arc<ResultSet>,
+    row: usize,
+) -> Option<Rc<Vec<Option<Shown>>>> {
+    if let Some(s) = &*cache.borrow() {
+        if Arc::ptr_eq(&s.rs, rs) && s.row == row {
+            return Some(s.fields.clone());
+        }
+    }
+    let fields: Rc<Vec<Option<Shown>>> = Rc::new(
+        rs.rows
+            .get(row)?
+            .iter()
+            .map(|value| {
+                value.as_deref().map(|v| match pretty(v) {
+                    Some(json) => Shown {
+                        text: cap(&json).into(),
+                        json: true,
+                    },
+                    None => Shown {
+                        text: cap(v).into(),
+                        json: false,
+                    },
+                })
+            })
+            .collect(),
+    );
+    *cache.borrow_mut() = Some(Sheet {
+        rs: rs.clone(),
+        row,
+        fields: fields.clone(),
+    });
+    Some(fields)
+}
+
 /// `body` with the row sheet on its right.
 pub fn with_sheet(
     s: &App,
@@ -47,9 +102,15 @@ pub fn with_sheet(
     let Some(values) = rs.rows.get(row_index) else {
         return body;
     };
+    let Some(grid) = grid::state(s, host) else {
+        return body;
+    };
+    let Some(prepared) = sheet(&grid.sheet, &rs, row_index) else {
+        return body;
+    };
     let names = export::unique_column_names(&rs.columns);
     let mut fields = col().w_full().gap(14.0).padding(16.0);
-    for (name, value) in names.iter().zip(values.iter()) {
+    for ((name, value), ready) in names.iter().zip(values.iter()).zip(prepared.iter()) {
         let shown: El = match value.as_deref() {
             None => text("NULL")
                 .font(TextStyle {
@@ -63,8 +124,11 @@ pub fn with_sheet(
                     ..k.ty.text_small
                 })
                 .color(c.text_faint),
-            Some(v) => match pretty(v) {
-                Some(json) => text(cap(&json))
+            Some(_) => match ready {
+                Some(Shown {
+                    text: t,
+                    json: true,
+                }) => text(t.clone())
                     .font(TextStyle {
                         size: 12.0,
                         line_height: 18.0,
@@ -77,13 +141,18 @@ pub fn with_sheet(
                     .radius(6.0)
                     .fill(c.layer_01)
                     .w_full(),
-                None => text(cap(v))
-                    .font(k.ty.ui)
-                    .color(c.text_base)
-                    .wrap()
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .selection_color(k.selection()),
+                ready => text(
+                    ready
+                        .as_ref()
+                        .map(|r| r.text.clone())
+                        .unwrap_or_else(|| "".into()),
+                )
+                .font(k.ty.ui)
+                .color(c.text_base)
+                .wrap()
+                .wrap_anywhere()
+                .selectable(true)
+                .selection_color(k.selection()),
             },
         };
         let full = value.clone();
@@ -188,4 +257,31 @@ pub fn with_sheet(
         .child(col().grow(1.0).min_w(0.0).h_full().child(body))
         .child(el().w(1.0).h_full().fill(c.border_weak))
         .child(sheet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_is_prepared_once() {
+        let rs = Arc::new(ResultSet {
+            columns: vec!["doc".into(), "gone".into()],
+            rows: vec![
+                vec![Some("{\"a\":1}".into()), None],
+                vec![Some("plain".into()), None],
+            ],
+            elapsed: Default::default(),
+            auto_limit: None,
+            sql: String::new(),
+        });
+        let cache = RefCell::new(None);
+        let first = sheet(&cache, &rs, 0).expect("a row");
+        let shown = first[0].as_ref().expect("a value");
+        assert!(shown.json && shown.text.contains("\n  \"a\": 1"));
+        assert!(first[1].is_none());
+        assert!(Rc::ptr_eq(&first, &sheet(&cache, &rs, 0).expect("a row")));
+        assert!(!Rc::ptr_eq(&first, &sheet(&cache, &rs, 1).expect("a row")));
+        assert!(sheet(&cache, &rs, 2).is_none());
+    }
 }
