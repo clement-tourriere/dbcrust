@@ -1,7 +1,10 @@
 """
 dbcrust - Multi-database interactive client with tab completion
 """
-# Import from the compiled Rust extension
+# Import from the compiled Rust extension.
+# `PyDatabase`, `PyConfig` and `run_cli_loop` stay importable for old code but
+# are not part of the public API (not in `__all__`): they are PostgreSQL-only,
+# configuration plumbing, and an interactive loop that needs a terminal.
 from dbcrust._internal import (  # ty: ignore[unresolved-import]
     PyDatabase,
     PyConfig,
@@ -74,13 +77,10 @@ __all__ = [
     "PyResultSet",
     "py_connect",
 
-    # Legacy API (backward compatibility)
-    "PyDatabase",
-    "PyConfig",
+    # Command line entry points
     "run_cli",
     "run_with_url",
     "run_command",
-    "run_cli_loop",
     "ai_config_status",
 
     # Exception classes
