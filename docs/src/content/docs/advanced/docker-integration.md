@@ -621,21 +621,21 @@ dbcrust docker://analyst:analytics123@clickhouse/analytics \
 
 # Query real-time analytics
 dbcrust docker://clickhouse/analytics \
-  -c "SELECT 
+  -c "SELECT
     toStartOfHour(event_time) as hour,
     event_type,
     COUNT() as event_count
-  FROM events 
+  FROM events
   WHERE event_time >= now() - INTERVAL 24 HOUR
   GROUP BY hour, event_type
   ORDER BY hour DESC;"
 
 # Performance analysis with ClickHouse
 dbcrust docker://clickhouse \
-  -c "SELECT 
+  -c "SELECT
     quantile(0.95)(response_time) as p95_response,
     quantile(0.99)(response_time) as p99_response
-  FROM api_logs 
+  FROM api_logs
   WHERE timestamp >= today();"
 ```
 
