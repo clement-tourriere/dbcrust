@@ -578,7 +578,7 @@ impl WhiteDragonClient {
             .await
             .map_err(|error| {
                 if error.is_timeout() {
-                    DatabaseError::QueryError(format!("White Dragon query timed out: {error}"))
+                    DatabaseError::Timeout(format!("White Dragon query timed out: {error}"))
                 } else {
                     DatabaseError::QueryError(format!("White Dragon request failed: {error}"))
                 }

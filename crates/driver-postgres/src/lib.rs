@@ -1090,7 +1090,7 @@ impl PostgreSQLClient {
                         Err(DatabaseError::QueryError("Query cancelled".to_string()))
                     }
                     (true, Some(CancelReason::TimedOut(t))) => {
-                        Err(DatabaseError::QueryError(format!(
+                        Err(DatabaseError::Timeout(format!(
                             "Query timed out after {} seconds (query_timeout_seconds)",
                             t.as_secs()
                         )))

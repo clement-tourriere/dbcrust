@@ -532,7 +532,13 @@ impl ClickHouseClient {
 
         // Per-request server-side hardening (credential broker / --read-only)
         let options = &self.connection_info.options;
-        if let Some(secs) = connection_timeout_secs(options) {
+        // The broker's per-connection limit, else the process-wide query
+        // timeout (`--timeout`): the server stops the statement itself, so a
+        // timed-out query does not keep running after dbcrust gave up on it
+        let limit_secs = connection_timeout_secs(options).or_else(|| {
+            dbcrust_core::database::query_timeout().map(|limit| limit.as_secs().max(1))
+        });
+        if let Some(secs) = limit_secs {
             request = request.query(&[("max_execution_time", secs.to_string())]);
         }
         if connection_read_only(options) {
@@ -659,10 +665,13 @@ impl ClickHouseClient {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            Err(DatabaseError::QueryError(format!(
-                "ClickHouse HTTP error: {}",
-                error_text.trim_end()
-            )))
+            let message = format!("ClickHouse HTTP error: {}", error_text.trim_end());
+            // 159 = TIMEOUT_EXCEEDED: `max_execution_time` stopped it
+            Err(if exception_code.as_deref() == Some("159") {
+                DatabaseError::Timeout(message)
+            } else {
+                DatabaseError::QueryError(message)
+            })
         } else {
             // A syntax error: the statement may be DDL/DML, which cannot carry
             // a FORMAT clause. Try without FORMAT.

@@ -75,6 +75,11 @@ impl QueryResultsWithInfo {
     }
 }
 
+/// How long past the query timeout the client-side backstop waits. Engines
+/// that enforce the timeout themselves answer at the limit; this only catches
+/// the ones that cannot (or that fail to).
+const TIMEOUT_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontendMode {
     Cli,
@@ -1734,7 +1739,22 @@ impl Database {
             let DisplayRows {
                 rows: mut results,
                 nulls,
-            } = database_client.execute_query_display(&query_to_run).await?;
+            } = match dbcrust_core::database::query_timeout() {
+                Some(limit) => {
+                    match tokio::time::timeout(limit + TIMEOUT_BACKSTOP_GRACE, run).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            return Err(Box::new(dbcrust_core::database::DatabaseError::Timeout(
+                                format!(
+                                    "query timed out after {}s (the server may still be running it)",
+                                    limit.as_secs()
+                                ),
+                            )));
+                        }
+                    }
+                }
+                None => run.await?,
+            };
             let mut more_rows = false;
             if let Some(limit) = auto_limit
                 && results.len() > limit + 1

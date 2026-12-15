@@ -102,6 +102,10 @@ pub struct RunOverrides {
     pub one_shot: bool,
 }
 
+/// Exit code of a one-shot run whose statement ran past `--timeout`: the one
+/// `timeout(1)` and `dbcrust-agent` use.
+const EXIT_TIMEOUT: i32 = 124;
+
 /// Outcome of one pure-SQL batch in one-shot mode.
 #[derive(Debug, PartialEq, Eq)]
 enum SqlBatchOutcome {
@@ -110,6 +114,9 @@ enum SqlBatchOutcome {
     Failed,
     /// A statement was blocked by `--read-only` (exit code 4).
     ReadOnlyViolation,
+    /// A statement ran past `--timeout` (exit code 124, error code `timeout`);
+    /// the rest of the batch was skipped.
+    Timeout,
     /// User-initiated stop (column-selection abort) — not an error.
     Aborted,
 }
@@ -627,9 +634,13 @@ impl CliCore {
         } else {
             // No connection URL provided
             if !args.one_shot_sources().is_empty() {
-                return Err(CliError::ArgumentError(
-                    "Database connection required for SQL commands. Use backslash commands like \\h for help without connection.".to_string()
-                ));
+                let message = "Database connection required for SQL commands. Use backslash commands like \\h for help without connection.";
+                // One-shot: the documented usage error (JSON under -o json|jsonl)
+                if cli_core.run_overrides.one_shot {
+                    cli_core.emit_one_shot_error("usage_error", message);
+                    return Ok(2);
+                }
+                return Err(CliError::ArgumentError(message.to_string()));
             }
 
             // No URL and nothing to execute: print help instead of opening an
@@ -1792,6 +1803,7 @@ impl CliCore {
                         match self.execute_sql_batch(command_trimmed).await? {
                             SqlBatchOutcome::Completed => {}
                             SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
+                            SqlBatchOutcome::Timeout => exit_code = exit_code.max(EXIT_TIMEOUT),
                             SqlBatchOutcome::ReadOnlyViolation => {
                                 exit_code = 4;
                                 break 'sources;
@@ -1805,6 +1817,7 @@ impl CliCore {
                     Ok(script) => match self.execute_sql_batch(&script).await? {
                         SqlBatchOutcome::Completed => {}
                         SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
+                        SqlBatchOutcome::Timeout => exit_code = exit_code.max(EXIT_TIMEOUT),
                         SqlBatchOutcome::ReadOnlyViolation => {
                             exit_code = 4;
                             break 'sources;
@@ -1830,6 +1843,7 @@ impl CliCore {
     async fn run_sql_script(&mut self, script: &str) -> Result<i32, CliError> {
         match self.execute_sql_batch(script).await? {
             SqlBatchOutcome::Failed => Ok(1),
+            SqlBatchOutcome::Timeout => Ok(EXIT_TIMEOUT),
             SqlBatchOutcome::ReadOnlyViolation => Ok(4),
             SqlBatchOutcome::Completed | SqlBatchOutcome::Aborted => Ok(0),
         }
@@ -1911,6 +1925,17 @@ impl CliCore {
                     if crate::safety::is_read_only_violation_message(&message) {
                         self.emit_one_shot_error("read_only_violation", &message);
                         return Ok(SqlBatchOutcome::ReadOnlyViolation);
+                    }
+                    // A statement that ran past --timeout is its own outcome: the
+                    // `timeout` error code and exit 124, whatever the engine
+                    if let Some(crate::database::DatabaseError::Timeout(_)) =
+                        e.downcast_ref::<crate::database::DatabaseError>()
+                    {
+                        self.emit_one_shot_error(
+                            "timeout",
+                            &format!("Error executing query: {message}"),
+                        );
+                        return Ok(SqlBatchOutcome::Timeout);
                     }
                     self.emit_one_shot_error(
                         "query_error",
@@ -3544,6 +3569,34 @@ mod tests {
         let code = core.handle_command_mode(&args).await.unwrap();
         let captured = core.captured.lock().unwrap().take().unwrap();
         (code, captured)
+    }
+
+    /// `--timeout` ends a CPU-bound SQLite statement: error code `timeout`
+    /// (JSON on stderr) and exit 124, with nothing on stdout.
+    #[tokio::test]
+    async fn test_timeout_is_exit_124_with_the_timeout_code() {
+        crate::database::set_query_timeout_seconds(1);
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &[
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+               SELECT count(*) FROM r WHERE n < 0",
+            ],
+        )
+        .await;
+        crate::database::set_query_timeout_seconds(30);
+        assert_eq!(code, 124, "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], "timeout", "{out:?}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timed out after 1s"),
+            "{out:?}"
+        );
     }
 
     /// With `--max-rows` reached and more rows behind it, json says

@@ -1936,6 +1936,12 @@ pub enum DatabaseError {
     #[error("Query error: {}", crate::password_sanitizer::redact_text(.0))]
     QueryError(String),
 
+    /// A statement stopped because it ran past the query timeout
+    /// (`--timeout`, `query_timeout_seconds`). Reads like a query error; the
+    /// CLI maps it to the `timeout` error code and exit 124.
+    #[error("Query error: {}", crate::password_sanitizer::redact_text(.0))]
+    Timeout(String),
+
     #[error("Metadata error: {}", crate::password_sanitizer::redact_text(.0))]
     MetadataError(String),
 

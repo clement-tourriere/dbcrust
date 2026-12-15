@@ -187,7 +187,7 @@ impl Shared {
                     }
                     if let Some(limit) = query_timeout() {
                         if started.elapsed() >= limit {
-                            return Err(DatabaseError::QueryError(format!(
+                            return Err(DatabaseError::Timeout(format!(
                                 "request timed out after {}s",
                                 limit.as_secs()
                             )));

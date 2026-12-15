@@ -242,7 +242,8 @@ fn map_db_error(error: &DatabaseError) -> GatewayError {
         || lower.contains("query_only")
     {
         ErrorCode::ReadOnlyViolation
-    } else if lower.contains("statement timeout")
+    } else if matches!(error, DatabaseError::Timeout(_))
+        || lower.contains("statement timeout")
         || lower.contains("canceling statement due to")
         || lower.contains("max_execution_time")
         || lower.contains("maximum statement execution time")

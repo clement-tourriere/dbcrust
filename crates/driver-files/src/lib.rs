@@ -1276,7 +1276,7 @@ impl DataFusionClient {
     }
 
     fn query_timeout_error(max_query_seconds: usize, elapsed: Duration) -> DatabaseError {
-        DatabaseError::QueryError(format!(
+        DatabaseError::Timeout(format!(
             "DataFusion query stopped after {:.1}s (safety timeout: {}s). Use a narrower predicate/projection/LIMIT or raise datafusion_max_query_seconds if this scan is intentional.",
             elapsed.as_secs_f64(),
             max_query_seconds

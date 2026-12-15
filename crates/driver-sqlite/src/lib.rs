@@ -19,6 +19,36 @@ fn db_err(error: sqlx::Error) -> DatabaseError {
     DatabaseError::driver(DatabaseType::SQLite, error)
 }
 
+/// The statement deadline in milliseconds: the broker's per-connection limit,
+/// else the process-wide query timeout; `None` means no deadline.
+fn statement_limit_ms(broker_limit_ms: Option<u64>) -> Option<u64> {
+    broker_limit_ms.or_else(|| {
+        dbcrust_core::database::query_timeout()
+            .map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX))
+    })
+}
+
+/// SQLITE_INTERRUPT (code 9): what a statement stopped by the progress
+/// handler (or `sqlite3_interrupt`) fails with.
+fn is_interrupt(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("9")
+    )
+}
+
+/// A statement error: an interrupt is the query timeout firing (nothing else
+/// interrupts these connections), anything else is the engine's own error.
+fn statement_err(error: sqlx::Error, broker_limit_ms: Option<u64>) -> DatabaseError {
+    if is_interrupt(&error) {
+        let secs = statement_limit_ms(broker_limit_ms).map_or(0, |ms| ms.div_ceil(1000));
+        return DatabaseError::Timeout(format!(
+            "query timed out after {secs}s and was interrupted"
+        ));
+    }
+    db_err(error)
+}
+
 /// SQLite metadata provider implementation
 pub struct SqliteMetadataProvider {
     pool: SqlitePool,
@@ -467,14 +497,18 @@ impl SqliteClient {
             .acquire_timeout(std::time::Duration::from_secs(10))
             .idle_timeout(std::time::Duration::from_secs(600)); // Keep connections alive longer
 
-        // Statement deadline (credential broker): SQLite has no server-side
-        // timeout, so a progress handler interrupts the statement once the
-        // time since the connection was acquired exceeds the limit
-        if let Some(secs) = connection_timeout_secs(&connection_info.options) {
+        // Statement deadline: SQLite has no server-side timeout, so a
+        // progress handler interrupts the statement once the time since the
+        // connection was acquired exceeds the limit. The limit is the broker's
+        // per-connection one when it set one, else the process-wide query
+        // timeout (`--timeout`, `query_timeout_seconds`), read at every tick so
+        // a change applies to connections that are already open.
+        {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicU64, Ordering};
             let epoch = std::time::Instant::now();
-            let limit_ms = secs.saturating_mul(1000);
+            let broker_limit_ms = connection_timeout_secs(&connection_info.options)
+                .map(|secs| secs.saturating_mul(1000));
             let started = Arc::new(AtomicU64::new(0));
             let on_acquire = started.clone();
             pool_options = pool_options
@@ -492,9 +526,14 @@ impl SqliteClient {
                             .await?
                             .set_progress_handler(1000, move || {
                                 let start = started.load(Ordering::Relaxed);
-                                start == 0
-                                    || (epoch.elapsed().as_millis() as u64).saturating_sub(start)
-                                        < limit_ms
+                                if start == 0 {
+                                    return true;
+                                }
+                                let Some(limit_ms) = statement_limit_ms(broker_limit_ms) else {
+                                    return true;
+                                };
+                                (epoch.elapsed().as_millis() as u64).saturating_sub(start)
+                                    < limit_ms
                             });
                         Ok(())
                     })
@@ -793,10 +832,12 @@ impl SqliteClient {
         debug!("[SqliteClient::execute_query] Executing query");
 
         let sql = translate_regex_operators(sql, RegexTarget::Sqlite)?;
+        let broker_limit_ms =
+            connection_timeout_secs(&self.connection_info.options).map(|s| s.saturating_mul(1000));
         let rows = sqlx::query(&sql)
             .fetch_all(&self.pool)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| statement_err(e, broker_limit_ms))?;
 
         if rows.is_empty() {
             return Ok(StructuredQueryResult::default());
@@ -1680,6 +1721,33 @@ mod tests {
         assert_eq!(display, vec![vec!["a", "b", "c"], vec!["", "", "NULL"]]);
 
         std::fs::remove_file(&db_path).ok();
+    }
+
+    /// `--timeout` (the process-wide query timeout) interrupts a CPU-bound
+    /// statement on a normal connection and reports it as a timeout; the
+    /// connection stays usable afterwards.
+    #[tokio::test]
+    async fn test_query_timeout_interrupts_a_cpu_bound_statement() {
+        let connection_info = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let started = std::time::Instant::now();
+        let result = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0",
+            )
+            .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+
+        let error = result.unwrap_err();
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        // the same connection runs the next statement
+        let rows = client.execute_query("SELECT 7 AS n").await.unwrap();
+        assert_eq!(rows, vec![vec!["n"], vec!["7"]]);
     }
 
     /// `sqlite://:memory:` is SQLite's in-memory database: data written by one

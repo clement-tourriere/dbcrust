@@ -262,7 +262,7 @@ pub(crate) async fn guarded<F: Future>(
                 if let Some(limit) = query_timeout()
                     && started.elapsed() >= limit
                 {
-                    return Err(DatabaseError::QueryError(format!(
+                    return Err(DatabaseError::Timeout(format!(
                         "query timed out after {}s (the server may still be running it)",
                         limit.as_secs()
                     )));
