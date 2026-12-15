@@ -109,7 +109,7 @@ This protects you if someone copies your files, not from a program running as yo
 - **Built-in AI:** type `?? top customers this year` to get SQL you approve before it runs. It is off until you [set it up](https://clement-tourriere.github.io/dbcrust/user-guide/ai-assistant/).
 - **Getting there:** [SSH tunnels](https://clement-tourriere.github.io/dbcrust/advanced/ssh-tunneling/), [HashiCorp Vault](https://clement-tourriere.github.io/dbcrust/advanced/vault-integration/) and [Docker](https://clement-tourriere.github.io/dbcrust/advanced/docker-integration/).
 
-Everything else is in the [documentation](https://clement-tourriere.github.io/dbcrust/).
+Everything else is in the [documentation](https://clement-tourriere.github.io/dbcrust/). What 1.x keeps stable: [Stability](https://clement-tourriere.github.io/dbcrust/reference/stability/).
 
 ## Development
 
@@ -122,4 +122,4 @@ mise run gui:dev      # desktop app
 mise run test
 ```
 
-The [development guide](https://clement-tourriere.github.io/dbcrust/user-guide/development/) covers the rest. MIT licensed, see [LICENSE](LICENSE).
+The [development guide](https://clement-tourriere.github.io/dbcrust/user-guide/development/) covers the rest. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md) to report a vulnerability. MIT licensed, see [LICENSE](LICENSE).

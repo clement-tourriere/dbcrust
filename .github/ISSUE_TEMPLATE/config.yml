@@ -3,3 +3,6 @@ contact_links:
   - name: Documentation
     url: https://clement-tourriere.github.io/dbcrust/
     about: Check the DBCrust docs before opening a support issue.
+  - name: Report a security vulnerability
+    url: https://github.com/clement-tourriere/dbcrust/security/advisories/new
+    about: Please report security problems privately, not as an issue.
