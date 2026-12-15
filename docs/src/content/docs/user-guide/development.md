@@ -99,6 +99,10 @@ Scenes: `home`, `home-new`, `home-first-run`, `home-docker-failed`, `query`, `qu
 
 See [Desktop GUI](gui.md) for full details.
 
+#### Signed macOS release
+
+The **macOS app** workflow builds a universal (Apple Silicon and Intel) `DBCrust.app` on every release tag, signs it with Developer ID, notarizes it and attaches `DBCrust-macos-universal.dmg` to the GitHub Release. It is separate from the **Release** workflow, so a notarization problem never holds back the CLI or PyPI. The one-time setup and the recovery steps are in [`gui/bundle/macos/README.md`](https://github.com/clement-tourriere/dbcrust/blob/main/gui/bundle/macos/README.md).
+
 ### Python bindings
 
 ```bash

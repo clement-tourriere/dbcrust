@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>DBCrust</string>
     <key>CFBundleIdentifier</key>
-    <string>com.dbcrust.gui</string>
+    <string>io.github.clement-tourriere.dbcrust</string>
     <key>CFBundleExecutable</key>
     <string>DBCrust</string>
     <key>CFBundleIconFile</key>
@@ -19,9 +19,13 @@
     <key>CFBundleVersion</key>
     <string>__VERSION__</string>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>__MIN_MACOS__</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>MIT License, the DBCrust authors</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>DBCrust connects to the database servers you choose, including those on your local network.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
