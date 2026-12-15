@@ -19,6 +19,69 @@ fn db_err(error: sqlx::Error) -> DatabaseError {
     DatabaseError::driver(DatabaseType::SQLite, error)
 }
 
+/// The pool settings. An in-memory database lives exactly as long as one of
+/// its connections: the pool must never retire an idle one (sqlx closes a
+/// connection idle for `idle_timeout` or older than `max_lifetime` and only
+/// then opens a new one, which would be a fresh, empty database).
+fn pool_options(in_memory: bool) -> SqlitePoolOptions {
+    let options = SqlitePoolOptions::new()
+        .max_connections(5) // SQLite doesn't need as many connections as network databases
+        .min_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(10));
+    if in_memory {
+        options.idle_timeout(None).max_lifetime(None)
+    } else {
+        options.idle_timeout(std::time::Duration::from_secs(600))
+    }
+}
+
+/// When the statement being timed started, shared with the progress handler
+/// of every connection. Zero means "no statement is being timed".
+#[derive(Clone)]
+struct StatementClock {
+    epoch: std::time::Instant,
+    started: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl StatementClock {
+    fn new() -> Self {
+        Self {
+            epoch: std::time::Instant::now(),
+            started: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        // +1: zero is the "not armed" value
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    /// Start timing a statement; the clock stops when the guard is dropped.
+    fn arm(&self) -> ArmedClock<'_> {
+        self.started
+            .store(self.now_ms(), std::sync::atomic::Ordering::Relaxed);
+        ArmedClock(self)
+    }
+
+    /// Milliseconds since the armed start, `None` when nothing is timed.
+    fn elapsed_ms(&self) -> Option<u64> {
+        match self.started.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            start => Some(self.now_ms().saturating_sub(start)),
+        }
+    }
+}
+
+struct ArmedClock<'a>(&'a StatementClock);
+
+impl Drop for ArmedClock<'_> {
+    fn drop(&mut self) {
+        self.0
+            .started
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The statement deadline in milliseconds: the broker's per-connection limit,
 /// else the process-wide query timeout; `None` means no deadline.
 fn statement_limit_ms(broker_limit_ms: Option<u64>) -> Option<u64> {
@@ -421,6 +484,8 @@ pub struct SqliteClient {
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: SqliteMetadataProvider,
+    /// Start of the statement being timed (see `StatementClock`)
+    clock: StatementClock,
 }
 
 impl SqliteClient {
@@ -491,53 +556,39 @@ impl SqliteClient {
         }
 
         // Configure connection pool with SQLite-specific optimizations
-        let mut pool_options = SqlitePoolOptions::new()
-            .max_connections(5) // SQLite doesn't need as many connections as network databases
-            .min_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .idle_timeout(std::time::Duration::from_secs(600)); // Keep connections alive longer
+        let mut pool_options = pool_options(in_memory);
 
         // Statement deadline: SQLite has no server-side timeout, so a
-        // progress handler interrupts the statement once the time since the
-        // connection was acquired exceeds the limit. The limit is the broker's
-        // per-connection one when it set one, else the process-wide query
-        // timeout (`--timeout`, `query_timeout_seconds`), read at every tick so
-        // a change applies to connections that are already open.
+        // progress handler interrupts the statement once the time since it
+        // was armed exceeds the limit. The limit is the broker's per-connection
+        // one when it set one, else the process-wide query timeout
+        // (`--timeout`, `query_timeout_seconds`), read at every tick so a
+        // change applies to connections that are already open. The clock is
+        // armed by `StatementClock::arm` just before a user statement runs (a
+        // connection opened a moment ago must not inherit the start of an older
+        // statement) and disarmed after it (metadata queries are never timed).
+        let broker_limit_ms =
+            connection_timeout_secs(&connection_info.options).map(|secs| secs.saturating_mul(1000));
+        let clock = StatementClock::new();
         {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicU64, Ordering};
-            let epoch = std::time::Instant::now();
-            let broker_limit_ms = connection_timeout_secs(&connection_info.options)
-                .map(|secs| secs.saturating_mul(1000));
-            let started = Arc::new(AtomicU64::new(0));
-            let on_acquire = started.clone();
-            pool_options = pool_options
-                .before_acquire(move |_conn, _meta| {
-                    let started = on_acquire.clone();
-                    Box::pin(async move {
-                        started.store(epoch.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
-                        Ok(true)
-                    })
+            let clock = clock.clone();
+            pool_options = pool_options.after_connect(move |conn, _meta| {
+                let clock = clock.clone();
+                Box::pin(async move {
+                    conn.lock_handle()
+                        .await?
+                        .set_progress_handler(1000, move || {
+                            let Some(elapsed) = clock.elapsed_ms() else {
+                                return true;
+                            };
+                            let Some(limit_ms) = statement_limit_ms(broker_limit_ms) else {
+                                return true;
+                            };
+                            elapsed < limit_ms
+                        });
+                    Ok(())
                 })
-                .after_connect(move |conn, _meta| {
-                    let started = started.clone();
-                    Box::pin(async move {
-                        conn.lock_handle()
-                            .await?
-                            .set_progress_handler(1000, move || {
-                                let start = started.load(Ordering::Relaxed);
-                                if start == 0 {
-                                    return true;
-                                }
-                                let Some(limit_ms) = statement_limit_ms(broker_limit_ms) else {
-                                    return true;
-                                };
-                                (epoch.elapsed().as_millis() as u64).saturating_sub(start)
-                                    < limit_ms
-                            });
-                        Ok(())
-                    })
-                });
+            });
         }
 
         let pool = pool_options
@@ -570,6 +621,7 @@ impl SqliteClient {
             connection_info,
             current_database,
             metadata_provider,
+            clock,
         })
     }
 
@@ -834,10 +886,10 @@ impl SqliteClient {
         let sql = translate_regex_operators(sql, RegexTarget::Sqlite)?;
         let broker_limit_ms =
             connection_timeout_secs(&self.connection_info.options).map(|s| s.saturating_mul(1000));
-        let rows = sqlx::query(&sql)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| statement_err(e, broker_limit_ms))?;
+        let armed = self.clock.arm();
+        let fetched = sqlx::query(&sql).fetch_all(&self.pool).await;
+        drop(armed);
+        let rows = fetched.map_err(|e| statement_err(e, broker_limit_ms))?;
 
         if rows.is_empty() {
             return Ok(StructuredQueryResult::default());
@@ -1728,6 +1780,7 @@ mod tests {
     /// connection stays usable afterwards.
     #[tokio::test]
     async fn test_query_timeout_interrupts_a_cpu_bound_statement() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
         let connection_info = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
         let client = SqliteClient::new(connection_info).await.unwrap();
 
@@ -1748,6 +1801,54 @@ mod tests {
         // the same connection runs the next statement
         let rows = client.execute_query("SELECT 7 AS n").await.unwrap();
         assert_eq!(rows, vec![vec!["n"], vec!["7"]]);
+    }
+
+    /// Tests that change the process-wide query timeout take turns.
+    static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A connection the pool opens for a statement must not inherit the start
+    /// time of an older one: a statement on a freshly opened connection, long
+    /// after the last timed statement began, still gets its whole limit.
+    #[tokio::test]
+    async fn test_a_new_connection_gets_its_own_statement_clock() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let path =
+            std::env::temp_dir().join(format!("dbcrust_sqlite_clock_{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let connection_info =
+            ConnectionInfo::parse_url(&format!("sqlite://{}", path.display())).unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        // one statement, so the clock has been armed and disarmed once
+        client.execute_query("SELECT 1").await.unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        // hold the open connection: the next statement needs a new one
+        let held = client.pool.acquire().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        let result = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 50000) \
+                 SELECT count(*) FROM r",
+            )
+            .await;
+        drop(held);
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(result.unwrap(), vec![vec!["count(*)"], vec!["50000"]]);
+    }
+
+    /// An in-memory database dies with its last connection, so the pool must
+    /// never retire an idle one; a file database keeps the 10 minute idle limit.
+    #[test]
+    fn test_in_memory_pool_never_retires_its_connections() {
+        let memory = pool_options(true);
+        assert_eq!(memory.get_idle_timeout(), None);
+        assert_eq!(memory.get_max_lifetime(), None);
+        let file = pool_options(false);
+        assert_eq!(
+            file.get_idle_timeout(),
+            Some(std::time::Duration::from_secs(600))
+        );
     }
 
     /// `sqlite://:memory:` is SQLite's in-memory database: data written by one

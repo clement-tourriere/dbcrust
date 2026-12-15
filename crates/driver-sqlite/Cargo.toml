@@ -21,7 +21,7 @@ sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "regexp", "chr
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 
 [lints]
