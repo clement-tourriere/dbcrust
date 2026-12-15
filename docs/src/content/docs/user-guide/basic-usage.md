@@ -233,6 +233,8 @@ In one-shot mode stdout carries results only (status messages go to stderr and t
 
 ClickHouse results are read as `TabSeparatedWithNames`, byte for byte: leading and trailing spaces and empty values are kept, a result with column names and no rows is an empty result (not a fake row), and TabSeparated escapes (`\t`, `\n`, `\\`, `\xHH`, …) are decoded exactly once. A result row whose width differs from its header is reported as an error rather than truncated.
 
+`WITH TOTALS` and `extremes = 1` add sections after the data. DBCrust asks the server for the number of data rows (it runs each statement with `wait_end_of_query=1`, so the server finishes the query before it answers), so the totals row and the min/max rows are shown after the data rows, one row each, and an empty value in a one-column result is never mistaken for a section break. A failure of a statement that parsed (a timeout, a missing table, `throwIf`) is reported with the server's own message, and the statement is not run a second time. The client asks for uncompressed responses: ClickHouse 26 compresses with ZSTD by default, which the client library cannot read.
+
 The desktop app reads the structured result, where SQL NULL is a real NULL and the string `\N` (sent by ClickHouse as `\\N`) stays a string. The CLI (table, `-o json`, `-o csv`, the Python API) renders from the legacy display rows, where NULL is written `\N`, so a NULL and the text `\N` look the same there.
 
 #### PostgreSQL `timetz`

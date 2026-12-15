@@ -2621,6 +2621,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rstest",
  "serde",
+ "tokio",
  "tracing",
 ]
 
