@@ -380,7 +380,7 @@ fn kind_label(kind: CandidateKind) -> (&'static str, f32) {
 /// How many lines of the saved SQL the card previews.
 const PREVIEW_LINES: usize = 5;
 /// The longest a previewed line is, in characters.
-const PREVIEW_COLUMNS: usize = 60;
+const PREVIEW_COLUMNS: usize = 40;
 
 /// The argument line of the card: `<$1> <$2> [more…]` with the one being
 /// written lit. `current` is the argument (1-based) the caret is in; past
@@ -486,7 +486,13 @@ pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
                 .max_lines(2),
         );
     }
-    let card = card.child(text(preview(&q.query)).font(mono).color(c.text_muted));
+    let card = card.child(
+        text(preview(&q.query))
+            .font(mono)
+            .color(c.text_muted)
+            .wrap()
+            .max_lines(PREVIEW_LINES + 1),
+    );
     k.elevate(card, &k.elevation.floating).inert()
 }
 

@@ -574,6 +574,18 @@ fn the_cards_stay_inside_the_window_and_never_take_a_press() {
                     .find(|e| !e.exiting && e.key.as_deref() == Some(key))
                     .unwrap();
                 assert!(info.inert, "{key} lets clicks through to the editor");
+                // Its text stays inside the card, whatever the SQL.
+                let past: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|e| {
+                        !e.exiting
+                            && e.path.contains(key)
+                            && e.rect[0] + e.rect[2] > rect[0] + rect[2] + 0.5
+                    })
+                    .map(|e| e.path)
+                    .collect();
+                assert!(past.is_empty(), "{scene} {size:?}: past the card: {past:?}");
                 if key == "saved-card-beside" {
                     let list = rect_of(&rt, "completion-content");
                     assert!(
