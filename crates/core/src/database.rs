@@ -1262,16 +1262,20 @@ fn parse_s3_url(url: &Url, mut info: ConnectionInfo) -> Result<ConnectionInfo, D
 /// The in-memory DuckDB database spelled as a path.
 pub const DUCKDB_MEMORY_PATH: &str = ":memory:";
 
-/// `duckdb://:memory:` is not a URL the `url` crate accepts (`:memory:` would
-/// be the port); it is the same URL with the path spelled out.
+/// `duckdb://:memory:` and `sqlite://:memory:` are not URLs the `url` crate
+/// accepts (`:memory:` would be the port); each is the same URL with the path
+/// spelled out (`duckdb:///:memory:`, which is also accepted as typed).
 pub fn escape_duckdb_memory_authority(url: &str) -> std::borrow::Cow<'_, str> {
-    const PREFIX: &str = "duckdb://:memory:";
-    match url.get(..PREFIX.len()) {
-        Some(head) if head.eq_ignore_ascii_case(PREFIX) => {
-            std::borrow::Cow::Owned(format!("duckdb:///:memory:{}", &url[PREFIX.len()..]))
+    for scheme in ["duckdb", "sqlite"] {
+        let prefix_len = scheme.len() + "://:memory:".len();
+        if let Some(head) = url.get(..prefix_len)
+            && head[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && head[scheme.len()..].eq_ignore_ascii_case("://:memory:")
+        {
+            return std::borrow::Cow::Owned(format!("{scheme}:///:memory:{}", &url[prefix_len..]));
         }
-        _ => std::borrow::Cow::Borrowed(url),
     }
+    std::borrow::Cow::Borrowed(url)
 }
 
 /// DuckDB functions offered for completion before the catalog is read (the
@@ -2524,8 +2528,9 @@ impl ConnectionInfo {
                 .into_owned();
 
             // `duckdb://:memory:` and `duckdb://` are the in-memory database
-            let file_path = if database_type == DatabaseType::DuckDB
-                && (file_path.is_empty() || file_path == "/:memory:")
+            let file_path = if (database_type == DatabaseType::DuckDB && file_path.is_empty())
+                || (file_path == "/:memory:"
+                    && matches!(database_type, DatabaseType::DuckDB | DatabaseType::SQLite))
             {
                 DUCKDB_MEMORY_PATH.to_string()
             } else {
@@ -3325,7 +3330,10 @@ impl DisplayRows {
 pub trait DatabaseClient: Send + Sync {
     /// Execute a query and return results as Vec<Vec<String>> (header row
     /// first). The default is [`DatabaseClient::execute_query_display`]
-    /// without its NULL mask, so the two can never disagree.
+    /// without its NULL mask, so the two can never disagree. The CLI and the
+    /// Python API run statements through `execute_query_display`: a client
+    /// that overrides this must keep `execute_query_structured` (what the
+    /// display default is built from) consistent with it.
     async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
         Ok(self.execute_query_display(sql).await?.rows)
     }
@@ -5149,6 +5157,29 @@ mod tests {
             INFLUXDB_SCHEMES.len()
         );
         assert!(DatabaseType::supported_types().contains(&DatabaseType::InfluxDB));
+    }
+
+    #[rstest]
+    #[case::authority("sqlite://:memory:")]
+    #[case::path("sqlite:///:memory:")]
+    #[case::upper("SQLITE://:MEMORY:")]
+    fn test_sqlite_memory_urls_name_the_in_memory_database(#[case] url: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.database_type, DatabaseType::SQLite);
+        assert_eq!(info.file_path.as_deref(), Some(":memory:"));
+        assert!(info.host.is_none());
+        // and the URL it prints parses back to the same thing
+        let again = ConnectionInfo::parse_url(&info.to_url()).unwrap();
+        assert_eq!(again.file_path.as_deref(), Some(":memory:"));
+    }
+
+    #[rstest]
+    #[case("sqlite:///tmp/data.db", "/tmp/data.db")]
+    #[case("sqlite:///var/memory.db", "/var/memory.db")]
+    #[case("sqlite:///tmp/:memory:", "/tmp/:memory:")]
+    fn test_sqlite_file_urls_are_not_memory(#[case] url: &str, #[case] path: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some(path));
     }
 
     #[rstest]

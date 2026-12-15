@@ -1,9 +1,9 @@
 //! SQLite implementation of the database abstraction layer
 use async_trait::async_trait;
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    DisplayRows, StructuredQueryResult, connection_read_only, connection_timeout_secs, is_hardened_connection,
-    quote_sql_ident,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, connection_read_only, connection_timeout_secs,
+    is_hardened_connection, quote_sql_ident,
 };
 use dbcrust_core::model::{ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencedByInfo, TableDetails};
 use dbcrust_core::password_sanitizer::redact_url;
@@ -404,8 +404,14 @@ impl SqliteClient {
             )
         })?;
 
+        // `sqlite://:memory:` / `sqlite:///:memory:` name SQLite's in-memory
+        // database, not a file called ":memory:" in the working directory
+        let in_memory = file_path == ":memory:";
+
         // Ensure the file path is properly formatted for SQLite URL
-        let database_url = if file_path.starts_with("sqlite://") {
+        let database_url = if in_memory {
+            "sqlite::memory:".to_string()
+        } else if file_path.starts_with("sqlite://") {
             file_path.clone()
         } else {
             // Resolve the path properly
@@ -503,18 +509,22 @@ impl SqliteClient {
         // Apply SQLite-specific optimizations — skipped in read-only mode,
         // where the journal-mode conversion (a write) would fail under
         // query_only
-        if !read_only {
+        if !read_only && !in_memory {
             Self::apply_sqlite_optimizations(&pool).await?;
         }
 
         let metadata_provider = SqliteMetadataProvider::new(pool.clone());
 
         // Extract database name from file path for display purposes
-        let current_database = std::path::Path::new(file_path)
-            .file_stem()
-            .and_then(|os_str| os_str.to_str())
-            .unwrap_or("main")
-            .to_string();
+        let current_database = if in_memory {
+            "memory".to_string()
+        } else {
+            std::path::Path::new(file_path)
+                .file_stem()
+                .and_then(|os_str| os_str.to_str())
+                .unwrap_or("main")
+                .to_string()
+        };
 
         Ok(Self {
             pool,
@@ -831,7 +841,10 @@ impl DatabaseClient for SqliteClient {
     }
 
     async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
-        Ok(self.execute_query_structured_impl(sql).await?.into_sql_display(self.null_display()))
+        Ok(self
+            .execute_query_structured_impl(sql)
+            .await?
+            .into_sql_display(self.null_display()))
     }
 
     async fn execute_query_structured(
@@ -1667,6 +1680,35 @@ mod tests {
         assert_eq!(display, vec![vec!["a", "b", "c"], vec!["", "", "NULL"]]);
 
         std::fs::remove_file(&db_path).ok();
+    }
+
+    /// `sqlite://:memory:` is SQLite's in-memory database: data written by one
+    /// statement is visible to the next (whichever pooled connection runs it)
+    /// and no file named ":memory:" appears in the working directory.
+    #[tokio::test]
+    async fn test_memory_url_opens_an_in_memory_database() {
+        for url in ["sqlite://:memory:", "sqlite:///:memory:"] {
+            check_memory_url(url).await;
+        }
+    }
+
+    async fn check_memory_url(url: &str) {
+        let connection_info = ConnectionInfo::parse_url(url).unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        client
+            .execute_query("CREATE TABLE t (id INTEGER, name TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO t VALUES (1, 'a'), (2, NULL)")
+            .await
+            .unwrap();
+        let rows = client
+            .execute_query("SELECT count(*) AS n FROM t")
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![vec!["n"], vec!["2"]]);
+        assert!(!std::path::Path::new(":memory:").exists());
     }
 
     /// The display result says which cells are NULL and `execute_query` is the
