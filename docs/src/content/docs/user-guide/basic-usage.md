@@ -245,6 +245,8 @@ The desktop app reads the structured result, where SQL NULL is a real NULL and t
 
 SQLite and MySQL never show a placeholder in a cell. A value that cannot be decoded fails the query with the column number, and selecting it as text (`CAST(col AS TEXT)` in SQLite, `CAST(col AS CHAR)` in MySQL) shows it. MySQL `TIME` values are read in full (`-838:59:59` to `838:59:59`, with fractional seconds).
 
+MySQL `DATE`, `DATETIME` and `TIMESTAMP` values are printed from what the server sent, so a zero date (`0000-00-00`, `0000-00-00 00:00:00`) and a partial date (`2024-05-00`) show as MySQL shows them, not as NULL and not as an error. A fraction (`DATETIME(6)`) is shown when it is not zero, without trailing zeros.
+
 ### Guardrails and exit codes
 
 ```bash
