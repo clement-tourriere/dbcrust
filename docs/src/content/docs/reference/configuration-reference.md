@@ -341,8 +341,8 @@ auth_method = "token"               # "token", "userpass", "ldap", etc.
 | `addr` | String | `""` | Vault server URL |
 | `token_file` | String | `"~/.vault-token"` | Vault token file location |
 | `credential_cache_enabled` | Boolean | `true` | Enable credential caching |
-| `cache_renewal_threshold` | Float | `0.25` | TTL percentage for renewal |
-| `cache_min_ttl_seconds` | Integer | `300` | Minimum TTL for cached credentials |
+| `cache_renewal_threshold` | Float | `0.25` | Fraction of a renewable lease below which the next connection fetches fresh credentials (no renewal request is sent). Values outside `0`–`1` use the default |
+| `cache_min_ttl_seconds` | Integer | `300` | Leases with fewer seconds left are neither cached nor reused |
 | `default_mount_path` | String | `"database"` | Default mount path |
 | `default_role` | String | `"readonly"` | Default role name |
 | `auth_method` | String | `"token"` | Vault authentication method |

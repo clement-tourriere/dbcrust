@@ -683,7 +683,14 @@ impl std::fmt::Debug for CachedVaultCredentials {
         f.debug_struct("CachedVaultCredentials")
             .field("username", &self.username)
             .field("password", &"***")
-            .field("lease_id", &self.lease_id)
+            .field(
+                "lease_id",
+                &if self.lease_id.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("lease_duration", &self.lease_duration)
             .field("issue_time", &self.issue_time)
             .field("expire_time", &self.expire_time)
@@ -695,22 +702,99 @@ impl std::fmt::Debug for CachedVaultCredentials {
     }
 }
 
+/// Version of the lease metadata stored in `vault_credentials.enc`.
+///
+/// Files without a `lease_format` (written before the cache kept the lease the
+/// server actually issued) read as 0: their ids, TTLs and renewability were
+/// invented, so they are never reused (see [`parse_vault_storage`]).
+const VAULT_LEASE_FORMAT: u8 = 1;
+
 /// Vault credential storage - stored in a separate encrypted file
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VaultCredentialStorage {
     /// Runtime cache-read status, never serialized or exposed as a setting.
+    /// A locked cache is never written: its ciphertext stays as it is.
     #[serde(skip)]
     locked: bool,
+    /// Provenance of the lease metadata; absent (0) in files from before 1.0.
+    #[serde(default)]
+    pub lease_format: u8,
     // Key: "mount_path/database_name/role_name"
     #[serde(default)]
     pub cached_credentials: HashMap<String, CachedVaultCredentials>,
 }
 
+impl Default for VaultCredentialStorage {
+    fn default() -> Self {
+        Self {
+            locked: false,
+            lease_format: VAULT_LEASE_FORMAT,
+            cached_credentials: HashMap::new(),
+        }
+    }
+}
+
 impl VaultCredentialStorage {
-    /// The cache file exists but no Vault token is available to decrypt it.
+    /// The cache file exists but cannot be read: no Vault token is available,
+    /// the token differs from the one it was written with, or the file is
+    /// malformed or from a newer version. It is never modified in that state.
     pub fn is_locked(&self) -> bool {
         self.locked
     }
+
+    fn locked() -> Self {
+        Self {
+            locked: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Parse a decrypted cache. Entries written before `lease_format` existed keep
+/// their key, user and password (listing, role selection) but lose every lease
+/// claim: no id, TTL 0, not renewable, already expired. `None` for a file from
+/// a newer version, which must be left alone.
+fn parse_vault_storage(data: &[u8]) -> Result<Option<VaultCredentialStorage>, toml::de::Error> {
+    let mut storage = toml::from_slice::<VaultCredentialStorage>(data)?;
+    if storage.lease_format > VAULT_LEASE_FORMAT {
+        return Ok(None);
+    }
+    if storage.lease_format < VAULT_LEASE_FORMAT {
+        for credentials in storage.cached_credentials.values_mut() {
+            credentials.lease_id.clear();
+            credentials.lease_duration = 0;
+            credentials.renewable = false;
+            credentials.expire_time = credentials.issue_time;
+        }
+        storage.lease_format = VAULT_LEASE_FORMAT;
+    }
+    Ok(Some(storage))
+}
+
+/// How the cache file read.
+enum VaultCacheRead {
+    Missing,
+    Loaded(VaultCredentialStorage),
+    /// Present but unusable now; `reason` is safe to log.
+    Locked {
+        reason: &'static str,
+    },
+}
+
+/// Serializes the tests that read or write the real (test-isolated) Vault cache
+/// file: it is one path per process.
+#[cfg(test)]
+pub(crate) static VAULT_CACHE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What `\vc` shows for a cached lease, and what an ordinary lookup decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultCacheStatus {
+    /// Past its expiry (or inconsistent): never reused.
+    Expired,
+    /// Unexpired but not reusable: under the minimum TTL, or due for renewal.
+    ExpiringSoon,
+    /// Reusable as is.
+    Valid,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1878,65 +1962,61 @@ impl Config {
         }
     }
 
-    /// The startup loader: a cache that cannot be decrypted for a reason
-    /// other than a missing token is deleted.
-    fn load_vault_credentials_from(
-        path: &Path,
-        vault_token: Option<&str>,
-    ) -> VaultCredentialStorage {
-        if !path.exists() {
-            return VaultCredentialStorage::default();
-        }
-
-        let encrypted_data = match fs::read(path) {
+    /// Read the cache without ever changing it: a file that cannot be
+    /// decrypted or parsed (wrong or missing token, corruption, a newer
+    /// format) is reported as locked and kept, so a later run with the right
+    /// token still finds it. `vault_token: None` uses the ambient sources.
+    fn read_vault_cache(path: &Path, vault_token: Option<&str>) -> VaultCacheRead {
+        let encrypted = match fs::read(path) {
             Ok(data) => data,
-            Err(e) => {
-                eprintln!("Error reading vault credentials file: {e}");
-                return VaultCredentialStorage::default();
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return VaultCacheRead::Missing,
+            Err(_) => {
+                return VaultCacheRead::Locked {
+                    reason: "the file could not be read",
+                };
             }
         };
         let decrypted = match vault_token {
             Some(token) => dbcrust_secrets::legacy::vault_encryption::decrypt_data_with_token(
-                &encrypted_data,
-                token,
+                &encrypted, token,
             ),
-            None => dbcrust_secrets::legacy::vault_encryption::decrypt_data(&encrypted_data),
+            None => dbcrust_secrets::legacy::vault_encryption::decrypt_data(&encrypted),
         };
-
         match decrypted {
-            Ok(data) => match toml::from_slice::<VaultCredentialStorage>(&data) {
-                Ok(storage) => storage,
-                Err(e) => {
-                    eprintln!(
-                        "Error parsing vault credentials file: {}",
-                        dbcrust_core::password_sanitizer::redact_error(&e)
-                    );
-                    VaultCredentialStorage::default()
-                }
+            Ok(data) => match parse_vault_storage(&data) {
+                Ok(Some(storage)) => VaultCacheRead::Loaded(storage),
+                Ok(None) => VaultCacheRead::Locked {
+                    reason: "it was written by a newer version",
+                },
+                Err(_) => VaultCacheRead::Locked {
+                    reason: "its content is malformed",
+                },
             },
             // A missing ambient token is expected when a lazy credential
-            // process is configured. Keep the encrypted cache so it can be
-            // unlocked after the process returns a token.
+            // process is configured: the cache is unlocked once it returns one
             Err(dbcrust_secrets::legacy::vault_encryption::EncryptionError::NoVaultToken) => {
-                debug!("Vault credential cache remains locked until authentication");
-                VaultCredentialStorage {
-                    locked: true,
-                    ..Default::default()
+                VaultCacheRead::Locked {
+                    reason: "no Vault token is available yet",
                 }
             }
-            Err(e) => {
-                // Any other failure means the cache is malformed or was
-                // encrypted with different key material.
-                if let Err(remove_err) = fs::remove_file(path) {
-                    eprintln!(
-                        "Error decrypting vault credentials file: {}",
-                        dbcrust_core::password_sanitizer::redact_error(&e)
-                    );
-                    eprintln!("Failed to remove corrupted vault credentials file: {remove_err}");
-                } else {
-                    debug!("Removed unreadable Vault credential cache: {e}");
-                }
-                VaultCredentialStorage::default()
+            Err(_) => VaultCacheRead::Locked {
+                reason: "it was encrypted with a different Vault token or is corrupted",
+            },
+        }
+    }
+
+    /// The loader: [`Self::read_vault_cache`] with a missing file as an empty
+    /// cache. Never deletes or rewrites the file.
+    fn load_vault_credentials_from(
+        path: &Path,
+        vault_token: Option<&str>,
+    ) -> VaultCredentialStorage {
+        match Self::read_vault_cache(path, vault_token) {
+            VaultCacheRead::Missing => VaultCredentialStorage::default(),
+            VaultCacheRead::Loaded(storage) => storage,
+            VaultCacheRead::Locked { reason } => {
+                debug!("Vault credential cache left untouched: {reason}");
+                VaultCredentialStorage::locked()
             }
         }
     }
@@ -1945,6 +2025,15 @@ impl Config {
         &self,
         vault_token: Option<&str>,
     ) -> Result<(), Box<dyn Error>> {
+        // A cache that could not be read is never overwritten: its entries
+        // would be lost and the file may belong to another token or version
+        if self.vault_credential_storage.locked {
+            return Err(
+                "the Vault credential cache is locked or unreadable and was left \
+                 untouched (use \\vcc to clear it)"
+                    .into(),
+            );
+        }
         let path = Self::get_vault_credentials_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1959,16 +2048,7 @@ impl Config {
             None => dbcrust_secrets::legacy::vault_encryption::encrypt_data(content.as_bytes()),
         }
         .map_err(|e| Box::new(e) as Box<dyn Error>)?;
-        fs::write(&path, encrypted_data)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&path, perms)?;
-        }
-
+        write_file_atomically(&path, &encrypted_data)?;
         Ok(())
     }
 
@@ -2516,7 +2596,7 @@ impl Config {
             ));
 
             content.push_str(
-                "# Renew credentials when this fraction of TTL remains (default: 0.25 = 25%)\n",
+                "# Fetch fresh credentials at the next connection once less than this fraction of a\n# renewable lease remains (default: 0.25 = 25%). No renewal request is sent.\n",
             );
             content.push_str(&format!(
                 "vault_cache_renewal_threshold = {}\n\n",
@@ -2524,7 +2604,7 @@ impl Config {
             ));
 
             content.push_str(
-                "# Don't cache credentials with TTL less than this (seconds, default: 300)\n",
+                "# Don't cache or reuse a lease with less than this many seconds left (default: 300)\n",
             );
             content.push_str(&format!(
                 "vault_cache_min_ttl_seconds = {}\n\n",
@@ -3729,34 +3809,99 @@ impl Config {
         format!("{mount_path}/{database_name}/{role_name}")
     }
 
-    /// Get cached vault credentials if valid and not expired
+    /// The renewal threshold as a fraction of the lease, with a hand-written
+    /// value that is not a finite fraction in `0..=1` replaced by the default.
+    fn effective_vault_renewal_threshold(&self) -> f64 {
+        let threshold = self.vault_cache_renewal_threshold;
+        if threshold.is_finite() && (0.0..=1.0).contains(&threshold) {
+            threshold
+        } else {
+            default_vault_renewal_threshold()
+        }
+    }
+
+    /// Whole seconds a lease still has at `now`, or `None` when it is expired
+    /// (checked before any conversion, so an old expiry cannot underflow) or
+    /// its record is inconsistent: no lease id or TTL, an expiry before the
+    /// issue time, or an expiry later than the lease it came from.
+    fn vault_remaining_at(credentials: &CachedVaultCredentials, now: DateTime<Utc>) -> Option<u64> {
+        if now >= credentials.expire_time
+            || credentials.expire_time < credentials.issue_time
+            || credentials.lease_id.trim().is_empty()
+            || credentials.lease_duration == 0
+        {
+            return None;
+        }
+        let lease = i64::try_from(credentials.lease_duration).ok()?;
+        if (credentials.expire_time - credentials.issue_time).num_seconds() > lease {
+            return None;
+        }
+        u64::try_from((credentials.expire_time - now).num_seconds()).ok()
+    }
+
+    /// Whether an unexpired renewable lease is due for a fresh one: less than
+    /// `lease_duration * threshold` left (strictly below; equal is usable).
+    /// Only enabled caches and valid, unexpired, renewable leases are ever due.
+    pub fn vault_lease_due_for_renewal_at(
+        &self,
+        credentials: &CachedVaultCredentials,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !self.vault_credential_cache_enabled
+            || !credentials.renewable
+            || Self::vault_remaining_at(credentials, now).is_none()
+        {
+            return false;
+        }
+        let remaining = (credentials.expire_time - now).num_milliseconds() as f64 / 1000.0;
+        remaining < credentials.lease_duration as f64 * self.effective_vault_renewal_threshold()
+    }
+
+    /// The decision shown by `\vc` and applied by ordinary lookups.
+    pub fn vault_cache_status_at(
+        &self,
+        credentials: &CachedVaultCredentials,
+        now: DateTime<Utc>,
+    ) -> VaultCacheStatus {
+        match Self::vault_remaining_at(credentials, now) {
+            None => VaultCacheStatus::Expired,
+            Some(remaining)
+                if remaining < self.vault_cache_min_ttl_seconds
+                    || self.vault_lease_due_for_renewal_at(credentials, now) =>
+            {
+                VaultCacheStatus::ExpiringSoon
+            }
+            Some(_) => VaultCacheStatus::Valid,
+        }
+    }
+
+    /// Cached credentials an ordinary lookup may reuse at `now`: the cache is
+    /// enabled, the lease valid and unexpired with at least the minimum TTL
+    /// left, and not due for renewal. Never extends an expiry.
+    pub fn get_cached_vault_credentials_at(
+        &self,
+        mount_path: &str,
+        database_name: &str,
+        role_name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<&CachedVaultCredentials> {
+        if !self.vault_credential_cache_enabled {
+            return None;
+        }
+        let key = Self::vault_cache_key(mount_path, database_name, role_name);
+        let credentials = self.vault_credential_storage.cached_credentials.get(&key)?;
+        (self.vault_cache_status_at(credentials, now) == VaultCacheStatus::Valid)
+            .then_some(credentials)
+    }
+
+    /// [`Self::get_cached_vault_credentials_at`] now.
     pub fn get_cached_vault_credentials(
         &self,
         mount_path: &str,
         database_name: &str,
         role_name: &str,
     ) -> Option<&CachedVaultCredentials> {
-        if !self.vault_credential_cache_enabled {
-            return None;
-        }
-
-        let key = Self::vault_cache_key(mount_path, database_name, role_name);
-        let credentials = self.vault_credential_storage.cached_credentials.get(&key)?;
-
-        let now = chrono::Utc::now();
-
-        // Check if credentials are expired
-        if now >= credentials.expire_time {
-            return None;
-        }
-
-        // Check if remaining TTL is above minimum threshold
-        let remaining_seconds = (credentials.expire_time - now).num_seconds() as u64;
-        if remaining_seconds < self.vault_cache_min_ttl_seconds {
-            return None;
-        }
-
-        Some(credentials)
+        self.get_cached_vault_credentials_at(mount_path, database_name, role_name, Utc::now())
     }
 
     /// Cache Vault credentials using the ambient token sources.
@@ -3829,31 +3974,29 @@ impl Config {
         self.save_vault_credentials_with_optional_token(vault_token)
     }
 
-    /// Check if credentials need renewal (TTL below threshold)
+    /// Whether the cached lease for this role is due for a fresh one.
     pub fn vault_credentials_need_renewal(
         &self,
         mount_path: &str,
         database_name: &str,
         role_name: &str,
     ) -> bool {
-        if !self.vault_credential_cache_enabled {
-            return false;
-        }
+        self.vault_credentials_need_renewal_at(mount_path, database_name, role_name, Utc::now())
+    }
 
+    /// [`Self::vault_credentials_need_renewal`] at a given instant.
+    pub fn vault_credentials_need_renewal_at(
+        &self,
+        mount_path: &str,
+        database_name: &str,
+        role_name: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
         let key = Self::vault_cache_key(mount_path, database_name, role_name);
-        if let Some(credentials) = self.vault_credential_storage.cached_credentials.get(&key) {
-            let now = chrono::Utc::now();
-            let remaining_seconds = (credentials.expire_time - now).num_seconds() as u64;
-            let total_ttl = credentials.lease_duration;
-
-            // Renew if below threshold percentage of original TTL
-            let renewal_threshold_seconds =
-                (total_ttl as f64 * self.vault_cache_renewal_threshold) as u64;
-
-            credentials.renewable && remaining_seconds < renewal_threshold_seconds
-        } else {
-            false
-        }
+        self.vault_credential_storage
+            .cached_credentials
+            .get(&key)
+            .is_some_and(|credentials| self.vault_lease_due_for_renewal_at(credentials, now))
     }
 
     fn remove_expired_vault_credentials(&mut self) -> usize {
@@ -3917,26 +4060,13 @@ impl Config {
         path: &Path,
         vault_token: Option<&str>,
     ) -> VaultCredentialStorage {
-        let locked = VaultCredentialStorage {
-            locked: true,
-            ..Default::default()
-        };
-        let encrypted = match fs::read(path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return VaultCredentialStorage::default();
-            }
-            Err(_) => return locked,
-        };
-        match vault_token {
-            Some(token) => dbcrust_secrets::legacy::vault_encryption::decrypt_data_with_token(
-                &encrypted, token,
-            ),
-            None => dbcrust_secrets::legacy::vault_encryption::decrypt_data(&encrypted),
-        }
-        .ok()
-        .and_then(|data| toml::from_slice::<VaultCredentialStorage>(&data).ok())
-        .unwrap_or(locked)
+        Self::load_vault_credentials_from(path, vault_token)
+    }
+
+    /// Whether the cache file could not be read (see
+    /// [`VaultCredentialStorage::is_locked`]).
+    pub fn vault_cache_is_locked(&self) -> bool {
+        self.vault_credential_storage.is_locked()
     }
 
     /// Get all cached vault credentials (for display/debugging)
@@ -7084,6 +7214,270 @@ mod tests {
                 .scope,
             NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL)
         );
+    }
+
+    fn utc(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// A lease issued at 2030-01-01T00:00:00Z with `lease` seconds, judged
+    /// `elapsed_ms` after the issue.
+    fn lease_at(lease: u64, renewable: bool) -> (CachedVaultCredentials, DateTime<Utc>) {
+        let issued = utc("2030-01-01T00:00:00Z");
+        (
+            CachedVaultCredentials {
+                username: "v-reader".into(),
+                password: "s3cret".into(),
+                lease_id: "database/creds/reader/abc".into(),
+                lease_duration: lease,
+                issue_time: issued,
+                expire_time: issued + chrono::Duration::seconds(lease as i64),
+                renewable,
+                mount_path: "database".into(),
+                database_name: "orders".into(),
+                role_name: "reader".into(),
+            },
+            issued,
+        )
+    }
+
+    fn lease_config(min_ttl: u64, threshold: f64) -> Config {
+        let mut config = get_test_config();
+        config.vault_credential_cache_enabled = true;
+        config.vault_cache_min_ttl_seconds = min_ttl;
+        config.vault_cache_renewal_threshold = threshold;
+        config
+    }
+
+    /// The one decision behind `\vc` and ordinary lookups, at fixed instants:
+    /// minimum TTL and renewal-threshold boundaries (equality is usable), a
+    /// fractional threshold, non-renewable leases, expiry and bad thresholds.
+    #[rstest]
+    #[case::above_threshold(1000, true, 250_001, 0.25, 0, VaultCacheStatus::Valid)]
+    #[case::equal_to_threshold_is_usable(1000, true, 250_000, 0.25, 0, VaultCacheStatus::Valid)]
+    #[case::below_threshold_is_due(1000, true, 249_999, 0.25, 0, VaultCacheStatus::ExpiringSoon)]
+    #[case::non_renewable_is_never_due(1000, false, 100_000, 0.25, 0, VaultCacheStatus::Valid)]
+    #[case::equal_to_min_ttl_is_usable(1000, false, 300_000, 0.25, 300, VaultCacheStatus::Valid)]
+    #[case::just_below_min_ttl(1000, false, 299_000, 0.25, 300, VaultCacheStatus::ExpiringSoon)]
+    #[case::fractional_threshold_is_not_zero(3, true, 1_000, 0.25, 0, VaultCacheStatus::Valid)]
+    #[case::fractional_threshold_due(3, true, 500, 0.25, 0, VaultCacheStatus::ExpiringSoon)]
+    #[case::nan_threshold_means_default(
+        1000,
+        true,
+        249_000,
+        f64::NAN,
+        0,
+        VaultCacheStatus::ExpiringSoon
+    )]
+    #[case::huge_threshold_means_default(1000, true, 251_000, 1e300, 0, VaultCacheStatus::Valid)]
+    #[case::negative_threshold_means_default(1000, true, 249_000, -1.0, 0, VaultCacheStatus::ExpiringSoon)]
+    fn test_vault_cache_status_boundaries(
+        #[case] lease: u64,
+        #[case] renewable: bool,
+        #[case] remaining_ms: i64,
+        #[case] threshold: f64,
+        #[case] min_ttl: u64,
+        #[case] expected: VaultCacheStatus,
+    ) {
+        let config = lease_config(min_ttl, threshold);
+        let (credentials, _) = lease_at(lease, renewable);
+        let now = credentials.expire_time - chrono::Duration::milliseconds(remaining_ms);
+        assert_eq!(config.vault_cache_status_at(&credentials, now), expected);
+    }
+
+    #[test]
+    fn test_vault_cache_expiry_never_underflows_or_extends() {
+        let config = lease_config(0, 0.25);
+        let (credentials, _) = lease_at(60, true);
+        for now in [
+            credentials.expire_time,
+            credentials.expire_time + chrono::Duration::seconds(1),
+            credentials.expire_time + chrono::Duration::days(36_500),
+        ] {
+            assert_eq!(
+                config.vault_cache_status_at(&credentials, now),
+                VaultCacheStatus::Expired
+            );
+            assert!(
+                !config.vault_lease_due_for_renewal_at(&credentials, now),
+                "expired is never due"
+            );
+        }
+
+        // Records that are not trustworthy leases are never reusable
+        let issued = credentials.issue_time;
+        for broken in [
+            CachedVaultCredentials {
+                lease_id: " ".into(),
+                ..credentials.clone()
+            },
+            CachedVaultCredentials {
+                lease_duration: 0,
+                ..credentials.clone()
+            },
+            // expires after the lease it came from allows
+            CachedVaultCredentials {
+                expire_time: issued + chrono::Duration::seconds(61),
+                ..credentials.clone()
+            },
+            // expires before it was issued
+            CachedVaultCredentials {
+                expire_time: issued - chrono::Duration::seconds(1),
+                ..credentials.clone()
+            },
+        ] {
+            assert_eq!(
+                config.vault_cache_status_at(&broken, issued),
+                VaultCacheStatus::Expired
+            );
+        }
+    }
+
+    #[test]
+    fn test_vault_cache_lookup_requires_enabled_and_valid_lease() {
+        let mut config = lease_config(10, 0.25);
+        let (credentials, issued) = lease_at(1000, true);
+        let key = Config::vault_cache_key("database", "orders", "reader");
+        config
+            .vault_credential_storage
+            .cached_credentials
+            .insert(key, credentials);
+        let hit = config.get_cached_vault_credentials_at("database", "orders", "reader", issued);
+        assert!(hit.is_some());
+        // Due for renewal: not reusable, even though unexpired
+        let late = issued + chrono::Duration::seconds(800);
+        assert!(
+            config
+                .get_cached_vault_credentials_at("database", "orders", "reader", late)
+                .is_none()
+        );
+        assert!(config.vault_credentials_need_renewal_at("database", "orders", "reader", late));
+        // Disabled: no hit and nothing due
+        config.vault_credential_cache_enabled = false;
+        assert!(
+            config
+                .get_cached_vault_credentials_at("database", "orders", "reader", issued)
+                .is_none()
+        );
+        assert!(!config.vault_credentials_need_renewal_at("database", "orders", "reader", late));
+    }
+
+    fn encrypted_cache(toml: &str, token: &str) -> Vec<u8> {
+        dbcrust_secrets::legacy::vault_encryption::encrypt_data_with_token(toml.as_bytes(), token)
+            .unwrap()
+    }
+
+    const LEGACY_CACHE: &str = r#"
+[cached_credentials."database/orders/reader"]
+username = "v-reader"
+password = "s3cret"
+lease_id = "database/creds/reader/1700000000"
+lease_duration = 3600
+issue_time = "2030-01-01T00:00:00Z"
+expire_time = "2030-01-01T01:00:00Z"
+renewable = true
+mount_path = "database"
+database_name = "orders"
+role_name = "reader"
+"#;
+
+    /// A cache written before `lease_format` kept its entries for listing but
+    /// none of their (invented) lease claims, and a rewrite never promotes them.
+    #[test]
+    fn test_legacy_vault_cache_loses_its_synthetic_leases_and_stays_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vault_credentials.enc");
+        fs::write(&path, encrypted_cache(LEGACY_CACHE, "token-A")).unwrap();
+
+        let storage = Config::load_vault_credentials_from(&path, Some("token-A"));
+        assert!(!storage.is_locked());
+        assert_eq!(storage.lease_format, VAULT_LEASE_FORMAT);
+        let entry = &storage.cached_credentials["database/orders/reader"];
+        assert_eq!(entry.username, "v-reader");
+        assert_eq!(entry.password, "s3cret");
+        assert!(entry.lease_id.is_empty() && entry.lease_duration == 0 && !entry.renewable);
+        assert_eq!(entry.expire_time, entry.issue_time);
+
+        let mut config = lease_config(0, 0.25);
+        config.vault_credential_storage = storage;
+        for now in [
+            utc("2030-01-01T00:00:00Z"),
+            utc("2030-01-01T00:30:00Z"),
+            utc("2029-12-31T00:00:00Z"),
+        ] {
+            assert!(
+                config
+                    .get_cached_vault_credentials_at("database", "orders", "reader", now)
+                    .is_none()
+            );
+        }
+
+        // Rewritten and reread: still not a lease
+        let rewritten = toml::to_string_pretty(&config.vault_credential_storage).unwrap();
+        let reread = parse_vault_storage(rewritten.as_bytes()).unwrap().unwrap();
+        config.vault_credential_storage = reread;
+        assert_eq!(
+            config.vault_credential_storage.lease_format,
+            VAULT_LEASE_FORMAT
+        );
+        assert!(
+            config
+                .get_cached_vault_credentials_at(
+                    "database",
+                    "orders",
+                    "reader",
+                    utc("2030-01-01T00:00:00Z")
+                )
+                .is_none()
+        );
+        assert!(!config.vault_lease_due_for_renewal_at(
+            &config.vault_credential_storage.cached_credentials["database/orders/reader"],
+            utc("2030-01-01T00:00:00Z")
+        ));
+    }
+
+    /// An unreadable cache (wrong token, corrupt bytes, a newer format) is never
+    /// deleted, never rewritten, and reported as locked.
+    #[test]
+    fn test_unreadable_vault_cache_is_kept_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vault_credentials.enc");
+
+        let valid = encrypted_cache(LEGACY_CACHE, "token-A");
+        let newer = encrypted_cache("lease_format = 2\n", "token-A");
+        let corrupt = b"not an encrypted cache".to_vec();
+        for (bytes, token) in [
+            (valid.clone(), "token-B"),
+            (newer.clone(), "token-A"),
+            (corrupt.clone(), "token-A"),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            let storage = Config::load_vault_credentials_from(&path, Some(token));
+            assert!(storage.is_locked());
+            assert!(storage.cached_credentials.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), bytes, "the file is not touched");
+
+            // ...and a locked cache refuses to be overwritten
+            let mut config = lease_config(0, 0.25);
+            config.vault_credential_storage = storage;
+            let (credentials, _) = lease_at(1000, true);
+            let error = config
+                .cache_vault_credentials_with_token(
+                    "database",
+                    "orders",
+                    "reader",
+                    credentials,
+                    token,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("left untouched"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        // Absent file: an empty, unlocked cache
+        fs::remove_file(&path).unwrap();
+        assert!(!Config::load_vault_credentials_from(&path, Some("token-A")).is_locked());
     }
 
     // Helper to create a CachedVaultCredentials for testing

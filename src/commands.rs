@@ -2401,7 +2401,13 @@ impl CommandExecutor for Command {
                 }
 
                 let cached_creds = config.list_cached_vault_credentials();
-                if cached_creds.is_empty() {
+                if config.vault_cache_is_locked() {
+                    Ok(CommandResult::Output(
+                        "The Vault credential cache is locked or unreadable and was left untouched \
+                         (it opens with the Vault token it was saved with; \\vcc clears it)."
+                            .to_string(),
+                    ))
+                } else if cached_creds.is_empty() {
                     Ok(CommandResult::Output(
                         "No vault credentials cached.".to_string(),
                     ))
@@ -2417,12 +2423,11 @@ impl CommandExecutor for Command {
                         let remaining_hours = remaining_seconds / 3600;
                         let remaining_mins = (remaining_seconds % 3600) / 60;
 
-                        let status = if now >= creds.expire_time {
-                            "EXPIRED"
-                        } else if remaining_seconds < config.vault_cache_min_ttl_seconds as i64 {
-                            "EXPIRING SOON"
-                        } else {
-                            "VALID"
+                        // The same decision an ordinary lookup makes
+                        let status = match config.vault_cache_status_at(creds, now) {
+                            crate::config::VaultCacheStatus::Expired => "EXPIRED",
+                            crate::config::VaultCacheStatus::ExpiringSoon => "EXPIRING SOON",
+                            crate::config::VaultCacheStatus::Valid => "VALID",
                         };
 
                         output.push_str(&format!(
