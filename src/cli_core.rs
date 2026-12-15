@@ -2394,6 +2394,12 @@ impl CliCore {
                     // Handle AI agentic investigation prefix (???). Must be checked
                     // BEFORE ?? — "???x".strip_prefix("??") would also match.
                     if let Some(nl) = line.strip_prefix("???") {
+            // A completion lookup that timed out while typing: say so now that
+            // the line editor has given the terminal back
+            if let Some(hint) = crate::completion::take_slow_catalog_hint() {
+                eprintln!("{hint}");
+            }
+
                         let nl = nl.trim();
                         if nl.is_empty() {
                             eprintln!("Usage: ??? <question to investigate>");

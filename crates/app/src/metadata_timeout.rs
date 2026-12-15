@@ -56,6 +56,18 @@ pub fn explicit_metadata_timeout(configured_seconds: u64) -> Duration {
         .max(Duration::from_secs(EXPLICIT_METADATA_TIMEOUT_SECONDS))
 }
 
+/// Whether `error` is the one [`TimedMetadata`] gives when a request ran out of
+/// time (as opposed to the provider's own failure).
+pub fn is_timeout_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<DatabaseError>(),
+        Some(DatabaseError::QueryError(message))
+            if message.starts_with(TIMEOUT_MESSAGE_START) && message.contains("timed out after")
+    )
+}
+
+const TIMEOUT_MESSAGE_START: &str = "Metadata request '";
+
 /// Why a bounded request failed, kept apart so a caller that would retry with
 /// another spelling of a name does not retry a request that already ran out of
 /// time.
@@ -106,7 +118,7 @@ impl<'a> TimedMetadata<'a> {
             Ok(Err(error)) => Err(Bounded::Failed(error)),
             // Operation and limit only: no SQL, names or credentials
             Err(_) => Err(Bounded::TimedOut(DatabaseError::QueryError(format!(
-                "Metadata request '{operation}' timed out after {} seconds \
+                "{TIMEOUT_MESSAGE_START}{operation}' timed out after {} seconds \
                  (metadata_timeout_seconds)",
                 self.limit.as_secs_f64()
             )))),
@@ -200,8 +212,8 @@ impl MetadataProvider for TimedMetadata<'_> {
 }
 
 /// A fake provider/client shared by this module's tests and `db.rs`'s.
-#[cfg(test)]
-pub(crate) mod testing {
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
     use super::*;
     use dbcrust_core::database::{
         ConnectionInfo, DatabaseClient, DatabaseType, ServerInfo, StructuredQueryResult,
@@ -234,6 +246,8 @@ pub(crate) mod testing {
         pub fail_with: Option<String>,
         /// A slow but working catalog: every request answers after this long
         pub delay: Option<Duration>,
+        /// Tables whose column lookup answers with no columns at all
+        pub empty: Vec<&'static str>,
     }
 
     impl FakeMeta {
@@ -313,6 +327,9 @@ pub(crate) mod testing {
             schema: Option<&str>,
         ) -> Result<Vec<String>, DatabaseError> {
             self.enter("columns", schema, table).await?;
+            if self.empty.contains(&table) {
+                return Ok(vec![]);
+            }
             // `dotted.name` only exists verbatim, in the default schema
             Ok(match (schema, table) {
                 (Some(_), "name") => vec![],

@@ -1075,6 +1075,25 @@ impl Database {
         }
     }
 
+    /// The limit of each completion lookup (`metadata_timeout_seconds`).
+    pub fn completion_metadata_limit(&self) -> std::time::Duration {
+        self.metadata_timeout
+    }
+
+    /// Put a fake client with short metadata limits into a database built by
+    /// [`Database::new_for_test`]. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_client_for_test(
+        &mut self,
+        client: Box<dyn DatabaseClient>,
+        completion_limit: std::time::Duration,
+        explicit_limit: std::time::Duration,
+    ) {
+        self.database_client = Some(client);
+        self.metadata_timeout = completion_limit;
+        self.explicit_metadata_timeout = explicit_limit;
+    }
+
     /// The connection's metadata provider for what the user asked for
     /// explicitly (`\d`, `\dt`, the schema browser): each request gets
     /// `max(metadata_timeout_seconds, 60 s)`. Prefer it over
