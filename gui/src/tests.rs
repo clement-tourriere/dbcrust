@@ -573,6 +573,35 @@ fn completion_closes_when_the_editor_loses_the_focus() {
 }
 
 #[test]
+fn a_save_that_lands_late_does_not_rebind_a_moved_on_tab() {
+    use crate::query::SaveTarget;
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("first.sql");
+    let elsewhere = SaveTarget::File(dir.path().join("second.sql"));
+    let mut rt = runtime();
+    let target = path.clone();
+    rt.update(move |s, tx| {
+        crate::tabs::open_query(s, None, None, "select 1;".to_string());
+        let tab = s.active_tab;
+        s.query_mut(tab).expect("a query tab").target = Some(SaveTarget::File(target));
+        crate::files::save(s, tx);
+    });
+    let tab = rt.state.active_tab;
+    // Bound elsewhere before the write's answer is handled.
+    let moved = elsewhere.clone();
+    rt.update(move |s, _| s.query_mut(tab).expect("a query tab").target = Some(moved));
+    wait(&mut rt, "the answer", |s| {
+        s.notices
+            .items()
+            .iter()
+            .any(|n| n.title == "Saved first.sql")
+    });
+    let q = rt.state.query(tab).expect("a query tab");
+    assert_eq!(q.target, Some(elsewhere));
+    assert_eq!(q.saved_text, None);
+}
+
+#[test]
 fn the_tray_never_shows_an_address() {
     use dbcrust_gui_core::store::{RecentEntry, SessionEntry};
     let mut rt = runtime();
