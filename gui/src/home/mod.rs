@@ -51,6 +51,7 @@ pub struct Home {
     pub session_identities: Vec<(String, TargetIdentity)>,
     /// How many times each session being saved has been labelled.
     labelling: std::collections::HashMap<String, u64>,
+    pub labelled: Labelled,
     /// What the "Connection details" dialog of a Docker failure shows.
     pub details_of: Option<String>,
     pub vault: Option<vault::Wizard>,
@@ -78,6 +79,7 @@ impl Home {
             launcher,
             session_identities: Vec::new(),
             labelling: Default::default(),
+            labelled: Default::default(),
             details_of: None,
             vault: None,
             vault_addr: prefs.state.vault_addr.clone(),
@@ -588,9 +590,27 @@ pub struct SessionLabels {
     after: ConnectionMeta,
 }
 
+/// Sessions written (or not) whose labels are not settled yet. The worker says
+/// so before its write counts as done, so that a quit settles them too.
+#[derive(Clone, Default)]
+pub struct Labelled(std::sync::Arc<std::sync::Mutex<Vec<(SessionLabels, bool)>>>);
+
+impl Labelled {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(SessionLabels, bool)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The session was `written`, or could not be.
+    pub fn push(&self, labels: SessionLabels, written: bool) {
+        self.lock().push((labels, written));
+    }
+}
+
 /// Label a session about to be saved. Run the returned write before the
-/// session is written, and [`finish_session_labels`] once it is known whether
-/// it was. Until then the labels are only tightened, so that a quit, a crash
+/// session is written, [`Labelled::push`] once it is known whether it was, and
+/// [`finish_session_labels`] back on the UI thread. Until then the labels are only tightened, so that a quit, a crash
 /// or a failed save never leaves a session meant to be read-only writable.
 pub fn label_session(
     s: &mut App,
@@ -626,9 +646,16 @@ pub fn label_session(
     (labels, s.prefs.write())
 }
 
-/// The session was `written`, or could not be: its labels follow. A later
-/// save of the same name, or a change made meanwhile, wins.
-pub fn finish_session_labels(s: &mut App, labels: SessionLabels, written: bool) {
+/// Settle the labels of the sessions whose write is over. A later save of the
+/// same name, or a change made meanwhile, wins.
+pub fn finish_session_labels(s: &mut App) {
+    let over = std::mem::take(&mut *s.home.labelled.lock());
+    for (labels, written) in over {
+        settle_labels(s, labels, written);
+    }
+}
+
+fn settle_labels(s: &mut App, labels: SessionLabels, written: bool) {
     if s.home.labelling.get(&labels.key) != Some(&labels.number)
         || s.home.meta(&labels.key) != labels.during
     {
@@ -637,9 +664,12 @@ pub fn finish_session_labels(s: &mut App, labels: SessionLabels, written: bool) 
     let meta = if written {
         labels.after
     } else {
-        labels
-            .before
-            .unwrap_or_else(|| ConnectionMeta::new(&labels.key))
+        // Without earlier labels the tightened ones stay: a rename that failed
+        // halfway has left the new session on disk
+        match labels.before {
+            Some(before) => before,
+            None => return,
+        }
     };
     set_meta(s, meta);
 }

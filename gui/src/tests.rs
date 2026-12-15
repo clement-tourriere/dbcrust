@@ -1142,6 +1142,8 @@ mod window {
             edit_sql(s, "SELECT 8");
             save_command(s, tx);
         });
+        // Typed after the second ⌘S: not part of it
+        rt.update(|s, _| edit_sql(s, "SELECT 9"));
         drop(earlier);
         wait(&mut rt, "both saves", |s| !s.settings.saved.saving);
         let stored = rt.state.store.saved_query("global::alpha").map(|q| q.query);
@@ -1160,6 +1162,29 @@ mod window {
         ));
         rt.update(crate::dialogs::confirm);
         assert!(rt.state.quitting);
+    }
+
+    #[test]
+    fn going_back_to_the_stored_text_during_a_save_is_an_edit() {
+        let mut rt = saved_queries_page();
+        let earlier = rt.state.writes.query();
+        rt.update(|s, tx| {
+            let stored = s
+                .settings
+                .saved
+                .editing
+                .as_ref()
+                .map(|d| d.sql.text.clone());
+            edit_sql(s, "SELECT 8");
+            save_command(s, tx);
+            edit_sql(s, &stored.expect("an edited query"));
+            lifecycle::request_quit(s, tx);
+        });
+        assert!(asks(
+            &rt.state,
+            &ConfirmAction::QuitWithoutEdits { running: 0 }
+        ));
+        drop(earlier);
     }
 
     #[test]
@@ -1192,9 +1217,22 @@ mod window {
         let mut rt = explained();
         connect(&mut rt, sqlite_url(&dir));
         let id = rt.state.conns[0].id;
+        // Read-only so far: the writable connection's label lands with it
+        mark_read_only(&mut rt, launcher::session_key("saved-at-quit"));
         let writer = quit_during(&mut rt, move |s, _| {
             crate::conns::save_session(s, id, "saved-at-quit".into());
         });
+        // Settled by the quit itself: no frame came after it
+        let key = launcher::session_key("saved-at-quit");
+        assert!(!rt.state.home.meta(&key).read_only);
+        assert!(
+            !rt.state
+                .prefs
+                .state
+                .launcher
+                .meta(&key)
+                .is_some_and(|m| m.read_only)
+        );
         let store = &rt.state.store;
         let saved = store.read(|c| c.get_session("saved-at-quit").is_some());
         assert!(rt.state.quitting && saved);

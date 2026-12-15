@@ -241,14 +241,23 @@ impl ConnectionSpec {
                     )
             });
         }
-        self.options.iter().any(|(key, value)| {
+        // Options that contradict each other count as off: which one the driver
+        // follows must not decide whether "encrypted" is true
+        let mut asked = false;
+        for (key, value) in &self.options {
             let value = value.to_ascii_lowercase();
             match key.to_ascii_lowercase().as_str() {
-                "ssl" | "tls" | "secure" => matches!(value.as_str(), "true" | "1" | "yes" | "on"),
-                "sslmode" => matches!(value.as_str(), "require" | "verify-ca" | "verify-full"),
-                _ => false,
+                "ssl" | "tls" | "secure" => match value.as_str() {
+                    "true" | "1" | "yes" | "on" => asked = true,
+                    _ => return false,
+                },
+                "sslmode" => {
+                    asked |= matches!(value.as_str(), "require" | "verify-ca" | "verify-full")
+                }
+                _ => {}
             }
-        })
+        }
+        asked
     }
 
     /// Turn the engine's boolean TLS option on or off (no-op for engines
@@ -967,6 +976,20 @@ pub fn mask_secrets(url: &str) -> (String, Secrets) {
     (masked, secrets)
 }
 
+/// The scheme, user, host and port of `url`, its password left out.
+pub fn server_part(url: &str) -> String {
+    let mut url = url.to_string();
+    if let Some(range) = password_range(&url) {
+        url.replace_range(range.start - 1..range.end, "");
+    }
+    let start = url.find("://").map_or(0, |at| at + 3);
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |at| start + at);
+    url.truncate(end);
+    url
+}
+
 /// Put each secret [`mask_secrets`] took back where it was, if the mask still
 /// stands there. A mask anywhere else stays: its value has to be given again.
 pub fn restore_secrets(masked: &str, secrets: &[(SecretSlot, String)]) -> String {
@@ -1542,6 +1565,11 @@ mod tests {
 
     #[rstest]
     #[case("rediss://h", true, "redis://h")]
+    #[case(
+        "mongodb+srv://h?tls=true&tls=false",
+        false,
+        "mongodb+srv://h?tls=true"
+    )]
     #[case("redis://h", false, "redis://h?tls=true")]
     #[case("influxdb3s://h", true, "influxdb3://h")]
     #[case("libsql+http://localhost", false, "libsql://localhost")]

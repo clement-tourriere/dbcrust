@@ -270,9 +270,11 @@ impl FileWrite {
         if self.order.newest.load(Ordering::SeqCst) != number {
             return Written::Superseded;
         }
+        // Before the lock, which the UI thread takes too: the disk may hang
+        let destination = destination(&self.path);
         let landed = lock(&self.pending.writes.0.state)
             .landed
-            .entry(destination(&self.path))
+            .entry(destination)
             .or_default()
             .clone();
         let mut landed = lock(&landed);

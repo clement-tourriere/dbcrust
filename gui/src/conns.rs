@@ -238,6 +238,7 @@ pub fn save_session(s: &mut App, id: ConnectionId, name: String) {
     let (labels, write_labels) = crate::home::label_session(s, &name, env, read_only);
     // A quit waits for the labels and the session alike
     let pending = s.writes.pending();
+    let labelled = s.home.labelled.clone();
     let session = name.clone();
     s.tasks.spawn(
         async move {
@@ -251,10 +252,11 @@ pub fn save_session(s: &mut App, id: ConnectionId, name: String) {
                     .map_err(|e| e.to_string())
             };
             let saved = saved.await;
+            labelled.push(labels, saved.is_ok());
             pending.finish("Couldn't save the session", saved)
         },
         move |s, written, _| {
-            crate::home::finish_session_labels(s, labels, matches!(written, Written::Done(())));
+            crate::home::finish_session_labels(s);
             match written {
                 Written::Done(()) => {
                     if let Some(live) = s.conn_mut(id) {

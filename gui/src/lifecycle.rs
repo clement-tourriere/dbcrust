@@ -330,7 +330,7 @@ fn final_save(s: &mut App) -> Result<(), String> {
     let state = s.prefs.pending_write();
     let revision = state.as_ref().map(|(revision, _)| *revision);
     let writes = s.writes.clone();
-    bounded(FINAL_SAVE, move || {
+    let saved = bounded(FINAL_SAVE, move || {
         // All are tried: one failing does not cost the others.
         let settings = store.map_or(Ok(()), |store| {
             store
@@ -340,8 +340,15 @@ fn final_save(s: &mut App) -> Result<(), String> {
         let state = state.map_or(Ok(()), |(_, write)| write());
         let writes = writes.wait(deadline);
         settings.and(state).and(writes)
-    })?;
+    });
+    // Sessions written by now still have their final labels to write
+    crate::home::finish_session_labels(s);
+    saved?;
     if let Some(revision) = revision {
+        s.prefs.wrote(revision);
+    }
+    if let Some((revision, write)) = s.prefs.pending_write() {
+        bounded(FINAL_SAVE, write)?;
         s.prefs.wrote(revision);
     }
     Ok(())

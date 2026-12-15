@@ -638,18 +638,21 @@ pub fn save(s: &mut App) {
     let env = s.home.form.env.clone();
     let read_only = s.home.form.read_only;
     let (labels, write_labels) = super::label_session(s, &sub.name, env, read_only);
+    let labelled = s.home.labelled.clone();
     let pending = s.writes.pending();
     s.home.form.saving = true;
     s.tasks.blocking(
         move || {
             pending.run("Couldn't save the session", || {
-                write_labels()?;
-                save_session(&store, &name, &url, renamed_from.clone()).map(|()| renamed_from)
+                let saved = write_labels()
+                    .and_then(|()| save_session(&store, &name, &url, renamed_from.clone()));
+                labelled.push(labels, saved.is_ok());
+                saved.map(|()| renamed_from)
             })
         },
         move |s, written, _| {
             s.home.form.saving = false;
-            super::finish_session_labels(s, labels, matches!(written, Written::Done(_)));
+            super::finish_session_labels(s);
             match written {
                 Written::Done(renamed_from) => {
                     let key = launcher::session_key(&sub.name);
@@ -1557,6 +1560,11 @@ impl Form {
         let text = self.url.text.clone();
         // More than one character at a time is a paste, not typing
         if inserted_chars(&self.url_before, &text) > 1 {
+            // What was hidden belongs to that server and user: a URL pasted
+            // for another one does not get it
+            if urls::server_part(&self.url_before) != urls::server_part(&text) {
+                self.url_secrets.clear();
+            }
             let (masked, secrets) =
                 urls::mask_secrets(&urls::restore_secrets(&text, &self.url_secrets));
             self.url_secrets = secrets;
@@ -1879,6 +1887,23 @@ mod tests {
             "{:?}",
             app.home.form.options
         );
+    }
+
+    #[test]
+    fn a_masked_url_for_another_server_does_not_get_the_password() {
+        let mut app = App::demo();
+        app.home.form.url_open = true;
+        edit_url(&mut app, "postgres://app:Qz9tok@prod/shop".into());
+        let masked = app.home.form.url.text.clone();
+        // Another database of the same server keeps it
+        edit_url(&mut app, masked.replace("shop", "reports"));
+        let f = &app.home.form;
+        assert!(urls::restore_secrets(&f.url.text, &f.url_secrets).contains("Qz9tok"));
+        edit_url(&mut app, masked.replace("prod", "elsewhere"));
+        let f = &app.home.form;
+        assert!(!urls::restore_secrets(&f.url.text, &f.url_secrets).contains("Qz9tok"));
+        import_url(&mut app);
+        assert!(app.home.form.url_error.is_some(), "it is asked for again");
     }
 
     #[test]

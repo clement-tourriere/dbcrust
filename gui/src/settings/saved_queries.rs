@@ -34,7 +34,7 @@ pub struct Manager {
     /// A save or delete is running.
     pub saving: bool,
     /// ⌘S while one was: that editor saves again once it lands.
-    save_again: Option<u64>,
+    save_again: Option<(u64, Contents)>,
     /// The editor and the contents being written.
     writing: Option<(u64, Contents)>,
 }
@@ -144,12 +144,13 @@ impl Draft {
 /// neither saved nor being written.
 pub fn unsaved_edits(s: &App) -> Option<String> {
     let m = &s.settings.saved;
-    let d = m.editing.as_ref().filter(|d| d.dirty())?;
-    let on_its_way = m
-        .writing
-        .as_ref()
-        .is_some_and(|(id, written)| *id == d.id && *written == d.contents());
-    (!on_its_way).then(|| d.name.text.trim().to_string())
+    let d = m.editing.as_ref()?;
+    // What is being written will be the stored text, not `original`
+    let lost = match &m.writing {
+        Some((id, written)) if *id == d.id => *written != d.contents(),
+        _ => d.dirty(),
+    };
+    lost.then(|| d.name.text.trim().to_string())
 }
 
 /// The write is over: a ⌘S pressed meanwhile is done now, if its editor is
@@ -159,8 +160,11 @@ fn write_finished(s: &mut App, landed: bool) {
     m.saving = false;
     m.writing = None;
     let again = m.save_again.take();
-    if landed && again.is_some() && again == m.editing.as_ref().map(|d| d.id) {
-        save(s);
+    if landed
+        && let Some((id, contents)) = again
+        && m.editing.as_ref().is_some_and(|d| d.id == id)
+    {
+        save_contents(s, contents);
     }
 }
 
@@ -321,17 +325,25 @@ fn params(sql: &str) -> Vec<String> {
 pub fn save(s: &mut App) {
     let m = &mut s.settings.saved;
     if m.saving {
-        m.save_again = m.editing.as_ref().map(|d| d.id);
+        m.save_again = m.editing.as_ref().map(|d| (d.id, d.contents()));
         return;
     }
+    if let Some(d) = &m.editing {
+        let contents = d.contents();
+        save_contents(s, contents);
+    }
+}
+
+/// Save `written`, what the editor held when ⌘S was pressed.
+fn save_contents(s: &mut App, written: Contents) {
     let Some(d) = &s.settings.saved.editing else {
         return;
     };
-    if !d.dirty() {
+    if written == d.original {
         return;
     }
-    let name = d.name.text.trim().to_string();
-    let sql = d.sql.text.clone();
+    let (name, description, sql, scope) = written.clone();
+    let name = name.trim().to_string();
     if name.is_empty() {
         s.settings.saved.error = Some("Enter a name for the saved query.".into());
         return;
@@ -340,10 +352,8 @@ pub fn save(s: &mut App) {
         s.settings.saved.error = Some("Write SQL for the saved query.".into());
         return;
     }
-    let desc = Some(d.description.text.trim().to_string()).filter(|t| !t.is_empty());
-    let (id, key, scope) = (d.id, d.key.clone(), d.scope.clone());
-    // What the editor held, to tell whether it was edited during the write
-    let written = d.contents();
+    let desc = Some(description.trim().to_string()).filter(|t| !t.is_empty());
+    let (id, key) = (d.id, d.key.clone());
     s.settings.saved.writing = Some((id, written.clone()));
     s.settings.saved.saving = true;
     s.settings.saved.error = None;
@@ -355,9 +365,17 @@ pub fn save(s: &mut App) {
         move || {
             write.run(&failed, |moved| {
                 let key = key.map(|key| moved.get(&key).cloned().unwrap_or(key));
-                store
+                let new_key = store
                     .update_named_query(key.as_deref(), &stored_name, &sql, scope, desc)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                // Renamed: saves still asked for under an old key follow
+                for to in moved
+                    .values_mut()
+                    .filter(|to| key.as_ref().is_some_and(|key| **to == *key))
+                {
+                    *to = new_key.clone();
+                }
+                Ok(new_key)
             })
         },
         move |s, result, _| {
@@ -409,8 +427,11 @@ pub fn delete(s: &mut App, key: String) {
     s.tasks.blocking(
         move || {
             write.run("Couldn't delete the saved query", |moved| {
-                let key = moved.get(&deleted).unwrap_or(&deleted);
-                store.delete_named_query(key).map_err(|e| e.to_string())
+                let key = moved.get(&deleted).unwrap_or(&deleted).clone();
+                let deleted = store.delete_named_query(&key).map_err(|e| e.to_string())?;
+                // A later query of that name is not the one that moved there
+                moved.retain(|_, to| *to != key);
+                Ok(deleted)
             })
         },
         move |s, result, _| {
