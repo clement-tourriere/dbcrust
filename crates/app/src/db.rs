@@ -47,6 +47,21 @@ pub struct PoolStats {
     pub acquire_timeout_seconds: u64,
 }
 
+/// The error of a command that belongs to another engine (`\collections` on
+/// SQLite): a failure, never a one-row result.
+fn only_for(needs: &str, connected: &dbcrust_core::database::DatabaseType) -> Box<dyn StdError> {
+    format!("This command is only available for {needs} databases (connected to {connected})")
+        .into()
+}
+
+/// The error of a command this engine has no implementation of.
+fn unsupported_for(
+    command: &str,
+    connected: &dbcrust_core::database::DatabaseType,
+) -> Box<dyn StdError> {
+    format!("{command} is not supported for {connected} databases").into()
+}
+
 /// Query results with optional column filtering information
 #[derive(Debug)]
 pub struct QueryResultsWithInfo {
@@ -867,14 +882,11 @@ impl Database {
 
             if connection_info.database_type.is_file_based() {
                 // File-based engines have no users concept
-                Ok(vec![
-                    vec!["Note".to_string()],
-                    vec![format!(
-                        "{} is file-based and doesn't have user accounts",
-                        connection_info.database_type
-                    )],
-                    vec!["Access control is handled at the file system level".to_string()],
-                ])
+                Err(format!(
+                    "{} is file-based and has no user accounts (access control is the file system's)",
+                    connection_info.database_type
+                )
+                .into())
             } else {
                 match connection_info.database_type {
                     dbcrust_core::database::DatabaseType::MySQL => self
@@ -898,10 +910,7 @@ impl Database {
                         )
                         .await
                         .map_err(|e| format!("Error listing SQL Server logins: {e}").into()),
-                    _ => Ok(vec![
-                        vec!["Error".to_string()],
-                        vec!["Unsupported database type".to_string()],
-                    ]),
+                    _ => Err(unsupported_for("\\du", &connection_info.database_type)),
                 }
             }
         } else {
@@ -986,10 +995,7 @@ impl Database {
                             .map_err(|e| format!("Error listing SQL Server indexes: {e}").into());
                     }
                     _ => {
-                        return Ok(vec![
-                            vec!["Error".to_string()],
-                            vec!["Unsupported database type".to_string()],
-                        ]);
+                        return Err(unsupported_for("\\di", &connection_info.database_type));
                     }
                 }
             }
@@ -1051,11 +1057,7 @@ impl Database {
                     return Ok(results);
                 }
                 _ => {
-                    return Ok(vec![
-                        vec!["Note".to_string()],
-                        vec!["Pragmas are specific to SQLite".to_string()],
-                        vec!["This command is only available for SQLite databases".to_string()],
-                    ]);
+                    return Err(only_for("SQLite", &connection_info.database_type));
                 }
             }
         }
@@ -1079,10 +1081,7 @@ impl Database {
                         .await
                         .map_err(|e| format!("Error listing MongoDB collections: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1154,7 +1153,7 @@ impl Database {
                     .await
                     .map_err(|e| format!("Error describing MongoDB collection: {e}").into())
                 }
-                _ => Err("This command is only available for MongoDB databases".into()),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1176,10 +1175,7 @@ impl Database {
                         .await
                         .map_err(|e| format!("Error listing MongoDB indexes: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1207,7 +1203,10 @@ impl Database {
         if database_client.get_connection_info().database_type
             != dbcrust_core::database::DatabaseType::MongoDB
         {
-            return Err("This command is only available for MongoDB databases".into());
+            return Err(only_for(
+                "MongoDB",
+                &database_client.get_connection_info().database_type,
+            ));
         }
         Ok(database_client
             .create_field_index(collection, field, index_type)
@@ -1234,7 +1233,10 @@ impl Database {
         if database_client.get_connection_info().database_type
             != dbcrust_core::database::DatabaseType::MongoDB
         {
-            return Err("This command is only available for MongoDB databases".into());
+            return Err(only_for(
+                "MongoDB",
+                &database_client.get_connection_info().database_type,
+            ));
         }
         Ok(database_client.drop_index(collection, index_name).await?)
     }
@@ -1257,10 +1259,7 @@ impl Database {
                         .await
                         .map_err(|e| format!("Error getting MongoDB stats: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1274,7 +1273,7 @@ impl Database {
         filter: Option<&str>,
         projection: Option<&str>,
         limit: Option<i64>,
-    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         debug!(
             "[Database::mongo_find] Executing MongoDB find on collection: {}",
             collection
@@ -1287,14 +1286,15 @@ impl Database {
                 dbcrust_core::database::DatabaseType::MongoDB => {
                     let query = mongo_find_command(collection, filter, projection, limit)?;
 
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error executing MongoDB find: {e}").into())
+                    // With the NULL mask: a BSON null stays `null` in -o json
+                    self.execute_query_with_interrupt_and_info(
+                        &query,
+                        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                    .await
+                    .map_err(|e| format!("Error executing MongoDB find: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1306,7 +1306,7 @@ impl Database {
         &mut self,
         collection: &str,
         pipeline: &str,
-    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         debug!(
             "[Database::mongo_aggregate] Executing MongoDB aggregation on collection: {}",
             collection
@@ -1320,14 +1320,14 @@ impl Database {
                     // Execute aggregation pipeline
                     let query = format!("db.{collection}.aggregate({pipeline})");
 
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error executing MongoDB aggregation: {e}").into())
+                    self.execute_query_with_interrupt_and_info(
+                        &query,
+                        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                    .await
+                    .map_err(|e| format!("Error executing MongoDB aggregation: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1339,7 +1339,7 @@ impl Database {
         &mut self,
         collection: &str,
         search_term: &str,
-    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         debug!(
             "[Database::mongo_text_search] Executing text search on collection: {}",
             collection
@@ -1356,10 +1356,7 @@ impl Database {
                         .await
                         .map_err(|e| format!("Error executing text search: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1740,6 +1737,7 @@ impl Database {
                 }
                 None => query_with_limit,
             };
+            let run = database_client.execute_query_display(&query_to_run);
             let DisplayRows {
                 rows: mut results,
                 nulls,

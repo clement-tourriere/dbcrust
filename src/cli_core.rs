@@ -448,6 +448,37 @@ impl CliCore {
         println!("{text}");
     }
 
+    /// Informational text (a status sentence, a listing nobody can parse as
+    /// rows): standard output normally, standard error under `-o json|jsonl`
+    /// so stdout holds nothing but JSON there.
+    fn emit_info(&self, text: &str) {
+        match self.run_overrides.format {
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
+                self.emit_stderr(text)
+            }
+            _ => self.emit_stdout(text),
+        }
+    }
+
+    /// What a one-shot backslash command printed: data goes to standard
+    /// output, anything else (a status sentence) through [`Self::emit_info`].
+    /// Nothing at all is not a blank line under `-o json|jsonl`.
+    fn emit_command_output(&self, output: &str, is_data: bool) {
+        if output.is_empty()
+            && matches!(
+                self.run_overrides.format,
+                crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl
+            )
+        {
+            return;
+        }
+        if is_data {
+            self.emit_stdout(output);
+        } else {
+            self.emit_info(output);
+        }
+    }
+
     /// One line (or block) on standard error.
     fn emit_stderr(&self, text: &str) {
         #[cfg(test)]
@@ -590,9 +621,15 @@ impl CliCore {
             && args.file.is_empty()
             && cli_core.can_handle_commands_without_connection(&args.command)
         {
-            cli_core
-                .handle_command_mode_standalone(&args.command)
-                .await?;
+            if let Err(e) = cli_core.handle_command_mode_standalone(&args.command).await {
+                // One-shot: the documented error object under -o json|jsonl
+                // and a non-zero exit, like every other failing command
+                if cli_core.run_overrides.one_shot {
+                    cli_core.emit_one_shot_error("command_error", &e.to_string());
+                    return Ok(1);
+                }
+                return Err(e);
+            }
             return Ok(0);
         }
 
@@ -694,25 +731,27 @@ impl CliCore {
 
             match command_trimmed {
                 "\\h" | "\\help" | "\\?" => {
-                    println!("{}", Self::get_categorized_help());
+                    self.emit_info(&Self::get_categorized_help());
                 }
                 "\\s" => {
                     // List saved sessions
                     let sessions = self.config.list_sessions();
                     if sessions.is_empty() {
-                        println!("No saved sessions found. Use \\ss <name> to save a session.");
+                        self.emit_info(
+                            "No saved sessions found. Use \\ss <name> to save a session.",
+                        );
                     } else {
-                        println!("Saved sessions:");
+                        let mut lines = vec!["Saved sessions:".to_string()];
                         for (name, session) in sessions {
                             let db_type = session.database_type.display_name();
                             if session.database_type.is_file_based() {
                                 if let Some(ref file_path) = session.file_path {
-                                    println!("  {name} - {file_path} ({db_type})");
+                                    lines.push(format!("  {name} - {file_path} ({db_type})"));
                                 } else {
-                                    println!("  {name} - SQLite (no path)");
+                                    lines.push(format!("  {name} - SQLite (no path)"));
                                 }
                             } else {
-                                println!(
+                                lines.push(format!(
                                     "  {} - {}@{}:{}/{} ({})",
                                     name,
                                     session.user,
@@ -720,29 +759,31 @@ impl CliCore {
                                     session.port,
                                     session.dbname,
                                     db_type
-                                );
+                                ));
                             }
                         }
+                        self.emit_info(&lines.join("\n"));
                     }
                 }
                 "\\r" => {
                     // List recent connections
                     let recent = self.config.get_recent_connections();
                     if recent.is_empty() {
-                        println!("No recent connections found.");
+                        self.emit_info("No recent connections found.");
                     } else {
-                        println!("Recent connections:");
+                        let mut lines = vec!["Recent connections:".to_string()];
                         for (i, conn) in recent.iter().take(10).enumerate() {
                             let status = if conn.success { "✅" } else { "❌" };
                             let timestamp = conn.timestamp.format("%Y-%m-%d %H:%M");
-                            println!(
+                            lines.push(format!(
                                 "  {} {} {} - {}",
                                 i + 1,
                                 status,
                                 conn.display_name,
                                 timestamp
-                            );
+                            ));
                         }
+                        self.emit_info(&lines.join("\n"));
                     }
                 }
                 cmd if cmd.starts_with("\\config") => {
@@ -2002,22 +2043,28 @@ impl CliCore {
         {
             Ok(CommandResult::Output(output)) => {
                 // Plain print: no pager in one-shot mode
-                println!("{output}");
+                self.emit_command_output(&output, true);
                 CommandModeOutcome::Success
             }
             Ok(CommandResult::Error(error)) => {
-                eprintln!("Named query error: {error}");
+                self.emit_one_shot_error("command_error", &format!("Named query error: {error}"));
                 CommandModeOutcome::Failed
             }
             Err(e) => {
-                eprintln!("Error executing named query: {e}");
+                self.emit_one_shot_error(
+                    "command_error",
+                    &format!("Error executing named query: {e}"),
+                );
                 CommandModeOutcome::Failed
             }
             Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
             Ok(CommandResult::Continue) => CommandModeOutcome::Success,
             // A named query never switches connection
             Ok(CommandResult::ConnectSession(_)) => {
-                eprintln!("Named query error: unexpected session switch");
+                self.emit_one_shot_error(
+                    "command_error",
+                    "Named query error: unexpected session switch",
+                );
                 CommandModeOutcome::Failed
             }
         };
@@ -2127,9 +2174,16 @@ impl CliCore {
         &mut self,
         command_str: &str,
     ) -> Result<CommandModeOutcome, CliError> {
-        // Parse string command into typed Command enum
-        let command = CommandParser::parse(command_str)
-            .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
+        // Parse string command into typed Command enum. A command that does
+        // not parse is a failed command like any other: the error object under
+        // -o json|jsonl, exit 1, and stdout untouched.
+        let command = match CommandParser::parse(command_str) {
+            Ok(command) => command,
+            Err(e) => {
+                self.emit_one_shot_error("command_error", &format!("Command parsing failed: {e}"));
+                return Ok(CommandModeOutcome::Failed);
+            }
+        };
 
         // Command mode (-c) must never open the interactive menu: a bare
         // \config falls back to the read-only summary.
@@ -2140,6 +2194,7 @@ impl CliCore {
         };
 
         let is_session_switch = matches!(command, Command::ConnectSession { .. });
+        let prints_data = command.prints_data();
 
         let database = self
             .database
@@ -2180,7 +2235,7 @@ impl CliCore {
             Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
             Ok(CommandResult::Continue) => CommandModeOutcome::Success,
             Ok(CommandResult::Output(output)) => {
-                println!("{output}");
+                self.emit_command_output(&output, prints_data);
                 CommandModeOutcome::Success
             }
             Ok(CommandResult::Error(error)) => {
@@ -2192,7 +2247,7 @@ impl CliCore {
                     self.emit_one_shot_error("connection_error", &error);
                     CommandModeOutcome::Stop
                 } else {
-                    eprintln!("Command error: {error}");
+                    self.emit_one_shot_error("command_error", &error);
                     CommandModeOutcome::Failed
                 }
             }
@@ -2223,7 +2278,7 @@ impl CliCore {
                 }
             }
             Err(e) => {
-                eprintln!("Error executing command: {e}");
+                self.emit_one_shot_error("command_error", &e.to_string());
                 CommandModeOutcome::Failed
             }
         };
@@ -3649,6 +3704,74 @@ mod tests {
         let v = run("SELECT i FROM n ORDER BY i", 0).await;
         assert_eq!(v["row_count"], 5);
         assert_eq!(v["truncated"], false);
+    }
+
+    /// A failing backslash command under `-o json|jsonl` is the documented
+    /// error object on stderr (one line), exit 1, and nothing on stdout.
+    #[rstest::rstest]
+    #[case::unknown_command("\\timing", "Unknown command")]
+    #[case::wrong_engine("\\collections", "only available for MongoDB")]
+    #[case::wrong_engine_find("\\find t", "only available for MongoDB")]
+    #[case::wrong_engine_users("\\du", "no user accounts")]
+    #[case::missing_argument("\\dc", "collection name")]
+    #[tokio::test]
+    async fn test_failing_backslash_command_is_a_json_error(
+        #[values(crate::cli::OutputFormat::Json, crate::cli::OutputFormat::Jsonl)]
+        format: crate::cli::OutputFormat,
+        #[case] command: &str,
+        #[case] needle: &str,
+    ) {
+        let (code, out) = one_shot_output(format, &[command]).await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "stdout must stay empty: {out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], "command_error", "{out:?}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains(needle), "{message}");
+    }
+
+    /// In the other formats a failing command is also an error (exit 1, plain
+    /// text on stderr), never a row on stdout.
+    #[tokio::test]
+    async fn test_wrong_engine_command_is_an_error_not_a_row() {
+        let (code, out) =
+            one_shot_output(crate::cli::OutputFormat::Table, &["\\collections"]).await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.len(), 1);
+        assert!(
+            out.stderr[0].contains("only available for MongoDB"),
+            "{out:?}"
+        );
+    }
+
+    /// Informational text never reaches stdout under `-o json|jsonl`, but
+    /// still does in the interactive formats; data commands stay on stdout.
+    #[tokio::test]
+    async fn test_informational_output_stays_off_stdout_under_json() {
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &["\\x"]).await;
+        assert_eq!(code, 0);
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            out.stderr.iter().any(|l| l.contains("Expanded display")),
+            "{out:?}"
+        );
+
+        let (_, out) = one_shot_output(crate::cli::OutputFormat::Table, &["\\x"]).await;
+        assert!(
+            out.stdout.iter().any(|l| l.contains("Expanded display")),
+            "{out:?}"
+        );
+        assert!(out.stderr.is_empty(), "{out:?}");
+
+        // the table list is data: one JSON envelope on stdout
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &["\\dt"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(out.stdout.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert!(value["rows"].as_array().unwrap().len() == 1, "{value}");
+        assert!(out.stderr.is_empty(), "{out:?}");
     }
 
     /// `-o json` and `-o jsonl` write a SQL NULL as `null`, for every

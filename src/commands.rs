@@ -1326,6 +1326,158 @@ fn render_command_results(db: &Database, results: &[Vec<String>]) -> String {
     )
 }
 
+/// What a listing command prints when there is nothing to list: the sentence
+/// for people, an empty result for `-o json|jsonl` (stdout stays JSON).
+fn nothing_found(db: &Database, sentence: &str) -> CommandResult {
+    use crate::cli::OutputFormat;
+    match db.output_format() {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            CommandResult::Output(render_command_results(db, &[]))
+        }
+        _ => CommandResult::Output(sentence.to_string()),
+    }
+}
+
+/// A command's result rows: what the session's output format asks for
+/// (`-o json|jsonl|csv|expanded`), else the interactive table (expanded with `\x`).
+fn render_listing(db: &Database, results: &[Vec<String>]) -> String {
+    render_listing_with_nulls(db, results, &crate::database::NullMask::default(), false)
+}
+
+/// [`render_listing`] for a result that knows which cells are SQL NULL (and
+/// whether an automatic limit cut it): `-o json|jsonl` writes `null` for them.
+fn render_listing_info(db: &Database, info: &crate::db::QueryResultsWithInfo) -> String {
+    render_listing_with_nulls(db, &info.data, &info.nulls, info.more_rows)
+}
+
+fn render_listing_with_nulls(
+    db: &Database,
+    results: &[Vec<String>],
+    nulls: &crate::database::NullMask,
+    more_rows: bool,
+) -> String {
+    use crate::cli::OutputFormat;
+    match db.output_format() {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv | OutputFormat::Expanded => {
+            crate::format::render_query_results_with_limit(
+                results,
+                None,
+                db.output_format(),
+                db.is_expanded_display(),
+                nulls,
+                more_rows,
+            )
+        }
+        OutputFormat::Table => {
+            if db.is_expanded_display() {
+                let tables = crate::format::format_query_results_expanded(results);
+                tables
+                    .into_iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                crate::format::format_query_results_psql(results)
+            }
+        }
+    }
+}
+
+impl Command {
+    /// Whether the output of this command is the answer the caller asked for
+    /// (rows rendered in the session's output format, or the DDL text) as
+    /// opposed to a status sentence or a human listing. One-shot mode prints
+    /// data on standard output and the rest on standard error under
+    /// `-o json|jsonl`, where stdout must stay machine-readable.
+    ///
+    /// Exhaustive on purpose: a new command has to be classified.
+    pub fn prints_data(&self) -> bool {
+        match self {
+            Command::ListDatabases
+            | Command::ListTables
+            | Command::DescribeTable { .. }
+            | Command::DumpDdl { .. }
+            | Command::ExecuteNamedQuery { .. }
+            | Command::ListUsers
+            | Command::ListIndexes
+            | Command::ListPragmas
+            | Command::ListCollections
+            | Command::DescribeCollection { .. }
+            | Command::ListMongoIndexes
+            | Command::MongoStats
+            | Command::MongoFind { .. }
+            | Command::MongoAggregate { .. }
+            | Command::MongoTextSearch { .. }
+            | Command::ExplainRaw { .. }
+            | Command::ExplainFormatted { .. }
+            // asked for by name: the value / the summary is the answer
+            | Command::ShowConfig
+            | Command::ConfigGet { .. } => true,
+            Command::Quit
+            | Command::Help
+            | Command::ConnectDatabase { .. }
+            | Command::ToggleExpandedDisplay
+            | Command::ToggleExplainMode
+            | Command::ToggleExplainTuiMode
+            | Command::ConfigMenu
+            | Command::ConfigSet { .. }
+            | Command::ConfigEdit
+            | Command::WriteScript { .. }
+            | Command::LoadScript { .. }
+            | Command::EditMultiline
+            | Command::CopyExplainPlan
+            | Command::ListNamedQueries
+            | Command::SaveNamedQuery { .. }
+            | Command::DeleteNamedQuery { .. }
+            | Command::ListSessions
+            | Command::SaveSession { .. }
+            | Command::DeleteSession { .. }
+            | Command::ConnectSession { .. }
+            | Command::ListRecentConnections
+            | Command::ClearRecentConnections
+            | Command::ClearSessionHistory { .. }
+            | Command::SetMultilineIndicator { .. }
+            | Command::TogglePager
+            | Command::ToggleBanner
+            | Command::ToggleServerInfo
+            | Command::ToggleAutocomplete
+            | Command::ToggleColumnSelection
+            | Command::SetColumnSelectionThreshold { .. }
+            | Command::ClearColumnViews
+            | Command::ResetView
+            | Command::SetVectorDisplayMode { .. }
+            | Command::ShowVectorDisplayConfig
+            | Command::ToggleVectorStatistics
+            | Command::VaultCacheStatus
+            | Command::VaultCacheClear
+            | Command::VaultCacheRefresh { .. }
+            | Command::VaultCacheExpired
+            | Command::SavePassword { .. }
+            | Command::ListPasswords
+            | Command::DeletePassword { .. }
+            | Command::ShowPgpass
+            | Command::ShowMyconf
+            | Command::ListDockerContainers
+            | Command::CreateMongoIndex { .. }
+            | Command::DropMongoIndex { .. }
+            | Command::ExplainExport { .. }
+            | Command::ShowPoolStats
+            | Command::ComplexDisplayMode { .. }
+            | Command::ComplexDisplayJsonToggle
+            | Command::SchemaViewer
+            | Command::AiStatus
+            | Command::AiSetup
+            | Command::AiSelectProvider { .. }
+            | Command::AiSelectModel { .. }
+            | Command::AiToggle { .. }
+            | Command::AiClearHistory
+            | Command::AiLogin
+            | Command::AiLogout
+            | Command::AiGenerateSql { .. } => false,
+        }
+    }
+}
+
 impl CommandExecutor for Command {
     async fn execute(
         &self,
@@ -1496,7 +1648,7 @@ impl CommandExecutor for Command {
                 match db.list_databases().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No databases found.".to_string()))
+                            Ok(nothing_found(&db, "No databases found."))
                         } else {
                             Ok(CommandResult::Output(render_command_results(&db, &results)))
                         }
@@ -1512,7 +1664,7 @@ impl CommandExecutor for Command {
                 match db.list_tables().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No tables found.".to_string()))
+                            Ok(nothing_found(&db, "No tables found."))
                         } else {
                             Ok(CommandResult::Output(render_command_results(&db, &results)))
                         }
@@ -1547,7 +1699,7 @@ impl CommandExecutor for Command {
                         match db.list_tables().await {
                             Ok(results) => {
                                 if results.is_empty() {
-                                    Ok(CommandResult::Output("No tables found.".to_string()))
+                                    Ok(nothing_found(&db, "No tables found."))
                                 } else {
                                     Ok(CommandResult::Output(render_command_results(&db, &results)))
                                 }
@@ -1947,14 +2099,28 @@ impl CommandExecutor for Command {
                             crate::named_queries::process_query(&named_query.query, &args_refs);
 
                         // Execute the query
-                        match db.execute_query(&final_query).await {
+                        match db
+                            .execute_query_with_info_no_column_selection(&final_query)
+                            .await
+                        {
                             Ok(results) => {
-                                if results.is_empty() {
-                                    Ok(CommandResult::Output(
-                                        "Query executed successfully (no results).".to_string(),
+                                if results.data.is_empty() {
+                                    Ok(nothing_found(
+                                        &db,
+                                        "Query executed successfully (no results).",
                                     ))
                                 } else {
-                                    Ok(CommandResult::Output(render_command_results(&db, &results)))
+                                    // The mask keeps a SQL NULL a `null` in JSON
+                                    Ok(CommandResult::Output(
+                                        crate::format::render_query_results_with_limit(
+                                            &results.data,
+                                            results.column_info.as_ref(),
+                                            db.output_format(),
+                                            db.is_expanded_display(),
+                                            &results.nulls,
+                                            results.more_rows,
+                                        ),
+                                    ))
                                 }
                             }
                             Err(e) => Ok(CommandResult::Error(format!(
@@ -2023,18 +2189,9 @@ impl CommandExecutor for Command {
                 match db.list_users().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No users found.".to_string()))
+                            Ok(nothing_found(&db, "No users found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2047,18 +2204,9 @@ impl CommandExecutor for Command {
                 match db.list_indexes().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No indexes found.".to_string()))
+                            Ok(nothing_found(&db, "No indexes found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2145,18 +2293,9 @@ impl CommandExecutor for Command {
                 match db.list_pragmas().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No pragmas found.".to_string()))
+                            Ok(nothing_found(&db, "No pragmas found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2226,16 +2365,7 @@ impl CommandExecutor for Command {
                 // and automatically stores the JSON plan for \ecopy
                 match db.execute_explain_query_formatted(query).await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2767,18 +2897,9 @@ impl CommandExecutor for Command {
                 match db.list_collections().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No collections found.".to_string()))
+                            Ok(nothing_found(&db, "No collections found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2806,18 +2927,9 @@ impl CommandExecutor for Command {
                 match db.list_mongo_indexes().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No indexes found.".to_string()))
+                            Ok(nothing_found(&db, "No indexes found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2869,16 +2981,7 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.mongo_stats().await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2899,16 +3002,7 @@ impl CommandExecutor for Command {
                     .await
                 {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!("Failed to execute find: {e}"))),
@@ -2922,16 +3016,7 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.mongo_aggregate(collection, pipeline).await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2946,16 +3031,7 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.mongo_text_search(collection, search_term).await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
