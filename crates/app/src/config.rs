@@ -7640,9 +7640,14 @@ role_name = "reader"
     /// token may a fresh cache replace it, and nothing is written before that.
     #[test]
     fn test_other_token_cache_is_kept_until_the_token_is_accepted() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("vault_credentials.enc");
+        // The write below goes to the (test-isolated) cache file of the config
+        // directory, which the Vault client tests share
+        let _guard = VAULT_CACHE_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = Config::get_vault_credentials_path().unwrap();
         let old = encrypted_cache(LEGACY_CACHE, "token-A");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, &old).unwrap();
 
         let storage = Config::load_vault_credentials_from(&path, Some("token-B"));
@@ -7683,6 +7688,7 @@ role_name = "reader"
         assert_eq!(fresh.cached_credentials.len(), 1);
         // The old token's file is gone for good
         assert!(Config::load_vault_credentials_from(&path, Some("token-A")).is_locked());
+        let _ = fs::remove_file(&path);
     }
 
     // Helper to create a CachedVaultCredentials for testing
