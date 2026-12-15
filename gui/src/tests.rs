@@ -570,6 +570,7 @@ mod window {
                 total: 1,
                 cancel_requested: false,
                 stop: Arc::new(AtomicBool::new(false)),
+                conn: dbcrust_gui_core::ConnectionId::next(),
             });
         });
         tab
@@ -857,7 +858,11 @@ mod window {
         connect(&mut rt, sqlite_url(&dir));
         let id = rt.state.conns[0].id;
         let tab = running(&mut rt);
-        rt.update(move |s, _| s.query_mut(tab).unwrap().conn = Some(id));
+        rt.update(move |s, _| {
+            let q = s.query_mut(tab).unwrap();
+            q.conn = Some(id);
+            q.running.as_mut().unwrap().conn = id;
+        });
         rt.request_close();
         rt.update(|s, tx| crate::tray::perform(s, TrayCommand::DisconnectAll, tx));
         assert!(!rt.state.tray.hidden);

@@ -51,6 +51,8 @@ pub struct Running {
     pub total: usize,
     pub cancel_requested: bool,
     pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The connection it was started on.
+    pub conn: ConnectionId,
 }
 
 /// One statement's outcome in a batch.
@@ -155,6 +157,16 @@ impl QueryTab {
 
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Run this tab on `conn` from now on; refused while a statement runs.
+    pub fn switch_connection(&mut self, conn: ConnectionId, key: Option<String>) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        self.conn = Some(conn);
+        self.conn_key = key;
+        true
     }
 
     /// Bound to a file or saved query whose text differs from the editor.

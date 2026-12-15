@@ -165,6 +165,7 @@ fn connection_picker(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec
             move |s: &mut App| s.toggle_menu(&id)
         });
     let current = q.conn;
+    let busy = q.is_running();
     let conns: Vec<_> = s
         .conns
         .iter()
@@ -188,6 +189,10 @@ fn connection_picker(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec
             let mut entries: Vec<Entry> = Vec::new();
             if conns.is_empty() {
                 entries.push(Entry::Label("No open connections".into()));
+            } else if busy {
+                entries.push(Entry::Label(
+                    "Cancel the running statement to switch".into(),
+                ));
             } else {
                 entries.push(Entry::Label("Run this tab on".into()));
             }
@@ -204,11 +209,12 @@ fn connection_picker(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec
                             .iter()
                             .find(|c| c.id == cid)
                             .map(|c| c.summary.display_url.clone());
-                        if let Some(q) = s.query_mut(tab) {
-                            q.conn = Some(cid);
-                            q.conn_key = key;
+                        let switched = s
+                            .query_mut(tab)
+                            .is_some_and(|q| q.switch_connection(cid, key));
+                        if switched {
+                            crate::conns::set_active(s, cid);
                         }
-                        crate::conns::set_active(s, cid);
                     },
                 )
                 .lead(
@@ -217,6 +223,7 @@ fn connection_picker(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec
                         .fill(crate::theme::accent(accent, dark)),
                 )
                 .shortcut(target)
+                .disabled(busy)
                 .checked(current == Some(cid));
                 if current == Some(cid) {
                     item = item.checked(true);

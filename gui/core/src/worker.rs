@@ -43,6 +43,8 @@ enum Command {
     Execute {
         request: RequestId,
         sql: String,
+        /// A batch's cancel flag, checked as the statement is about to start.
+        stop: Option<Arc<AtomicBool>>,
         reply: Reply<ResultSet>,
     },
     Explain {
@@ -372,6 +374,25 @@ impl ConnectionHandle {
         self.call(move |reply| Command::Execute {
             request,
             sql,
+            stop: None,
+            reply,
+        })
+    }
+
+    /// [`Self::execute`] for one statement of a batch: it does not start once
+    /// `stop` is set. Set the flag *before* calling [`Self::cancel`]; then a
+    /// statement submitted while the batch was being cancelled cannot run.
+    pub fn execute_unless(
+        &self,
+        request: RequestId,
+        sql: impl Into<String>,
+        stop: Arc<AtomicBool>,
+    ) -> impl Future<Output = GuiResult<ResultSet>> + Send + 'static {
+        let sql = sql.into();
+        self.call(move |reply| Command::Execute {
+            request,
+            sql,
+            stop: Some(stop),
             reply,
         })
     }
@@ -658,9 +679,10 @@ impl Worker {
             Command::Execute {
                 request,
                 sql,
+                stop,
                 reply,
             } => {
-                let result = self.execute(request, sql).await;
+                let result = self.execute(request, sql, stop.as_deref()).await;
                 let _ = reply.send(result);
             }
             Command::Explain {
@@ -718,7 +740,7 @@ impl Worker {
 
     /// Start `request` with a fresh cancel token, installed as this
     /// thread's interrupt flag. Fails if it was cancelled while queued.
-    fn begin(&self, request: RequestId) -> GuiResult<Arc<AtomicBool>> {
+    fn begin(&self, request: RequestId, stop: Option<&AtomicBool>) -> GuiResult<Arc<AtomicBool>> {
         let mut cancellation = self.control.cancellation();
         // Checked under the cancellation lock: `close()` sets `closing` and
         // then takes this lock, so either we see the flag here, or `close()`
@@ -726,7 +748,9 @@ impl Worker {
         if self.control.closing.load(Ordering::SeqCst) {
             return Err(GuiError::Disconnected);
         }
-        if cancellation.cancelled_before_start.remove(&request) {
+        // Also under the lock: a canceller sets `stop` and then takes it
+        let stopped = stop.is_some_and(|s| s.load(Ordering::SeqCst));
+        if cancellation.cancelled_before_start.remove(&request) || stopped {
             return Err(GuiError::Cancelled { abandoned: false });
         }
         let token = Arc::new(AtomicBool::new(false));
@@ -735,8 +759,13 @@ impl Worker {
         Ok(token)
     }
 
-    async fn execute(&mut self, request: RequestId, sql: String) -> GuiResult<ResultSet> {
-        let cancel = self.begin(request)?;
+    async fn execute(
+        &mut self,
+        request: RequestId,
+        sql: String,
+        stop: Option<&AtomicBool>,
+    ) -> GuiResult<ResultSet> {
+        let cancel = self.begin(request, stop)?;
         let started = Instant::now();
         let auto_limit = (self.database.maybe_add_limit(&sql) != sql).then_some(self.default_limit);
         let server_cancel = self.summary.supports_server_cancel();
@@ -773,7 +802,7 @@ impl Worker {
         sql: String,
         analyze: bool,
     ) -> GuiResult<ExplainRaw> {
-        let cancel = self.begin(request)?;
+        let cancel = self.begin(request, None)?;
         let started = Instant::now();
         let db_type = self.summary.db_type.clone();
 
@@ -1028,6 +1057,36 @@ mod tests {
             handle.close();
             let after = handle.execute(RequestId::next(), "SELECT 1").await;
             assert_eq!(after, Err(GuiError::Disconnected));
+        });
+    }
+
+    #[test]
+    fn a_stopped_batch_starts_no_further_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = sqlite_url(&dir);
+        block_on(async {
+            let (handle, _) = ConnectionHandle::connect(ConnectRequest::url(url), test_store())
+                .await
+                .unwrap();
+            handle
+                .execute(RequestId::next(), "CREATE TABLE audit (note TEXT)")
+                .await
+                .unwrap();
+            // Cancel landed between the batch's check and its submission:
+            // `cancel` found nothing to cancel, only the flag remembers it.
+            let stop = Arc::new(AtomicBool::new(false));
+            let request = RequestId::next();
+            stop.store(true, Ordering::SeqCst);
+            handle.cancel(request);
+            let late = handle
+                .execute_unless(request, "INSERT INTO audit VALUES ('must not run')", stop)
+                .await;
+            assert_eq!(late, Err(GuiError::Cancelled { abandoned: false }));
+            let rows = handle
+                .execute(RequestId::next(), "SELECT count(*) FROM audit")
+                .await
+                .unwrap();
+            assert_eq!(rows.rows[0][0].as_deref(), Some("0"));
         });
     }
 

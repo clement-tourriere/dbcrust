@@ -152,6 +152,7 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
         total: statements.len(),
         cancel_requested: false,
         stop: stop.clone(),
+        conn,
     });
 
     match kind {
@@ -209,7 +210,10 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                         break;
                     }
                     let t0 = Instant::now();
-                    match handle.execute(request, sql.clone()).await {
+                    match handle
+                        .execute_unless(request, sql.clone(), stop.clone())
+                        .await
+                    {
                         Ok(rs) => {
                             let rows = rs.columns.is_empty().then_some(0).or(Some(rs.row_count()));
                             history.push(HistoryEntry::finished(
@@ -305,18 +309,10 @@ fn live_tab(s: &mut App, tab: TabId, generation: u64) -> Option<&mut QueryTab> {
 
 /// ⌘. or the Cancel button.
 pub fn cancel(s: &mut App, tab: TabId) {
-    let Some(q) = s.query(tab) else { return };
-    let Some(running) = &q.running else { return };
-    if let Some(handle) = q
-        .conn
-        .and_then(|c| s.conn(c))
-        .and_then(|c| c.handle.as_ref())
-    {
-        for request in &running.requests {
-            handle.cancel(*request);
-        }
-    }
-    running.stop.store(true, Ordering::SeqCst);
+    let Some(running) = s.query(tab).and_then(|q| q.running.as_ref()) else {
+        return;
+    };
+    stop(s, running);
     if let Some(r) = s.query_mut(tab).and_then(|q| q.running.as_mut()) {
         r.cancel_requested = true;
     }
@@ -324,13 +320,16 @@ pub fn cancel(s: &mut App, tab: TabId) {
 
 /// A tab closing: stop what it runs, without touching its (gone) state.
 pub fn cancel_quietly(s: &App, q: &QueryTab) {
-    let Some(running) = &q.running else { return };
+    if let Some(running) = &q.running {
+        stop(s, running);
+    }
+}
+
+/// Stop a run on the connection it was started on.
+fn stop(s: &App, running: &Running) {
+    // The flag first: a statement submitted from here on will not start.
     running.stop.store(true, Ordering::SeqCst);
-    if let Some(handle) = q
-        .conn
-        .and_then(|c| s.conn(c))
-        .and_then(|c| c.handle.as_ref())
-    {
+    if let Some(handle) = s.conn(running.conn).and_then(|c| c.handle.as_ref()) {
         for request in &running.requests {
             handle.cancel(*request);
         }
