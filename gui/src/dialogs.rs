@@ -25,6 +25,12 @@ pub enum ConfirmAction {
     QuitAnyway {
         running: usize,
     },
+    /// Quit although a saved query has unsaved edits, as above.
+    QuitWithoutEdits {
+        running: usize,
+    },
+    /// Save the connection over the session of this name.
+    ReplaceSession(ConnectionId, String),
     ClearRecents,
     ClearVaultCache,
     DeleteSavedQuery(String),
@@ -68,6 +74,19 @@ pub enum Dialog {
     About,
 }
 
+/// Is a question about quitting waiting for its answer?
+pub fn asking_to_quit(s: &App) -> bool {
+    matches!(
+        s.question,
+        Some(Dialog::Confirm(Confirm {
+            action: ConfirmAction::Quit
+                | ConfirmAction::QuitAnyway { .. }
+                | ConfirmAction::QuitWithoutEdits { .. },
+            ..
+        }))
+    )
+}
+
 /// The dialog on screen: a question about quitting sits above the others.
 pub fn shown(s: &App) -> Option<&Dialog> {
     s.question.as_ref().or(s.dialog.as_ref())
@@ -75,17 +94,11 @@ pub fn shown(s: &App) -> Option<&Dialog> {
 
 /// Put the dialog away without doing what it asks.
 fn dismiss(s: &mut App) {
-    let Some(question) = s.question.take() else {
+    let asked_to_quit = asking_to_quit(s);
+    if s.question.take().is_none() {
         s.dialog = None;
         return;
-    };
-    let asked_to_quit = matches!(
-        question,
-        Dialog::Confirm(Confirm {
-            action: ConfirmAction::Quit | ConfirmAction::QuitAnyway { .. },
-            ..
-        })
-    );
+    }
     if asked_to_quit {
         // Tell the system its quit request is over.
         if let Some(h) = &s.handle {
@@ -179,6 +192,10 @@ pub(crate) fn confirm(s: &mut App, tx: &mut Tx) {
         ConfirmAction::CloseTabs(ids, front) => crate::tabs::close_all(s, ids, front, tx),
         ConfirmAction::Quit => crate::lifecycle::finish_quit(s, tx),
         ConfirmAction::QuitAnyway { running } => crate::lifecycle::quit_anyway(s, running, tx),
+        ConfirmAction::QuitWithoutEdits { running } => {
+            crate::lifecycle::quit_without_edits(s, running, tx)
+        }
+        ConfirmAction::ReplaceSession(conn, name) => crate::conns::save_session(s, conn, name),
         ConfirmAction::ClearRecents => crate::settings::clear_recents(s),
         ConfirmAction::ClearVaultCache => crate::settings::clear_vault_cache(s),
         ConfirmAction::DeleteSavedQuery(key) => crate::settings::saved_queries::delete(s, key),
@@ -194,7 +211,7 @@ fn dialog_edit(s: &mut App) -> &mut TextEdit {
     }
 }
 
-fn submit_session(s: &mut App) {
+pub(crate) fn submit_session(s: &mut App) {
     let Some(Dialog::SaveSession { conn, name, error }) = s.dialog.as_mut() else {
         return;
     };
@@ -205,7 +222,18 @@ fn submit_session(s: &mut App) {
     }
     let conn = *conn;
     s.dialog = None;
-    crate::conns::save_session(s, conn, n);
+    if s.store.read(|c| c.get_session(&n).is_none()) {
+        crate::conns::save_session(s, conn, n);
+        return;
+    }
+    s.dialog = Some(Dialog::Confirm(Confirm {
+        title: format!("Replace “{n}”?"),
+        body: "A saved connection of this name already exists. This connection takes its place."
+            .into(),
+        confirm: "Replace".into(),
+        danger: true,
+        action: ConfirmAction::ReplaceSession(conn, n),
+    }));
 }
 
 fn submit_query(s: &mut App) {
@@ -275,6 +303,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                 conf.action,
                 ConfirmAction::Quit
                     | ConfirmAction::QuitAnyway { .. }
+                    | ConfirmAction::QuitWithoutEdits { .. }
                     | ConfirmAction::Disconnect(_)
                     | ConfirmAction::CloseTabs(..)
             ) {

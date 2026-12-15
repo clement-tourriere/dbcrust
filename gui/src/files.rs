@@ -73,13 +73,19 @@ fn read_sql_file(path: &Path) -> Result<String, String> {
 /// A restored draft saves to its file again only once that file is found
 /// readable; otherwise ⌘S asks where to save.
 pub fn check_restored_file(s: &mut App, tab: TabId, path: PathBuf) {
+    let Some(saving) = s.query(tab).map(|q| q.saving) else {
+        return;
+    };
     let read = path.clone();
     s.tasks.blocking(
         move || read_sql_file(&read),
         move |s, result, _| {
             let Some(q) = s.query_mut(tab) else { return };
             // Opened or saved elsewhere meanwhile: that wins
-            if q.pending_file.take().as_ref() != Some(&path) || q.target.is_some() {
+            if q.pending_file.take().as_ref() != Some(&path)
+                || q.target.is_some()
+                || q.saving != saving
+            {
                 return;
             }
             match result {
@@ -178,37 +184,48 @@ pub fn save(s: &mut App, tx: &mut Tx) {
 }
 
 fn save_query(s: &mut App, tab: TabId, key: String, name: String, text: String) {
-    let write = s.writes.query(&key);
+    let Some(q) = s.query_mut(tab) else { return };
+    let token = q.start_save(SaveTarget::Saved {
+        key: key.clone(),
+        name: name.clone(),
+    });
+    let write = s.writes.query();
     let store = s.store.clone();
-    let (stored_key, stored_text) = (key.clone(), text.clone());
+    let (stored_key, stored_text) = (key, text.clone());
     let failed = format!("Couldn't save “{name}”");
     s.tasks.blocking(
         move || {
-            write.run(&failed, || {
-                store
-                    .save_named_query_by_key(&stored_key, &stored_text)
-                    .map_err(|e| e.to_string())
+            write.run(&failed, |moved| {
+                let key = moved.get(&stored_key).unwrap_or(&stored_key).clone();
+                let new_key = store
+                    .save_named_query_by_key(&key, &stored_text)
+                    .map_err(|e| e.to_string())?;
+                if new_key != key {
+                    moved.insert(stored_key, new_key.clone());
+                }
+                Ok(new_key)
             })
         },
-        move |s, result, _| match result {
-            Written::Done(new_key) => {
-                if let Some(q) = s.query_mut(tab)
-                    && matches!(&q.target, Some(SaveTarget::Saved { key: k, .. }) if *k == key)
-                {
-                    q.saved_text = Some(text);
-                    q.target = Some(SaveTarget::Saved {
-                        key: new_key,
-                        name: name.clone(),
-                    });
+        move |s, result, _| {
+            let current = s.query_mut(tab).is_some_and(|q| q.finish_save(&token));
+            match result {
+                Written::Done(new_key) => {
+                    if current && let Some(q) = s.query_mut(tab) {
+                        q.saved_text = Some(text);
+                        q.target = Some(SaveTarget::Saved {
+                            key: new_key,
+                            name: name.clone(),
+                        });
+                    }
+                    crate::settings::storage_changed(s);
+                    s.notices.success(format!("Saved “{name}”"), None);
                 }
-                crate::settings::storage_changed(s);
-                s.notices.success(format!("Saved “{name}”"), None);
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    s.notices.error("Couldn't save the query", error);
+                }
+                Written::Superseded => {}
             }
-            Written::Failed { number, error } => {
-                s.writes.told(number);
-                s.notices.error("Couldn't save the query", error);
-            }
-            Written::Superseded => {}
         },
     );
 }
@@ -250,37 +267,47 @@ pub fn save_named(
     }
     let store = s.store.clone();
     let (stored_name, stored_text) = (name.clone(), text.clone());
-    let write = s.writes.single();
+    let token = s.query_mut(tab).filter(|_| whole).map(|q| {
+        q.start_save(SaveTarget::Saved {
+            key: key.clone(),
+            name: name.clone(),
+        })
+    });
+    let write = s.writes.query();
     let failed = format!("Couldn't save “{name}”");
     s.tasks.blocking(
         move || {
-            write.run(&failed, || {
+            write.run(&failed, |_| {
                 store
                     .update_named_query(None, &stored_name, &stored_text, scope, None)
                     .map_err(|e| e.to_string())
             })
         },
-        move |s, result, _| match result {
-            Written::Done(key) => {
-                if whole && let Some(q) = s.query_mut(tab) {
-                    q.title = name.clone();
-                    q.target = Some(SaveTarget::Saved {
-                        key,
-                        name: name.clone(),
-                    });
-                    q.saved_text = Some(text);
+        move |s, result, _| {
+            let current =
+                token.is_some_and(|token| s.query_mut(tab).is_some_and(|q| q.finish_save(&token)));
+            match result {
+                Written::Done(key) => {
+                    if current && let Some(q) = s.query_mut(tab) {
+                        q.title = name.clone();
+                        q.target = Some(SaveTarget::Saved {
+                            key,
+                            name: name.clone(),
+                        });
+                        q.saved_text = Some(text);
+                    }
+                    crate::settings::storage_changed(s);
+                    s.notices.success(
+                        format!("Saved “{name}”"),
+                        Some("It is listed under Saved queries.".into()),
+                    );
                 }
-                crate::settings::storage_changed(s);
-                s.notices.success(
-                    format!("Saved “{name}”"),
-                    Some("It is listed under Saved queries.".into()),
-                );
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    s.notices.error(format!("Couldn't save “{name}”"), error);
+                }
+                Written::Superseded => {}
             }
-            Written::Failed { number, error } => {
-                s.writes.told(number);
-                s.notices.error(format!("Couldn't save “{name}”"), error);
-            }
-            Written::Superseded => {}
         },
     );
     Ok(())
@@ -308,40 +335,38 @@ pub fn save_to_file(s: &mut App, tab: TabId, tx: &mut Tx) {
 
 fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
     let Some(q) = s.query_mut(tab) else { return };
-    q.saving += 1;
-    let saving = q.saving;
-    let before = q.target.clone();
+    let token = q.start_save(SaveTarget::File(path.clone()));
     let text = q.text().to_string();
     let written = text.clone();
     let write = s.writes.file(&path);
     s.tasks.blocking(
         move || write.run(|| written),
-        move |s, result, _| match result {
-            Written::Superseded => {}
-            Written::Done(()) => {
-                // Not a tab that saved again or was bound elsewhere since.
-                if let Some(q) = s
-                    .query_mut(tab)
-                    .filter(|q| q.saving == saving && q.target == before)
-                {
-                    q.target = Some(SaveTarget::File(path.clone()));
-                    q.saved_text = Some(text);
-                    if q.title.starts_with("Query ") {
-                        if let Some(stem) = path.file_stem() {
+        move |s, result, _| {
+            // Not a tab that saved again or was bound elsewhere since.
+            let current = s.query_mut(tab).is_some_and(|q| q.finish_save(&token));
+            match result {
+                Written::Superseded => {}
+                Written::Done(()) => {
+                    if current && let Some(q) = s.query_mut(tab) {
+                        q.target = Some(SaveTarget::File(path.clone()));
+                        q.saved_text = Some(text);
+                        if q.title.starts_with("Query ")
+                            && let Some(stem) = path.file_stem()
+                        {
                             q.title = stem.to_string_lossy().to_string();
                         }
                     }
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    s.notices.success(format!("Saved {name}"), None);
                 }
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                s.notices.success(format!("Saved {name}"), None);
-            }
-            Written::Failed { number, error } => {
-                s.writes.told(number);
-                s.notices
-                    .error(format!("Couldn't write {}", path.display()), error)
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    s.notices
+                        .error(format!("Couldn't write {}", path.display()), error)
+                }
             }
         },
     );

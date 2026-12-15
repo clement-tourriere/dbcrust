@@ -33,7 +33,14 @@ pub struct Manager {
     pub pending: Option<Pending>,
     /// A save or delete is running.
     pub saving: bool,
+    /// ⌘S while one was: that editor saves again once it lands.
+    save_again: Option<u64>,
+    /// The editor and the contents being written.
+    writing: Option<(u64, Contents)>,
 }
+
+/// Name, description, SQL and scope.
+type Contents = (String, String, String, NamedQueryScope);
 
 /// What leaving the edited query goes to.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,7 +92,7 @@ pub struct Draft {
     pub description: TextEdit,
     pub sql: TextEdit,
     pub scope: NamedQueryScope,
-    pub original: (String, String, String, NamedQueryScope),
+    pub original: Contents,
 }
 
 impl Draft {
@@ -120,12 +127,40 @@ impl Draft {
     }
 
     pub fn dirty(&self) -> bool {
+        self.contents() != self.original
+    }
+
+    fn contents(&self) -> Contents {
         (
             self.name.text.clone(),
             self.description.text.clone(),
             self.sql.text.clone(),
             self.scope.clone(),
-        ) != self.original
+        )
+    }
+}
+
+/// The name of the edited query when a quit would lose its edits: they are
+/// neither saved nor being written.
+pub fn unsaved_edits(s: &App) -> Option<String> {
+    let m = &s.settings.saved;
+    let d = m.editing.as_ref().filter(|d| d.dirty())?;
+    let on_its_way = m
+        .writing
+        .as_ref()
+        .is_some_and(|(id, written)| *id == d.id && *written == d.contents());
+    (!on_its_way).then(|| d.name.text.trim().to_string())
+}
+
+/// The write is over: a ⌘S pressed meanwhile is done now, if its editor is
+/// still there.
+fn write_finished(s: &mut App, landed: bool) {
+    let m = &mut s.settings.saved;
+    m.saving = false;
+    m.writing = None;
+    let again = m.save_again.take();
+    if landed && again.is_some() && again == m.editing.as_ref().map(|d| d.id) {
+        save(s);
     }
 }
 
@@ -284,7 +319,9 @@ fn params(sql: &str) -> Vec<String> {
 
 /// Save the edited query (the button, ⌘S).
 pub fn save(s: &mut App) {
-    if s.settings.saved.saving {
+    let m = &mut s.settings.saved;
+    if m.saving {
+        m.save_again = m.editing.as_ref().map(|d| d.id);
         return;
     }
     let Some(d) = &s.settings.saved.editing else {
@@ -306,28 +343,25 @@ pub fn save(s: &mut App) {
     let desc = Some(d.description.text.trim().to_string()).filter(|t| !t.is_empty());
     let (id, key, scope) = (d.id, d.key.clone(), d.scope.clone());
     // What the editor held, to tell whether it was edited during the write
-    let written = (
-        d.name.text.clone(),
-        d.description.text.clone(),
-        d.sql.text.clone(),
-        d.scope.clone(),
-    );
+    let written = d.contents();
+    s.settings.saved.writing = Some((id, written.clone()));
     s.settings.saved.saving = true;
     s.settings.saved.error = None;
     let store = s.store.clone();
     let stored_name = name.clone();
-    let write = s.writes.single();
+    let write = s.writes.query();
     let failed = format!("Couldn't save “{name}”");
     s.tasks.blocking(
         move || {
-            write.run(&failed, || {
+            write.run(&failed, |moved| {
+                let key = key.map(|key| moved.get(&key).cloned().unwrap_or(key));
                 store
                     .update_named_query(key.as_deref(), &stored_name, &sql, scope, desc)
                     .map_err(|e| e.to_string())
             })
         },
         move |s, result, _| {
-            s.settings.saved.saving = false;
+            let landed = matches!(result, Written::Done(_));
             match result {
                 Written::Done(new_key) => {
                     let m = &mut s.settings.saved;
@@ -348,6 +382,7 @@ pub fn save(s: &mut App) {
                 }
                 Written::Superseded => {}
             }
+            write_finished(s, landed);
         },
     );
 }
@@ -370,17 +405,16 @@ pub fn delete(s: &mut App, key: String) {
     s.settings.saved.saving = true;
     let store = s.store.clone();
     let deleted = key.clone();
-    let write = s.writes.single();
+    let write = s.writes.query();
     s.tasks.blocking(
         move || {
-            write.run("Couldn't delete the saved query", || {
-                store
-                    .delete_named_query(&deleted)
-                    .map_err(|e| e.to_string())
+            write.run("Couldn't delete the saved query", |moved| {
+                let key = moved.get(&deleted).unwrap_or(&deleted);
+                store.delete_named_query(key).map_err(|e| e.to_string())
             })
         },
         move |s, result, _| {
-            s.settings.saved.saving = false;
+            let landed = matches!(result, Written::Done(_));
             match result {
                 Written::Done(_) => {
                     let m = &mut s.settings.saved;
@@ -402,6 +436,7 @@ pub fn delete(s: &mut App, key: String) {
                 }
                 Written::Superseded => {}
             }
+            write_finished(s, landed);
         },
     );
 }
@@ -877,25 +912,26 @@ fn editor(s: &App, d: &Draft, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// Open what the editor shows; the stored query is what the tab compares
-/// with. The tab is bound only to a connection the query's scope covers.
+/// with. The tab is bound only to a connection the edited scope covers.
 pub fn open_in_tab(s: &mut App, key: &str) {
     let Some(q) = s.settings.saved.all.iter().find(|q| q.key == key).cloned() else {
         return;
     };
-    let sql = s
+    let edited = s
         .settings
         .saved
         .editing
         .as_ref()
-        .filter(|d| d.key.as_deref() == Some(key))
-        .map_or_else(|| q.query.clone(), |d| d.sql.text.clone());
+        .filter(|d| d.key.as_deref() == Some(key));
+    let sql = edited.map_or_else(|| q.query.clone(), |d| d.sql.text.clone());
+    let scope = edited.map_or_else(|| q.scope.clone(), |d| d.scope.clone());
     let matching = |covers: &dyn Fn(&crate::conns::Live) -> bool| {
         s.active()
             .filter(|l| covers(l))
             .or_else(|| s.conns.iter().find(|l| covers(l)))
             .map(|l| l.id)
     };
-    let conn = match &q.scope {
+    let conn = match &scope {
         NamedQueryScope::Global => s.active_conn,
         NamedQueryScope::DatabaseType(t) => matching(&|l| &l.summary.db_type == t),
         NamedQueryScope::Session(name) => {

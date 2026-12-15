@@ -36,6 +36,24 @@ pub enum SaveTarget {
     },
 }
 
+impl SaveTarget {
+    /// Whether both name the same file or saved query.
+    fn same_place(&self, other: &SaveTarget) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a == b,
+            (Self::Saved { key: a, .. }, Self::Saved { key: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A save of a whole tab, as it stood when it was asked: tells its reply
+/// whether the tab still means it.
+pub struct SaveToken {
+    saving: u64,
+    before: Option<SaveTarget>,
+}
+
 /// What the run in progress is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunKind {
@@ -124,8 +142,10 @@ pub struct QueryTab {
     pub inspect_row: Option<usize>,
     /// Bumped by each run: replies of earlier runs are dropped.
     pub generation: u64,
-    /// Bumped on every write to a file, so only the last one rebinds the tab.
+    /// Bumped by every save of the whole tab, so only the last one rebinds it.
     pub saving: u64,
+    /// Where the newest save still being written goes.
+    pending_save: Option<SaveTarget>,
     index: RefCell<Option<Arc<StatementIndex>>>,
     /// The editor's colours and line numbers, for the text of `index`.
     pub(crate) drawing: RefCell<Option<std::rc::Rc<editor::Drawing>>>,
@@ -164,6 +184,7 @@ impl QueryTab {
             inspect_row: None,
             generation: 0,
             saving: 0,
+            pending_save: None,
             index: RefCell::new(None),
             drawing: RefCell::new(None),
         }
@@ -233,7 +254,35 @@ impl QueryTab {
         self.completion.close();
     }
 
+    /// A save of the whole tab to `to` starts.
+    pub fn start_save(&mut self, to: SaveTarget) -> SaveToken {
+        self.saving += 1;
+        self.pending_save = Some(to);
+        SaveToken {
+            saving: self.saving,
+            before: self.target.clone(),
+        }
+    }
+
+    /// That save is over, however it went. True when the tab was not saved
+    /// or bound elsewhere since: what was written may rebind it.
+    pub fn finish_save(&mut self, token: &SaveToken) -> bool {
+        if self.saving != token.saving {
+            return false;
+        }
+        self.pending_save = None;
+        self.target == token.before
+    }
+
+    /// Where the draft of this tab saves. While a save elsewhere is on its
+    /// way there is no saying which text each place will hold, so none: the
+    /// draft keeps only its text.
     pub fn draft_target(&self) -> Option<DraftTarget> {
+        if let Some(to) = &self.pending_save
+            && !self.target.as_ref().is_some_and(|t| t.same_place(to))
+        {
+            return None;
+        }
         match &self.target {
             Some(SaveTarget::File(path)) => Some(DraftTarget::File { path: path.clone() }),
             Some(SaveTarget::Saved { key, .. }) => {

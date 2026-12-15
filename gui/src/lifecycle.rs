@@ -7,7 +7,8 @@
 //! The decisions are pure ([`crate::tray::model`]); this module applies them.
 
 use crate::app::App;
-use crate::dialogs::{Confirm, ConfirmAction, Dialog};
+use crate::dialogs::{Confirm, ConfirmAction, Dialog, asking_to_quit};
+use crate::settings::saved_queries::unsaved_edits;
 use crate::tray::model::{CloseContext, CloseDecision, Wording, close_decision};
 use crate::writes::bounded;
 use dbcrust_gui_core::ConnectionId;
@@ -189,6 +190,11 @@ pub fn request_quit(s: &mut App, tx: &mut Tx) {
     if s.quitting {
         return;
     }
+    // Only the question's buttons act: another Quit is not an answer
+    if asking_to_quit(s) {
+        reveal(s, None);
+        return;
+    }
     if s.running_queries() > 0 {
         ask_quit(s);
         return;
@@ -203,8 +209,16 @@ pub fn quit_requested(s: &mut App, reason: QuitReason, _tx: &mut Tx) -> QuitResp
     if reason.is_session_end() || s.quitting {
         return QuitResponse::Quit;
     }
+    if asking_to_quit(s) {
+        reveal(s, None);
+        return QuitResponse::Defer;
+    }
     if s.running_queries() > 0 {
         ask_quit(s);
+        return QuitResponse::Defer;
+    }
+    if let Some(name) = unsaved_edits(s) {
+        ask_quit_without_edits(s, &name);
         return QuitResponse::Defer;
     }
     match final_save(s) {
@@ -246,6 +260,26 @@ pub(crate) fn ask_quit(s: &mut App) {
             confirm: "Quit".into(),
             danger: true,
             action: ConfirmAction::Quit,
+        }),
+    );
+}
+
+fn ask_quit_without_edits(s: &mut App, name: &str) {
+    reveal(s, None);
+    let running = s.running_queries();
+    let what = if name.is_empty() {
+        "the new saved query".to_string()
+    } else {
+        format!("the saved query “{name}”")
+    };
+    ask(
+        s,
+        Dialog::Confirm(Confirm {
+            title: "Quit with unsaved changes?".into(),
+            body: format!("Your edits to {what} are not saved. Quitting now loses them."),
+            confirm: "Quit anyway".into(),
+            danger: true,
+            action: ConfirmAction::QuitWithoutEdits { running },
         }),
     );
 }
@@ -313,8 +347,25 @@ fn final_save(s: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Save, then quit; say so instead when saving fails.
+/// Quit, unless a saved query has edits nobody saved: that is asked first.
 pub fn finish_quit(s: &mut App, tx: &mut Tx) {
+    match unsaved_edits(s) {
+        Some(name) => ask_quit_without_edits(s, &name),
+        None => save_and_quit(s, tx),
+    }
+}
+
+/// "Quit anyway" for unsaved saved-query edits: everything else is saved.
+pub fn quit_without_edits(s: &mut App, acknowledged: usize, tx: &mut Tx) {
+    if s.running_queries() > acknowledged {
+        ask_quit(s);
+    } else {
+        save_and_quit(s, tx);
+    }
+}
+
+/// Save, then quit; say so instead when saving fails.
+fn save_and_quit(s: &mut App, tx: &mut Tx) {
     match final_save(s) {
         Ok(()) => quit_now(s, tx),
         Err(e) => ask_quit_unsaved(s, &e),
