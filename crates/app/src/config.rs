@@ -709,13 +709,66 @@ impl std::fmt::Debug for CachedVaultCredentials {
 /// invented, so they are never reused (see [`parse_vault_storage`]).
 const VAULT_LEASE_FORMAT: u8 = 1;
 
+/// Why the Vault credential cache could not be read. A locked cache is never
+/// written, except for [`VaultCacheLock::WrongToken`] after Vault has accepted
+/// the token we hold (see [`Config::start_fresh_vault_cache_after_token_change`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultCacheLock {
+    /// No Vault token is known yet (a lazy credential process has not run).
+    NoToken,
+    /// The file does not decrypt with the token we hold: it was written with
+    /// another one (a new `vault login`, a token minted per run) or is damaged.
+    /// The two cannot be told apart.
+    WrongToken,
+    /// The file could not be read from disk.
+    Unreadable,
+    /// It decrypts, but is not a cache we can parse (or too short to be one).
+    Malformed,
+    /// Written by a newer version.
+    NewerFormat,
+}
+
+impl VaultCacheLock {
+    /// Short reason, safe to print.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NoToken => "no Vault token is available yet",
+            Self::WrongToken => {
+                "it was written with a different Vault token (for example before a new \
+                 `vault login`) or is damaged"
+            }
+            Self::Unreadable => "the file could not be read",
+            Self::Malformed => "its content is malformed",
+            Self::NewerFormat => "it was written by a newer version",
+        }
+    }
+
+    /// What `\vc` says, with the way out that fits the reason.
+    pub fn status_message(self) -> String {
+        match self {
+            Self::NoToken => "The Vault credential cache is not open yet: no Vault token is \
+                 known. It opens at the first vault:// connection."
+                .to_string(),
+            Self::WrongToken => "The Vault credential cache was written with a different Vault \
+                 token and was left untouched. The next vault:// connection starts a fresh \
+                 cache with the current token; \\vcc clears it now."
+                .to_string(),
+            other => format!(
+                "The Vault credential cache is unreadable ({}) and was left untouched \
+                 (\\vcc clears it).",
+                other.reason()
+            ),
+        }
+    }
+}
+
 /// Vault credential storage - stored in a separate encrypted file
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct VaultCredentialStorage {
     /// Runtime cache-read status, never serialized or exposed as a setting.
     /// A locked cache is never written: its ciphertext stays as it is.
     #[serde(skip)]
-    locked: bool,
+    lock: Option<VaultCacheLock>,
     /// Provenance of the lease metadata; absent (0) in files from before 1.0.
     #[serde(default)]
     pub lease_format: u8,
@@ -727,7 +780,7 @@ pub struct VaultCredentialStorage {
 impl Default for VaultCredentialStorage {
     fn default() -> Self {
         Self {
-            locked: false,
+            lock: None,
             lease_format: VAULT_LEASE_FORMAT,
             cached_credentials: HashMap::new(),
         }
@@ -739,12 +792,17 @@ impl VaultCredentialStorage {
     /// the token differs from the one it was written with, or the file is
     /// malformed or from a newer version. It is never modified in that state.
     pub fn is_locked(&self) -> bool {
-        self.locked
+        self.lock.is_some()
     }
 
-    fn locked() -> Self {
+    /// Why the cache is locked, if it is.
+    pub fn lock_reason(&self) -> Option<VaultCacheLock> {
+        self.lock
+    }
+
+    fn locked(lock: VaultCacheLock) -> Self {
         Self {
-            locked: true,
+            lock: Some(lock),
             ..Self::default()
         }
     }
@@ -775,10 +833,8 @@ fn parse_vault_storage(data: &[u8]) -> Result<Option<VaultCredentialStorage>, to
 enum VaultCacheRead {
     Missing,
     Loaded(VaultCredentialStorage),
-    /// Present but unusable now; `reason` is safe to log.
-    Locked {
-        reason: &'static str,
-    },
+    /// Present but unusable now.
+    Locked(VaultCacheLock),
 }
 
 /// Serializes the tests that read or write the real (test-isolated) Vault cache
@@ -1970,11 +2026,7 @@ impl Config {
         let encrypted = match fs::read(path) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return VaultCacheRead::Missing,
-            Err(_) => {
-                return VaultCacheRead::Locked {
-                    reason: "the file could not be read",
-                };
-            }
+            Err(_) => return VaultCacheRead::Locked(VaultCacheLock::Unreadable),
         };
         let decrypted = match vault_token {
             Some(token) => dbcrust_secrets::legacy::vault_encryption::decrypt_data_with_token(
@@ -1985,23 +2037,19 @@ impl Config {
         match decrypted {
             Ok(data) => match parse_vault_storage(&data) {
                 Ok(Some(storage)) => VaultCacheRead::Loaded(storage),
-                Ok(None) => VaultCacheRead::Locked {
-                    reason: "it was written by a newer version",
-                },
-                Err(_) => VaultCacheRead::Locked {
-                    reason: "its content is malformed",
-                },
+                Ok(None) => VaultCacheRead::Locked(VaultCacheLock::NewerFormat),
+                Err(_) => VaultCacheRead::Locked(VaultCacheLock::Malformed),
             },
             // A missing ambient token is expected when a lazy credential
             // process is configured: the cache is unlocked once it returns one
             Err(dbcrust_secrets::legacy::vault_encryption::EncryptionError::NoVaultToken) => {
-                VaultCacheRead::Locked {
-                    reason: "no Vault token is available yet",
-                }
+                VaultCacheRead::Locked(VaultCacheLock::NoToken)
             }
-            Err(_) => VaultCacheRead::Locked {
-                reason: "it was encrypted with a different Vault token or is corrupted",
-            },
+            // Too short to be a cache at all: not "another token"
+            Err(dbcrust_secrets::legacy::vault_encryption::EncryptionError::InvalidFormat) => {
+                VaultCacheRead::Locked(VaultCacheLock::Malformed)
+            }
+            Err(_) => VaultCacheRead::Locked(VaultCacheLock::WrongToken),
         }
     }
 
@@ -2014,9 +2062,9 @@ impl Config {
         match Self::read_vault_cache(path, vault_token) {
             VaultCacheRead::Missing => VaultCredentialStorage::default(),
             VaultCacheRead::Loaded(storage) => storage,
-            VaultCacheRead::Locked { reason } => {
-                debug!("Vault credential cache left untouched: {reason}");
-                VaultCredentialStorage::locked()
+            VaultCacheRead::Locked(lock) => {
+                debug!("Vault credential cache left untouched: {}", lock.reason());
+                VaultCredentialStorage::locked(lock)
             }
         }
     }
@@ -2036,12 +2084,13 @@ impl Config {
         storage: &VaultCredentialStorage,
         vault_token: Option<&str>,
     ) -> Result<(), Box<dyn Error>> {
-        if storage.locked {
-            return Err(
-                "the Vault credential cache is locked or unreadable and was left \
-                 untouched (use \\vcc to clear it)"
-                    .into(),
-            );
+        if let Some(lock) = storage.lock {
+            return Err(format!(
+                "the Vault credential cache is locked ({}) and was left untouched \
+                 (use \\vcc to clear it)",
+                lock.reason()
+            )
+            .into());
         }
         let path = Self::get_vault_credentials_path()?;
         if let Some(parent) = path.parent() {
@@ -4047,7 +4096,7 @@ impl Config {
             Err(error) => return Err(error.into()),
         }
         self.vault_credential_storage.cached_credentials.clear();
-        self.vault_credential_storage.locked = false;
+        self.vault_credential_storage.lock = None;
         Ok(())
     }
 
@@ -4091,12 +4140,13 @@ impl Config {
         credentials: CachedVaultCredentials,
         save: impl FnOnce(&VaultCredentialStorage) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
-        if self.vault_credential_storage.locked {
-            return Err(
-                "the Vault credential cache is locked or unreadable and was left \
-                 untouched (use \\vcc to clear it)"
-                    .into(),
-            );
+        if let Some(lock) = self.vault_credential_storage.lock {
+            return Err(format!(
+                "the Vault credential cache is locked ({}) and was left untouched \
+                 (use \\vcc to clear it)",
+                lock.reason()
+            )
+            .into());
         }
         let mut staged = self.vault_credential_storage.clone();
         staged
@@ -4134,6 +4184,25 @@ impl Config {
         self.vault_credential_storage.is_locked()
     }
 
+    /// Why the cache could not be read, if it could not.
+    pub fn vault_cache_lock(&self) -> Option<VaultCacheLock> {
+        self.vault_credential_storage.lock_reason()
+    }
+
+    /// The Vault token rotated: the file in place does not decrypt with the
+    /// token Vault has just accepted, so nothing in it can be used again.
+    /// Call this only **after** a request made with that token succeeded.
+    /// Starts an empty cache in memory (the file is replaced, atomically, by
+    /// the next write) and returns `true`; for every other lock reason (no
+    /// token, newer format, unreadable, malformed content) it does nothing.
+    pub fn start_fresh_vault_cache_after_token_change(&mut self) -> bool {
+        if self.vault_credential_storage.lock != Some(VaultCacheLock::WrongToken) {
+            return false;
+        }
+        self.vault_credential_storage = VaultCredentialStorage::default();
+        true
+    }
+
     /// Get all cached vault credentials (for display/debugging)
     pub fn list_cached_vault_credentials(&self) -> Vec<(String, &CachedVaultCredentials)> {
         self.vault_credential_storage
@@ -4150,14 +4219,17 @@ impl Config {
 
     /// Reload the encrypted Vault cache with an explicit token, but adopt it
     /// only if it could be read: a locked or unreadable cache leaves the
-    /// in-memory cache as it was. Returns whether it was adopted.
-    pub fn try_reload_vault_credentials_with_token(&mut self, vault_token: &str) -> bool {
+    /// in-memory cache as it was and says why.
+    pub fn try_reload_vault_credentials_with_token(
+        &mut self,
+        vault_token: &str,
+    ) -> Result<(), VaultCacheLock> {
         let loaded = Self::load_vault_credentials_with_optional_token(Some(vault_token));
-        if loaded.is_locked() {
-            return false;
+        if let Some(lock) = loaded.lock_reason() {
+            return Err(lock);
         }
         self.vault_credential_storage = loaded;
-        true
+        Ok(())
     }
 
     /// Unlock and reload the encrypted Vault cache with an explicit token.
@@ -7515,30 +7587,33 @@ role_name = "reader"
         ));
     }
 
-    /// An unreadable cache (wrong token, corrupt bytes, a newer format) is never
-    /// deleted, never rewritten, and reported as locked.
+    /// A cache that decrypts but cannot be used (newer format), or that is not
+    /// a cache at all, is never deleted, never rewritten, and reported as
+    /// locked with its reason.
     #[test]
     fn test_unreadable_vault_cache_is_kept_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("vault_credentials.enc");
 
-        let valid = encrypted_cache(LEGACY_CACHE, "token-A");
         let newer = encrypted_cache("lease_format = 2\n", "token-A");
-        let corrupt = b"not an encrypted cache".to_vec();
-        for (bytes, token) in [
-            (valid.clone(), "token-B"),
-            (newer.clone(), "token-A"),
-            (corrupt.clone(), "token-A"),
+        let malformed = encrypted_cache("this is = = not toml", "token-A");
+        let too_short = b"short".to_vec();
+        for (bytes, token, reason) in [
+            (newer, "token-A", VaultCacheLock::NewerFormat),
+            (malformed, "token-A", VaultCacheLock::Malformed),
+            (too_short, "token-A", VaultCacheLock::Malformed),
         ] {
             fs::write(&path, &bytes).unwrap();
             let storage = Config::load_vault_credentials_from(&path, Some(token));
-            assert!(storage.is_locked());
+            assert_eq!(storage.lock_reason(), Some(reason));
             assert!(storage.cached_credentials.is_empty());
             assert_eq!(fs::read(&path).unwrap(), bytes, "the file is not touched");
 
-            // ...and a locked cache refuses to be overwritten
+            // ...and a locked cache refuses to be overwritten, even after Vault
+            // accepted the token: only "another token" may start over
             let mut config = lease_config(0, 0.25);
             config.vault_credential_storage = storage;
+            assert!(!config.start_fresh_vault_cache_after_token_change());
             let (credentials, _) = lease_at(1000, true);
             let error = config
                 .cache_vault_credentials_with_token(
@@ -7555,6 +7630,56 @@ role_name = "reader"
         // Absent file: an empty, unlocked cache
         fs::remove_file(&path).unwrap();
         assert!(!Config::load_vault_credentials_from(&path, Some("token-A")).is_locked());
+    }
+
+    /// A file that does not decrypt with the token we hold is "another token"
+    /// (a new `vault login`). Reading keeps it; only after Vault accepted the
+    /// token may a fresh cache replace it, and nothing is written before that.
+    #[test]
+    fn test_other_token_cache_is_kept_until_the_token_is_accepted() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vault_credentials.enc");
+        let old = encrypted_cache(LEGACY_CACHE, "token-A");
+        fs::write(&path, &old).unwrap();
+
+        let storage = Config::load_vault_credentials_from(&path, Some("token-B"));
+        assert_eq!(storage.lock_reason(), Some(VaultCacheLock::WrongToken));
+        assert_eq!(fs::read(&path).unwrap(), old, "reading never touches it");
+
+        // Locked until the caller says Vault accepted the token
+        let mut config = lease_config(0, 0.25);
+        config.vault_credential_storage = storage;
+        let (credentials, _) = lease_at(1000, true);
+        assert!(
+            config
+                .cache_vault_credentials_with_token(
+                    "database",
+                    "orders",
+                    "reader",
+                    credentials.clone(),
+                    "token-B",
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), old);
+
+        assert!(config.start_fresh_vault_cache_after_token_change());
+        assert!(!config.vault_cache_is_locked());
+        assert_eq!(fs::read(&path).unwrap(), old, "still nothing written");
+        config
+            .cache_vault_credentials_with_token(
+                "database",
+                "orders",
+                "reader",
+                credentials,
+                "token-B",
+            )
+            .unwrap();
+        let fresh = Config::load_vault_credentials_from(&path, Some("token-B"));
+        assert!(!fresh.is_locked());
+        assert_eq!(fresh.cached_credentials.len(), 1);
+        // The old token's file is gone for good
+        assert!(Config::load_vault_credentials_from(&path, Some("token-A")).is_locked());
     }
 
     // Helper to create a CachedVaultCredentials for testing

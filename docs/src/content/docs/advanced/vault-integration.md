@@ -180,7 +180,7 @@ DBCrust intelligently caches Vault credentials to improve performance and reduce
 3. **Storage**: Cached in `~/.config/dbcrust/vault_credentials.enc` (written atomically, mode `0600`)
 4. **Reuse**: Subsequent connections reuse the cached credentials while the server's lease is valid, has at least `vault_cache_min_ttl_seconds` left and, for renewable leases, is not due for renewal. The expiry is never extended.
 5. **Renewal**: A renewable lease with less than `vault_cache_renewal_threshold` of its duration left is replaced by **fresh credentials at the next connection**. DBCrust sends no renewal request and runs no background worker; a failing request is an error, never a stale fallback.
-6. **Security**: Cache is tied to your Vault token - invalid if token changes. An unreadable cache (other token, corruption, newer version) is left untouched, never deleted or overwritten; use `\vcc` to clear it.
+6. **Security**: The cache file is encrypted with a key derived from your Vault token. After a new `vault login` (or with a credential process that returns a new token each run) the old file no longer opens; the next `vault://` connection that Vault accepts starts a fresh cache and replaces the file, so only the old entries are lost. Any other unreadable cache (a newer version's file, malformed content, an I/O error) is left untouched, never deleted or overwritten; use `\vcc` to clear it. `\vcr <role>` cannot select from a cache the current token cannot open and says so.
 
 Caches written by older versions kept lease ids and TTLs DBCrust had made up. Those entries stay listed (`\vc`) but are treated as expired and are replaced on demand by a real lease.
 

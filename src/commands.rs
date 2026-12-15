@@ -2401,12 +2401,8 @@ impl CommandExecutor for Command {
                 }
 
                 let cached_creds = config.list_cached_vault_credentials();
-                if config.vault_cache_is_locked() {
-                    Ok(CommandResult::Output(
-                        "The Vault credential cache is locked or unreadable and was left untouched \
-                         (it opens with the Vault token it was saved with; \\vcc clears it)."
-                            .to_string(),
-                    ))
+                if let Some(lock) = config.vault_cache_lock() {
+                    Ok(CommandResult::Output(lock.status_message()))
                 } else if cached_creds.is_empty() {
                     Ok(CommandResult::Output(
                         "No vault credentials cached.".to_string(),

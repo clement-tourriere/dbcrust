@@ -954,6 +954,16 @@ pub async fn get_dynamic_credentials_with_caching_with_auth(
             (mount_path, db_config_name, role_name),
         ) {
             Ok(record) => {
+                // Vault has just accepted this token. If the cache on disk does
+                // not decrypt with it, the token rotated (a new `vault login`, a
+                // credential process minting one per run): nothing in the old
+                // file can be read again, so start a fresh cache and let this
+                // write replace the file. Any other reason the cache is locked
+                // (no token, newer format, unreadable, malformed) keeps the file
+                // and the write is refused below.
+                if config.start_fresh_vault_cache_after_token_change() {
+                    debug!("Vault cache was written with another token: starting a fresh one");
+                }
                 if let Err(e) = config.cache_vault_credentials_with_token(
                     mount_path,
                     db_config_name,
@@ -1138,6 +1148,23 @@ where
     ))
 }
 
+/// Why `\vcr <role>` cannot select from the cache.
+fn unreadable_cache_message(lock: crate::config::VaultCacheLock) -> String {
+    match lock {
+        // No record can be read to select from; a connection starts anew
+        crate::config::VaultCacheLock::WrongToken => "the Vault credential cache was written \
+            with a different Vault token (for example before a new `vault login`), so none of \
+            its roles can be read and there is nothing to refresh. Connect with vault:// to \
+            start a fresh cache with the current token, or clear it with \\vcc"
+            .to_string(),
+        other => format!(
+            "the Vault credential cache is unreadable ({}) and was left untouched (\\vcc \
+             clears it)",
+            other.reason()
+        ),
+    }
+}
+
 /// `\vcr <role>`: force fresh credentials for one cached role and store them,
 /// leaving every other cache entry (even expired ones) as it is.
 ///
@@ -1165,11 +1192,8 @@ pub async fn refresh_cached_role(
     .await
     .map_err(|e| format!("Vault authentication failed: {e}"))?;
 
-    if !config.try_reload_vault_credentials_with_token(auth.token()) {
-        return Err(
-            "the Vault credential cache is locked or unreadable with this Vault token and was left untouched (\\vcc clears it)"
-                .to_string(),
-        );
+    if let Err(lock) = config.try_reload_vault_credentials_with_token(auth.token()) {
+        return Err(unreadable_cache_message(lock));
     }
     refresh_selected_role(
         config,
@@ -2469,7 +2493,11 @@ mod tests {
 
         // A fresh process view of the file, with the same token
         let mut reloaded = fresh_config();
-        assert!(reloaded.try_reload_vault_credentials_with_token(TOKEN));
+        assert!(
+            reloaded
+                .try_reload_vault_credentials_with_token(TOKEN)
+                .is_ok()
+        );
         assert_eq!(
             reloaded
                 .cached_vault_credentials_entry("database/orders/reader")
@@ -2487,15 +2515,235 @@ mod tests {
 
         // Another token cannot read it, and refuses to overwrite it
         let mut other = fresh_config();
-        assert!(!other.try_reload_vault_credentials_with_token("hvs.other"));
+        assert_eq!(
+            other.try_reload_vault_credentials_with_token("hvs.other"),
+            Err(crate::config::VaultCacheLock::WrongToken)
+        );
         assert!(other.list_cached_vault_credentials().is_empty());
         let on_disk =
             std::fs::read(crate::config::Config::get_vault_credentials_path().unwrap()).unwrap();
-        assert!(reloaded.try_reload_vault_credentials_with_token(TOKEN));
+        assert!(
+            reloaded
+                .try_reload_vault_credentials_with_token(TOKEN)
+                .is_ok()
+        );
         assert_eq!(
             on_disk,
             std::fs::read(crate::config::Config::get_vault_credentials_path().unwrap()).unwrap()
         );
         config.clear_vault_credentials().unwrap();
+    }
+
+    // -- token rotation -----------------------------------------------------
+
+    fn write_cache_with(token: &str, role: &str) -> Vec<u8> {
+        let mut config = fresh_config();
+        config.insert_vault_credentials_for_test(cached(
+            "database",
+            "orders",
+            role,
+            "database/creds/old/lease",
+            chrono::Utc::now(),
+            3600,
+        ));
+        let storage = {
+            let mut sink = None;
+            config
+                .replace_cached_vault_credentials_with(
+                    &format!("database/orders/{role}"),
+                    cached(
+                        "database",
+                        "orders",
+                        role,
+                        "database/creds/old/lease",
+                        chrono::Utc::now(),
+                        3600,
+                    ),
+                    |staged| {
+                        sink = Some(staged.clone());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            sink.unwrap()
+        };
+        crate::config::Config::save_vault_storage_with_token(&storage, token).unwrap();
+        std::fs::read(crate::config::Config::get_vault_credentials_path().unwrap()).unwrap()
+    }
+
+    fn cache_bytes() -> Vec<u8> {
+        std::fs::read(crate::config::Config::get_vault_credentials_path().unwrap()).unwrap()
+    }
+
+    /// After a new `vault login` the old file no longer decrypts. The next
+    /// connection issues one lease, starts a fresh cache with the new token and
+    /// the one after that is a cache hit.
+    #[allow(clippy::await_holding_lock)] // serializes the one real cache file
+    #[tokio::test]
+    async fn test_rotated_token_starts_a_fresh_cache_then_hits_it() {
+        let _guard = crate::config::VAULT_CACHE_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut config = fresh_config();
+        config.clear_vault_credentials().unwrap();
+        let old_file = write_cache_with("hvs.previous-login", "writer");
+        let (addr, hits) = fake_vault(
+            200,
+            creds_body(
+                r#","lease_id":"database/creds/reader/new","lease_duration":3600,"renewable":true"#,
+            ),
+        )
+        .await;
+        let auth = loopback_auth(&addr);
+
+        for expected_hits in [1, 1] {
+            let (_, info) = get_dynamic_credentials_with_caching_with_auth(
+                "database",
+                "orders",
+                "reader",
+                &mut config,
+                &auth,
+            )
+            .await
+            .unwrap();
+            assert_eq!(info.lease_id, "database/creds/reader/new");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                expected_hits,
+                "one lease, then a hit"
+            );
+        }
+        let new_file = cache_bytes();
+        assert_ne!(new_file, old_file, "the file was replaced");
+        let mut reread = fresh_config();
+        assert!(
+            reread
+                .try_reload_vault_credentials_with_token(TOKEN)
+                .is_ok()
+        );
+        assert!(
+            reread
+                .cached_vault_credentials_entry("database/orders/reader")
+                .is_some()
+        );
+        assert!(
+            reread
+                .cached_vault_credentials_entry("database/orders/writer")
+                .is_none(),
+            "the old token's entries are gone with the old file"
+        );
+        config.clear_vault_credentials().unwrap();
+    }
+
+    /// If Vault rejects the request the old file is not touched, and the next
+    /// attempt (with a Vault that works) still finds it as it was.
+    #[allow(clippy::await_holding_lock)] // serializes the one real cache file
+    #[tokio::test]
+    async fn test_failed_request_leaves_a_rotated_cache_file_alone() {
+        let _guard = crate::config::VAULT_CACHE_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut config = fresh_config();
+        config.clear_vault_credentials().unwrap();
+        let old_file = write_cache_with("hvs.previous-login", "writer");
+        let (addr, hits) = fake_vault(403, r#"{"errors":["permission denied"]}"#.to_string()).await;
+
+        let result = get_dynamic_credentials_with_caching_with_auth(
+            "database",
+            "orders",
+            "reader",
+            &mut config,
+            &loopback_auth(&addr),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache_bytes(),
+            old_file,
+            "a rejected token never replaces the file"
+        );
+        assert_eq!(
+            config.vault_cache_lock(),
+            Some(crate::config::VaultCacheLock::WrongToken)
+        );
+        config.clear_vault_credentials().unwrap();
+    }
+
+    /// The rotation shortcut is for "does not decrypt" only: a newer-format file
+    /// (right token) and an unparsable one are kept and the write is refused,
+    /// while the connection itself still gets its credentials.
+    #[allow(clippy::await_holding_lock)] // serializes the one real cache file
+    #[tokio::test]
+    async fn test_other_lock_reasons_are_never_replaced() {
+        let _guard = crate::config::VAULT_CACHE_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = crate::config::Config::get_vault_credentials_path().unwrap();
+        let encrypt = |plain: &str| {
+            dbcrust_secrets::legacy::vault_encryption::encrypt_data_with_token(
+                plain.as_bytes(),
+                TOKEN,
+            )
+            .unwrap()
+        };
+        let cases = [
+            ("newer format", encrypt("lease_format = 2\n")),
+            ("malformed content", encrypt("this is = = not toml")),
+            ("too short to be a cache", b"short".to_vec()),
+        ];
+        let (addr, _) = fake_vault(
+            200,
+            creds_body(
+                r#","lease_id":"database/creds/reader/x","lease_duration":3600,"renewable":true"#,
+            ),
+        )
+        .await;
+        for (name, bytes) in cases {
+            let mut config = fresh_config();
+            config.clear_vault_credentials().unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let (creds, _) = get_dynamic_credentials_with_caching_with_auth(
+                "database",
+                "orders",
+                "reader",
+                &mut config,
+                &loopback_auth(&addr),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the connection must still work: {e}"));
+            assert_eq!(creds.username, "v-reader");
+            assert_eq!(cache_bytes(), bytes, "{name}: the file must stay as it was");
+            assert!(config.vault_cache_is_locked(), "{name}");
+        }
+        fresh_config().clear_vault_credentials().unwrap();
+    }
+
+    #[test]
+    fn test_vcr_explains_an_unreadable_cache_without_inventing_a_selection() {
+        use crate::config::VaultCacheLock::*;
+        let rotated = unreadable_cache_message(WrongToken);
+        assert!(
+            rotated.contains("different Vault token") && rotated.contains("vault://"),
+            "{rotated}"
+        );
+        for other in [Unreadable, Malformed, NewerFormat, NoToken] {
+            let text = unreadable_cache_message(other);
+            assert!(
+                text.contains(other.reason()) && text.contains("left untouched"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_status_message_matches_the_reason() {
+        use crate::config::VaultCacheLock::*;
+        // No token known yet: no advice to clear anything
+        let waiting = NoToken.status_message();
+        assert!(!waiting.contains("vcc"), "{waiting}");
+        assert!(waiting.contains("no Vault token"), "{waiting}");
+        assert!(WrongToken.status_message().contains("vcc"));
+        assert!(Malformed.status_message().contains("vcc"));
     }
 }
