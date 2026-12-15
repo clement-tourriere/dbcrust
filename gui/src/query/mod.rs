@@ -15,7 +15,7 @@ use crate::prefs::Prefs;
 use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
 use dbcrust_gui_core::gui_state::DraftTarget;
 use dbcrust_gui_core::statements::{SplitConfig, StatementIndex};
-use dbcrust_gui_core::store::ConfigStore;
+use dbcrust_gui_core::store::{ConfigStore, SavedQuery};
 use dbcrust_gui_core::types::{ExplainRaw, ResultSet};
 use dbcrust_gui_core::{ConnectionId, DatabaseType, GuiError, RequestId, TabId};
 use rune::{Cx, El, TextEdit, col};
@@ -91,6 +91,8 @@ pub enum Outcome {
 pub struct Failure {
     pub error: GuiError,
     pub sql: String,
+    /// The saved query `sql` was filled in from, when it was a call.
+    pub saved: Option<String>,
 }
 
 /// What the results panel shows.
@@ -146,7 +148,7 @@ pub struct QueryTab {
     pub saving: u64,
     /// Where the newest save still being written goes.
     pending_save: Option<SaveTarget>,
-    index: RefCell<Option<Arc<StatementIndex>>>,
+    index: RefCell<Option<(Arc<StatementIndex>, Arc<Vec<SavedQuery>>)>>,
     /// The editor's colours and line numbers, for the text of `index`.
     pub(crate) drawing: RefCell<Option<std::rc::Rc<editor::Drawing>>>,
 }
@@ -228,16 +230,29 @@ impl QueryTab {
         (line, col)
     }
 
-    /// The statement index of the current text (cached per text and split).
-    pub fn index(&self, config: SplitConfig) -> Arc<StatementIndex> {
+    /// The statement index of the current text (cached per text, split and
+    /// list of callable saved queries: a paragraph that is a call stays a
+    /// statement of its own).
+    pub fn index(
+        &self,
+        config: SplitConfig,
+        callable: &Arc<Vec<SavedQuery>>,
+    ) -> Arc<StatementIndex> {
         // Comparing is cheaper than hashing, and cannot collide.
-        if let Some(index) = &*self.index.borrow() {
-            if index.config() == config && index.text() == self.editor.text {
+        if let Some((index, known)) = &*self.index.borrow() {
+            if index.config() == config
+                && index.text() == self.editor.text
+                && Arc::ptr_eq(known, callable)
+            {
                 return index.clone();
             }
         }
-        let index = Arc::new(StatementIndex::new(&self.editor.text, config));
-        *self.index.borrow_mut() = Some(index.clone());
+        let index = Arc::new(StatementIndex::with_calls(
+            Arc::from(self.editor.text.as_str()),
+            config,
+            callable,
+        ));
+        *self.index.borrow_mut() = Some((index.clone(), callable.clone()));
         index
     }
 
@@ -348,6 +363,21 @@ pub fn split_config(s: &App, q: &QueryTab) -> SplitConfig {
     )
 }
 
+/// The saved queries a call in this tab can name: its connection's session,
+/// engine and the global ones. The same `Arc` until the catalogue changes.
+pub fn callable(s: &App, q: &QueryTab) -> Arc<Vec<SavedQuery>> {
+    let summary = q.conn.and_then(|c| s.conn(c)).map(|c| &c.summary);
+    s.store.callable_queries(
+        summary.map(|s| &s.db_type),
+        summary.and_then(|s| s.query_scope.as_deref()),
+    )
+}
+
+/// The statements of a tab's text for its connection.
+pub fn index_of(s: &App, q: &QueryTab) -> Arc<StatementIndex> {
+    q.index(split_config(s, q), &callable(s, q))
+}
+
 pub fn db_type(s: &App, q: &QueryTab) -> Option<DatabaseType> {
     q.conn
         .and_then(|c| s.conn(c))
@@ -363,7 +393,12 @@ pub fn format_sql(s: &mut App, tab: TabId) {
     let (range, formatted) = if sel.is_empty() {
         (
             0..q.text().len(),
-            dbcrust_gui_core::sql_format::format_script(q.text(), backslash, config),
+            dbcrust_gui_core::sql_format::format_script(
+                q.text(),
+                backslash,
+                config,
+                &callable(s, q),
+            ),
         )
     } else {
         (

@@ -140,7 +140,7 @@ Each query tab is bound to a connection (pick it in the toolbar). The editor has
 - **Cancel** really cancels on PostgreSQL, server-side; other engines stop waiting for the result, and the app says the server may still finish the statement.
 - **Run all** shows one result tab per statement, and stops at the first error.
 - **History** keeps every run of the session (time, duration, row count, outcome); click an entry to load it back.
-- **Saved queries** are the CLI's named queries (`named_queries.toml`), global or scoped to an engine or a session. The toolbar's saved queries menu opens one in an empty tab, bound to it, or inserts it at the caret; `⇧⌘S` saves the tab as a new one, or only the selected text when there is a selection. A tab opened from a saved query or a `.sql` file saves back to it with `⌘S`; *Save to a .sql file…* is under the toolbar's **More** menu. A dot on the tab marks unsaved changes.
+- **Saved queries** are the CLI's named queries (`named_queries.toml`), global or scoped to an engine or a session. Using one never binds a tab: the toolbar's saved queries menu and the palette put its **call** (`name `, for a query with parameters) or its SQL (without) on a line of its own in the editor; *Edit saved query…* in the palette (or *Open in new tab* in Settings) opens it in a new tab marked *Editing “name”*, and only that tab saves back to it with `⌘S`; `⇧⌘S` saves the tab as a new one, or only the selected text when there is a selection. A tab opened from a saved query or a `.sql` file saves back to it with `⌘S`; *Save to a .sql file…* is under the toolbar's **More** menu. A dot on the tab marks unsaved changes.
 - **Drafts are saved automatically** and restored on the next launch, still bound to their file or saved query (turn this off in **Settings → General**). A restored tab binds to its connection again as soon as you connect to it.
 - **Tabs name their connection** (accent dot and name), so two tabs on different databases never look alike; a tab without one says *No connection*. Hover a tab for its connection and whether it is modified.
 - **Rename a tab**: double-click its title, press `F2`, or right-click → *Rename tab*. `↵` keeps the name, `Esc` cancels. Renaming only changes the tab's label; `⌘S` still saves to the same file or saved query. The same menu has *Close other tabs* and *Close tabs to the right*, which ask before they cancel a running query.
@@ -221,6 +221,17 @@ Changes apply as you make them and are written to `config.toml` a moment later, 
 ### Saved queries
 
 The **Saved queries** page (*Manage saved queries…* in the command palette or at the bottom of a query tab's saved queries menu) lists global, per-engine and per-session queries together. Search names, SQL and descriptions, filter the list by scope, and edit a query's name, scope, description and SQL, with the parameters it takes (`$1`, `$2`, `$*`). **New saved query** starts one and **Duplicate** copies the one in the editor. **Save changes** (or `⌘S`) refuses to overwrite another query of the same name and scope; renaming keeps the creation date. Moving to another query with unsaved edits asks first. **Open in new tab** opens the SQL as edited in a query tab that saves back to the query, on a connection the query's scope covers, and **Delete…** asks first: a saved query is removed for every connection, in the app and the command line (`\n name`).
+
+#### Calling a saved query
+
+A saved query runs by name, written as in the command line: `name arg1 "arg 2"`. Run it like any statement (`⌘↵`); the saved SQL is filled in with the arguments and sent through the normal path, so the read-only guard, the history and the results all see the SQL that ran, never the call. The statement's Run hint says *saved query*.
+
+- **Completion** offers saved queries where a statement starts, after the keywords you are typing; accepting one inserts `name ` and leaves the caret where the first argument goes. A card beside the list shows the highlighted query's parameters, scope and SQL; under the caret, while you write the arguments, it shows which one you are on (`Esc` hides it).
+- A call is a statement of its own: put a blank line or `;` between it and other SQL. With *Run all*, one call that cannot run (wrong number of arguments) stops the whole batch before anything is sent, and *Explain* works on a call that expands to one statement.
+- A saved query of a session is callable only on that session's connections, one of an engine only on that engine, a global one anywhere; the most specific wins when names collide. A name that is also the first word of SQL (`select`, `show`, …) is always SQL.
+- *Format* leaves a call as written.
+
+![A saved query called with arguments](/dbcrust/screenshots/gui-saved-call.png)
 
 Saved queries are stored in `named_queries.toml`. Unscoped queries from an older `config.toml` move there as global queries the next time DBCrust starts.
 

@@ -260,6 +260,12 @@ pub fn error_copy(e: &GuiError) -> ErrorCopy {
             icon: &icons::CIRCLE_X,
             tone: Tone::Failure,
         },
+        GuiError::SavedQuery(_) => ErrorCopy {
+            title: "Saved query not run".into(),
+            note: None,
+            icon: &icons::BOOKMARK,
+            tone: Tone::Blocked,
+        },
         GuiError::Unsupported(_) => ErrorCopy {
             title: "Not available for this database".into(),
             note: None,
@@ -292,7 +298,27 @@ fn preview_sql(sql: &str, lines: usize) -> String {
     out.join("\n")
 }
 
-fn failure_page(_s: &App, tab: TabId, f: &Failure, k: &Kit) -> El {
+/// A tab bound to a saved query that has parameters runs it as written: the
+/// error is likely `$1` itself, so say how to run it with values.
+fn bound_note(s: &App, tab: TabId, f: &Failure) -> Option<String> {
+    if !matches!(f.error, GuiError::Query(_)) {
+        return None;
+    }
+    let q = s.query(tab)?;
+    let super::SaveTarget::Saved { name, .. } = q.target.as_ref()? else {
+        return None;
+    };
+    let signature =
+        dbcrust_gui_core::dbcrust_core::named_query::Signature::of(q.saved_text.as_deref()?);
+    signature.has_parameters().then(|| {
+        format!(
+            "This tab runs the saved query as written. To run it with values, call it by name: {name} {}",
+            signature.hint()
+        )
+    })
+}
+
+fn failure_page(s: &App, tab: TabId, f: &Failure, k: &Kit) -> El {
     let c = &k.c;
     let copy = error_copy(&f.error);
     let (ink, fill, _) = tone_colors(k, copy.tone);
@@ -309,6 +335,9 @@ fn failure_page(_s: &App, tab: TabId, f: &Failure, k: &Kit) -> El {
             ),
     );
     if let Some(note) = copy.note {
+        card = card.child(text(note).font(k.ty.ui).color(c.text_muted).wrap());
+    }
+    if let Some(note) = bound_note(s, tab, f) {
         card = card.child(text(note).font(k.ty.ui).color(c.text_muted).wrap());
     }
     let show_message = !matches!(f.error, GuiError::Cancelled { .. } | GuiError::Disconnected);
@@ -342,7 +371,14 @@ fn failure_page(_s: &App, tab: TabId, f: &Failure, k: &Kit) -> El {
         card = card.child(
             col()
                 .gap(6.0)
-                .child(widgets::eyebrow(k, "Statement", None))
+                .child(widgets::eyebrow(
+                    k,
+                    &match &f.saved {
+                        Some(name) => format!("Statement · saved query “{name}”"),
+                        None => "Statement".to_string(),
+                    },
+                    None,
+                ))
                 .child(
                     text(preview_sql(&f.sql, 12))
                         .font(TextStyle {

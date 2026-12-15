@@ -38,6 +38,8 @@ mod editor_tests;
 #[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
+mod saved_tests;
+#[cfg(test)]
 mod test_util;
 #[cfg(test)]
 mod tests;

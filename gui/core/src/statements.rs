@@ -19,9 +19,11 @@
 //! belongs to the first, and trailing comments of the document to the last.
 
 use crate::gui_state::StatementSeparators;
+use crate::store::SavedQuery;
 use dbcrust_core::database::DatabaseType;
+use dbcrust_core::named_query;
 pub use dbcrust_core::sql_buffer::{Boundary, SplitMode, SqlDialect, StatementSpan};
-use dbcrust_core::sql_buffer::{has_blank_line_separator, split_statement_spans_with};
+use dbcrust_core::sql_buffer::{has_blank_line_separator, split_statement_spans_calls};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -115,10 +117,24 @@ impl StatementIndex {
     /// [`Self::new`] over text the caller already owns (a snapshot of the
     /// editor taken off the UI thread): the text is not copied again.
     pub fn from_shared(text: Arc<str>, config: SplitConfig) -> Self {
+        Self::build(text, config, &|_| false)
+    }
+
+    /// [`Self::new`] where a blank-line-separated piece may also be a call of
+    /// one of `callable` (see [`calls`](crate::calls)): `select 1` and
+    /// `table_size users` on paragraphs of their own are two statements.
+    pub fn with_calls(text: Arc<str>, config: SplitConfig, callable: &[SavedQuery]) -> Self {
+        let known = |name: &str| callable.iter().any(|q| q.name == name);
+        Self::build(text, config, &|piece| {
+            named_query::parse_call_block(piece, &known).is_some()
+        })
+    }
+
+    fn build(text: Arc<str>, config: SplitConfig, is_call: &dyn Fn(&str) -> bool) -> Self {
         let spans = if config.unsplit {
             Vec::new()
         } else {
-            split_statement_spans_with(&text, config.mode)
+            split_statement_spans_calls(&text, config.mode, is_call)
         };
         let single_with_blank_line = matches!(spans.as_slice(), [only] if has_blank_line_separator(&text[only.range.clone()]));
         Self {

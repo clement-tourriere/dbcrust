@@ -372,21 +372,62 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
     );
 }
 
-/// A saved query picked from the toolbar: load it into a blank editor (and
-/// bind the tab to it), or insert it at the caret.
-pub fn apply_named_query(s: &mut App, tab: TabId, key: &str, name: &str, sql: &str) {
-    let Some(q) = s.query_mut(tab) else { return };
-    if q.text().trim().is_empty() {
-        q.set_text(sql.to_string());
-        q.title = name.to_string();
-        q.target = Some(SaveTarget::Saved {
-            key: key.to_string(),
-            name: name.to_string(),
-        });
-        q.saved_text = Some(sql.to_string());
+/// Put a saved query in the editor to run it: its call when it has parameters
+/// (`name ` with the caret after it), its SQL otherwise. Never binds the tab:
+/// ⌘S keeps saving the tab where it was bound, and a saved query is edited
+/// only by [`crate::settings::saved_queries::edit_saved_query`].
+pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
+    let Some(saved) = s.store.saved_query(key) else {
+        s.notices.warning(
+            "That saved query is gone",
+            "It was deleted or renamed since the list was drawn.",
+        );
+        return;
+    };
+    let call = if dbcrust_gui_core::dbcrust_core::named_query::Signature::of(&saved.query)
+        .has_parameters()
+    {
+        format!("{} ", saved.name)
     } else {
-        q.editor.insert(&format!("{sql}\n"));
+        saved.query.clone()
+    };
+    let Some(q) = s.query_mut(tab) else { return };
+    let text = q.editor.text.clone();
+    if text.trim().is_empty() {
+        let end = call.len();
+        q.set_text(call);
+        q.editor.set_caret(end);
+    } else {
+        // On a line of its own, with a blank line on each side that has
+        // text: a call is a statement of its own whichever way the buffer
+        // splits.
+        let caret = q.editor.focus.min(text.len());
+        let line_start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[caret..].find('\n').map_or(text.len(), |i| caret + i);
+        let at = if text[line_start..line_end].trim().is_empty() {
+            line_start
+        } else {
+            line_end
+        };
+        let (prefix, suffix) = text.split_at(at);
+        let trailing = prefix.len() - prefix.trim_end_matches('\n').len();
+        let leading = suffix.len() - suffix.trim_start_matches('\n').len();
+        let mut insert = String::new();
+        if !prefix.is_empty() {
+            insert.push_str(&"\n".repeat(2usize.saturating_sub(trailing)));
+        }
+        insert.push_str(&call);
+        let caret_after = at + insert.len();
+        if !suffix.trim().is_empty() {
+            insert.push_str(&"\n".repeat(2usize.saturating_sub(leading)));
+        }
+        q.editor.set_selection(at, at);
+        q.editor.insert(&insert);
+        q.editor.set_caret(caret_after);
     }
+    q.editor.focused = true;
+    q.completion.close();
+    q.completion.hint_hidden_for = None;
 }
 
 /// Show a file in the system file manager.

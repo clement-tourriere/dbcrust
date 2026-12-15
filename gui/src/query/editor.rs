@@ -115,8 +115,7 @@ pub fn view(
     let surfaces = theme::surfaces(k);
 
     let mut spans: Vec<Span> = Vec::new();
-    let config = super::split_config(s, q);
-    let index = q.index(config);
+    let index = super::index_of(s, q);
     if index.statements().len() > 1 {
         if let Some(range) = index.highlight(q.selection()) {
             spans.push(Span::new(range.start, range.end).bg(surfaces.statement, 1.0));
@@ -309,7 +308,8 @@ fn key(s: &mut App, tab: TabId, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
             }
-            false
+            // The argument hint of a saved query hides first.
+            completion::hide_hint(s, tab)
         }
         _ => false,
     }

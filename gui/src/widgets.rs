@@ -95,6 +95,31 @@ pub fn read_only_chip(k: &Kit) -> El {
         .help("Statements that change data are blocked")
 }
 
+/// A bookmark and `Editing “name”`: the tab is bound to a saved query and
+/// ⌘S updates it.
+pub fn editing_chip(k: &Kit, name: &str) -> El {
+    let c = &k.c;
+    row()
+        .key("editing-chip")
+        .h(18.0)
+        .px(6.0)
+        .gap(4.0)
+        .radius(4.0)
+        .fill(c.layer_02)
+        .center_y()
+        .child(icon(&icons::BOOKMARK, 11.0).color(c.icon_muted))
+        .child(
+            text(format!("Editing “{name}”"))
+                .font(k.ty.text_xsmall_medium)
+                .color(c.text_muted)
+                .truncate()
+                .max_w(220.0),
+        )
+        .help(format!(
+            "Save (⌘S) updates the saved query “{name}”. Parameters ($1, $*, $@) are filled in only when it is called by name."
+        ))
+}
+
 /// A key hint: `["⌘", "↵"]` as key caps.
 pub fn keys(k: &Kit, keys: &[&str]) -> El {
     rune_kit::Keybind::new(keys).build(k)

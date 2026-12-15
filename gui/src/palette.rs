@@ -7,6 +7,7 @@ use crate::commands::Command;
 use crate::icons;
 use crate::tabs::TabKind;
 use crate::widgets;
+use dbcrust_gui_core::dbcrust_core::named_query::Signature;
 use dbcrust_gui_core::types::TableEntry;
 use dbcrust_gui_core::{ConnectionId, TabId};
 use rune::{
@@ -47,11 +48,13 @@ enum Action {
     Session(String),
     Recent(String),
     Table(ConnectionId, TableEntry),
+    /// Put the saved query in the editor to run it.
     Saved {
         conn: Option<ConnectionId>,
-        name: String,
-        sql: String,
+        key: String,
     },
+    /// Open the saved query to change it.
+    EditSaved(String),
 }
 
 struct Item {
@@ -174,21 +177,43 @@ fn items(s: &App, mode: Mode, typed: bool) -> Vec<Item> {
         });
     }
     if let Some(l) = s.active() {
-        for nq in s.store.named_queries(Some(&l.summary.db_type)) {
+        let callable = s
+            .store
+            .callable_queries(Some(&l.summary.db_type), l.summary.query_scope.as_deref());
+        for nq in callable.iter() {
+            let hint = Signature::of(&nq.query).hint();
+            let scope = dbcrust_gui_core::store::scope_label(&nq.scope);
             out.push(Item {
                 group: "Saved queries",
                 label: nq.name.clone(),
-                detail: nq.scope_label.clone(),
+                detail: if hint.is_empty() {
+                    scope.clone()
+                } else {
+                    format!("{scope} · {hint}")
+                },
                 keywords: nq.query.clone(),
                 icon: &icons::BOOKMARK,
                 shortcut: None,
                 enabled: true,
                 action: Action::Saved {
                     conn: Some(l.id),
-                    name: nq.name,
-                    sql: nq.query,
+                    key: nq.key.clone(),
                 },
             });
+            // Changing one is a separate, explicit choice: only offered once
+            // something is typed.
+            if typed {
+                out.push(Item {
+                    group: "Saved queries",
+                    label: format!("Edit saved query “{}”", nq.name),
+                    detail: scope,
+                    keywords: nq.query.clone(),
+                    icon: &icons::PENCIL,
+                    shortcut: None,
+                    enabled: true,
+                    action: Action::EditSaved(nq.key.clone()),
+                });
+            }
         }
     }
     out
@@ -376,9 +401,15 @@ fn run(s: &mut App, action: Action, tx: &mut Tx) {
         }
         Action::Recent(url) => crate::home::connect_recent(s, &url),
         Action::Table(conn, t) => crate::tabs::open_table(s, conn, t),
-        Action::Saved { conn, name, sql } => {
-            crate::tabs::open_query(s, conn, Some(name), sql);
+        Action::Saved { conn, key } => {
+            // In the query tab that is open, else in a new one.
+            let tab = match s.query(s.active_tab) {
+                Some(_) => s.active_tab,
+                None => crate::tabs::open_query(s, conn, None, String::new()),
+            };
+            crate::files::use_saved_query(s, tab, &key);
         }
+        Action::EditSaved(key) => crate::settings::saved_queries::edit_saved_query(s, &key),
     }
 }
 
@@ -650,6 +681,7 @@ mod tests {
             label: "shop".into(),
             session_name: None,
             read_only: false,
+            query_scope: None,
         };
         let id = crate::conns::register(&mut s, None, summary, None, None);
         let tables = (0..5_000)

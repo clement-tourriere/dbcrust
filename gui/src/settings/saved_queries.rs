@@ -173,7 +173,7 @@ fn next_draft_id() -> u64 {
 }
 
 /// "Global", "PostgreSQL", "Session prod".
-fn scope_chip(scope: &NamedQueryScope) -> String {
+pub(crate) fn scope_chip(scope: &NamedQueryScope) -> String {
     let label = scope_label(scope);
     let mut c = label.chars();
     match c.next() {
@@ -946,6 +946,25 @@ pub fn open_in_tab(s: &mut App, key: &str) {
         .filter(|d| d.key.as_deref() == Some(key));
     let sql = edited.map_or_else(|| q.query.clone(), |d| d.sql.text.clone());
     let scope = edited.map_or_else(|| q.scope.clone(), |d| d.scope.clone());
+    open_bound(s, &q, sql, scope);
+}
+
+/// Edit a saved query: a new tab holding its SQL as written, marked as
+/// editing it (⌘S updates it). The way to change one from the editor, the
+/// palette or the bookmark menu; using a saved query never binds a tab.
+pub fn edit_saved_query(s: &mut App, key: &str) {
+    let Some(q) = s.store.saved_query(key) else {
+        s.notices.warning(
+            "That saved query is gone",
+            "It was deleted or renamed since the list was drawn.",
+        );
+        return;
+    };
+    let (sql, scope) = (q.query.clone(), q.scope.clone());
+    open_bound(s, &q, sql, scope);
+}
+
+fn open_bound(s: &mut App, q: &SavedQuery, sql: String, scope: NamedQueryScope) {
     let matching = |covers: &dyn Fn(&crate::conns::Live) -> bool| {
         s.active()
             .filter(|l| covers(l))
@@ -955,9 +974,8 @@ pub fn open_in_tab(s: &mut App, key: &str) {
     let conn = match &scope {
         NamedQueryScope::Global => s.active_conn,
         NamedQueryScope::DatabaseType(t) => matching(&|l| &l.summary.db_type == t),
-        NamedQueryScope::Session(name) => {
-            matching(&|l| l.summary.session_name.as_ref() == Some(name))
-        }
+        // The scope is the connection's identifier (see `ConnectionInfo::session_identifier`).
+        NamedQueryScope::Session(id) => matching(&|l| l.summary.query_scope.as_ref() == Some(id)),
     };
     let tab = crate::tabs::open_query(s, conn, Some(q.name.clone()), sql);
     if let Some(t) = s.query_mut(tab) {
