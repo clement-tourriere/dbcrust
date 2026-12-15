@@ -701,10 +701,8 @@ fn results_body(
         .child(widgets::rule(k));
     if let Some(f) = failure {
         body = body.child(failure_banner(tab, f, Kept::Completed(outcomes.len()), k));
-    } else {
-        body = body.child(stale_banner(s, q, k, "results"));
     }
-    body.child(content)
+    body.child(stale_banner(s, q, k, "results")).child(content)
 }
 
 /// Column names over an empty result.

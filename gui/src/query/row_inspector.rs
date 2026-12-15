@@ -11,7 +11,7 @@ use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const VALUE_CAP: usize = 20_000;
 
@@ -44,7 +44,9 @@ pub(crate) struct Shown {
 /// One row's values, ready to show: parsing and pretty-printing JSON is too
 /// slow to redo every frame.
 pub(crate) struct Sheet {
-    rs: Arc<ResultSet>,
+    /// Weak: what was prepared for must not keep a replaced result alive
+    /// (and the pointer it holds stays its own).
+    rs: Weak<ResultSet>,
     row: usize,
     fields: Rc<Vec<Option<Shown>>>,
 }
@@ -56,7 +58,7 @@ fn sheet(
     row: usize,
 ) -> Option<Rc<Vec<Option<Shown>>>> {
     if let Some(s) = &*cache.borrow() {
-        if Arc::ptr_eq(&s.rs, rs) && s.row == row {
+        if Weak::as_ptr(&s.rs) == Arc::as_ptr(rs) && s.row == row {
             return Some(s.fields.clone());
         }
     }
@@ -79,7 +81,7 @@ fn sheet(
             .collect(),
     );
     *cache.borrow_mut() = Some(Sheet {
-        rs: rs.clone(),
+        rs: Arc::downgrade(rs),
         row,
         fields: fields.clone(),
     });
@@ -283,5 +285,9 @@ mod tests {
         assert!(Rc::ptr_eq(&first, &sheet(&cache, &rs, 0).expect("a row")));
         assert!(!Rc::ptr_eq(&first, &sheet(&cache, &rs, 1).expect("a row")));
         assert!(sheet(&cache, &rs, 2).is_none());
+
+        let replaced = Arc::downgrade(&rs);
+        drop(rs);
+        assert!(replaced.upgrade().is_none(), "the sheet lets go of it");
     }
 }

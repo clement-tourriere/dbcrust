@@ -1128,13 +1128,9 @@ mod tests {
 
     #[test]
     fn forgetting_a_connection_keeps_the_rows_of_others() {
-        let ids: Vec<_> = (0..20).map(|_| ConnectionId::next()).collect();
-        // Some pair where one id's text starts the other's ("c1", "c10").
-        let (short, long) = ids
-            .iter()
-            .flat_map(|a| ids.iter().map(move |b| (*a, *b)))
-            .find(|(a, b)| a != b && conn_id(*b).starts_with(&conn_id(*a)))
-            .expect("ids like c1 and c10");
+        // One id's text starts the other's
+        let (short, long) = (ConnectionId::fixed(1), ConnectionId::fixed(10));
+        assert!(conn_id(long).starts_with(&conn_id(short)));
         let mut ex = Explorer::default();
         for id in [short, long] {
             ex.open.insert(format!("{}|t:users", conn_id(id)));
