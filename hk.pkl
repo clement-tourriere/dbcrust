@@ -36,6 +36,12 @@ local linters = new Mapping<String, Step> {
         glob = "python/**/*.py"
         check = "ty check python/dbcrust"
     }
+    // The docs may only name commands, flags and config keys the code has (reads the whole repo)
+    ["docs-drift"] {
+        glob = List("**/*.md", "**/*.mdx", "src/commands.rs", "src/cli.rs", "src/broker/*.rs", "src/secrets_cli/*.rs", "crates/agent/src/cli.rs", "crates/app/src/config_editor.rs")
+        exclude = vendored
+        check = "python3 .github/scripts/check_docs_drift.py"
+    }
 }
 
 hooks {

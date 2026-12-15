@@ -241,6 +241,22 @@ jobs:
       - name: ruff (errors only)
         run: pipx run ruff check python/dbcrust --select E9,F821,F811
 
+  docs:
+    name: Docs · match the code, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Fails on a backslash command, a flag or a config key in the docs that the code does not have
+      - name: docs drift check
+        run: python3 .github/scripts/check_docs_drift.py
+      - uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        working-directory: docs
+        run: bun install --frozen-lockfile
+      - name: Build the site
+        working-directory: docs
+        run: bun run build
+
   gui-core:
     name: GUI · backend tests + clippy (${{ matrix.os }})
     needs: security
