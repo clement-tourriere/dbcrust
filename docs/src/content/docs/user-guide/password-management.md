@@ -360,5 +360,5 @@ DEBUG [dbcrust] Connection successful with looked-up password
 - **[Secret Storage](secret-storage.md)**: Where passwords live, `dbcrust secrets status|audit|migrate|unlock|lock`
 - **[Vault Integration](../advanced/vault-integration.md)**: For dynamic database credentials
 - **[Session Management](../user-guide/advanced-features.md#session-management)**: Save complete connection configurations
-- **[Security](../advanced/security.md)**: Overall security best practices
+- **[Agent connections](/dbcrust/user-guide/agent-connections/)**: Let AI agents query without ever seeing a password
 - **[Configuration](../configuration.md)**: General configuration options

@@ -106,7 +106,7 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\cmi <collection> <field> [type]` | Create MongoDB index | `\cmi users email` |
 | `\ddmi <collection> <index>` | Drop MongoDB index | `\ddmi users email_1` |
 | `\mstats` | Show MongoDB database statistics | `\mstats` |
-| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query | `\find users {"active": true}` |
+| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query | `\find users {"active":true}` |
 | `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation | `\aggregate users [{"$match": {"active": true}}]` |
 | `\search <collection> <term>` | MongoDB text search | `\search articles "mongodb tutorial"` |
 
@@ -401,15 +401,6 @@ Index Scan using email_idx on users
 ├────┼──────────┼──────────────────────┤
 │ 1  │ John Doe │ john@example.com     │
 ╰────┴──────────┴──────────────────────╯
-```
-
-**EXPLAIN modes:**
-```sql
-\e on          -- Basic EXPLAIN
-\e analyze     -- EXPLAIN ANALYZE
-\e verbose     -- EXPLAIN VERBOSE
-\e buffers     -- EXPLAIN (ANALYZE, BUFFERS)
-\e off         -- Disable EXPLAIN
 ```
 
 #### `\ecopy` - Copy EXPLAIN to Clipboard
@@ -1262,7 +1253,7 @@ DROP COLLECTION temp_analytics;
 \dt
 
 -- Enable EXPLAIN and run query
-\e on
+\e
 SELECT COUNT(*) FROM large_table;
 
 -- Save result and write to file
@@ -1322,7 +1313,6 @@ Most commands support tab completion:
 Some commands have shorter aliases:
 
 ```sql
-\q = \quit
 \? = \h = \help
 ```
 :::
@@ -1356,13 +1346,3 @@ Efficient column selection workflows:
 ```
 :::
 
-:::tip[Error Recovery]
-
-If a file operation fails, the error message will suggest corrections:
-
-```sql
-\i nonexistent.sql
--- Error: File 'nonexistent.sql' not found
--- Did you mean: setup.sql, test.sql?
-```
-:::

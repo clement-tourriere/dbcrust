@@ -34,12 +34,9 @@ dbcrust postgres://user:pass@internal-db.company.com/myapp \
 # With SSH user and port
 dbcrust postgres://user:pass@internal-db.company.com/myapp \
   --ssh-tunnel admin@jumphost.company.com:2222
-
-# With SSH key
-dbcrust postgres://user:pass@internal-db.company.com/myapp \
-  --ssh-tunnel admin@jumphost.company.com \
-  --ssh-key ~/.ssh/production_key
 ```
+
+DBCrust runs your `ssh` command, so choose the key with `IdentityFile` in `~/.ssh/config`, or load it into `ssh-agent`.
 
 ### Automatic Pattern Matching
 
@@ -205,45 +202,6 @@ python manage.py dbcrust --database default
 python manage.py dbcrust --database analytics
 ```
 
-## 🔧 Advanced Features
-
-### Port Forwarding Configuration
-
-DBCrust automatically manages local ports, but you can configure the range:
-
-```toml
-# ~/.config/dbcrust/config.toml
-[ssh_tunnel]
-local_port_range_start = 5000
-local_port_range_end = 5999
-bind_address = "127.0.0.1"  # Default
-```
-
-### Connection Pooling with Tunnels
-
-When using connection pooling, tunnels are shared efficiently:
-
-```toml
-[performance]
-enable_connection_pooling = true
-pool_max_connections = 5
-
-[ssh_tunnel]
-reuse_connections = true  # Default: true
-connection_timeout = 30   # seconds
-```
-
-### Tunnel Health Monitoring
-
-DBCrust monitors tunnel health and automatically reconnects:
-
-```toml
-[ssh_tunnel]
-health_check_interval = 30  # seconds
-max_reconnect_attempts = 3
-reconnect_delay = 5         # seconds
-```
-
 ## 🚨 Troubleshooting
 
 ### Common Issues
@@ -276,62 +234,19 @@ ssh-add ~/.ssh/your_key
 
 #### Timeout Issues
 
-```toml
-# Increase timeouts in config
-[ssh_tunnel]
-connection_timeout = 60
-health_check_interval = 60
-
-[performance]
-connection_timeout = 60
-```
+If the tunnel is slow to come up, check that `ssh -v` to the jump host connects quickly and that `ServerAliveInterval` is set in `~/.ssh/config`.
 
 #### Pattern Matching Problems
 
-Test your regex patterns:
-```bash
-# Enable debug logging to see pattern matching
-dbcrust --debug postgres://db.internal.company.com/test
-```
-
-**Debug output shows:**
-```
-DEBUG: Testing SSH pattern '^db\.internal\..*\.com$' against 'db.internal.company.com'
-DEBUG: Pattern matched! Using SSH tunnel: jumphost.company.com
-DEBUG: Creating SSH tunnel: db.internal.company.com:5432 -> jumphost.company.com -> localhost:5001
-```
-
-### Debug Mode
-
-Enable detailed SSH debugging:
+Turn on debug logging and read the log:
 
 ```bash
-# Full debug output
-dbcrust --debug postgres://internal-db/myapp --ssh-tunnel jumphost.com
-
-# SSH-specific debugging
-export DBCRUST_SSH_DEBUG=1
-dbcrust postgres://internal-db/myapp --ssh-tunnel jumphost.com
+dbcrust config set logging.level debug
+dbcrust config set logging.file_output true
+dbcrust config get logging.file_path
 ```
 
-### Logging
-
-SSH tunnel operations are logged:
-
-```toml
-# ~/.config/dbcrust/config.toml
-[logging]
-level = "debug"
-file_output = true
-file_path = "~/.config/dbcrust/dbcrust.log"
-```
-
-**Log output includes:**
-```
-2024-01-15 14:30:00 DEBUG [ssh_tunnel] Creating tunnel: db.company.com:5432 -> bastion.company.com -> localhost:5001
-2024-01-15 14:30:01 DEBUG [ssh_tunnel] Tunnel established successfully
-2024-01-15 14:30:01 DEBUG [ssh_tunnel] Health check passed
-```
+Set the level back to `info` when you are done.
 
 ## 🛡️ Security Best Practices
 
@@ -352,21 +267,6 @@ Configure jump hosts with minimal permissions:
 - SSH access only (no shell access)
 - Specific port forwarding rules
 - Time-limited access tokens
-
-### Audit Logging
-
-Enable comprehensive logging for compliance:
-
-```toml
-[logging]
-level = "info"  # Log all tunnel creation/destruction
-file_output = true
-file_path = "/var/log/dbcrust/dbcrust.log"
-
-[ssh_tunnel]
-log_connections = true    # Log each tunnel establishment
-log_disconnections = true # Log tunnel closures
-```
 
 ## 🔗 Integration Examples
 
@@ -393,7 +293,7 @@ log_disconnections = true # Log tunnel closures
     # Run tests through tunnel
     dbcrust postgres://test@prod-replica.company.com/testdb \
       --ssh-tunnel ci-bastion \
-      --query "SELECT version()"
+      -c "SELECT version()"
 ```
 
 ### Docker Compose
@@ -412,21 +312,9 @@ services:
     # DBCrust automatically uses SSH tunnel based on patterns
 ```
 
-### Team Configurations
-
-Share SSH tunnel patterns across your team:
-
-```bash
-# Store in version control
-git add .dbcrust/ssh-patterns.toml
-
-# Team members can import
-cp .dbcrust/ssh-patterns.toml ~/.config/dbcrust/
-```
-
 ## 📚 See Also
 
 - **[Configuration Reference](/dbcrust/reference/configuration-reference/)** - Complete configuration options
-- **[Security Guide](/dbcrust/advanced/security/)** - Security best practices
+- **[Secret storage](/dbcrust/user-guide/secret-storage/)** - Where passwords are kept
 - **[Vault Integration](/dbcrust/advanced/vault-integration/)** - Dynamic credentials with Vault
 - **[URL Schemes](/dbcrust/reference/url-schemes/)** - All supported connection methods

@@ -141,7 +141,6 @@ BEGIN;
 UPDATE users SET last_login = NOW() WHERE id = 123;
 INSERT INTO user_activity (user_id, activity) VALUES (123, 'login');
 COMMIT;
--- All statements execute as a transaction
 ```
 
 ## 📊 Intelligent Column Selection
@@ -152,7 +151,6 @@ Handle wide result sets with interactive column selection.
 
 ```toml
 # ~/.config/dbcrust/config.toml
-[display]
 column_selection_threshold = 10  # Auto-trigger when >10 columns
 column_selection_default_all = false  # Opt-in selection behavior
 ```
@@ -294,25 +292,6 @@ Automatic tracking of recent database connections.
 dbcrust recent://
 ```
 
-**Example output:**
-```
-Recent database connections:
-1. postgres://user@localhost:5432/myapp (2 minutes ago)
-2. docker://postgres-dev/testdb (1 hour ago)
-3. mysql://root@mysql-server:3306/analytics (yesterday)
-
-Select connection (1-3): 1
-```
-
-### History Configuration
-
-```toml
-# ~/.config/dbcrust/config.toml
-[history]
-max_recent_connections = 15  # Keep last 15 connections
-deduplicate = true           # Remove duplicate entries
-```
-
 ## 🎨 Output Formatting & Display
 
 Customize how query results are displayed.
@@ -352,28 +331,11 @@ SELECT * FROM users WHERE email = 'user@example.com';
 -- └► id • name • email • created_at
 ```
 
-### Output Formatting
-
-```toml
-# ~/.config/dbcrust/config.toml
-[display]
-border_style = 1                    # 0=none, 1=light, 2=heavy
-date_format = "%Y-%m-%d %H:%M:%S"   # Date display format
-number_format = "human"             # "raw" or "human" (with commas)
-max_column_width = 50               # Max column width
-truncate_long_values = true         # Truncate long text values
-null_display = "NULL"               # How to display NULL values
-```
-
 ### Copy to Clipboard
 
 ```sql
 -- Copy EXPLAIN output to clipboard
 \ecopy
-
--- Works with any query result - run query first, then copy
-SELECT * FROM users LIMIT 5;
-\ecopy  -- Copies the table output
 ```
 
 ## 🎯 Complex Data Display
@@ -615,25 +577,6 @@ WHERE ST_DWithin(location, ST_Point(-122.4194, 37.7749), 1000);
 
 Enhanced query execution and analysis capabilities.
 
-### Query Timing
-
-```toml
-# ~/.config/dbcrust/config.toml
-[database]
-show_execution_time = true      # Show timing for all queries
-auto_explain_threshold = 1000   # Auto-EXPLAIN for queries >1s
-```
-
-### Query History
-
-```sql
--- DBCrust maintains query history per session
--- Use up/down arrows to navigate history
-
--- Or access history programmatically
-\history  -- Show recent queries
-```
-
 ### Transaction Management
 
 ```sql
@@ -655,72 +598,9 @@ COMMIT;
 \w /path/to/query.sql
 ```
 
-## 🛠️ Configuration Management
+## 🛠️ Configuration
 
-Manage DBCrust settings and preferences.
-
-### View Configuration
-
-```sql
--- Show current configuration
-\config
-
--- Show specific section
-\config database
-\config display
-```
-
-### Runtime Configuration
-
-```sql
--- Some settings can be changed at runtime
-\set show_execution_time true
-\set max_column_width 80
-```
-
-### Environment Variables
-
-```bash
-# Override config with environment variables
-export DBCRUST_LOG_LEVEL=debug
-export DBCRUST_DEFAULT_LIMIT=500
-export DBCRUST_SHOW_BANNER=false
-
-dbcrust postgres://user@localhost/db
-```
-
-### Configuration Templates
-
-**Development configuration:**
-```toml
-[database]
-default_limit = 100
-show_execution_time = true
-auto_explain_threshold = 500
-
-[display]
-column_selection_threshold = 8
-max_column_width = 100
-
-[logging]
-level = "debug"
-```
-
-**Production configuration:**
-```toml
-[database]
-default_limit = 1000
-show_execution_time = false
-auto_explain_threshold = 2000
-
-[display]
-column_selection_threshold = 15
-max_column_width = 50
-
-[security]
-verify_ssl = true
-require_confirmation_for_deletes = true
-```
+See [Configuration](/dbcrust/configuration/) and the [configuration reference](/dbcrust/reference/configuration-reference/).
 
 ## 🚨 Troubleshooting Advanced Features
 
@@ -730,10 +610,6 @@ require_confirmation_for_deletes = true
 ```sql
 -- Check available queries
 \n
-
--- Check specific scope
-\n --scope global
-\n --scope postgres
 ```
 
 **Parameter substitution not working:**
@@ -760,14 +636,10 @@ $EDITOR test.sql
 ### Column Selection Issues
 
 **Selection interface not showing:**
-```toml
-# Check threshold setting
-[display]
-column_selection_threshold = 10  # Lower this value
+```bash
+# Lower the threshold
+dbcrust config set column_selection_threshold 5
 ```
-
-**Ctrl+C not working:**
-- This depends on your terminal - try Ctrl+D or Escape
 
 ### Session Management Issues
 
@@ -779,7 +651,7 @@ chmod 755 ~/.config/dbcrust/
 ```
 
 **Password prompts despite saved session:**
-- Sessions don't store passwords - set up `.pgpass` or `.my.cnf`
+- Sessions do not store passwords. Save one with `\savepass`.
 
 ### Complex Display Issues
 
@@ -814,5 +686,4 @@ json_pretty_print = false  # Use compact JSON
 
 - **[Configuration Reference](/dbcrust/reference/configuration-reference/)** - Complete configuration options
 - **[Backslash Commands](/dbcrust/reference/backslash-commands/)** - All interactive commands
-- **[Performance Analysis](/dbcrust/user-guide/performance-analysis/)** - Query optimization guide
 - **[Troubleshooting](/dbcrust/user-guide/troubleshooting/)** - Common issues and solutions

@@ -16,7 +16,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
     ```bash
     # Specific version
-    DBCRUST_VERSION=v0.25.0 curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
+    DBCRUST_VERSION=v1.0.0 curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
 
     # Custom directory
     DBCRUST_INSTALL_DIR=/usr/local/bin curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
@@ -30,7 +30,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
     Customise:
 
     ```powershell
-    $env:DBCRUST_VERSION = "v0.25.0"; irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
+    $env:DBCRUST_VERSION = "v1.0.0"; irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
     ```
   </TabItem>
 </Tabs>
@@ -115,8 +115,6 @@ See [Desktop GUI](/dbcrust/user-guide/gui/) for details.
 ```bash
 mise run py:dev           # maturin develop (editable install)
 mise run py:build         # build wheel
-# or
-pip install -e ./python
 ```
 
 ## Shell completion
@@ -181,9 +179,6 @@ dbc --[TAB]             → shows flags
 
 ```bash
 dbcrust --version
-
-# Quick test (no external database needed)
-dbcrust sqlite://:memory: --query "SELECT 'Hello DBCrust!' as message"
 ```
 
 ## Supported databases

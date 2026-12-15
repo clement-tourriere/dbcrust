@@ -43,6 +43,8 @@ Bare local paths with supported extensions are accepted as shortcuts for the ful
 
 **Scheme:** `parquet://`
 
+A glob reads only the files that match it.
+
 ```bash
 # Single Parquet file
 dbcrust parquet:///data/sales_2024.parquet

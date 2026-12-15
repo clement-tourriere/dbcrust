@@ -104,7 +104,7 @@ mise run gui:dev
 
 ```python
 import dbcrust
-result = dbcrust.run_command("postgres://…/mydb", "SELECT count(*) FROM users")
+rows = dbcrust.quick_query("postgres://…/mydb", "SELECT count(*) FROM users")
 ```
 
 ```python

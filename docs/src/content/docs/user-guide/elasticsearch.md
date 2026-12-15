@@ -34,8 +34,8 @@ DBCrust automatically detects Elasticsearch containers:
 # Connect to Elasticsearch container by name
 dbcrust docker://my-elasticsearch-container
 
-# List all database containers (includes Elasticsearch)
-dbcrust --list-containers
+# Pick from the running database containers (includes Elasticsearch)
+dbcrust docker://
 ```
 
 ## Key Features
@@ -107,9 +107,6 @@ Shows all fields including:
 
 -- Describe specific index (shows all fields + capabilities)
 \d "logs-2024.01.01"
-
--- Show server information
-\conninfo
 ```
 
 ### Query Examples

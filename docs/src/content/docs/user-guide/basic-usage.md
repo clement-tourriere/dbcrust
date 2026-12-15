@@ -69,7 +69,7 @@ mydb=#
 ```bash
 # Execute single query
 dbcrust postgres://user:pass@localhost/mydb \
-  --query "SELECT COUNT(*) FROM users"
+  -c "SELECT COUNT(*) FROM users"
 
 # Execute file
 dbcrust postgres://user:pass@localhost/mydb \
@@ -98,7 +98,7 @@ When connecting to databases, DBCrust displays server version information (simil
 ```bash
 $ dbcrust postgres://postgres@localhost/myapp
 Server: PostgreSQL 17.5 (Debian 17.5-1.pgdg120+1)
-Version: 0.16.1
+Version: 1.0.0
 ✓ Successfully connected to database
 Connected! Type \h for help or \q to quit.
 
@@ -528,13 +528,6 @@ status     | active
 bio        | Software engineer with 10 years of experience...
 ```
 
-### psql-Compatible Output
-
-```sql
-\pset border 2  -- Set border style
-\pset format aligned  -- Set format
-```
-
 ## 🔍 Query Analysis with EXPLAIN
 
 Enable EXPLAIN mode to see query execution plans:
@@ -559,26 +552,12 @@ Index Scan using email_idx on users
 └─ Returns: id, name, email, created_at, status, bio
 ```
 
-### EXPLAIN Options
+`\e` toggles EXPLAIN mode on and off. `\ev` toggles the visual plan viewer. `\er`, `\ef` and `\ex` run one EXPLAIN in raw form, formatted form, or to a file.
 
-```sql
--- Enable different EXPLAIN modes
-\e on           -- Basic EXPLAIN
-\e analyze      -- EXPLAIN ANALYZE
-\e verbose      -- EXPLAIN VERBOSE
-\e buffers      -- EXPLAIN (ANALYZE, BUFFERS)
+:::tip[More on performance]
 
--- Disable EXPLAIN
-\e off
-```
-
-:::tip[Advanced Performance Analysis]
-
-EXPLAIN is just the beginning! Explore comprehensive performance tools:
-
-- **[Performance Analysis Guide](/dbcrust/user-guide/performance-analysis/)** - Complete query optimization
 - **[Django ORM Analyzer](/dbcrust/django-analyzer/)** - Detect N+1 queries and Django performance issues
-- **[Advanced Features](/dbcrust/user-guide/advanced-features/)** - Column selection and query profiling
+- **[Advanced Features](/dbcrust/user-guide/advanced-features/)** - Column selection and named queries
 :::
 
 ## 💾 History and Sessions
@@ -735,44 +714,7 @@ Named queries support flexible parameter substitution:
 
 ## 🎨 Customization
 
-### Display Preferences
-
-```sql
--- Toggle various display options
-\x              -- Expanded display
-\pset border 1  -- Border style (0, 1, 2)
-\pset null 'NULL'  -- How to display NULL values
-\timing on      -- Show query execution time
-```
-
-### Configuration
-
-View and modify settings:
-
-```sql
--- Show current configuration
-\config
-
--- Configuration is stored in ~/.config/dbcrust/config.toml
-```
-
-Example configuration:
-
-```toml
-[database]
-default_limit = 1000
-expanded_display_default = false
-show_execution_time = true
-
-[display]
-null_display = "NULL"
-border_style = 1
-date_format = "%Y-%m-%d"
-
-[editor]
-command = "code --wait"
-temp_dir = "/tmp"
-```
+`\x` switches to one column per line. Other preferences are in the [configuration](/dbcrust/configuration/).
 
 ## ⌨️ Keyboard Shortcuts
 
@@ -790,31 +732,16 @@ temp_dir = "/tmp"
 | `Tab` | Autocomplete |
 | `Shift+Tab` | Previous autocomplete suggestion |
 | `Up/Down` | Navigate command history |
-| `Ctrl+Up/Down` | Navigate multi-line input |
 
 ## 🚪 Exiting DBCrust
 
 ```sql
--- Any of these will exit
+-- Quit
 \q
-\quit
-exit
 -- Or press Ctrl+D
 ```
 
 ## 💡 Pro Tips
-
-:::tip[Startup Scripts]
-
-Create a startup script for common tasks:
-
-```sql
--- ~/.config/dbcrust/startup.sql
-\timing on
-\x auto
-SET search_path TO public, analytics;
-```
-:::
 
 :::tip[Aliases]
 

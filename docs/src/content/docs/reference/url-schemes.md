@@ -62,12 +62,6 @@ dbcrust sqlite:///path/to/database.db
 
 # Relative path
 dbcrust sqlite://./myapp.db
-
-# Memory database
-dbcrust sqlite://:memory:
-
-# Current directory
-dbcrust sqlite://database.db
 ```
 
 
@@ -737,12 +731,7 @@ dbcrust vault://
 dbcrust vault://app-role@database/postgres-prod
 ```
 
-**Configuration:**
-```toml
-[vault]
-addr = "https://vault.company.com"
-token_file = "~/.vault-token"
-```
+Vault is configured with `VAULT_ADDR` and `VAULT_TOKEN`, or with the `vault_credential_process` setting.
 
 ## 🚀 Shell Autocompletion
 
@@ -940,23 +929,7 @@ dbcrust postgres://localhost:5432/mydb
 
 ### Connection History
 
-All successful connections are automatically saved to recent connection history:
-
-```toml
-[[recent_connections]]
-connection_url = "postgres://user@localhost:5432/testdb"
-display_name = "user@localhost:5432/testdb"
-timestamp = "2024-01-15T14:22:33Z"
-database_type = "PostgreSQL"
-success = true
-
-[[recent_connections]]
-connection_url = "docker://postgres-dev/myapp"
-display_name = "docker://postgres-dev/myapp"
-timestamp = "2024-01-15T14:20:15Z"
-database_type = "PostgreSQL"
-success = true
-```
+Successful connections are saved to `recent.toml` in the configuration directory. `recent://` lets you pick one.
 
 ## 🎯 Best Practices
 

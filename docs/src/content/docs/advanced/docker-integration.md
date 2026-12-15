@@ -279,72 +279,6 @@ dbcrust docker://clickhouse-analytics/analytics_db
 dbcrust docker://clickhouse-dev  # No password needed when setup is skipped
 ```
 
-### SQLite in Containers
-
-```bash
-# For applications with SQLite
-dbcrust docker://app-container --sqlite-path /app/db.sqlite3
-```
-
-## 🔧 Advanced Configuration
-
-### Container Detection Settings
-
-```toml
-# ~/.config/dbcrust/config.toml
-
-[docker]
-# Enable Docker integration
-enabled = true
-
-# Docker socket path (auto-detected)
-socket_path = "/var/run/docker.sock"
-
-# Container name patterns for database detection
-database_patterns = [
-    ".*postgres.*",
-    ".*mysql.*",
-    ".*mariadb.*",
-    ".*clickhouse.*",
-    ".*mongo.*",
-    ".*redis.*"
-]
-
-# Port detection timeout
-detection_timeout = 5  # seconds
-
-# Prefer exposed ports over network resolution
-prefer_exposed_ports = true
-```
-
-### OrbStack Configuration
-
-```toml
-[docker.orbstack]
-# Enable OrbStack DNS resolution
-enabled = true
-
-# OrbStack domain (auto-detected)
-domain = "orb.local"
-
-# Custom domains (for containers with labels)
-custom_domains = true
-```
-
-### Network Configuration
-
-```toml
-[docker.network]
-# Scan specific networks only
-networks = ["bridge", "myapp-network"]
-
-# Network detection order
-network_priority = ["custom", "bridge", "host"]
-
-# Connection timeout for network resolution
-timeout = 10  # seconds
-```
-
 ## 🏗️ Development Workflows
 
 ### Local Development Setup
@@ -387,7 +321,7 @@ dbcrust docker://redis-cache       # Cache (if supported)
 
 # Start test database
 docker run -d \
-  --name test-db-$(date +%s) \
+  --name test-db \
   -p 5433:5432 \
   -e POSTGRES_DB=test_db \
   -e POSTGRES_USER=test \
@@ -398,11 +332,11 @@ docker run -d \
 sleep 3
 
 # Run tests
-dbcrust docker://test-db-* --query "CREATE DATABASE IF NOT EXISTS test_myapp;"
+dbcrust docker://test-db -c "CREATE DATABASE test_myapp"
 python -m pytest tests/
 
 # Cleanup
-docker rm -f test-db-*
+docker rm -f test-db
 ```
 
 ### CI/CD Integration
@@ -441,13 +375,13 @@ jobs:
       run: |
         # Connect to service container
         dbcrust postgres://postgres:postgres@localhost:5432/test_db \
-          --query "SELECT version();"
+          -c "SELECT version();"
 
     - name: Run database tests
       run: |
         # Use DBCrust for test queries
         dbcrust postgres://postgres:postgres@localhost:5432/test_db \
-          --query "CREATE TABLE test_users (id SERIAL PRIMARY KEY, name VARCHAR(100));"
+          -c "CREATE TABLE test_users (id SERIAL PRIMARY KEY, name VARCHAR(100));"
 ```
 
 **GitLab CI with Docker Compose:**
@@ -460,7 +394,7 @@ test:
     - docker-compose up -d database
     - curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
   script:
-    - dbcrust docker://database --query "SELECT 1;"
+    - dbcrust docker://database -c "SELECT 1;"
     - python -m pytest tests/
   after_script:
     - docker-compose down
@@ -526,7 +460,7 @@ python manage.py dbcrust docker://db
 
 # Run Django-specific queries
 dbcrust docker://django:django@db/django_dev \
-  --query "SELECT * FROM django_migrations ORDER BY applied DESC LIMIT 10;"
+  -c "SELECT * FROM django_migrations ORDER BY applied DESC LIMIT 10;"
 ```
 
 ### Microservices Architecture
@@ -579,7 +513,7 @@ dbcrust docker://analytics-db          # Analytics database
 
 # Cross-service queries (if needed)
 dbcrust docker://user_service:userpass@user-service-db/users \
-  --query "SELECT COUNT(*) FROM users WHERE created_at > '2024-01-01';"
+  -c "SELECT COUNT(*) FROM users WHERE created_at > '2024-01-01';"
 ```
 
 ### Data Pipeline Development
@@ -624,19 +558,19 @@ services:
 ```bash
 # Extract from source
 dbcrust docker://etl_reader:reader123@source-mysql/source_data \
-  --query "SELECT * FROM transactions WHERE processed_at > '2024-01-01';" \
-  --output json > extracted_data.json
+  -c "SELECT * FROM transactions WHERE processed_at > '2024-01-01';" \
+  -o json > extracted_data.json
 
 # Transform and load (example Python script)
 python etl_transform.py extracted_data.json
 
 # Verify in target
 dbcrust docker://etl_writer:writer123@target-postgres/data_warehouse \
-  --query "SELECT COUNT(*) FROM transformed_transactions;"
+  -c "SELECT COUNT(*) FROM transformed_transactions;"
 
 # Analytics queries
 dbcrust docker://analyst:analyst123@analytics-postgres/analytics \
-  --query "SELECT DATE(created_at), COUNT(*) FROM daily_summaries GROUP BY DATE(created_at);"
+  -c "SELECT DATE(created_at), COUNT(*) FROM daily_summaries GROUP BY DATE(created_at);"
 ```
 
 ### ClickHouse Analytics Pipeline
@@ -677,7 +611,7 @@ docker-compose -f docker-compose.analytics.yml up -d
 
 # Create analytics tables
 dbcrust docker://analyst:analytics123@clickhouse/analytics \
-  --query "CREATE TABLE events (
+  -c "CREATE TABLE events (
     event_time DateTime,
     user_id UInt32,
     event_type String,
@@ -687,7 +621,7 @@ dbcrust docker://analyst:analytics123@clickhouse/analytics \
 
 # Query real-time analytics
 dbcrust docker://clickhouse/analytics \
-  --query "SELECT 
+  -c "SELECT 
     toStartOfHour(event_time) as hour,
     event_type,
     COUNT() as event_count
@@ -698,7 +632,7 @@ dbcrust docker://clickhouse/analytics \
 
 # Performance analysis with ClickHouse
 dbcrust docker://clickhouse \
-  --query "SELECT 
+  -c "SELECT 
     quantile(0.95)(response_time) as p95_response,
     quantile(0.99)(response_time) as p99_response
   FROM api_logs 
@@ -718,7 +652,8 @@ docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Ports}}"
 docker ps | grep postgres-dev
 
 # Try full container name/ID
-dbcrust docker://$(docker ps -q --filter name=postgres-dev)
+CONTAINER=$(docker ps -q --filter name=postgres-dev)
+dbcrust docker://$CONTAINER
 ```
 
 **Network connectivity issues:**
@@ -795,47 +730,13 @@ ports:
   - "5433:5432"  # Map to different host port
 ```
 
-### Performance Issues
-
-**Slow container detection:**
-```toml
-# ~/.config/dbcrust/config.toml
-[docker]
-detection_timeout = 10      # Increase timeout
-prefer_exposed_ports = true # Use faster port detection
-```
-
-**Connection timeouts:**
-```toml
-[docker.network]
-timeout = 30  # Increase network timeout
-
-[performance]
-connection_timeout = 60  # General connection timeout
-```
-
 ### Debug Mode
 
-Enable Docker integration debugging:
-
 ```bash
-# Enable debug logging
-export DBCRUST_DOCKER_DEBUG=1
-
-# Full debug mode
-dbcrust --debug docker://postgres-dev
+dbcrust config set logging.level debug
 
 # Check Docker daemon connectivity
 docker version
-```
-
-**Debug output shows:**
-```
-DEBUG: Docker daemon connected successfully
-DEBUG: Found 3 running containers
-DEBUG: Container 'postgres-dev' detected as PostgreSQL
-DEBUG: Port mapping: 5432/tcp -> 0.0.0.0:5433
-DEBUG: Connection URL: postgres://postgres@localhost:5433/postgres
 ```
 
 ## 🛡️ Security Considerations
@@ -851,18 +752,6 @@ docker run -d --name postgres-dev --memory 512m --cpus 1.0 postgres:15
 
 # Use security scanning
 docker scout cves postgres:15
-```
-
-### Network Security
-
-```toml
-# ~/.config/dbcrust/config.toml
-[docker.network]
-# Only connect to specific networks
-networks = ["trusted-network"]
-
-# Disable automatic network scanning
-auto_discover = false
 ```
 
 ### Credential Security
@@ -882,5 +771,5 @@ docker run -d \
 
 - **[SSH Tunneling](/dbcrust/advanced/ssh-tunneling/)** - Secure database connections
 - **[Vault Integration](/dbcrust/advanced/vault-integration/)** - Dynamic credentials
-- **[Security Guide](/dbcrust/advanced/security/)** - Complete security practices
+- **[Secret storage](/dbcrust/user-guide/secret-storage/)** - Where passwords are kept
 - **[URL Schemes](/dbcrust/reference/url-schemes/)** - All connection methods

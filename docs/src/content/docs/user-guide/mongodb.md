@@ -339,7 +339,7 @@ For complex operations, use native MongoDB syntax:
 
 ```sql
 -- MongoDB find with specific filter
-\find users {"active": true, "age": {"$gte": 18}}
+\find users {"active":true,"age":{"$gte":18}}
 
 -- MongoDB aggregation pipeline
 \aggregate orders [
@@ -350,8 +350,18 @@ For complex operations, use native MongoDB syntax:
 ]
 
 -- Complex find with projection and limit
-\find products {"category": "electronics"} {"name": 1, "price": 1} 20
+\find products {"category":"electronics"} {"name":1,"price":1} 20
 ```
+
+### `find()` with sort, skip and limit
+
+The mongosh form works too. The filter can name several fields, and `.sort()`, `.skip()` and `.limit()` can follow:
+
+```sql
+db.users.find({"active":true,"age":{"$gte":18}}, {"name":1,"email":1}).sort({"name":1}).skip(20).limit(10)
+```
+
+`limit(0)` is refused: it means "no limit" in MongoDB, so give a number.
 
 ## 🏗 Data Types and Schema Handling
 
@@ -430,7 +440,7 @@ SELECT * FROM users WHERE tags IN ('developer', 'senior');
 -- Works with MongoDB array matching
 
 -- Query nested document fields (use dot notation in native MongoDB commands)
-\find users {"profile.location": "San Francisco"}
+\find users {"profile.location":"San Francisco"}
 ```
 
 ### Performance Optimization

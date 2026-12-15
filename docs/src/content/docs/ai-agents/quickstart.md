@@ -7,7 +7,7 @@ description: Install DBCrust and teach your coding agent to use it in two minute
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://clement-tourriere.github.io/dbcrust/install.sh | sh
-# or: uv tool install dbcrust · pipx install dbcrust · cargo install dbcrust
+# or: uv tool install dbcrust · pipx install dbcrust
 ```
 
 Verify: `dbcrust --version && dbcrust agents | head`.

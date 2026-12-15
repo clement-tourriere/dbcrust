@@ -21,7 +21,7 @@ Dynamic database credentials provide significant security benefits:
 
 1. **HashiCorp Vault server** running and accessible
 2. **Database secrets engine** configured
-3. **Vault authentication** (token, userpass, LDAP, etc.)
+3. **A Vault token** (from any Vault auth method) in `VAULT_TOKEN` or `~/.vault-token`
 
 ### Basic Connection
 
@@ -66,19 +66,11 @@ dbcrust vault://
 ### Environment Variables
 
 ```bash
-# Required
 export VAULT_ADDR="https://vault.company.com"
-
-# Authentication (choose one)
-export VAULT_TOKEN="your-token"                    # Token auth
-export VAULT_USERNAME="your-username"              # Userpass auth
-export VAULT_PASSWORD="your-password"              # Userpass auth
-
-# Optional
-export VAULT_NAMESPACE="your-namespace"            # Vault Enterprise
-export VAULT_MOUNT_POINT="database"                # Default mount point
-export VAULT_SKIP_VERIFY="false"                   # Skip TLS verification
+export VAULT_TOKEN="your-token"       # or put the token in ~/.vault-token
 ```
+
+These are the only Vault variables DBCrust reads.
 
 ### External credential process
 
@@ -106,67 +98,15 @@ VAULT_ADDR=https://vault.company.com
 
 The executable can use a password manager, an identity broker, or any other credential source. Progress and login messages may be written to stderr; stdout must contain credentials only.
 
-### DBCrust Configuration
+### DBCrust Settings
+
+Four root keys in `config.toml`:
 
 ```toml
-# ~/.config/dbcrust/config.toml
-
-[vault]
-addr = "https://vault.company.com"
-mount_point = "database"              # Default secrets engine mount
-auth_method = "token"                 # "token", "userpass", "ldap"
-timeout = 30                          # Request timeout in seconds
-namespace = ""                        # Vault Enterprise namespace
-
-# Credential Caching (recommended for performance)
 vault_credential_cache_enabled = true
-vault_cache_renewal_threshold = 0.25  # Renew when 25% TTL remaining
-vault_cache_min_ttl_seconds = 300     # Minimum 5 minutes TTL required
-
-# TLS Configuration
-tls_skip_verify = false               # Don't skip TLS verification
-tls_ca_cert = ""                      # Path to CA certificate
-tls_client_cert = ""                  # Path to client certificate
-tls_client_key = ""                   # Path to client private key
-```
-
-### Authentication Methods
-
-#### Token Authentication
-
-```bash
-export VAULT_ADDR="https://vault.company.com"
-export VAULT_TOKEN="s.abc123def456..."
-
-dbcrust vault://app-role@database/postgres-main
-```
-
-#### Username/Password Authentication
-
-```bash
-export VAULT_ADDR="https://vault.company.com"
-export VAULT_USERNAME="your-username"
-export VAULT_PASSWORD="your-password"
-
-# DBCrust automatically authenticates with Vault
-dbcrust vault://app-role@database/postgres-main
-```
-
-#### LDAP Authentication
-
-```toml
-# ~/.config/dbcrust/config.toml
-[vault]
-addr = "https://vault.company.com"
-auth_method = "ldap"
-```
-
-```bash
-export VAULT_ADDR="https://vault.company.com"
-export VAULT_USERNAME="your-ldap-username"
-export VAULT_PASSWORD="your-ldap-password"
-
-dbcrust vault://app-role@database/postgres-main
+vault_cache_renewal_threshold = 0.25   # renew when 25% of the TTL remains
+vault_cache_min_ttl_seconds = 300      # do not cache credentials with a shorter TTL
+vault_credential_process = "~/.local/bin/vault-credential-process"   # see above
 ```
 
 ## 🎯 Credential Caching
@@ -186,7 +126,6 @@ DBCrust intelligently caches Vault credentials to improve performance and reduce
 
 ```toml
 # ~/.config/dbcrust/config.toml
-[vault]
 vault_credential_cache_enabled = true
 
 # Renew credentials when 25% of TTL remains
@@ -309,58 +248,6 @@ EOF
 
 ## 🎨 Real-World Examples
 
-### Django Application Setup
-
-**Production Django setup with different roles:**
-
-```python
-# settings/production.py
-import os
-from dbcrust import get_vault_credentials
-
-# Get database credentials from Vault
-if os.getenv('USE_VAULT', 'false').lower() == 'true':
-    db_creds = get_vault_credentials('app-writer', 'database', 'django-prod')
-
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.postgresql',
-            'NAME': 'django_prod',
-            'USER': db_creds['username'],
-            'PASSWORD': db_creds['password'],
-            'HOST': 'postgres.company.com',
-            'PORT': '5432',
-        }
-    }
-else:
-    # Fallback to environment variables for development
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.postgresql',
-            'NAME': os.getenv('DB_NAME', 'django_dev'),
-            'USER': os.getenv('DB_USER', 'django'),
-            'PASSWORD': os.getenv('DB_PASSWORD'),
-            'HOST': os.getenv('DB_HOST', 'localhost'),
-            'PORT': os.getenv('DB_PORT', '5432'),
-        }
-    }
-```
-
-**Django management commands:**
-```bash
-# Connect with appropriate role
-export USE_VAULT=true
-
-# Read-only access for queries
-python manage.py dbcrust vault://app-readonly@database/django-prod
-
-# Writer access for migrations
-python manage.py dbcrust vault://app-writer@database/django-prod
-
-# Admin access for schema changes
-python manage.py dbcrust vault://admin@database/django-prod
-```
-
 ### Multi-Environment Setup
 
 ```bash
@@ -393,38 +280,17 @@ dbcrust vault://admin@analytics/data-warehouse
 ### Automated Scripts
 
 ```python
-#!/usr/bin/env python3
 import dbcrust
-import os
 
-# Set Vault configuration
-os.environ['VAULT_ADDR'] = 'https://vault.company.com'
-os.environ['VAULT_TOKEN'] = os.environ.get('VAULT_TOKEN')
-
-def run_daily_report():
-    """Generate daily analytics report using Vault credentials"""
-
-    # Connect using Vault credentials
-    result = dbcrust.run_command(
-        "vault://analytics-readonly@database/data-warehouse",
-        """
-        SELECT
-            date_trunc('day', created_at) as day,
-            COUNT(*) as orders,
-            SUM(amount) as revenue
-        FROM orders
-        WHERE created_at >= current_date - interval '7 days'
-        GROUP BY day
-        ORDER BY day;
-        """
-    )
-
-    # Process results
-    print("Daily Revenue Report:")
-    print(result)
-
-if __name__ == "__main__":
-    run_daily_report()
+# VAULT_ADDR and VAULT_TOKEN must be set in the environment
+rows = dbcrust.quick_query(
+    "vault://analytics-readonly@database/data-warehouse",
+    "SELECT date_trunc('day', created_at) AS day, COUNT(*) AS orders "
+    "FROM orders WHERE created_at >= current_date - interval '7 days' "
+    "GROUP BY day ORDER BY day",
+)
+for row in rows:
+    print(row[0], row[1])
 ```
 
 ## 🔧 Advanced Configuration
@@ -438,43 +304,6 @@ If your Vault setup uses custom mount points:
 dbcrust vault://app@postgres-engine/main-db
 dbcrust vault://app@mysql-engine/analytics-db
 dbcrust vault://app@mongodb-engine/logs-db
-```
-
-### Vault Namespaces (Enterprise)
-
-For Vault Enterprise with namespaces:
-
-```bash
-export VAULT_NAMESPACE="development"
-dbcrust vault://app@database/postgres-dev
-
-export VAULT_NAMESPACE="production"
-dbcrust vault://app@database/postgres-prod
-```
-
-### Custom TTL Configuration
-
-Request specific credential TTLs:
-
-```bash
-# Request 4-hour credentials (if role allows)
-dbcrust vault://app-writer@database/postgres-prod?ttl=4h
-
-# Request maximum TTL
-dbcrust vault://admin@database/postgres-prod?ttl=max
-```
-
-### Connection Retry Logic
-
-```toml
-# ~/.config/dbcrust/config.toml
-[vault]
-max_retries = 3
-retry_delay = 1000  # milliseconds
-backoff_multiplier = 2
-
-# Retry on these HTTP status codes
-retry_on_status = [500, 502, 503, 504]
 ```
 
 ## 🚨 Troubleshooting
@@ -518,39 +347,19 @@ dbcrust vault://app-readonly@database/postgres-prod
 ls -la ~/.config/dbcrust/vault_credentials.enc
 
 # Enable debug logging
-dbcrust --debug vault://app-readonly@database/postgres-prod
-```
-
-#### SSL/TLS Problems
-
-```bash
-# Skip TLS verification (not recommended for production)
-export VAULT_SKIP_VERIFY=true
-
-# Or specify CA certificate
-export VAULT_CACERT=/path/to/ca.crt
+dbcrust config set logging.level debug
 ```
 
 ### Debug Mode
 
-Enable detailed Vault debugging:
-
 ```bash
-# Enable Vault client debug logging
-export VAULT_LOG_LEVEL=debug
-
-# Enable DBCrust debug logging
-dbcrust --debug vault://app@database/postgres-prod
+dbcrust config set logging.level debug
+dbcrust vault://app@database/postgres-prod
 ```
 
 ### Health Checks
 
-Monitor Vault integration health:
-
 ```bash
-# Check Vault server health
-\vault health
-
 # Check credential cache status
 \vc
 
@@ -587,20 +396,6 @@ vault auth -method=aws
 - Implement short TTLs for sensitive operations
 - Regular role permission audits
 
-### Compliance
-
-```toml
-# Enable comprehensive logging for audits
-[logging]
-level = "info"
-file_output = true
-file_path = "/var/log/dbcrust/audit.log"
-
-[vault]
-log_credential_requests = true
-log_cache_operations = true
-```
-
 ## 🔗 Integration Examples
 
 ### CI/CD Pipelines
@@ -636,35 +431,12 @@ jobs:
     - name: Database migration check
       run: |
         dbcrust vault://ci-readonly@database/test-db \
-          --query "SELECT version()"
-```
-
-### Kubernetes Integration
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: django-app
-spec:
-  template:
-    spec:
-      serviceAccountName: django-vault-sa
-      containers:
-      - name: django
-        image: django-app:latest
-        env:
-        - name: VAULT_ADDR
-          value: "https://vault.company.com"
-        - name: VAULT_ROLE
-          value: "django-app"
-        - name: DATABASE_URL
-          value: "vault://app@database/django-prod"
+          -c "SELECT version()"
 ```
 
 ## 📚 See Also
 
 - **[SSH Tunneling](/dbcrust/advanced/ssh-tunneling/)** - Secure database connections
-- **[Security Guide](/dbcrust/advanced/security/)** - Complete security practices
+- **[Secret storage](/dbcrust/user-guide/secret-storage/)** - Where passwords are kept
 - **[Configuration Reference](/dbcrust/reference/configuration-reference/)** - All configuration options
 - **[HashiCorp Vault Documentation](https://www.vaultproject.io/docs)** - Official Vault docs
