@@ -1044,24 +1044,7 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Use MongoDB-specific query to list collections
-                    let query = r#"
-                        SELECT
-                            name as "Collection Name",
-                            type as "Type",
-                            options as "Options"
-                        FROM (
-                            SELECT
-                                name,
-                                'collection' as type,
-                                '{}' as options
-                            FROM system.namespaces
-                            WHERE name NOT LIKE 'system.%'
-                        ) collections
-                        ORDER BY name
-                    "#;
-
-                    self.execute_query(query)
+                    mongo_collection_rows(database_client.get_metadata_provider())
                         .await
                         .map_err(|e| format!("Error listing MongoDB collections: {e}").into())
                 }
@@ -1158,18 +1141,7 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Query MongoDB system.indexes collection
-                    let query = r#"
-                        SELECT
-                            name as "Index Name",
-                            ns as "Namespace",
-                            key as "Keys"
-                        FROM system.indexes
-                        WHERE name NOT LIKE '_id_'
-                        ORDER BY ns, name
-                    "#;
-
-                    self.execute_query(query)
+                    mongo_index_rows(database_client.get_metadata_provider())
                         .await
                         .map_err(|e| format!("Error listing MongoDB indexes: {e}").into())
                 }
@@ -1183,49 +1155,36 @@ impl Database {
         }
     }
 
-    /// Create MongoDB index
+    /// Create a MongoDB index on one field (`\cmi <collection> <field>
+    /// [desc|text|hash]`) and return its name. Refused in read-only mode.
     pub async fn create_mongo_index(
         &mut self,
         collection: &str,
         field: &str,
         index_type: Option<&str>,
-    ) -> std::result::Result<(), Box<dyn StdError>> {
+    ) -> std::result::Result<String, Box<dyn StdError>> {
         debug!(
             "[Database::create_mongo_index] Creating MongoDB index on {}.{}",
             collection, field
         );
-
-        if let Some(ref database_client) = self.database_client {
-            let connection_info = database_client.get_connection_info();
-
-            match connection_info.database_type {
-                dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Create index using MongoDB command
-                    let index_spec = match index_type {
-                        Some("text") => format!("{{ \"{field}\": \"text\" }}"),
-                        Some("hash") => format!("{{ \"{field}\": \"hashed\" }}"),
-                        Some("desc") => format!("{{ \"{field}\": -1 }}"),
-                        _ => format!("{{ \"{field}\": 1 }}"), // default ascending
-                    };
-
-                    let query = format!(
-                        "db.runCommand({{ createIndexes: \"{collection}\", indexes: [{{ key: {index_spec}, name: \"{collection}_{field}_idx\" }}] }})"
-                    );
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error creating MongoDB index: {e}"))?;
-
-                    Ok(())
-                }
-                _ => Err("This command is only available for MongoDB databases".into()),
-            }
-        } else {
-            Err("No database client available".into())
+        if self.is_read_only() {
+            return Err("read-only mode: index creation is disabled".into());
         }
+        let Some(ref database_client) = self.database_client else {
+            return Err("No database client available".into());
+        };
+        if database_client.get_connection_info().database_type
+            != dbcrust_core::database::DatabaseType::MongoDB
+        {
+            return Err("This command is only available for MongoDB databases".into());
+        }
+        Ok(database_client
+            .create_field_index(collection, field, index_type)
+            .await?)
     }
 
-    /// Drop MongoDB index
+    /// Drop a MongoDB index by name (`\ddmi <collection> <index>`). Refused
+    /// in read-only mode.
     pub async fn drop_mongo_index(
         &mut self,
         collection: &str,
@@ -1235,28 +1194,18 @@ impl Database {
             "[Database::drop_mongo_index] Dropping MongoDB index {} from {}",
             index_name, collection
         );
-
-        if let Some(ref database_client) = self.database_client {
-            let connection_info = database_client.get_connection_info();
-
-            match connection_info.database_type {
-                dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Drop index using MongoDB command
-                    let query = format!(
-                        "db.runCommand({{ dropIndexes: \"{collection}\", index: \"{index_name}\" }})"
-                    );
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error dropping MongoDB index: {e}"))?;
-
-                    Ok(())
-                }
-                _ => Err("This command is only available for MongoDB databases".into()),
-            }
-        } else {
-            Err("No database client available".into())
+        if self.is_read_only() {
+            return Err("read-only mode: index removal is disabled".into());
         }
+        let Some(ref database_client) = self.database_client else {
+            return Err("No database client available".into());
+        };
+        if database_client.get_connection_info().database_type
+            != dbcrust_core::database::DatabaseType::MongoDB
+        {
+            return Err("This command is only available for MongoDB databases".into());
+        }
+        Ok(database_client.drop_index(collection, index_name).await?)
     }
 
     /// Get MongoDB database statistics
@@ -1305,13 +1254,7 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Build MongoDB find query
-                    let filter_str = filter.unwrap_or("{}");
-                    let projection_str = projection.map(|p| format!(", {p}")).unwrap_or_default();
-                    let limit_str = limit.map(|l| format!(", limit: {l}")).unwrap_or_default();
-
-                    let query =
-                        format!("db.{collection}.find({filter_str}{projection_str}){limit_str}");
+                    let query = mongo_find_command(collection, filter, projection, limit)?;
 
                     self.execute_query(&query)
                         .await
@@ -1375,8 +1318,10 @@ impl Database {
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
                     // Execute MongoDB text search using $text operator
-                    let filter = format!(r#"{{"$text": {{"$search": "{search_term}"}}}}"#);
-                    self.mongo_find(collection, Some(&filter), None, Some(10))
+                    // The term goes through a JSON serializer: quotes and
+                    // backslashes in it must not change the filter.
+                    let filter = serde_json::json!({ "$text": { "$search": search_term } });
+                    self.mongo_find(collection, Some(&filter.to_string()), None, Some(10))
                         .await
                         .map_err(|e| format!("Error executing text search: {e}").into())
                 }
@@ -2919,9 +2864,295 @@ impl Drop for Database {
     }
 }
 
+/// `\collections`: the collection names from the metadata provider, without
+/// the `system.*` ones, sorted.
+async fn mongo_collection_rows(
+    provider: &dyn dbcrust_core::database::MetadataProvider,
+) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    let mut names = provider.get_tables(None).await?;
+    names.retain(|name| !name.starts_with("system."));
+    names.sort();
+    let mut rows = vec![vec!["Collection Name".to_string()]];
+    rows.extend(names.into_iter().map(|name| vec![name]));
+    Ok(rows)
+}
+
+/// `\dmi`: every index except the default `_id_` one, per collection. A
+/// collection whose indexes cannot be read fails the whole listing: leaving
+/// it out would read as "it has no indexes".
+async fn mongo_index_rows(
+    provider: &dyn dbcrust_core::database::MetadataProvider,
+) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    let mut names = provider.get_tables(None).await?;
+    names.sort();
+    let mut rows = vec![vec![
+        "Collection".to_string(),
+        "Index Name".to_string(),
+        "Keys".to_string(),
+    ]];
+    for name in names {
+        if name.starts_with("system.") {
+            continue;
+        }
+        let details = provider.get_table_details(&name, None).await?;
+        for index in details.indexes.iter().filter(|index| index.name != "_id_") {
+            rows.push(vec![
+                name.clone(),
+                index.name.clone(),
+                index.definition.clone(),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
+/// The shell text for a `\find`: `db.<collection>.find(filter, projection)`
+/// with `.limit(n)`. The text is checked with the shared MongoDB grammar
+/// before it is sent, so a bad collection, JSON or limit is an error here and
+/// not a different query on the server.
+fn mongo_find_command(
+    collection: &str,
+    filter: Option<&str>,
+    projection: Option<&str>,
+    limit: Option<i64>,
+) -> std::result::Result<String, Box<dyn StdError>> {
+    if let Some(limit) = limit
+        && limit <= 0
+    {
+        return Err(format!(
+            "limit must be a positive integer, got {limit} (MongoDB treats a limit of 0 as no limit)"
+        )
+        .into());
+    }
+    let mut arguments = filter.unwrap_or("{}").trim().to_string();
+    if let Some(projection) = projection {
+        arguments.push_str(", ");
+        arguments.push_str(projection.trim());
+    }
+    let mut query = format!("db.{collection}.find({arguments})");
+    if let Some(limit) = limit {
+        query.push_str(&format!(".limit({limit})"));
+    }
+    dbcrust_core::mongodb_command::parse(&query)
+        .map_err(|e| format!("Invalid MongoDB find: {e}"))?;
+    Ok(query)
+}
+
+#[cfg(test)]
+mod mongo_command_tests {
+    use super::*;
+    use dbcrust_core::database::DatabaseError;
+    use rstest::rstest;
+
+    // -- MongoDB metadata commands ----------------------------------------
+
+    type FakeIndexes = std::result::Result<Vec<&'static str>, &'static str>;
+
+    struct FakeCatalog {
+        /// collection -> its indexes, or the failure listIndexes gives
+        collections: Vec<(&'static str, FakeIndexes)>,
+    }
+
+    #[async_trait::async_trait]
+    impl dbcrust_core::database::MetadataProvider for FakeCatalog {
+        async fn get_schemas(&self) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_tables(
+            &self,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(self
+                .collections
+                .iter()
+                .map(|(n, _)| n.to_string())
+                .collect())
+        }
+        async fn get_columns(
+            &self,
+            _table: &str,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_functions(
+            &self,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_table_details(
+            &self,
+            table: &str,
+            _schema: Option<&str>,
+        ) -> std::result::Result<TableDetails, DatabaseError> {
+            let (_, indexes) = self
+                .collections
+                .iter()
+                .find(|(name, _)| *name == table)
+                .unwrap();
+            let indexes = indexes.clone().map_err(|message| {
+                DatabaseError::MetadataError(format!(
+                    "Failed to list indexes of '{table}': {message}"
+                ))
+            })?;
+            Ok(TableDetails {
+                name: table.to_string(),
+                schema: String::new(),
+                columns: Vec::new(),
+                indexes: indexes
+                    .into_iter()
+                    .map(|name| dbcrust_core::model::IndexInfo {
+                        name: name.to_string(),
+                        index_type: "INDEX".to_string(),
+                        is_primary: name == "_id_",
+                        is_unique: name == "_id_",
+                        predicate: None,
+                        definition: format!("{{ \"{name}\": 1 }}"),
+                        constraint_def: None,
+                    })
+                    .collect(),
+                full_name: table.to_string(),
+                check_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+                referenced_by: Vec::new(),
+                nested_field_details: std::collections::HashMap::new(),
+            })
+        }
+        fn supports_explain(&self) -> bool {
+            false
+        }
+        fn default_schema(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn mongo_collections_come_from_the_provider_sorted_without_system_ones() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_"])),
+                ("system.views", Ok(vec![])),
+                ("accounts", Ok(vec![])),
+            ],
+        };
+        let rows = mongo_collection_rows(&catalog).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["Collection Name".to_string()],
+                vec!["accounts".to_string()],
+                vec!["orders".to_string()],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mongo_indexes_span_collections_and_skip_the_id_index() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_", "status_1", "user_1"])),
+                ("accounts", Ok(vec!["_id_", "email_1"])),
+                ("empty", Ok(vec!["_id_"])),
+            ],
+        };
+        let rows = mongo_index_rows(&catalog).await.unwrap();
+        let names: Vec<(&str, &str)> = rows
+            .iter()
+            .skip(1)
+            .map(|row| (row[0].as_str(), row[1].as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("accounts", "email_1"),
+                ("orders", "status_1"),
+                ("orders", "user_1")
+            ]
+        );
+        assert_eq!(rows[0], ["Collection", "Index Name", "Keys"]);
+        assert_eq!(rows[1][2], r#"{ "email_1": 1 }"#);
+    }
+
+    #[tokio::test]
+    async fn a_failing_index_lookup_fails_the_listing_instead_of_hiding_the_collection() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_", "status_1"])),
+                ("locked", Err("not authorized")),
+            ],
+        };
+        let error = mongo_index_rows(&catalog).await.unwrap_err().to_string();
+        assert!(error.contains("locked"), "{error}");
+        assert!(error.contains("not authorized"), "{error}");
+    }
+
+    // -- MongoDB command text --------------------------------------------
+
+    #[rstest]
+    #[case("orders", None, None, None, "db.orders.find({})")]
+    #[case(
+        "orders",
+        Some(r#"{"a": 1}"#),
+        None,
+        Some(5),
+        r#"db.orders.find({"a": 1}).limit(5)"#
+    )]
+    #[case(
+        "orders",
+        Some(r#"{"a": 1}"#),
+        Some(r#"{"b": 1}"#),
+        Some(2),
+        r#"db.orders.find({"a": 1}, {"b": 1}).limit(2)"#
+    )]
+    fn mongo_find_text_limits_with_a_method_call(
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+        #[case] expected: &str,
+    ) {
+        let query = mongo_find_command(collection, filter, projection, limit).unwrap();
+        assert_eq!(query, expected);
+        // …and the driver's grammar reads it back as the same find
+        let dbcrust_core::mongodb_command::MongoCommand::Find(find) =
+            dbcrust_core::mongodb_command::parse(&query).unwrap()
+        else {
+            panic!("not a find: {query}");
+        };
+        assert_eq!(find.collection, collection);
+        assert_eq!(find.limit, limit);
+    }
+
+    #[rstest]
+    #[case("orders", None, None, Some(0))]
+    #[case("orders", None, None, Some(-1))]
+    #[case("orders", Some("{"), None, None)]
+    #[case("orders", None, Some("[1]"), None)]
+    #[case("orders.find({}).limit(1); db.other", None, None, None)]
+    fn mongo_find_text_rejects_input_the_driver_would_misread(
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+    ) {
+        assert!(mongo_find_command(collection, filter, projection, limit).is_err());
+    }
+
+    #[rstest]
+    #[case(r#"db.runCommand({ createIndexes: "orders", indexes: [] })"#)]
+    #[case(r#"db.runCommand({ dropIndexes: "orders", index: "x" })"#)]
+    fn index_commands_are_not_silently_accepted(#[case] query: &str) {
+        // The driver answers these with an error (they used to come back as a
+        // successful table whose only cell said "Unsupported").
+        assert!(dbcrust_core::mongodb_command::parse(query).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbcrust_core::database::DatabaseError;
     use rstest::rstest;
 
     // -- docker:// pinning (the connect flow lives here, the daemon code in

@@ -1186,35 +1186,37 @@ impl CommandParser {
             }
             "mstats" => Ok(Command::MongoStats),
             "find" => {
-                // Parse collection [filter] [projection] [limit]
-                let parts: Vec<&str> = args.split_whitespace().collect();
-                if parts.is_empty() {
+                // `<collection> [filter] [projection] [limit]`: the filter and
+                // projection are JSON objects that may contain spaces.
+                if args.trim().is_empty() {
                     return Err(CommandError::MissingArgument("collection name".to_string()));
                 }
-                let collection = parts[0].to_string();
-                let filter = parts.get(1).map(|s| s.to_string());
-                let projection = parts.get(2).map(|s| s.to_string());
-                let limit = parts.get(3).and_then(|s| s.parse::<i64>().ok());
+                let find = dbcrust_core::mongodb_command::parse_find_arguments(args)
+                    .map_err(|e| CommandError::InvalidSyntax(e.to_string()))?;
                 Ok(Command::MongoFind {
-                    collection,
-                    filter,
-                    projection,
-                    limit,
+                    collection: find.collection.to_string(),
+                    filter: find.filter.map(str::to_string),
+                    projection: find.projection.map(str::to_string),
+                    limit: find.limit,
                 })
             }
             "aggregate" => {
-                // Parse collection pipeline
-                let parts: Vec<&str> = args.splitn(2, ' ').collect();
-                if parts.len() < 2 {
+                // `<collection> <pipeline>`: the pipeline is one JSON array
+                let (collection, rest) = args
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((args.trim(), ""));
+                if collection.is_empty() || rest.trim().is_empty() {
                     return Err(CommandError::MissingArgument(
                         "collection and aggregation pipeline".to_string(),
                     ));
                 }
-                let collection = parts[0].to_string();
-                let pipeline = parts[1].to_string();
+                let (collection, pipeline, _writes) =
+                    dbcrust_core::mongodb_command::parse_aggregate_arguments(args)
+                        .map_err(|e| CommandError::InvalidSyntax(e.to_string()))?;
                 Ok(Command::MongoAggregate {
-                    collection,
-                    pipeline,
+                    collection: collection.to_string(),
+                    pipeline: pipeline.to_string(),
                 })
             }
             "search" => {
@@ -2795,8 +2797,8 @@ impl CommandExecutor for Command {
                     .create_mongo_index(collection, field, index_type.as_deref())
                     .await
                 {
-                    Ok(_) => Ok(CommandResult::Output(format!(
-                        "Index created successfully on collection '{collection}' field '{field}'"
+                    Ok(name) => Ok(CommandResult::Output(format!(
+                        "Index '{name}' created on collection '{collection}' field '{field}'"
                     ))),
                     Err(e) => Ok(CommandResult::Error(format!("Failed to create index: {e}"))),
                 }
@@ -4547,6 +4549,70 @@ mod tests {
                 search_term: "laptop computer".to_string(),
             }
         );
+    }
+
+    #[rstest::rstest]
+    // Spaces inside the JSON, a projection and a limit
+    #[case(
+        r#"\find users {"name": "Ada Lovelace", "age": {"$gt": 3}} {"name": 1} 5"#,
+        "users",
+        Some(r#"{"name": "Ada Lovelace", "age": {"$gt": 3}}"#),
+        Some(r#"{"name": 1}"#),
+        Some(5)
+    )]
+    #[case(
+        r#"\find users {"a": 1} 7"#,
+        "users",
+        Some(r#"{"a": 1}"#),
+        None,
+        Some(7)
+    )]
+    #[case(r#"\find users 7"#, "users", None, None, Some(7))]
+    fn test_mongodb_find_arguments(
+        #[case] input: &str,
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+    ) {
+        assert_eq!(
+            CommandParser::parse(input).unwrap(),
+            Command::MongoFind {
+                collection: collection.to_string(),
+                filter: filter.map(str::to_string),
+                projection: projection.map(str::to_string),
+                limit,
+            }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(r#"\find users {"a": 1"#)] // unbalanced
+    #[case(r#"\find users {"a": 1} {"b": 1} {"c": 1}"#)] // third object
+    #[case(r#"\find users {"a": 1} 0"#)] // limit 0 means unlimited in MongoDB
+    #[case(r#"\find users {"a": 1} ten"#)] // not a number
+    #[case(r#"\find users {"a": 1} 5 6"#)] // leftover text
+    #[case(r#"\find users [1]"#)] // not an object
+    #[case(r#"\find us..ers"#)] // empty collection segment
+    #[case(r#"\aggregate orders {"$match": {}}"#)] // not an array
+    #[case(r#"\aggregate orders [{"$match": {}, "$sort": {}}]"#)] // two stages in one document
+    #[case(r#"\aggregate orders [1]"#)]
+    fn test_mongodb_bad_find_and_aggregate_arguments_are_rejected(#[case] input: &str) {
+        assert!(
+            matches!(
+                CommandParser::parse(input),
+                Err(CommandError::InvalidSyntax(_))
+            ),
+            "{input} was accepted"
+        );
+    }
+
+    #[test]
+    fn test_mongodb_aggregate_without_a_pipeline_is_missing_argument() {
+        assert!(matches!(
+            CommandParser::parse("\\aggregate orders"),
+            Err(CommandError::MissingArgument(_))
+        ));
     }
 
     #[test]

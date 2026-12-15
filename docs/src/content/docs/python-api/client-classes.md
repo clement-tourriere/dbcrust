@@ -93,6 +93,40 @@ with Database("postgres://localhost/myapp") as db:
         print("⚠️ Full table scan detected - consider adding index")
 ```
 
+### Cursors and Multiple Result Sets
+
+`dbcrust.connect(url).cursor()` keeps one result set per executed statement.
+Each set has its own column names, so `description`, `rowcount` and the rows
+returned by `fetchone()`, `fetchmany()` and `fetchall()` always describe the
+set the cursor currently points at:
+
+```python
+import dbcrust
+
+with dbcrust.connect("sqlite:///app.db") as conn:
+    cur = conn.cursor()
+    cur.executescript("SELECT 1 AS a UNION ALL SELECT 2; SELECT 3 AS b, 4 AS c;")
+
+    cur.description        # ['a']
+    cur.fetchone().get("a")  # '1'
+
+    cur.nextset()          # True - moves on even though a row of the first set is unread
+    cur.description        # ['b', 'c']
+    row = cur.fetchone()
+    row.columns()          # ['b', 'c']
+    row.get("c")           # '4'
+    cur.nextset()          # False - no more sets, nothing changes
+```
+
+- `execute()` replaces the cursor's results with one set; `executescript()` with one set per statement
+  (statements are split on top-level semicolons, so `';'` inside a string or comment does not split;
+  engines with their own command languages, such as Redis, are split by their own rules).
+  Both return the number of data rows (for a script, the total across all statements).
+- If a statement fails, the exception is raised and the results from before the call stay.
+  Statements that already ran are not rolled back.
+- `rowcount` is the number of data rows of the current set, whatever has been fetched. `fetchmany(0)` returns nothing and consumes nothing.
+- A statement that returns no result still counts as a set (with no columns and no rows).
+
 ## 🔧 Database-Specific Clients
 
 ### PostgreSQL Client

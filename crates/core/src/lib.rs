@@ -19,6 +19,8 @@ pub mod format; // Query-result and metadata rendering
 pub mod geojson_display; // GeoJSON display implementation
 pub mod json_display; // JSON display implementation
 pub mod model; // Metadata DTOs (TableDetails, ColumnInfo, …)
+pub mod mongodb_command; // MongoDB shell input language: typed find/aggregate/stats commands (shared by the MongoDB driver, the guard and the \find/\aggregate commands)
+pub mod mongodb_sql; // MongoDB SQL SELECT subset: parsed with sqlparser, mapped to one find (shared by the MongoDB driver and the guard)
 pub mod options; // Connection-option keys DBCrust interprets (vault, password command, hardening)
 pub mod output_format; // `-o/--format` output format enum
 pub mod password_sanitizer; // Secret redaction for URLs, options and error text

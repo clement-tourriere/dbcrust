@@ -1,6 +1,6 @@
 //! ClickHouse implementation of the database abstraction layer
 use async_trait::async_trait;
-use clickhouse::{Client, Row};
+use clickhouse::{Client, Compression, Row};
 use dbcrust_core::complex_display::{
     ArrayDisplayAdapter, ComplexDataDisplay, ComplexDataType, ComplexDisplayConfig,
     ComplexTypeDetector, GenericComplexTypeDetector,
@@ -24,6 +24,104 @@ use tracing::debug;
 /// field `\N`. dbcrust has always displayed it verbatim, so the legacy
 /// display path renders structured `None` cells back to this exact text.
 const CLICKHOUSE_NULL_DISPLAY: &str = "\\N";
+
+/// ClickHouse's error code for a syntax error: the only failure of a
+/// `FORMAT`-suffixed statement that justifies trying it once more as DDL/DML.
+const SYNTAX_ERROR_CODE: &str = "62";
+
+/// `result_rows` of an `X-ClickHouse-Summary` header (a JSON object whose
+/// values are strings): the number of data rows, without WITH TOTALS or
+/// extremes sections.
+fn summary_result_rows(summary: &str) -> Option<usize> {
+    let after = summary.split("\"result_rows\":").nth(1)?;
+    let digits: String = after
+        .trim_start()
+        .trim_start_matches('"')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// The exception a server writes at the end of a response whose status line
+/// already said 200: `\r\n__exception__\r\n<tag>\r\n<message>\r\n<len> <tag>\r\n__exception__\r\n`,
+/// where `<tag>` is the `X-ClickHouse-Exception-Tag` header. Only a body that
+/// really ends with the closing marker counts, so data that happens to
+/// contain the word is never taken for an error.
+fn streamed_exception(body: &str, tag: &str) -> Option<String> {
+    let opening = format!("\r\n__exception__\r\n{tag}\r\n");
+    let closing = format!(" {tag}\r\n__exception__\r\n");
+    let start = body.rfind(&opening)?;
+    if !body.ends_with(&closing) {
+        return None;
+    }
+    let inner = &body[start + opening.len()..body.len() - closing.len()];
+    // `<message>\r\n<len>`
+    let message = inner
+        .rsplit_once("\r\n")
+        .map_or(inner, |(message, _len)| message);
+    Some(message.trim_end().to_string())
+}
+
+/// Decode one TabSeparated field (one pass, left to right).
+///
+/// Handles ClickHouse's escapes `\\`, `\t`, `\n`, `\r`, `\0`, `\b`, `\f`, `\a`, `\v`,
+/// `\'` and `\xHH` (a byte). An unknown escape, a `\x` without two hex digits
+/// and a final lone backslash stay as written. Decoded text is never
+/// decoded again, so `\\N` is a backslash and an `N`, not NULL. Returns
+/// `None` when byte escapes assemble invalid UTF-8.
+fn unescape_tab_separated(field: &str) -> Option<String> {
+    if !field.contains('\\') {
+        return Some(field.to_string());
+    }
+    let bytes = field.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte != b'\\' {
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        let Some(&escaped) = bytes.get(index + 1) else {
+            // Final backslash: keep it
+            out.push(b'\\');
+            break;
+        };
+        let decoded = match escaped {
+            b'\\' => Some(b'\\'),
+            b't' => Some(b'\t'),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b'0' => Some(0),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0c),
+            b'a' => Some(0x07),
+            b'v' => Some(0x0b),
+            b'\'' => Some(b'\''),
+            _ => None,
+        };
+        if let Some(decoded) = decoded {
+            out.push(decoded);
+            index += 2;
+        } else if escaped == b'x'
+            && let Some(value) = bytes
+                .get(index + 2..index + 4)
+                .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|digits| std::str::from_utf8(digits).ok())
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+        {
+            out.push(value);
+            index += 4;
+        } else {
+            // Unknown escape: keep the backslash, let the next byte through
+            out.push(b'\\');
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
 
 /// Whether a ClickHouse column type accepts NULLs.
 ///
@@ -371,9 +469,13 @@ impl ClickHouseClient {
             connection_info.password.is_some()
         );
 
+        // The crate decodes LZ4 only, but ClickHouse 26.x answers with ZSTD by
+        // default: "decompression error: incorrect magic number" on the first
+        // query. Ask for plain responses.
         let mut client = Client::default()
             .with_url(database_url)
-            .with_database(&database);
+            .with_database(&database)
+            .with_compression(Compression::None);
 
         if let Some(username) = &connection_info.username {
             client = client.with_user(username);
@@ -483,8 +585,12 @@ impl ClickHouseClient {
         // Try with TabSeparatedWithNames first (for SELECT queries)
         let formatted_sql = format!("{} FORMAT TabSeparatedWithNames", sql.trim_end_matches(';'));
 
-        // Build request
-        let mut request = client.post(&url);
+        // `wait_end_of_query` makes the server finish the query before it
+        // sends the first byte: a failure is then a real HTTP error instead
+        // of an exception written into a response that already said 200, and
+        // `X-ClickHouse-Summary` carries the final `result_rows`, the one
+        // reliable way to tell data rows from WITH TOTALS / extremes sections.
+        let mut request = client.post(&url).query(&[("wait_end_of_query", "1")]);
 
         // Add ClickHouse authentication headers if needed.
         request = self.add_clickhouse_auth_headers(request);
@@ -501,21 +607,65 @@ impl ClickHouseClient {
             .await
             .map_err(|e| DatabaseError::QueryError(format!("HTTP request failed: {e}")))?;
 
-        if response.status().is_success() {
+        let status = response.status();
+        let exception_code = response
+            .headers()
+            .get("X-ClickHouse-Exception-Code")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let exception_tag = response
+            .headers()
+            .get("X-ClickHouse-Exception-Tag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let result_rows = response
+            .headers()
+            .get("X-ClickHouse-Summary")
+            .and_then(|value| value.to_str().ok())
+            .and_then(summary_result_rows);
+
+        if status.is_success() {
             // Parse TabSeparatedWithNames response
             let text_response = response
                 .text()
                 .await
                 .map_err(|e| DatabaseError::QueryError(format!("Failed to read response: {e}")))?;
 
-            debug!(
-                "[ClickHouseClient::execute_http_user_query] Raw response: {}",
-                text_response
-            );
+            // An exception the server wrote after the rows had started.
+            if let Some(tag) = &exception_tag {
+                if let Some(message) = streamed_exception(&text_response, tag) {
+                    return Err(DatabaseError::QueryError(format!(
+                        "ClickHouse HTTP error: {message}"
+                    )));
+                }
+            }
 
-            Ok(self.parse_tab_separated_with_names(&text_response))
+            // A statement that produced no output at all (not even a header)
+            // is a command, not a result set.
+            if text_response.is_empty() {
+                return Ok(StructuredQueryResult::from_display_rows(vec![vec![
+                    "(no results)".to_string(),
+                ]]));
+            }
+
+            Self::parse_tab_separated_with_names(&text_response, result_rows)
+        } else if exception_code
+            .as_deref()
+            .is_some_and(|code| code != SYNTAX_ERROR_CODE)
+        {
+            // A real failure of a statement that parsed (timeout, missing
+            // table, throwIf, ...): report it, never run the statement again.
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            Err(DatabaseError::QueryError(format!(
+                "ClickHouse HTTP error: {}",
+                error_text.trim_end()
+            )))
         } else {
-            // Try without FORMAT (for non-SELECT queries like DDL/DML)
+            // A syntax error: the statement may be DDL/DML, which cannot carry
+            // a FORMAT clause. Try without FORMAT.
             debug!(
                 "[ClickHouseClient::execute_http_user_query] Trying without FORMAT for DDL/DML query"
             );
@@ -555,56 +705,138 @@ impl ClickHouseClient {
         }
     }
 
-    /// Parse a `TabSeparatedWithNames` response body into structured rows.
+    /// Parse a non-empty `TabSeparatedWithNames` response body into
+    /// structured rows.
     ///
-    /// TabSeparated escapes tabs/newlines inside values, so splitting on
-    /// lines and tabs is safe without unescaping. SQL NULL arrives as the
-    /// two-character field `\N` — and only NULL does: a literal backslash
-    /// followed by `N` inside a string is escaped as `\\N` — so that exact
-    /// field becomes a `None` cell. Everything else stays `Some` with the
-    /// historical complex-display formatting applied.
-    fn parse_tab_separated_with_names(&self, text_response: &str) -> StructuredQueryResult {
-        let lines: Vec<&str> = text_response.lines().collect();
+    /// The first physical record names the columns, every other one is a
+    /// data row; a header with no data rows is an empty result, not a row.
+    /// Records are split on real line ends (`\n` or `\r\n`, the last one
+    /// optional) and fields on real tabs, with nothing trimmed or skipped: a
+    /// blank record is one empty value, and a record whose width differs from
+    /// the header's is an error (reported by row number and widths, never by
+    /// content).
+    ///
+    /// TabSeparated escapes tabs, newlines and backslashes inside values, so
+    /// a raw field is first compared whole against the NULL marker `\N` —
+    /// only that exact field is SQL NULL — and every other field is then
+    /// decoded once by [`unescape_tab_separated`]. Cells keep the decoded
+    /// text unchanged; display heuristics are applied only to the legacy
+    /// display rows (see `display_rows`).
+    fn parse_tab_separated_with_names(
+        text_response: &str,
+        result_rows: Option<usize>,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
+        let mut records = text_response.lines();
+        let header = records.next().unwrap_or_default();
 
-        if lines.is_empty() {
-            return StructuredQueryResult::from_display_rows(vec![vec![
-                "(no results)".to_string(),
-            ]]);
-        }
+        let columns = header
+            .split('\t')
+            .enumerate()
+            .map(|(index, field)| {
+                unescape_tab_separated(field).ok_or_else(|| {
+                    DatabaseError::QueryError(format!(
+                        "ClickHouse returned a column name that is not valid UTF-8 (column {})",
+                        index + 1
+                    ))
+                })
+            })
+            .collect::<Result<Vec<String>, _>>()?;
 
-        // First line is headers
-        let headers: Vec<String> = lines[0].split('\t').map(|s| s.trim().to_string()).collect();
-
-        // Remaining lines are data
-        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        for line in lines.iter().skip(1) {
-            if !line.trim().is_empty() {
-                let row: Vec<Option<String>> = line
-                    .split('\t')
-                    .map(|s| s.trim())
-                    .zip(headers.iter())
-                    .map(|(value, column_name)| {
-                        if value == CLICKHOUSE_NULL_DISPLAY {
-                            None
-                        } else {
-                            // Apply complex display formatting
-                            Some(self.format_value_with_complex_display(value, column_name))
-                        }
-                    })
-                    .collect();
-                rows.push(row);
+        // WITH TOTALS and `extremes` append sections after the data, each
+        // introduced by a blank record. With the server's own count of data
+        // rows the sections are known exactly (`totals`: blank + 1 record,
+        // `extremes`: blank + 2, both: both); without it a blank record can
+        // only be told from an empty value when the result has two or more
+        // columns.
+        let records: Vec<&str> = records.collect();
+        let mut sections: Vec<&str> = Vec::new();
+        let data_records: &[&str] = match result_rows {
+            Some(count) if count <= records.len() => {
+                let (data, rest) = records.split_at(count);
+                if !matches!(rest.len(), 0 | 2 | 3 | 5)
+                    || rest.first().is_some_and(|r| !r.is_empty())
+                {
+                    return Err(DatabaseError::QueryError(format!(
+                        "ClickHouse returned {} records after the {count} data rows; expected a \
+                         WITH TOTALS and/or extremes section",
+                        rest.len()
+                    )));
+                }
+                sections.extend(rest.iter().enumerate().filter_map(|(index, record)| {
+                    // The separators sit at 0 and, with both sections, at 2.
+                    let separator = index == 0 || (rest.len() == 5 && index == 2);
+                    (!separator).then_some(*record)
+                }));
+                data
             }
+            Some(count) => {
+                return Err(DatabaseError::QueryError(format!(
+                    "ClickHouse reported {count} result rows but sent only {} records",
+                    records.len()
+                )));
+            }
+            None => &records,
+        };
+
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let all_records = data_records.iter().copied().chain(sections.iter().copied());
+        for (index, record) in all_records.enumerate() {
+            let row_number = index + 1;
+            if result_rows.is_none() && columns.len() > 1 && record.is_empty() {
+                // Section separator (a one-field record cannot be a row).
+                continue;
+            }
+            let fields: Vec<&str> = record.split('\t').collect();
+            if fields.len() != columns.len() {
+                return Err(DatabaseError::QueryError(format!(
+                    "ClickHouse returned a malformed TabSeparated row: row {row_number} has {} \
+                     fields, expected {}",
+                    fields.len(),
+                    columns.len()
+                )));
+            }
+
+            let row = fields
+                .into_iter()
+                .enumerate()
+                .map(|(column, field)| {
+                    if field == CLICKHOUSE_NULL_DISPLAY {
+                        return Ok(None);
+                    }
+                    unescape_tab_separated(field).map(Some).ok_or_else(|| {
+                        DatabaseError::QueryError(format!(
+                            "ClickHouse returned a value that is not valid UTF-8 \
+                             (row {row_number}, column {})",
+                            column + 1
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, DatabaseError>>()?;
+            rows.push(row);
         }
 
-        // If only headers and no data rows
-        if rows.is_empty() {
-            rows.push(vec![Some("(no rows)".to_string())]);
-        }
+        Ok(StructuredQueryResult { columns, rows })
+    }
 
-        StructuredQueryResult {
-            columns: headers,
-            rows,
-        }
+    /// Legacy display rows of a result: complex values (arrays, JSON, tuples)
+    /// get the historical formatting, NULL renders as the raw `\N`.
+    fn display_rows(&self, result: StructuredQueryResult) -> Vec<Vec<String>> {
+        let StructuredQueryResult { columns, rows } = result;
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .enumerate()
+                    .map(|(index, cell)| {
+                        cell.map(|value| match columns.get(index) {
+                            Some(column) => self.format_value_with_complex_display(&value, column),
+                            None => value,
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        StructuredQueryResult { columns, rows }.into_display_rows(CLICKHOUSE_NULL_DISPLAY)
     }
 
     /// Execute a raw query and return structured results (per-cell NULLs).
@@ -736,10 +968,7 @@ impl DatabaseClient for ClickHouseClient {
     async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
         // NULL cells render as the raw `\N` escape, exactly as before the
         // structured conversion.
-        Ok(self
-            .execute_raw_query(sql)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(sql).await?))
     }
 
     async fn execute_query_structured(
@@ -772,10 +1001,7 @@ impl DatabaseClient for ClickHouseClient {
 
         let sql = translate_regex_operators(sql, RegexTarget::ClickHouse)?;
         let explain_sql = format!("EXPLAIN PLAN {sql}");
-        Ok(self
-            .execute_raw_query(&explain_sql)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(&explain_sql).await?))
     }
 
     async fn explain_query_raw(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
@@ -787,20 +1013,14 @@ impl DatabaseClient for ClickHouseClient {
         let sql = translate_regex_operators(sql, RegexTarget::ClickHouse)?;
         // ClickHouse EXPLAIN with more details
         let explain_sql = format!("EXPLAIN SYNTAX {sql}");
-        Ok(self
-            .execute_raw_query(&explain_sql)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(&explain_sql).await?))
     }
 
     async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError> {
         debug!("[ClickHouseClient::list_databases] Listing databases");
 
         let query = "SELECT name FROM system.databases ORDER BY name";
-        Ok(self
-            .execute_raw_query(query)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(query).await?))
     }
 
     async fn connect_to_database(&mut self, database: &str) -> Result<(), DatabaseError> {
@@ -890,12 +1110,17 @@ mod tests {
         assert_eq!(clickhouse_type_is_nullable(data_type), expected);
     }
 
+    fn parse(payload: &str) -> StructuredQueryResult {
+        ClickHouseClient::parse_tab_separated_with_names(payload, None)
+            .expect("well-formed payload")
+    }
+
+    fn cells(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values.iter().map(|v| v.map(str::to_string)).collect()
+    }
+
     #[rstest]
-    #[case::empty_response("", vec![vec!["(no results)".to_string()]])]
-    #[case::header_only("id\tname\n", vec![
-        vec!["id".to_string(), "name".to_string()],
-        vec!["(no rows)".to_string()],
-    ])]
+    #[case::header_only("id\tname\n", vec![vec!["id".to_string(), "name".to_string()]])]
     #[case::plain_row("id\tname\n1\talice\n", vec![
         vec!["id".to_string(), "name".to_string()],
         vec!["1".to_string(), "alice".to_string()],
@@ -910,21 +1135,18 @@ mod tests {
     ) {
         let client = test_client_with_auth(None, None);
 
-        let display = client
-            .parse_tab_separated_with_names(payload)
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY);
+        let display = client.display_rows(parse(payload));
 
         assert_eq!(display, expected);
     }
 
     #[test]
     fn tab_separated_null_escape_becomes_none_cell() {
-        let client = test_client_with_auth(None, None);
         // TabSeparatedWithNames data row whose fields are a literal string,
         // the raw NULL escape `\N`, and an empty string.
         let payload = "name\tnickname\tnote\nalice\t\\N\t\n";
 
-        let structured = client.parse_tab_separated_with_names(payload);
+        let structured = parse(payload);
 
         assert_eq!(structured.columns, vec!["name", "nickname", "note"]);
         assert_eq!(
@@ -945,6 +1167,152 @@ mod tests {
                 vec!["alice".to_string(), "\\N".to_string(), String::new()],
             ]
         );
+    }
+
+    #[test]
+    fn header_only_result_has_zero_rows() {
+        let structured = parse("id\tname\n");
+        assert_eq!(structured.columns, vec!["id", "name"]);
+        assert!(structured.rows.is_empty());
+        // Without the final line end too
+        assert!(parse("id\tname").rows.is_empty());
+    }
+
+    #[test]
+    fn names_and_values_keep_their_whitespace() {
+        let structured = parse(" id \t name\t z \n 1 \t\tx \n");
+        assert_eq!(structured.columns, vec![" id ", " name", " z "]);
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[Some(" 1 "), Some(""), Some("x ")])]
+        );
+    }
+
+    #[test]
+    fn real_tabs_separate_empty_cells() {
+        let structured = parse("a\tb\tc\n\t\t\n");
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[Some(""), Some(""), Some("")])]
+        );
+    }
+
+    #[rstest]
+    #[case::empty_line("a\n\n", &[""])]
+    #[case::spaces_only("a\n   \n", &["   "])]
+    #[case::consecutive_blank_lines("a\n\n\nx\n", &["", "", "x"])]
+    #[case::missing_final_lf("a\n1\n2", &["1", "2"])]
+    #[case::crlf("a\r\n1\r\n2\r\n", &["1", "2"])]
+    fn single_column_records_are_never_skipped(#[case] payload: &str, #[case] expected: &[&str]) {
+        let structured = parse(payload);
+        let values: Vec<Option<&str>> = expected.iter().map(|v| Some(*v)).collect();
+        assert_eq!(structured.columns, vec!["a"]);
+        assert_eq!(
+            structured.rows,
+            values.iter().map(|v| cells(&[*v])).collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest]
+    #[case::backslash("a\\\\b", "a\\b")]
+    #[case::tab("a\\tb", "a\tb")]
+    #[case::newline("a\\nb", "a\nb")]
+    #[case::carriage_return("a\\rb", "a\rb")]
+    #[case::nul("a\\0b", "a\0b")]
+    #[case::control_letters("\\b\\f\\a\\v", "\u{8}\u{c}\u{7}\u{b}")]
+    #[case::quote("it\\'s", "it's")]
+    #[case::hex_ascii("\\x41\\x7a", "Az")]
+    #[case::hex_utf8_bytes("\\xC3\\xA9", "é")]
+    #[case::unicode_untouched("héllo ✓ 日本", "héllo ✓ 日本")]
+    #[case::unknown_escape_kept("a\\qb", "a\\qb")]
+    #[case::incomplete_hex_kept("\\x4", "\\x4")]
+    #[case::non_hex_digits_kept("\\xZZ \\x+1", "\\xZZ \\x+1")]
+    #[case::final_backslash_kept("abc\\", "abc\\")]
+    #[case::literal_doubled_escape_stays_literal("\\\\t", "\\t")]
+    #[case::literal_backslash_n("\\\\N", "\\N")]
+    #[case::padded_marker_is_text(" \\N ", " \\N ")]
+    fn escapes_are_decoded_once(#[case] raw: &str, #[case] expected: &str) {
+        let structured = parse(&format!("v\n{raw}\n"));
+        assert_eq!(structured.rows, vec![cells(&[Some(expected)])]);
+    }
+
+    #[test]
+    fn raw_null_is_distinct_from_literal_and_empty() {
+        let structured = parse("a\tb\tc\td\n\\N\t\\\\N\t\t \\N\n");
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[None, Some("\\N"), Some(""), Some(" \\N")])]
+        );
+    }
+
+    #[test]
+    fn escaped_separators_stay_inside_their_cell() {
+        let structured = parse("a\tb\nx\\ty\tl1\\nl2\n");
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[Some("x\ty"), Some("l1\nl2")])]
+        );
+    }
+
+    #[test]
+    fn column_names_are_decoded() {
+        let structured = parse("a\\tb\tc\\\\d\n1\t2\n");
+        assert_eq!(structured.columns, vec!["a\tb", "c\\d"]);
+    }
+
+    #[test]
+    fn invalid_utf8_from_byte_escapes_is_an_error_without_content() {
+        let error = ClickHouseClient::parse_tab_separated_with_names("a\nsecret\\xFF\n", None)
+            .expect_err("invalid utf-8");
+        let message = error.to_string();
+        assert!(message.contains("row 1"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[rstest]
+    #[case::short_row("a\tb\n1\n", 1, 1, 2)]
+    #[case::long_row("a\tb\n1\t2\n1\t2\t3\n", 2, 3, 2)]
+    fn wrong_width_is_an_error_naming_row_and_counts(
+        #[case] payload: &str,
+        #[case] row: usize,
+        #[case] got: usize,
+        #[case] expected: usize,
+    ) {
+        let error = ClickHouseClient::parse_tab_separated_with_names(payload, None)
+            .expect_err("bad width")
+            .to_string();
+        assert!(
+            error.contains(&format!("row {row} has {got} fields, expected {expected}")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn blank_data_record_in_a_wide_counted_result_is_an_error() {
+        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\n\n", Some(1))
+            .expect_err("a counted data row of one empty field")
+            .to_string();
+        assert!(error.contains("row 1 has 1 fields, expected 2"), "{error}");
+    }
+
+    #[test]
+    fn width_errors_never_include_cell_contents() {
+        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\nhunter2\n", None)
+            .expect_err("bad width")
+            .to_string();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn structured_result_keeps_array_looking_text_but_display_formats_it() {
+        let client = test_client_with_auth(None, None);
+        let structured = parse("a\n[1,2,3]\n");
+        // The structured result (exports, JSON) is the decoded text itself
+        assert_eq!(structured.rows, vec![cells(&[Some("[1,2,3]")])]);
+        // The legacy display applies the historical complex formatting
+        let display = client.display_rows(structured);
+        assert_eq!(display[0], vec!["a".to_string()]);
+        assert_ne!(display[1], vec!["[1,2,3]".to_string()]);
     }
 
     fn test_client_with_auth(username: Option<&str>, password: Option<&str>) -> ClickHouseClient {
@@ -1014,6 +1382,226 @@ mod tests {
                 );
             }
             other => panic!("expected connection error, got {other:?}"),
+        }
+    }
+
+    fn parse_counted(payload: &str, rows: usize) -> Vec<Vec<Option<String>>> {
+        ClickHouseClient::parse_tab_separated_with_names(payload, Some(rows))
+            .expect("well-formed payload")
+            .rows
+    }
+
+    #[test]
+    fn counted_single_column_keeps_empty_values_and_drops_only_separators() {
+        // Three empty strings, no sections.
+        assert_eq!(parse_counted("e\n\n\n\n", 3), vec![cells(&[Some("")]); 3]);
+        // Two rows, then WITH TOTALS: blank separator + the (empty) totals row.
+        assert_eq!(
+            parse_counted("k\n0\n1\n\n\n", 2),
+            vec![cells(&[Some("0")]), cells(&[Some("1")]), cells(&[Some("")])]
+        );
+        // Extremes only, then both.
+        assert_eq!(
+            parse_counted("n\n0\n1\n\n0\n1\n", 2),
+            vec![
+                cells(&[Some("0")]),
+                cells(&[Some("1")]),
+                cells(&[Some("0")]),
+                cells(&[Some("1")])
+            ]
+        );
+        assert_eq!(parse_counted("n\n0\n1\n\n9\n\n0\n1\n", 2).len(), 5);
+    }
+
+    #[test]
+    fn uncounted_multi_column_skips_the_section_separator() {
+        let rows = parse("a\tb\n1\t2\n\n3\t4\n").rows;
+        assert_eq!(
+            rows,
+            vec![
+                cells(&[Some("1"), Some("2")]),
+                cells(&[Some("3"), Some("4")])
+            ]
+        );
+    }
+
+    #[test]
+    fn counted_result_with_unexplained_records_is_an_error() {
+        assert!(ClickHouseClient::parse_tab_separated_with_names("a\n1\n2\n3\n", Some(1)).is_err());
+        assert!(ClickHouseClient::parse_tab_separated_with_names("a\n1\n", Some(4)).is_err());
+    }
+
+    #[rstest]
+    #[case(r#"{"read_rows":"4","result_rows":"2","result_bytes":"9"}"#, Some(2))]
+    #[case(r#"{"result_rows":"0"}"#, Some(0))]
+    #[case(r#"{"read_rows":"4"}"#, None)]
+    #[case("not json", None)]
+    fn summary_header_gives_the_data_row_count(
+        #[case] summary: &str,
+        #[case] expected: Option<usize>,
+    ) {
+        assert_eq!(summary_result_rows(summary), expected);
+    }
+
+    #[test]
+    fn exception_written_after_the_rows_is_extracted_by_its_tag() {
+        let body = "x\n0\n0\n\r\n__exception__\r\nabcd\r\nCode: 395. DB::Exception: boom (X)\r\n31 abcd\r\n__exception__\r\n";
+        assert_eq!(
+            streamed_exception(body, "abcd").as_deref(),
+            Some("Code: 395. DB::Exception: boom (X)")
+        );
+        // The same word inside data, a different tag, or no closing marker.
+        assert_eq!(streamed_exception("x\n__exception__\n", "abcd"), None);
+        assert_eq!(streamed_exception(body, "zzzz"), None);
+        assert_eq!(
+            streamed_exception("x\n\r\n__exception__\r\nabcd\r\nmsg\r\n", "abcd"),
+            None
+        );
+    }
+
+    // ---- live server (CLICKHOUSE_URL) -------------------------------------
+    //
+    // `CLICKHOUSE_URL=clickhouse://default@127.0.0.1:8123 cargo test -p
+    // dbcrust-driver-clickhouse`; skipped when unset.
+
+    async fn live_client(read_only: bool) -> Option<ClickHouseClient> {
+        let url = std::env::var("CLICKHOUSE_URL").ok()?;
+        let mut info = ConnectionInfo::parse_url(&url).expect("CLICKHOUSE_URL parses");
+        if read_only {
+            info.options.insert(
+                dbcrust_core::options::OPT_HARDEN_READ_ONLY.to_string(),
+                "1".to_string(),
+            );
+        }
+        Some(
+            ClickHouseClient::new(info)
+                .await
+                .expect("CLICKHOUSE_URL connects"),
+        )
+    }
+
+    async fn live_rows(client: &ClickHouseClient, sql: &str) -> Vec<Vec<Option<String>>> {
+        client
+            .execute_query_structured(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows
+    }
+
+    #[tokio::test]
+    async fn live_connects_with_any_server_compression_default() {
+        for read_only in [false, true] {
+            let Some(client) = live_client(read_only).await else {
+                eprintln!("skipping: CLICKHOUSE_URL is not set");
+                return;
+            };
+            assert_eq!(
+                live_rows(&client, "SELECT 1 AS one").await,
+                vec![cells(&[Some("1")])]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_read_only_connection_refuses_writes() {
+        let Some(client) = live_client(true).await else {
+            return;
+        };
+        let error = client
+            .execute_query_structured("CREATE TABLE dbcrust_ro_probe (a UInt8) ENGINE = Memory")
+            .await
+            .expect_err("readonly=1 must refuse DDL");
+        assert!(error.to_string().contains("readonly"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn live_totals_and_extremes_with_several_columns() {
+        let Some(client) = live_client(false).await else {
+            return;
+        };
+        let rows = live_rows(
+            &client,
+            "SELECT toString(number % 2) AS k, count() AS c FROM numbers(4) \
+             GROUP BY k WITH TOTALS ORDER BY k",
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![
+                cells(&[Some("0"), Some("2")]),
+                cells(&[Some("1"), Some("2")]),
+                cells(&[Some(""), Some("4")]),
+            ]
+        );
+
+        let rows = live_rows(
+            &client,
+            "SELECT number AS n, toString(number) AS s FROM numbers(3) SETTINGS extremes = 1",
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![
+                cells(&[Some("0"), Some("0")]),
+                cells(&[Some("1"), Some("1")]),
+                cells(&[Some("2"), Some("2")]),
+                cells(&[Some("0"), Some("0")]),
+                cells(&[Some("2"), Some("2")]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_single_column_empty_strings_are_rows_and_totals_are_not_confused() {
+        let Some(client) = live_client(false).await else {
+            return;
+        };
+        // Three real empty strings.
+        assert_eq!(
+            live_rows(&client, "SELECT '' AS e FROM numbers(3)").await,
+            vec![cells(&[Some("")]); 3]
+        );
+        // Two groups plus the totals row (an empty key): not four rows with a
+        // stray separator row among them.
+        assert_eq!(
+            live_rows(
+                &client,
+                "SELECT toString(number % 2) AS k FROM numbers(4) GROUP BY k WITH TOTALS ORDER BY k"
+            )
+            .await,
+            vec![cells(&[Some("0")]), cells(&[Some("1")]), cells(&[Some("")]),]
+        );
+        // Empty strings inside the data are data.
+        assert_eq!(
+            live_rows(
+                &client,
+                "SELECT if(number = 1, 'x', '') AS v FROM numbers(3) ORDER BY number"
+            )
+            .await,
+            vec![cells(&[Some("")]), cells(&[Some("x")]), cells(&[Some("")])]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_exception_after_rows_started_is_reported_as_the_exception() {
+        let Some(client) = live_client(false).await else {
+            return;
+        };
+        for sql in [
+            "SELECT throwIf(number = 5) FROM numbers(10) SETTINGS max_block_size = 2",
+            "SELECT number, throwIf(number = 150000) AS x FROM numbers(300000) SETTINGS max_block_size = 1000",
+            "SELECT toString(number) FROM numbers(10) WHERE throwIf(number = 7) = 0 SETTINGS max_block_size = 2",
+        ] {
+            let error = client
+                .execute_query_structured(sql)
+                .await
+                .expect_err("the server fails mid-stream");
+            let text = error.to_string();
+            assert!(
+                text.contains("FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"),
+                "{sql}: {text}"
+            );
+            assert!(!text.contains("malformed"), "{sql}: {text}");
         }
     }
 }

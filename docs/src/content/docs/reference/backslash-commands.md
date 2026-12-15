@@ -103,11 +103,11 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\collections` | List collections in current database | `\collections` |
 | `\dc <collection>` | Describe collection structure | `\dc users` |
 | `\dmi` | List MongoDB indexes | `\dmi` |
-| `\cmi <collection> <field> [type]` | Create MongoDB index | `\cmi users email` |
-| `\ddmi <collection> <index>` | Drop MongoDB index | `\ddmi users email_1` |
+| `\cmi <collection> <field> [type]` | Create a single-field index (`type`: `desc`, `text` or `hash`; default ascending); disabled with `--read-only` | `\cmi users email` |
+| `\ddmi <collection> <index>` | Drop an index by name (`_id_` cannot be dropped); disabled with `--read-only` | `\ddmi users email_1` |
 | `\mstats` | Show MongoDB database statistics | `\mstats` |
-| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query | `\find users {"active": true}` |
-| `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation | `\aggregate users [{"$match": {"active": true}}]` |
+| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query: up to two JSON objects, then a positive limit (default 100) | `\find users {"active": true}` |
+| `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation (the pipeline is one JSON array) | `\aggregate users [{"$match": {"active": true}}]` |
 | `\search <collection> <term>` | MongoDB text search | `\search articles "mongodb tutorial"` |
 
 
@@ -251,6 +251,8 @@ Switches to a different database on the same server.
 ```
 You are now connected to database "production_db" as user "postgres".
 ```
+
+**SQLite:** a connection is one file, so `\c` cannot switch databases. `\c <name>` succeeds only for the database you are already on (its file name without extension, or `main`); any other name fails with an error and nothing is created or attached. Open the other file with `dbcrust <path>` or a saved session (`\s`).
 
 ### Configuration Management
 
@@ -1126,7 +1128,7 @@ MongoDB creates databases implicitly when you first create a collection. The `CR
 
 #### `\collections` - List Collections
 
-Lists all collections in the current MongoDB database.
+Lists the collections of the current MongoDB database, sorted, without the `system.*` ones.
 
 ```sql
 \collections
@@ -1134,14 +1136,14 @@ Lists all collections in the current MongoDB database.
 
 **Output:**
 ```
-╭─────────────────┬──────────────╮
-│ Collection      │ Type         │
-├─────────────────┼──────────────┤
-│ users           │ collection   │
-│ orders          │ collection   │
-│ products        │ collection   │
-│ sessions        │ collection   │
-╰─────────────────┴──────────────╯
+╭─────────────────╮
+│ Collection Name │
+├─────────────────┤
+│ orders          │
+│ products        │
+│ sessions        │
+│ users           │
+╰─────────────────╯
 ```
 
 #### `\dc <collection>` - Describe Collection
@@ -1177,17 +1179,25 @@ Field Structure:
 \dmi
 ```
 
-Shows all indexes across collections in the current database.
+Shows the indexes of every collection in the current database (collection, index name, keys), except the default `_id_` index. If the indexes of any collection cannot be read (for example a missing `listIndexes` privilege) the command fails with that collection's name instead of leaving it out of the list.
 
-**`\cmi <collection> <field> [type]` - Create Index:**
+**`\cmi` / `\ddmi` - Create / Drop Index:** `\cmi <collection> <field> [desc|text|hash]`
+creates a single-field index and prints its name (`email_1`, `email_-1`, `bio_text`,
+`email_hashed`); `\ddmi <collection> <index>` drops one by name. Both use the driver's
+index API, refuse a missing collection or index, and are disabled with `--read-only`.
+Other index kinds (compound, unique, TTL) need `mongosh`.
+
+**`\find <collection> [filter] [projection] [limit]` - Find:**
 
 ```sql
--- Create standard index
-\cmi users email
-
--- Create text index for search
-\cmi articles content text
+\find users {"active": true, "age": {"$gte": 18}}
+\find products {"category": "electronics"} {"name": 1, "price": 1} 20
 ```
+
+The filter and projection are JSON objects (spaces allowed), the limit a positive
+integer. A limit of `0`, a third object or leftover text is rejected before anything
+is sent. See the [MongoDB guide](/user-guide/mongodb/#shell-commands) for the
+`db.<collection>.find(…).sort().skip().limit()` form.
 
 **`\search <collection> <term>` - Text Search:**
 
@@ -1201,14 +1211,14 @@ Shows all indexes across collections in the current database.
 
 #### Advanced MongoDB Queries
 
-DBCrust supports advanced SQL-to-MongoDB translation with sophisticated filtering:
+DBCrust translates a defined subset of `SELECT` (fields, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) to a MongoDB `find` and rejects anything else with an error (see the [MongoDB guide](/user-guide/mongodb/#-sql-to-mongodb-query-translation)):
 
 **LIKE Pattern Matching:**
 
 ```sql
 -- SQL LIKE translates to MongoDB $regex
 SELECT * FROM users WHERE name LIKE 'John%';
--- → MongoDB: {"name": {"$regex": "John.*", "$options": "i"}}
+-- → MongoDB: {"name": {"$regex": "^John.*$", "$options": "is"}}
 ```
 
 **IN Operator:**
