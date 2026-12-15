@@ -2025,9 +2025,18 @@ impl Config {
         &self,
         vault_token: Option<&str>,
     ) -> Result<(), Box<dyn Error>> {
-        // A cache that could not be read is never overwritten: its entries
-        // would be lost and the file may belong to another token or version
-        if self.vault_credential_storage.locked {
+        Self::write_vault_storage(&self.vault_credential_storage, vault_token)
+    }
+
+    /// Encrypt `storage` with the Vault token (`None`: the ambient sources) and
+    /// replace the cache file atomically (mode `0600`). A cache that could
+    /// not be read is never overwritten: its entries would be lost and the file
+    /// may belong to another token or version.
+    fn write_vault_storage(
+        storage: &VaultCredentialStorage,
+        vault_token: Option<&str>,
+    ) -> Result<(), Box<dyn Error>> {
+        if storage.locked {
             return Err(
                 "the Vault credential cache is locked or unreadable and was left \
                  untouched (use \\vcc to clear it)"
@@ -2039,7 +2048,7 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
 
-        let content = toml::to_string_pretty(&self.vault_credential_storage)?;
+        let content = toml::to_string_pretty(storage)?;
         let encrypted_data = match vault_token {
             Some(token) => dbcrust_secrets::legacy::vault_encryption::encrypt_data_with_token(
                 content.as_bytes(),
@@ -2050,6 +2059,14 @@ impl Config {
         .map_err(|e| Box::new(e) as Box<dyn Error>)?;
         write_file_atomically(&path, &encrypted_data)?;
         Ok(())
+    }
+
+    /// Persist an already staged cache with an explicit Vault token.
+    pub fn save_vault_storage_with_token(
+        storage: &VaultCredentialStorage,
+        vault_token: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        Self::write_vault_storage(storage, Some(vault_token))
     }
 
     /// Save Vault credentials using the ambient token sources.
@@ -4063,6 +4080,53 @@ impl Config {
         Self::load_vault_credentials_from(path, vault_token)
     }
 
+    /// Replace the cached lease stored under exactly `key` and nothing else:
+    /// the change is staged on a copy, `save` persists it, and only when that
+    /// succeeded is it published in memory. No cleanup, no eviction: even
+    /// expired unrelated entries stay. A locked cache is never written.
+    pub fn replace_cached_vault_credentials_with(
+        &mut self,
+        key: &str,
+        credentials: CachedVaultCredentials,
+        save: impl FnOnce(&VaultCredentialStorage) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.vault_credential_storage.locked {
+            return Err(
+                "the Vault credential cache is locked or unreadable and was left \
+                 untouched (use \\vcc to clear it)"
+                    .into(),
+            );
+        }
+        let mut staged = self.vault_credential_storage.clone();
+        staged
+            .cached_credentials
+            .insert(key.to_string(), credentials);
+        save(&staged)?;
+        self.vault_credential_storage = staged;
+        Ok(())
+    }
+
+    /// Put an entry straight into the in-memory cache (no file I/O).
+    #[cfg(test)]
+    pub(crate) fn insert_vault_credentials_for_test(
+        &mut self,
+        credentials: CachedVaultCredentials,
+    ) {
+        let key = Self::vault_cache_key(
+            &credentials.mount_path,
+            &credentials.database_name,
+            &credentials.role_name,
+        );
+        self.vault_credential_storage
+            .cached_credentials
+            .insert(key, credentials);
+    }
+
+    /// The cache entry stored under `key`, if any.
+    pub fn cached_vault_credentials_entry(&self, key: &str) -> Option<&CachedVaultCredentials> {
+        self.vault_credential_storage.cached_credentials.get(key)
+    }
+
     /// Whether the cache file could not be read (see
     /// [`VaultCredentialStorage::is_locked`]).
     pub fn vault_cache_is_locked(&self) -> bool {
@@ -4081,6 +4145,18 @@ impl Config {
     /// Force refresh Vault credential storage from file using ambient auth.
     pub fn reload_vault_credentials(&mut self) {
         self.vault_credential_storage = Self::load_vault_credentials();
+    }
+
+    /// Reload the encrypted Vault cache with an explicit token, but adopt it
+    /// only if it could be read: a locked or unreadable cache leaves the
+    /// in-memory cache as it was. Returns whether it was adopted.
+    pub fn try_reload_vault_credentials_with_token(&mut self, vault_token: &str) -> bool {
+        let loaded = Self::load_vault_credentials_with_optional_token(Some(vault_token));
+        if loaded.is_locked() {
+            return false;
+        }
+        self.vault_credential_storage = loaded;
+        true
     }
 
     /// Unlock and reload the encrypted Vault cache with an explicit token.

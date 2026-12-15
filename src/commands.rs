@@ -2451,10 +2451,14 @@ impl CommandExecutor for Command {
             Command::VaultCacheRefresh { role } => {
                 match role {
                     Some(role_key) => {
-                        // Force refresh specific role - would need to implement role-specific refresh
-                        Ok(CommandResult::Output(format!(
-                            "Force refresh for role '{role_key}' not yet implemented."
-                        )))
+                        match crate::vault_client::refresh_cached_role(config, role_key.trim())
+                            .await
+                        {
+                            Ok(message) => Ok(CommandResult::Output(message)),
+                            Err(e) => Ok(CommandResult::Error(format!(
+                                "Failed to refresh Vault credentials: {e}"
+                            ))),
+                        }
                     }
                     None => {
                         // Reload from file

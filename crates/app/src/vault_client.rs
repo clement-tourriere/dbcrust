@@ -1004,6 +1004,194 @@ impl std::fmt::Debug for VaultLeaseInfo {
     }
 }
 
+/// One cached role chosen by [`select_cached_role`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedRole {
+    /// The exact cache key.
+    pub key: String,
+    pub mount_path: String,
+    pub database_name: String,
+    pub role_name: String,
+}
+
+/// Pick the cached role `selector` names: the exact full cache key
+/// (`mount/database/role`, the mount may itself contain slashes) first, else the
+/// one stored record whose role name equals it (case-sensitive; expired records
+/// count). The key is never split on slashes: the stored tuple is used, after
+/// checking that it reproduces the key. Unknown and ambiguous selectors are
+/// errors that list candidate keys, never credentials.
+pub(crate) fn select_cached_role(
+    records: &[(String, crate::config::CachedVaultCredentials)],
+    selector: &str,
+) -> Result<SelectedRole, String> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err("name a cached role or its full key (database/orders/reader)".to_string());
+    }
+    let chosen = if let Some((key, record)) = records.iter().find(|(key, _)| key == selector) {
+        (key, record)
+    } else {
+        let mut matches: Vec<_> = records
+            .iter()
+            .filter(|(_, record)| record.role_name == selector)
+            .map(|(key, record)| (key, record))
+            .collect();
+        match matches.len() {
+            0 => {
+                return Err(format!(
+                    "no cached Vault role matches '{selector}' (see \\vc for the cached keys)"
+                ));
+            }
+            1 => matches.remove(0),
+            _ => {
+                let mut keys: Vec<_> = matches.iter().map(|(key, _)| key.as_str()).collect();
+                keys.sort_unstable();
+                return Err(format!(
+                    "'{selector}' is ambiguous; use the full key: {}",
+                    keys.join(", ")
+                ));
+            }
+        }
+    };
+    let (key, record) = chosen;
+    if crate::config::Config::vault_cache_key(
+        &record.mount_path,
+        &record.database_name,
+        &record.role_name,
+    ) != *key
+    {
+        return Err(format!(
+            "the cache entry '{key}' is inconsistent; clear it with \\vcc"
+        ));
+    }
+    Ok(SelectedRole {
+        key: key.clone(),
+        mount_path: record.mount_path.clone(),
+        database_name: record.database_name.clone(),
+        role_name: record.role_name.clone(),
+    })
+}
+
+/// `1h02m`, `5m03s`, `42s`.
+fn format_remaining(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60),
+    }
+}
+
+/// The core of `\vcr <role>`, with the network and the disk injected.
+///
+/// Selects one cached role (no request if it is unknown or ambiguous), asks
+/// `fetch` for exactly one fresh lease (a cache hit is never used), requires it
+/// to be cacheable under the configured minimum TTL, and replaces only that
+/// key: staged on a copy, persisted by `save`, published in memory only after
+/// `save` succeeded. Returns a line naming the refreshed key and its remaining
+/// TTL; credentials are never part of it.
+pub(crate) async fn refresh_selected_role<F, Fut>(
+    config: &mut crate::config::Config,
+    selector: &str,
+    fetch: F,
+    save: impl FnOnce(&crate::config::VaultCredentialStorage) -> Result<(), Box<dyn std::error::Error>>,
+    now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+) -> Result<String, String>
+where
+    F: FnOnce(SelectedRole) -> Fut,
+    Fut: std::future::Future<Output = Result<DynamicLease, VaultError>>,
+{
+    let records: Vec<_> = config
+        .list_cached_vault_credentials()
+        .into_iter()
+        .map(|(key, record)| (key, record.clone()))
+        .collect();
+    let role = select_cached_role(&records, selector)?;
+
+    let issued_at = now();
+    let lease = fetch(role.clone()).await.map_err(|e| e.to_string())?;
+    let record = cache_record_for(
+        &lease,
+        issued_at,
+        now(),
+        config.vault_cache_min_ttl_seconds,
+        (&role.mount_path, &role.database_name, &role.role_name),
+    )
+    .map_err(|why| {
+        format!(
+            "Vault issued new credentials for '{}' but they cannot be cached ({why}); the cache was left unchanged",
+            role.key
+        )
+    })?;
+    let remaining = u64::try_from((record.expire_time - now()).num_seconds()).unwrap_or(0);
+    config
+        .replace_cached_vault_credentials_with(&role.key, record, save)
+        .map_err(|e| {
+            format!(
+                "the cache could not be updated ({}); it was left unchanged",
+                dbcrust_core::password_sanitizer::redact_error(&*e)
+            )
+        })?;
+    Ok(format!(
+        "Refreshed Vault credentials for {} (valid for {}).",
+        role.key,
+        format_remaining(remaining)
+    ))
+}
+
+/// `\vcr <role>`: force fresh credentials for one cached role and store them,
+/// leaving every other cache entry (even expired ones) as it is.
+///
+/// Authentication is resolved once, like a `vault://` connection (environment,
+/// then the configured credential process, then the token file); the cache is
+/// read with that token. `role` is a full cache key (`database/orders/reader`)
+/// or a role name that identifies exactly one cached entry. The live
+/// connection is not touched. Fails before any request when caching is
+/// disabled, the cache is unreadable, or the role is unknown or ambiguous.
+pub async fn refresh_cached_role(
+    config: &mut crate::config::Config,
+    role: &str,
+) -> Result<String, String> {
+    if !config.vault_credential_cache_enabled {
+        return Err(
+            "Vault credential caching is disabled (vault_credential_cache_enabled = false)"
+                .to_string(),
+        );
+    }
+    let process = config.vault_credential_process.clone();
+    let auth = resolve_vault_auth(
+        None,
+        (!process.trim().is_empty()).then_some(process.as_str()),
+    )
+    .await
+    .map_err(|e| format!("Vault authentication failed: {e}"))?;
+
+    if !config.try_reload_vault_credentials_with_token(auth.token()) {
+        return Err(
+            "the Vault credential cache is locked or unreadable with this Vault token and was left untouched (\\vcc clears it)"
+                .to_string(),
+        );
+    }
+    refresh_selected_role(
+        config,
+        role,
+        |selected| {
+            let auth = auth.clone();
+            async move {
+                fetch_dynamic_lease(
+                    &auth,
+                    &selected.mount_path,
+                    &selected.database_name,
+                    &selected.role_name,
+                )
+                .await
+            }
+        },
+        |staged| crate::config::Config::save_vault_storage_with_token(staged, auth.token()),
+        chrono::Utc::now,
+    )
+    .await
+}
+
 pub fn construct_postgres_url(
     template_url_str: &str,
     dynamic_user: &str,
@@ -1892,6 +2080,422 @@ mod tests {
         .expect_err("no stale fallback");
         let text = format!("{error} {error:?}");
         assert!(!text.contains(CANARY) && text.contains("500"), "{text}");
+        config.clear_vault_credentials().unwrap();
+    }
+
+    // -- \vcr <role>: one forced issuance for one cached role ---------------
+
+    fn cached(
+        mount: &str,
+        database: &str,
+        role: &str,
+        lease_id: &str,
+        issued: chrono::DateTime<chrono::Utc>,
+        seconds: i64,
+    ) -> crate::config::CachedVaultCredentials {
+        crate::config::CachedVaultCredentials {
+            username: format!("v-{role}-old"),
+            password: "old-secret".into(),
+            lease_id: lease_id.into(),
+            lease_duration: seconds.max(0) as u64,
+            issue_time: issued,
+            expire_time: issued + chrono::Duration::seconds(seconds),
+            renewable: true,
+            mount_path: mount.into(),
+            database_name: database.into(),
+            role_name: role.into(),
+        }
+    }
+
+    fn records(
+        entries: Vec<crate::config::CachedVaultCredentials>,
+    ) -> Vec<(String, crate::config::CachedVaultCredentials)> {
+        entries
+            .into_iter()
+            .map(|c| {
+                (
+                    crate::config::Config::vault_cache_key(
+                        &c.mount_path,
+                        &c.database_name,
+                        &c.role_name,
+                    ),
+                    c,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_selecting_a_cached_role() {
+        let t = utc("2030-01-01T00:00:00Z");
+        let all = records(vec![
+            cached("database", "orders", "reader", "l1", t, 3600),
+            cached("database", "billing", "reader", "l2", t, 3600),
+            cached("kv/team/database", "orders", "writer", "l3", t, 3600),
+            // An expired entry from a legacy cache is selectable like any other
+            cached("database", "orders", "legacy", "", t, 0),
+        ]);
+        // The full key wins, also for a nested mount: never split on slashes
+        let nested = select_cached_role(&all, "kv/team/database/orders/writer").unwrap();
+        assert_eq!(
+            (
+                nested.mount_path.as_str(),
+                nested.database_name.as_str(),
+                nested.role_name.as_str()
+            ),
+            ("kv/team/database", "orders", "writer")
+        );
+        assert_eq!(
+            select_cached_role(&all, "database/billing/reader")
+                .unwrap()
+                .key,
+            "database/billing/reader"
+        );
+        // A unique role name works, even for an expired entry; case matters
+        assert_eq!(
+            select_cached_role(&all, "writer").unwrap().key,
+            "kv/team/database/orders/writer"
+        );
+        assert_eq!(
+            select_cached_role(&all, "legacy").unwrap().key,
+            "database/orders/legacy"
+        );
+        assert!(select_cached_role(&all, "Writer").is_err());
+        // Ambiguous: sorted candidates, no guess
+        let error = select_cached_role(&all, "reader").unwrap_err();
+        assert!(
+            error.contains("database/billing/reader, database/orders/reader"),
+            "{error}"
+        );
+        // Unknown, blank, and a partial key are errors
+        assert!(select_cached_role(&all, "nobody").is_err());
+        assert!(select_cached_role(&all, "  ").is_err());
+        assert!(select_cached_role(&all, "orders/reader").is_err());
+        // An entry whose tuple does not reproduce its key is refused
+        let mut broken = all.clone();
+        broken[0].0 = "database/orders/other".into();
+        assert!(
+            select_cached_role(&broken, "database/orders/other")
+                .unwrap_err()
+                .contains("inconsistent")
+        );
+    }
+
+    fn fresh_lease(id: &str) -> Result<DynamicLease, VaultError> {
+        Ok(lease(id, 3600, true))
+    }
+
+    fn seeded_config(now: chrono::DateTime<chrono::Utc>) -> crate::config::Config {
+        let mut config = fresh_config();
+        // A fresh entry (would be a cache hit), plus unrelated ones, one expired
+        config.insert_vault_credentials_for_test(cached(
+            "database",
+            "orders",
+            "reader",
+            "database/creds/reader/old",
+            now,
+            3600,
+        ));
+        config.insert_vault_credentials_for_test(cached(
+            "database",
+            "orders",
+            "writer",
+            "database/creds/writer/keep",
+            now - chrono::Duration::days(2),
+            60,
+        ));
+        config
+    }
+
+    /// A cache hit is forcibly replaced by exactly one fresh issuance; only that
+    /// key changes, other (even expired) entries stay; the output names the key
+    /// and TTL and nothing secret.
+    #[tokio::test]
+    async fn test_refresh_replaces_only_the_selected_key_with_one_request() {
+        let now = chrono::Utc::now();
+        let mut config = seeded_config(now);
+        let calls = AtomicUsize::new(0);
+        let saved = std::cell::RefCell::new(Vec::new());
+        let message = refresh_selected_role(
+            &mut config,
+            "reader",
+            |role| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(role.key, "database/orders/reader");
+                async { fresh_lease("database/creds/reader/new") }
+            },
+            |staged| {
+                saved.borrow_mut().push(
+                    staged
+                        .cached_credentials
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            },
+            chrono::Utc::now,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            message.contains("database/orders/reader") && message.contains("59m")
+                || message.contains("1h00m"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(CANARY) && !message.contains("old-secret"),
+            "{message}"
+        );
+        let replaced = config
+            .cached_vault_credentials_entry("database/orders/reader")
+            .unwrap();
+        assert_eq!(replaced.lease_id, "database/creds/reader/new");
+        assert_eq!(replaced.password, CANARY);
+        let expired = config
+            .cached_vault_credentials_entry("database/orders/writer")
+            .unwrap();
+        assert_eq!(
+            expired.lease_id, "database/creds/writer/keep",
+            "unrelated expired entry untouched"
+        );
+        assert_eq!(saved.borrow().len(), 1, "persisted once");
+        assert_eq!(saved.borrow()[0].len(), 2);
+    }
+
+    /// Nothing is requested for an unknown or ambiguous role; every failure
+    /// (request, uncacheable lease, save) keeps the cache as it was and does
+    /// not persist.
+    #[tokio::test]
+    async fn test_refresh_failures_change_nothing() {
+        let now = chrono::Utc::now();
+        let before = |config: &crate::config::Config| {
+            let reader = config
+                .cached_vault_credentials_entry("database/orders/reader")
+                .unwrap();
+            (
+                reader.lease_id.clone(),
+                config.list_cached_vault_credentials().len(),
+            )
+        };
+        let fetched = AtomicUsize::new(0);
+        let saved = AtomicUsize::new(0);
+
+        macro_rules! refresh {
+            ($config:expr, $selector:expr, $lease:expr, $save_ok:expr) => {
+                refresh_selected_role(
+                    &mut $config,
+                    $selector,
+                    |_| {
+                        fetched.fetch_add(1, Ordering::SeqCst);
+                        async { $lease }
+                    },
+                    |_| {
+                        saved.fetch_add(1, Ordering::SeqCst);
+                        if $save_ok {
+                            Ok(())
+                        } else {
+                            Err("disk full".into())
+                        }
+                    },
+                    chrono::Utc::now,
+                )
+                .await
+            };
+        }
+
+        let mut config = seeded_config(now);
+        config.insert_vault_credentials_for_test(cached(
+            "database",
+            "billing",
+            "reader",
+            "database/creds/reader/b",
+            now,
+            3600,
+        ));
+        let snapshot = before(&config);
+
+        // Unknown / ambiguous / blank: no request, no write
+        for selector in ["nobody", "reader", ""] {
+            assert!(refresh!(config, selector, fresh_lease("x"), true).is_err());
+        }
+        assert_eq!(
+            (fetched.load(Ordering::SeqCst), saved.load(Ordering::SeqCst)),
+            (0, 0)
+        );
+
+        // Request fails (404/HTTP error): error, unchanged, nothing saved
+        let error = refresh!(
+            config,
+            "database/orders/reader",
+            Err::<DynamicLease, _>(VaultError::ApiError(
+                "Vault API error (500) reading credentials for role 'reader'".into()
+            )),
+            true
+        )
+        .unwrap_err();
+        assert!(error.contains("500") && !error.contains(CANARY), "{error}");
+        // A lease that cannot be cached (no id): explicit error
+        let error = refresh!(
+            config,
+            "database/orders/reader",
+            Ok(lease("", 3600, true)),
+            true
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("cannot be cached") && error.contains("no lease id"),
+            "{error}"
+        );
+        // A lease under the minimum TTL
+        let error = refresh!(
+            config,
+            "database/orders/reader",
+            Ok(lease("id", 5, true)),
+            true
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot be cached"), "{error}");
+        assert_eq!(saved.load(Ordering::SeqCst), 0);
+
+        // Persistence fails: not a success, memory untouched
+        let error = refresh!(
+            config,
+            "database/orders/reader",
+            fresh_lease("database/creds/reader/new"),
+            false
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("disk full") && error.contains("unchanged"),
+            "{error}"
+        );
+        assert_eq!(saved.load(Ordering::SeqCst), 1);
+        assert_eq!(before(&config), snapshot);
+        assert_eq!(
+            fetched.load(Ordering::SeqCst),
+            4,
+            "exactly one request per attempt that got that far"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refresh_is_refused_before_authentication_when_caching_is_off() {
+        let mut config = fresh_config();
+        config.vault_credential_cache_enabled = false;
+        let error = refresh_cached_role(&mut config, "reader")
+            .await
+            .unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+    }
+
+    /// End to end over a loopback Vault and the real encrypted file: one
+    /// request even though the entry was a valid hit, the new lease is on disk
+    /// under the same token, the unrelated entry is still there.
+    #[allow(clippy::await_holding_lock)] // serializes the one real cache file
+    #[tokio::test]
+    async fn test_refresh_persists_encrypted_and_reloads() {
+        let _guard = crate::config::VAULT_CACHE_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut config = fresh_config();
+        config.clear_vault_credentials().unwrap();
+        let now = chrono::Utc::now();
+        for entry in [
+            cached(
+                "database",
+                "orders",
+                "reader",
+                "database/creds/reader/old",
+                now,
+                3600,
+            ),
+            cached(
+                "database",
+                "orders",
+                "writer",
+                "database/creds/writer/keep",
+                now - chrono::Duration::days(2),
+                60,
+            ),
+        ] {
+            let key = crate::config::Config::vault_cache_key(
+                &entry.mount_path,
+                &entry.database_name,
+                &entry.role_name,
+            );
+            config
+                .replace_cached_vault_credentials_with(&key, entry, |s| {
+                    crate::config::Config::save_vault_storage_with_token(s, TOKEN)
+                })
+                .unwrap();
+        }
+        let (addr, hits) = fake_vault(
+            200,
+            creds_body(
+                r#","lease_id":"database/creds/reader/new","lease_duration":7200,"renewable":true"#,
+            ),
+        )
+        .await;
+        let auth = loopback_auth(&addr);
+
+        let message = refresh_selected_role(
+            &mut config,
+            "database/orders/reader",
+            |role| {
+                let auth = auth.clone();
+                async move {
+                    fetch_dynamic_lease(
+                        &auth,
+                        &role.mount_path,
+                        &role.database_name,
+                        &role.role_name,
+                    )
+                    .await
+                }
+            },
+            |staged| crate::config::Config::save_vault_storage_with_token(staged, TOKEN),
+            chrono::Utc::now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            message.contains("database/orders/reader") && !message.contains(CANARY),
+            "{message}"
+        );
+
+        // A fresh process view of the file, with the same token
+        let mut reloaded = fresh_config();
+        assert!(reloaded.try_reload_vault_credentials_with_token(TOKEN));
+        assert_eq!(
+            reloaded
+                .cached_vault_credentials_entry("database/orders/reader")
+                .unwrap()
+                .lease_id,
+            "database/creds/reader/new"
+        );
+        assert_eq!(
+            reloaded
+                .cached_vault_credentials_entry("database/orders/writer")
+                .unwrap()
+                .lease_id,
+            "database/creds/writer/keep"
+        );
+
+        // Another token cannot read it, and refuses to overwrite it
+        let mut other = fresh_config();
+        assert!(!other.try_reload_vault_credentials_with_token("hvs.other"));
+        assert!(other.list_cached_vault_credentials().is_empty());
+        let on_disk =
+            std::fs::read(crate::config::Config::get_vault_credentials_path().unwrap()).unwrap();
+        assert!(reloaded.try_reload_vault_credentials_with_token(TOKEN));
+        assert_eq!(
+            on_disk,
+            std::fs::read(crate::config::Config::get_vault_credentials_path().unwrap()).unwrap()
+        );
         config.clear_vault_credentials().unwrap();
     }
 }

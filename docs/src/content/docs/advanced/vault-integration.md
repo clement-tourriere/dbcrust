@@ -208,8 +208,12 @@ vault_cache_min_ttl_seconds = 300
 # Clear all cached credentials
 \vcc
 
-# Force refresh specific role credentials
-\vcr app-readonly
+# Force fresh credentials for one cached role (name or mount/database/role)
+\vcr reader
+\vcr database/orders/reader
+
+# Reload the cache from disk without contacting Vault
+\vcr
 
 # Show expired credentials
 \vce
@@ -546,9 +550,6 @@ Monitor Vault integration health:
 
 # Check credential cache status
 \vc
-
-# Test credential renewal
-\vcr app-readonly
 ```
 
 ## 🛡️ Security Best Practices
