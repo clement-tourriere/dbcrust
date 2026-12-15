@@ -16,7 +16,8 @@ use dbcrust_core::model::{
 };
 use dbcrust_core::performance_analyzer::PerformanceAnalyzer;
 use dbcrust_core::vector_display::{VectorFormatter, get_global_vector_config};
-use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::types::PgTimeTz;
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow, PgValueFormat};
 use sqlx::{Column, Row, TypeInfo};
 use tracing::{debug, warn};
 
@@ -1670,6 +1671,82 @@ fn postgresql_value_is_null(row: &PgRow, column_index: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// A `TIMETZ` cell, shown the way PostgreSQL prints it (`12:34:56.5+02`,
+/// `08:00:00-03:30`). NULL is the empty string like every other type.
+fn format_timetz_cell(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
+    use sqlx::{Row, ValueRef};
+
+    let raw = row
+        .try_get_raw(column_index)
+        .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+    if raw.is_null() {
+        return Ok(String::new());
+    }
+    match raw.format() {
+        // The server's own text form is already the display form
+        PgValueFormat::Text => raw
+            .as_str()
+            .map(str::to_string)
+            .map_err(|e| DatabaseError::QueryError(e.to_string())),
+        PgValueFormat::Binary => {
+            let bytes = raw
+                .as_bytes()
+                .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+            format_timetz_binary(bytes).map_err(DatabaseError::QueryError)
+        }
+    }
+}
+
+/// Binary `TIMETZ`: microseconds since midnight (`i64`, up to and including
+/// `24:00:00`) then the zone as seconds **west** of UTC (`i32`).
+fn format_timetz_binary(bytes: &[u8]) -> Result<String, String> {
+    let [a, b, c, d, e, f, g, h, i, j, k, l] = bytes else {
+        return Err(format!(
+            "TIMETZ value is {} bytes, expected 12",
+            bytes.len()
+        ));
+    };
+    let micros = i64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]);
+    let west = i32::from_be_bytes([*i, *j, *k, *l]);
+    render_timetz(micros, west)
+}
+
+fn timetz_from_chrono(time: chrono::NaiveTime, offset: chrono::FixedOffset) -> String {
+    use chrono::Timelike;
+    let micros = i64::from(time.num_seconds_from_midnight()) * 1_000_000
+        + i64::from(time.nanosecond() / 1_000);
+    // chrono's offset is seconds east of UTC; PostgreSQL's is west
+    render_timetz(micros, -offset.local_minus_utc()).unwrap_or_default()
+}
+
+fn render_timetz(micros: i64, west_seconds: i32) -> Result<String, String> {
+    if !(0..=86_400_000_000).contains(&micros) {
+        return Err(format!("TIMETZ time {micros} microseconds is out of range"));
+    }
+    let mut text = format!(
+        "{:02}:{:02}:{:02}",
+        micros / 3_600_000_000,
+        (micros / 60_000_000) % 60,
+        (micros / 1_000_000) % 60
+    );
+    let fraction = micros % 1_000_000;
+    if fraction != 0 {
+        text.push_str(format!(".{fraction:06}").trim_end_matches('0'));
+    }
+    let east = -i64::from(west_seconds);
+    let magnitude = east.abs();
+    let (hours, minutes, seconds) = (magnitude / 3600, (magnitude / 60) % 60, magnitude % 60);
+    text.push(if east < 0 { '-' } else { '+' });
+    text.push_str(&format!("{hours:02}"));
+    if minutes != 0 || seconds != 0 {
+        text.push_str(&format!(":{minutes:02}"));
+    }
+    if seconds != 0 {
+        text.push_str(&format!(":{seconds:02}"));
+    }
+    Ok(text)
+}
+
 /// Format a PostgreSQL value to string representation
 fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
     use sqlx::TypeInfo;
@@ -1764,16 +1841,10 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
             .try_get::<chrono::NaiveTime, _>(column_index)
             .map(|v| v.to_string())
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-        "TIMETZ" => {
-            // PostgreSQL TIMETZ - for now treat as string since chrono doesn't have a direct equivalent
-            row.try_get::<String, _>(column_index)
-                .or_else(|_| {
-                    // If string doesn't work, try as time and convert
-                    row.try_get::<chrono::NaiveTime, _>(column_index)
-                        .map(|v| v.to_string())
-                })
-                .map_err(|e| DatabaseError::QueryError(e.to_string()))
-        }
+        // `chrono` has no time-with-offset type, and sqlx cannot read TIMETZ as
+        // text or `NaiveTime` (both used to fail, so the cell was an error).
+        "TIMETZ" => format_timetz_cell(row, column_index)
+            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "INTERVAL" => {
             // PostgreSQL intervals - SQLx doesn't have built-in support for INTERVAL type
             // PostgreSQL sends INTERVAL as 16 bytes: 8 bytes microseconds, 4 bytes days, 4 bytes months
@@ -1980,8 +2051,27 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
                     }
                 }
+                "TIMETZ" => {
+                    match row.try_get::<Option<Vec<Option<PgTimeTz<chrono::NaiveTime, chrono::FixedOffset>>>>, _>(
+                        column_index,
+                    ) {
+                        Ok(Some(arr)) => {
+                            let cells: Vec<Option<String>> = arr
+                                .iter()
+                                .map(|value| {
+                                    value
+                                        .as_ref()
+                                        .map(|value| timetz_from_chrono(value.time, value.offset))
+                                })
+                                .collect();
+                            Ok(format_option_array_as_postgres(&cells))
+                        }
+                        Ok(None) => Ok("".to_string()),
+                        Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
+                    }
+                }
                 // Time array types
-                "TIME" | "TIMETZ" => {
+                "TIME" => {
                     match row.try_get::<Option<Vec<Option<chrono::NaiveTime>>>, _>(column_index) {
                         Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
                         Ok(None) => Ok("".to_string()),
@@ -2685,6 +2775,100 @@ mod tests {
              Occurrences at byte offsets: {:?}",
             occurrences.len(),
             occurrences.iter().map(|(i, _)| i).collect::<Vec<_>>()
+        );
+    }
+
+    fn timetz_bytes(micros: i64, west_seconds: i32) -> Vec<u8> {
+        let mut bytes = micros.to_be_bytes().to_vec();
+        bytes.extend(west_seconds.to_be_bytes());
+        bytes
+    }
+
+    #[rstest::rstest]
+    // `12:34:56+02` is stored as 2 hours *west* of UTC = -7200
+    #[case(45_296_000_000, -7_200, "12:34:56+02")]
+    #[case(45_296_000_000, 7_200, "12:34:56-02")]
+    // half-hour zones, both signs
+    #[case(28_800_000_000, 12_600, "08:00:00-03:30")]
+    #[case(28_800_000_000, -19_800, "08:00:00+05:30")]
+    // UTC and midnight
+    #[case(0, 0, "00:00:00+00")]
+    // fractions keep their precision and drop trailing zeros
+    #[case(45_296_500_000, -3_600, "12:34:56.5+01")]
+    #[case(45_296_000_001, -3_600, "12:34:56.000001+01")]
+    #[case(45_296_123_450, 0, "12:34:56.12345+00")]
+    // a zone with seconds
+    #[case(3_600_000_000, -19_815, "01:00:00+05:30:15")]
+    // PostgreSQL allows 24:00:00
+    #[case(86_400_000_000, 0, "24:00:00+00")]
+    // the extremes PostgreSQL accepts
+    #[case(0, 57_599, "00:00:00-15:59:59")]
+    #[case(0, -57_599, "00:00:00+15:59:59")]
+    fn timetz_binary_is_shown_like_postgresql(
+        #[case] micros: i64,
+        #[case] west_seconds: i32,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            format_timetz_binary(&timetz_bytes(micros, west_seconds)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn timetz_binary_rejects_malformed_values() {
+        assert!(format_timetz_binary(&[0; 8]).is_err());
+        assert!(format_timetz_binary(&timetz_bytes(-1, 0)).is_err());
+        assert!(format_timetz_binary(&timetz_bytes(86_400_000_001, 0)).is_err());
+    }
+
+    #[test]
+    fn timetz_from_chrono_matches_the_binary_form() {
+        let time = chrono::NaiveTime::from_hms_micro_opt(8, 0, 0, 500_000).unwrap();
+        let offset = chrono::FixedOffset::west_opt(12_600).unwrap(); // -03:30
+        assert_eq!(timetz_from_chrono(time, offset), "08:00:00.5-03:30");
+        let east = chrono::FixedOffset::east_opt(19_800).unwrap(); // +05:30
+        assert_eq!(timetz_from_chrono(time, east), "08:00:00.5+05:30");
+    }
+
+    /// `TIMETZ` values, a NULL and an array, against a real server.
+    #[tokio::test]
+    async fn timetz_round_trip_against_a_server() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping timetz_round_trip_against_a_server: DATABASE_URL not set");
+            return;
+        };
+        let Ok(pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+        else {
+            eprintln!("Skipping: could not connect to database");
+            return;
+        };
+        let rows = sqlx::query(
+            "SELECT '12:34:56+02'::timetz AS a, '08:00:00-03:30'::timetz AS b, \
+             '12:34:56.5+05:30'::timetz AS c, NULL::timetz AS d, '24:00:00+00'::timetz AS e, \
+             ARRAY['01:00:00+01'::timetz, NULL, '02:00:00-04'::timetz] AS f",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let row = &rows[0];
+        let cells: Vec<String> = (0..6)
+            .map(|i| format_postgresql_value(row, i).unwrap())
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "12:34:56+02",
+                "08:00:00-03:30",
+                "12:34:56.5+05:30",
+                "",
+                "24:00:00+00",
+                "{01:00:00+01,NULL,02:00:00-04}",
+            ]
         );
     }
 

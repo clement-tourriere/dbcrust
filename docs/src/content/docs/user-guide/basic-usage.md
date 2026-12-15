@@ -235,6 +235,10 @@ ClickHouse results are read as `TabSeparatedWithNames`, byte for byte: leading a
 
 The desktop app reads the structured result, where SQL NULL is a real NULL and the string `\N` (sent by ClickHouse as `\\N`) stays a string. The CLI (table, `-o json`, `-o csv`, the Python API) renders from the legacy display rows, where NULL is written `\N`, so a NULL and the text `\N` look the same there.
 
+#### PostgreSQL `timetz`
+
+`timetz` (time with time zone) values are shown the way PostgreSQL prints them: the time, with its fractional seconds when there are any, then the UTC offset as `±HH`, `±HH:MM` or `±HH:MM:SS` (`12:34:56+02`, `08:00:00-03:30`, `12:34:56.5+05:30`). `24:00:00` is kept as written, `NULL` is an empty cell, and `timetz[]` columns show each element the same way.
+
 ### Guardrails and exit codes
 
 ```bash

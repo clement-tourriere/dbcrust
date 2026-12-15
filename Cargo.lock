@@ -2785,6 +2785,7 @@ dependencies = [
  "dbcrust-core",
  "hex",
  "pgvector",
+ "rstest",
  "serde_json",
  "sqlx",
  "tokio",
