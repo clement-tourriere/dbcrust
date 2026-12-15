@@ -5,7 +5,10 @@
 
 use crate::app::{self, App};
 use crate::query::{Outcome, Output};
+use crate::settings::saved_queries::{self, Pending};
 use crate::tabs::TabKind;
+use dbcrust_gui_core::DatabaseType;
+use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
 use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
 use dbcrust_gui_core::launcher;
 use dbcrust_gui_core::{ConnectRequest, GuiError, TabId};
@@ -524,6 +527,9 @@ fn a_query_saved_by_name_binds_the_tab_and_shows_in_the_manager() {
         )
         .unwrap();
     });
+    wait(&mut rt, "the saved query", move |s| {
+        s.query(tab).is_some_and(|q| q.target.is_some())
+    });
     let q = rt.state.query(tab).unwrap();
     assert!(
         matches!(&q.target, Some(crate::query::SaveTarget::Saved { name, .. }) if name == "one")
@@ -946,4 +952,122 @@ mod window {
             "{id}"
         );
     }
+}
+
+/// A runtime on the Saved queries page with `alpha` (global) and `beta`
+/// (PostgreSQL), `alpha` in the editor.
+fn saved_queries_page() -> Runtime<App> {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        for (name, sql, engine) in [
+            ("alpha", "SELECT $1", None),
+            ("beta", "SELECT 2", Some(DatabaseType::PostgreSQL)),
+        ] {
+            s.store
+                .save_named_query(name, sql, engine)
+                .expect("save the query");
+        }
+        crate::tabs::open_settings(s, Some(crate::settings::Page::SavedQueries));
+        saved_queries::select(s, "global::alpha".into());
+    });
+    rt
+}
+
+fn editor_name(s: &App) -> Option<&str> {
+    s.settings
+        .saved
+        .editing
+        .as_ref()
+        .map(|d| d.name.text.as_str())
+}
+
+fn edit_name(rt: &mut Runtime<App>, name: &str) {
+    let name = name.to_string();
+    rt.update(move |s, _| {
+        s.settings
+            .saved
+            .editing
+            .as_mut()
+            .expect("an editor")
+            .name
+            .replace_text(name);
+    });
+}
+
+#[test]
+fn switching_with_unsaved_edits_asks_and_delete_confirms() {
+    let mut rt = saved_queries_page();
+    let beta = "postgresql::beta".to_string();
+    edit_name(&mut rt, "unsaved");
+    for leaving in [Pending::Select(beta.clone()), Pending::New, Pending::Close] {
+        rt.update(move |s, _| saved_queries::leave(s, leaving));
+        assert!(rt.state.settings.saved.pending.is_some(), "it asks first");
+        assert_eq!(editor_name(&rt.state), Some("unsaved"));
+        rt.update(|s, _| s.settings.saved.pending = None);
+    }
+    // Confirming discards them
+    let k = beta.clone();
+    rt.update(move |s, _| {
+        saved_queries::select(s, k);
+        saved_queries::discard(s);
+    });
+    assert_eq!(editor_name(&rt.state), Some("beta"));
+    // Delete removes it and the neighbour takes the selection
+    let k = beta.clone();
+    rt.update(move |s, _| saved_queries::delete(s, k));
+    wait(&mut rt, "the delete", |s| !s.settings.saved.saving);
+    assert!(rt.state.store.saved_query(&beta).is_none());
+    assert_eq!(editor_name(&rt.state), Some("alpha"));
+}
+
+#[test]
+fn saving_in_the_manager_and_duplicating_a_query() {
+    let mut rt = saved_queries_page();
+    rt.update(|s, _| saved_queries::duplicate(s));
+    assert_eq!(editor_name(&rt.state), Some("alpha copy"));
+    // ⌘S, as in a query tab
+    rt.update(|s, tx| crate::commands::run(s, crate::commands::Command::SaveQuery, tx));
+    wait(&mut rt, "the save", |s| !s.settings.saved.saving);
+    let copy = rt.state.store.saved_query("global::alpha copy");
+    assert_eq!(copy.map(|q| q.query), Some("SELECT $1".into()));
+    let draft = rt.state.settings.saved.editing.as_ref().unwrap();
+    assert!(!draft.dirty(), "what was saved is not an unsaved edit");
+}
+
+#[test]
+fn opening_an_edited_query_uses_the_edits_and_a_matching_connection() {
+    let mut rt = saved_queries_page();
+    let dir = tempfile::tempdir().unwrap();
+    connect(&mut rt, sqlite_url(&dir));
+    rt.update(|s, _| {
+        // A PostgreSQL query has nowhere to run on SQLite
+        saved_queries::select(s, "postgresql::beta".into());
+        let draft = s.settings.saved.editing.as_mut().unwrap();
+        draft.sql.replace_text("SELECT 3".to_string());
+        saved_queries::open_in_tab(s, "postgresql::beta");
+    });
+    let q = rt.state.query(rt.state.active_tab).unwrap();
+    assert_eq!(q.text(), "SELECT 3");
+    assert!(q.conn.is_none(), "not bound to a SQLite connection");
+    assert!(q.is_modified(), "the stored query is still SELECT 2");
+}
+
+#[test]
+fn saving_a_selection_keeps_the_tab_unbound() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.set_text("select 1; select 2;");
+        q.editor.focus = 0;
+        q.editor.anchor = "select 1;".len();
+        crate::files::save_named(s, tab, "first".into(), NamedQueryScope::Global).unwrap();
+    });
+    wait(&mut rt, "the saved query", |s| {
+        s.store.saved_query("global::first").is_some()
+    });
+    let saved = rt.state.store.saved_query("global::first").unwrap();
+    assert_eq!(saved.query, "select 1;");
+    assert!(rt.state.query(tab).unwrap().target.is_none());
 }

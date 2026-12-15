@@ -4,10 +4,14 @@
 
 use crate::app::App;
 use crate::query::SaveTarget;
+use crate::settings::Page;
+use crate::tabs::TabKind;
 use dbcrust_gui_core::TabId;
-use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
+use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
 use rune::{FileDialogOptions, Tx};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Files bigger than this are refused (a dump is not a query).
 const MAX_SQL_FILE: u64 = 8 * 1024 * 1024;
@@ -83,27 +87,75 @@ fn load(s: &mut App, path: PathBuf) {
 /// ⌘S: write to the tab's file or saved query, or ask where.
 pub fn save(s: &mut App, tx: &mut Tx) {
     let tab = s.active_tab;
+    // ⌘S in the saved queries manager saves the edited query
+    if s.tab(tab)
+        .is_some_and(|t| matches!(t.kind, TabKind::Settings))
+        && s.settings.page == Page::SavedQueries
+    {
+        crate::settings::saved_queries::save(s);
+        return;
+    }
     let Some(q) = s.query(tab) else { return };
     match q.target.clone() {
         Some(SaveTarget::File(path)) => write_file(s, tab, path),
         Some(SaveTarget::Saved { key, name }) => {
             let text = q.text().to_string();
-            match s.store.save_named_query_by_key(&key, &text) {
-                Ok(new_key) => {
-                    if let Some(q) = s.query_mut(tab) {
-                        q.saved_text = Some(text);
-                        q.target = Some(SaveTarget::Saved {
-                            key: new_key,
-                            name: name.clone(),
-                        });
-                    }
-                    s.notices.success(format!("Saved “{name}”"), None);
-                }
-                Err(e) => s.notices.error("Couldn't save the query", e.to_string()),
-            }
+            save_query(s, tab, key, name, text);
         }
         None => save_as(s, tx),
     }
+}
+
+/// Saved-query writes run on workers: only the newest text of a query may
+/// reach the file, whichever worker runs first.
+static QUERY_WRITES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn query_writes() -> std::sync::MutexGuard<'static, BTreeMap<String, u64>> {
+    QUERY_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn save_query(s: &mut App, tab: TabId, key: String, name: String, text: String) {
+    let write = {
+        let mut latest = query_writes();
+        let write = latest.entry(key.clone()).or_default();
+        *write += 1;
+        *write
+    };
+    let store = s.store.clone();
+    let (stored_key, stored_text) = (key.clone(), text.clone());
+    s.tasks.blocking(
+        move || {
+            // Held across the write, so an older one can't finish last
+            let latest = query_writes();
+            if latest.get(&stored_key) != Some(&write) {
+                return None;
+            }
+            Some(
+                store
+                    .save_named_query_by_key(&stored_key, &stored_text)
+                    .map_err(|e| e.to_string()),
+            )
+        },
+        move |s, result, _| match result {
+            Some(Ok(new_key)) => {
+                if let Some(q) = s.query_mut(tab)
+                    && matches!(&q.target, Some(SaveTarget::Saved { key: k, .. }) if *k == key)
+                {
+                    q.saved_text = Some(text);
+                    q.target = Some(SaveTarget::Saved {
+                        key: new_key,
+                        name: name.clone(),
+                    });
+                }
+                crate::settings::storage_changed(s);
+                s.notices.success(format!("Saved “{name}”"), None);
+            }
+            Some(Err(e)) => s.notices.error("Couldn't save the query", e),
+            None => {}
+        },
+    );
 }
 
 /// ⇧⌘S: save as a saved query (named, scoped to the engine or global).
@@ -119,7 +171,9 @@ pub fn save_as(s: &mut App, _tx: &mut Tx) {
     crate::dialogs::open_save_query(s, tab, q.title.clone(), engine);
 }
 
-/// Save the text as a new saved query named `name`.
+/// Save the text as a new saved query named `name`. With a selection, only
+/// that is saved and the tab keeps what it was bound to. The write runs on a
+/// worker; a name already taken is refused at once.
 pub fn save_named(
     s: &mut App,
     tab: TabId,
@@ -129,23 +183,42 @@ pub fn save_named(
     let Some(q) = s.query(tab) else {
         return Err("The tab is gone".into());
     };
-    let text = q.text().to_string();
-    let key = s
-        .store
-        .update_named_query(None, &name, &text, scope, None)
-        .map_err(|e| e.to_string())?;
-    if let Some(q) = s.query_mut(tab) {
-        q.title = name.clone();
-        q.target = Some(SaveTarget::Saved {
-            key,
-            name: name.clone(),
-        });
-        q.saved_text = Some(text);
+    let selected = q
+        .text()
+        .get(q.selection())
+        .filter(|selection| !selection.trim().is_empty());
+    let whole = selected.is_none();
+    let text = selected.unwrap_or(q.text()).to_string();
+    let key = NamedQueriesStorage::generate_key(name.trim(), &scope);
+    if s.store.all_named_queries().iter().any(|q| q.key == key) {
+        return Err(format!("A saved query named “{name}” already exists."));
     }
-    crate::settings::storage_changed(s);
-    s.notices.success(
-        format!("Saved “{name}”"),
-        Some("It is listed under Saved queries.".into()),
+    let store = s.store.clone();
+    let (stored_name, stored_text) = (name.clone(), text.clone());
+    s.tasks.blocking(
+        move || {
+            store
+                .update_named_query(None, &stored_name, &stored_text, scope, None)
+                .map_err(|e| e.to_string())
+        },
+        move |s, result, _| match result {
+            Ok(key) => {
+                if whole && let Some(q) = s.query_mut(tab) {
+                    q.title = name.clone();
+                    q.target = Some(SaveTarget::Saved {
+                        key,
+                        name: name.clone(),
+                    });
+                    q.saved_text = Some(text);
+                }
+                crate::settings::storage_changed(s);
+                s.notices.success(
+                    format!("Saved “{name}”"),
+                    Some("It is listed under Saved queries.".into()),
+                );
+            }
+            Err(e) => s.notices.error(format!("Couldn't save “{name}”"), e),
+        },
     );
     Ok(())
 }
