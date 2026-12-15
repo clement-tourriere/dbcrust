@@ -321,19 +321,12 @@ pub fn sanitize_connection_url(url: &str) -> String {
 
 /// Sanitize an SSH tunnel string by removing the password
 pub fn sanitize_ssh_tunnel_string(tunnel: &str) -> String {
-    // Format: [user[:password]@]ssh_host[:ssh_port]
-    if tunnel.contains('@') && tunnel.contains(':') {
-        let parts: Vec<&str> = tunnel.split('@').collect();
-        if parts.len() >= 2 {
-            let user_pass = parts[0];
-            let rest = parts[1..].join("@");
-            if user_pass.contains(':') {
-                let user_parts: Vec<&str> = user_pass.split(':').collect();
-                if user_parts.len() >= 2 {
-                    return format!("{}:[REDACTED]@{}", user_parts[0], rest);
-                }
-            }
-        }
+    // Format: [user[:password]@]ssh_host[:ssh_port]. The password may hold
+    // `@` and `:`; the host cannot, so the last `@` ends the userinfo.
+    if let Some((userinfo, host)) = tunnel.rsplit_once('@')
+        && let Some((user, _password)) = userinfo.split_once(':')
+    {
+        return format!("{user}:[REDACTED]@{host}");
     }
     tunnel.to_string()
 }
@@ -482,6 +475,17 @@ mod tests {
         let tunnel = "user@jumphost.com:22";
         let sanitized = sanitize_ssh_tunnel_string(tunnel);
         assert_eq!(sanitized, tunnel);
+    }
+
+    #[rstest]
+    #[case("user:p@ss@jumphost.com:22", "user:[REDACTED]@jumphost.com:22")]
+    #[case("user:a@b:c@d@jumphost.com", "user:[REDACTED]@jumphost.com")]
+    #[case("jumphost.com:22", "jumphost.com:22")]
+    fn an_at_sign_in_the_tunnel_password_never_leaks(
+        #[case] tunnel: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(sanitize_ssh_tunnel_string(tunnel), expected);
     }
 
     #[test]
