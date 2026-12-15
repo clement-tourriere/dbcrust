@@ -25,6 +25,66 @@ use tracing::debug;
 /// display path renders structured `None` cells back to this exact text.
 const CLICKHOUSE_NULL_DISPLAY: &str = "\\N";
 
+/// Decode one TabSeparated field (one pass, left to right).
+///
+/// Handles ClickHouse's escapes `\\`, `\t`, `\n`, `\r`, `\0`, `\b`, `\f`, `\a`, `\v`,
+/// `\'` and `\xHH` (a byte). An unknown escape, a `\x` without two hex digits
+/// and a final lone backslash stay as written. Decoded text is never
+/// decoded again, so `\\N` is a backslash and an `N`, not NULL. Returns
+/// `None` when byte escapes assemble invalid UTF-8.
+fn unescape_tab_separated(field: &str) -> Option<String> {
+    if !field.contains('\\') {
+        return Some(field.to_string());
+    }
+    let bytes = field.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte != b'\\' {
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        let Some(&escaped) = bytes.get(index + 1) else {
+            // Final backslash: keep it
+            out.push(b'\\');
+            break;
+        };
+        let decoded = match escaped {
+            b'\\' => Some(b'\\'),
+            b't' => Some(b'\t'),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b'0' => Some(0),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0c),
+            b'a' => Some(0x07),
+            b'v' => Some(0x0b),
+            b'\'' => Some(b'\''),
+            _ => None,
+        };
+        if let Some(decoded) = decoded {
+            out.push(decoded);
+            index += 2;
+        } else if escaped == b'x'
+            && let Some(value) = bytes
+                .get(index + 2..index + 4)
+                .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|digits| std::str::from_utf8(digits).ok())
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+        {
+            out.push(value);
+            index += 4;
+        } else {
+            // Unknown escape: keep the backslash, let the next byte through
+            out.push(b'\\');
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Whether a ClickHouse column type accepts NULLs.
 ///
 /// Nullable may only appear at the top level or directly inside
@@ -508,12 +568,15 @@ impl ClickHouseClient {
                 .await
                 .map_err(|e| DatabaseError::QueryError(format!("Failed to read response: {e}")))?;
 
-            debug!(
-                "[ClickHouseClient::execute_http_user_query] Raw response: {}",
-                text_response
-            );
+            // A statement that produced no output at all (not even a header)
+            // is a command, not a result set.
+            if text_response.is_empty() {
+                return Ok(StructuredQueryResult::from_display_rows(vec![vec![
+                    "(no results)".to_string(),
+                ]]));
+            }
 
-            Ok(self.parse_tab_separated_with_names(&text_response))
+            Self::parse_tab_separated_with_names(&text_response)
         } else {
             // Try without FORMAT (for non-SELECT queries like DDL/DML)
             debug!(
@@ -555,56 +618,96 @@ impl ClickHouseClient {
         }
     }
 
-    /// Parse a `TabSeparatedWithNames` response body into structured rows.
+    /// Parse a non-empty `TabSeparatedWithNames` response body into
+    /// structured rows.
     ///
-    /// TabSeparated escapes tabs/newlines inside values, so splitting on
-    /// lines and tabs is safe without unescaping. SQL NULL arrives as the
-    /// two-character field `\N` — and only NULL does: a literal backslash
-    /// followed by `N` inside a string is escaped as `\\N` — so that exact
-    /// field becomes a `None` cell. Everything else stays `Some` with the
-    /// historical complex-display formatting applied.
-    fn parse_tab_separated_with_names(&self, text_response: &str) -> StructuredQueryResult {
-        let lines: Vec<&str> = text_response.lines().collect();
+    /// The first physical record names the columns, every other one is a
+    /// data row; a header with no data rows is an empty result, not a row.
+    /// Records are split on real line ends (`\n` or `\r\n`, the last one
+    /// optional) and fields on real tabs, with nothing trimmed or skipped: a
+    /// blank record is one empty value, and a record whose width differs from
+    /// the header's is an error (reported by row number and widths, never by
+    /// content).
+    ///
+    /// TabSeparated escapes tabs, newlines and backslashes inside values, so
+    /// a raw field is first compared whole against the NULL marker `\N` —
+    /// only that exact field is SQL NULL — and every other field is then
+    /// decoded once by [`unescape_tab_separated`]. Cells keep the decoded
+    /// text unchanged; display heuristics are applied only to the legacy
+    /// display rows (see `display_rows`).
+    fn parse_tab_separated_with_names(
+        text_response: &str,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
+        let mut records = text_response.lines();
+        let header = records.next().unwrap_or_default();
 
-        if lines.is_empty() {
-            return StructuredQueryResult::from_display_rows(vec![vec![
-                "(no results)".to_string(),
-            ]]);
-        }
+        let columns = header
+            .split('\t')
+            .enumerate()
+            .map(|(index, field)| {
+                unescape_tab_separated(field).ok_or_else(|| {
+                    DatabaseError::QueryError(format!(
+                        "ClickHouse returned a column name that is not valid UTF-8 (column {})",
+                        index + 1
+                    ))
+                })
+            })
+            .collect::<Result<Vec<String>, _>>()?;
 
-        // First line is headers
-        let headers: Vec<String> = lines[0].split('\t').map(|s| s.trim().to_string()).collect();
-
-        // Remaining lines are data
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        for line in lines.iter().skip(1) {
-            if !line.trim().is_empty() {
-                let row: Vec<Option<String>> = line
-                    .split('\t')
-                    .map(|s| s.trim())
-                    .zip(headers.iter())
-                    .map(|(value, column_name)| {
-                        if value == CLICKHOUSE_NULL_DISPLAY {
-                            None
-                        } else {
-                            // Apply complex display formatting
-                            Some(self.format_value_with_complex_display(value, column_name))
-                        }
-                    })
-                    .collect();
-                rows.push(row);
+        for (index, record) in records.enumerate() {
+            let row_number = index + 1;
+            let fields: Vec<&str> = record.split('\t').collect();
+            if fields.len() != columns.len() {
+                return Err(DatabaseError::QueryError(format!(
+                    "ClickHouse returned a malformed TabSeparated row: row {row_number} has {} \
+                     fields, expected {}",
+                    fields.len(),
+                    columns.len()
+                )));
             }
+
+            let row = fields
+                .into_iter()
+                .enumerate()
+                .map(|(column, field)| {
+                    if field == CLICKHOUSE_NULL_DISPLAY {
+                        return Ok(None);
+                    }
+                    unescape_tab_separated(field).map(Some).ok_or_else(|| {
+                        DatabaseError::QueryError(format!(
+                            "ClickHouse returned a value that is not valid UTF-8 \
+                             (row {row_number}, column {})",
+                            column + 1
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, DatabaseError>>()?;
+            rows.push(row);
         }
 
-        // If only headers and no data rows
-        if rows.is_empty() {
-            rows.push(vec![Some("(no rows)".to_string())]);
-        }
+        Ok(StructuredQueryResult { columns, rows })
+    }
 
-        StructuredQueryResult {
-            columns: headers,
-            rows,
-        }
+    /// Legacy display rows of a result: complex values (arrays, JSON, tuples)
+    /// get the historical formatting, NULL renders as the raw `\N`.
+    fn display_rows(&self, result: StructuredQueryResult) -> Vec<Vec<String>> {
+        let StructuredQueryResult { columns, rows } = result;
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .enumerate()
+                    .map(|(index, cell)| {
+                        cell.map(|value| match columns.get(index) {
+                            Some(column) => self.format_value_with_complex_display(&value, column),
+                            None => value,
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        StructuredQueryResult { columns, rows }.into_display_rows(CLICKHOUSE_NULL_DISPLAY)
     }
 
     /// Execute a raw query and return structured results (per-cell NULLs).
@@ -736,10 +839,7 @@ impl DatabaseClient for ClickHouseClient {
     async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
         // NULL cells render as the raw `\N` escape, exactly as before the
         // structured conversion.
-        Ok(self
-            .execute_raw_query(sql)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(sql).await?))
     }
 
     async fn execute_query_structured(
@@ -772,10 +872,7 @@ impl DatabaseClient for ClickHouseClient {
 
         let sql = translate_regex_operators(sql, RegexTarget::ClickHouse)?;
         let explain_sql = format!("EXPLAIN PLAN {sql}");
-        Ok(self
-            .execute_raw_query(&explain_sql)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(&explain_sql).await?))
     }
 
     async fn explain_query_raw(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
@@ -787,20 +884,14 @@ impl DatabaseClient for ClickHouseClient {
         let sql = translate_regex_operators(sql, RegexTarget::ClickHouse)?;
         // ClickHouse EXPLAIN with more details
         let explain_sql = format!("EXPLAIN SYNTAX {sql}");
-        Ok(self
-            .execute_raw_query(&explain_sql)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(&explain_sql).await?))
     }
 
     async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError> {
         debug!("[ClickHouseClient::list_databases] Listing databases");
 
         let query = "SELECT name FROM system.databases ORDER BY name";
-        Ok(self
-            .execute_raw_query(query)
-            .await?
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY))
+        Ok(self.display_rows(self.execute_raw_query(query).await?))
     }
 
     async fn connect_to_database(&mut self, database: &str) -> Result<(), DatabaseError> {
@@ -890,12 +981,16 @@ mod tests {
         assert_eq!(clickhouse_type_is_nullable(data_type), expected);
     }
 
+    fn parse(payload: &str) -> StructuredQueryResult {
+        ClickHouseClient::parse_tab_separated_with_names(payload).expect("well-formed payload")
+    }
+
+    fn cells(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values.iter().map(|v| v.map(str::to_string)).collect()
+    }
+
     #[rstest]
-    #[case::empty_response("", vec![vec!["(no results)".to_string()]])]
-    #[case::header_only("id\tname\n", vec![
-        vec!["id".to_string(), "name".to_string()],
-        vec!["(no rows)".to_string()],
-    ])]
+    #[case::header_only("id\tname\n", vec![vec!["id".to_string(), "name".to_string()]])]
     #[case::plain_row("id\tname\n1\talice\n", vec![
         vec!["id".to_string(), "name".to_string()],
         vec!["1".to_string(), "alice".to_string()],
@@ -910,21 +1005,18 @@ mod tests {
     ) {
         let client = test_client_with_auth(None, None);
 
-        let display = client
-            .parse_tab_separated_with_names(payload)
-            .into_display_rows(CLICKHOUSE_NULL_DISPLAY);
+        let display = client.display_rows(parse(payload));
 
         assert_eq!(display, expected);
     }
 
     #[test]
     fn tab_separated_null_escape_becomes_none_cell() {
-        let client = test_client_with_auth(None, None);
         // TabSeparatedWithNames data row whose fields are a literal string,
         // the raw NULL escape `\N`, and an empty string.
         let payload = "name\tnickname\tnote\nalice\t\\N\t\n";
 
-        let structured = client.parse_tab_separated_with_names(payload);
+        let structured = parse(payload);
 
         assert_eq!(structured.columns, vec!["name", "nickname", "note"]);
         assert_eq!(
@@ -945,6 +1037,145 @@ mod tests {
                 vec!["alice".to_string(), "\\N".to_string(), String::new()],
             ]
         );
+    }
+
+    #[test]
+    fn header_only_result_has_zero_rows() {
+        let structured = parse("id\tname\n");
+        assert_eq!(structured.columns, vec!["id", "name"]);
+        assert!(structured.rows.is_empty());
+        // Without the final line end too
+        assert!(parse("id\tname").rows.is_empty());
+    }
+
+    #[test]
+    fn names_and_values_keep_their_whitespace() {
+        let structured = parse(" id \t name\t z \n 1 \t\tx \n");
+        assert_eq!(structured.columns, vec![" id ", " name", " z "]);
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[Some(" 1 "), Some(""), Some("x ")])]
+        );
+    }
+
+    #[test]
+    fn real_tabs_separate_empty_cells() {
+        let structured = parse("a\tb\tc\n\t\t\n");
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[Some(""), Some(""), Some("")])]
+        );
+    }
+
+    #[rstest]
+    #[case::empty_line("a\n\n", &[""])]
+    #[case::spaces_only("a\n   \n", &["   "])]
+    #[case::consecutive_blank_lines("a\n\n\nx\n", &["", "", "x"])]
+    #[case::missing_final_lf("a\n1\n2", &["1", "2"])]
+    #[case::crlf("a\r\n1\r\n2\r\n", &["1", "2"])]
+    fn single_column_records_are_never_skipped(#[case] payload: &str, #[case] expected: &[&str]) {
+        let structured = parse(payload);
+        let values: Vec<Option<&str>> = expected.iter().map(|v| Some(*v)).collect();
+        assert_eq!(structured.columns, vec!["a"]);
+        assert_eq!(
+            structured.rows,
+            values.iter().map(|v| cells(&[*v])).collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest]
+    #[case::backslash("a\\\\b", "a\\b")]
+    #[case::tab("a\\tb", "a\tb")]
+    #[case::newline("a\\nb", "a\nb")]
+    #[case::carriage_return("a\\rb", "a\rb")]
+    #[case::nul("a\\0b", "a\0b")]
+    #[case::control_letters("\\b\\f\\a\\v", "\u{8}\u{c}\u{7}\u{b}")]
+    #[case::quote("it\\'s", "it's")]
+    #[case::hex_ascii("\\x41\\x7a", "Az")]
+    #[case::hex_utf8_bytes("\\xC3\\xA9", "é")]
+    #[case::unicode_untouched("héllo ✓ 日本", "héllo ✓ 日本")]
+    #[case::unknown_escape_kept("a\\qb", "a\\qb")]
+    #[case::incomplete_hex_kept("\\x4", "\\x4")]
+    #[case::non_hex_digits_kept("\\xZZ \\x+1", "\\xZZ \\x+1")]
+    #[case::final_backslash_kept("abc\\", "abc\\")]
+    #[case::literal_doubled_escape_stays_literal("\\\\t", "\\t")]
+    #[case::literal_backslash_n("\\\\N", "\\N")]
+    #[case::padded_marker_is_text(" \\N ", " \\N ")]
+    fn escapes_are_decoded_once(#[case] raw: &str, #[case] expected: &str) {
+        let structured = parse(&format!("v\n{raw}\n"));
+        assert_eq!(structured.rows, vec![cells(&[Some(expected)])]);
+    }
+
+    #[test]
+    fn raw_null_is_distinct_from_literal_and_empty() {
+        let structured = parse("a\tb\tc\td\n\\N\t\\\\N\t\t \\N\n");
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[None, Some("\\N"), Some(""), Some(" \\N")])]
+        );
+    }
+
+    #[test]
+    fn escaped_separators_stay_inside_their_cell() {
+        let structured = parse("a\tb\nx\\ty\tl1\\nl2\n");
+        assert_eq!(
+            structured.rows,
+            vec![cells(&[Some("x\ty"), Some("l1\nl2")])]
+        );
+    }
+
+    #[test]
+    fn column_names_are_decoded() {
+        let structured = parse("a\\tb\tc\\\\d\n1\t2\n");
+        assert_eq!(structured.columns, vec!["a\tb", "c\\d"]);
+    }
+
+    #[test]
+    fn invalid_utf8_from_byte_escapes_is_an_error_without_content() {
+        let error = ClickHouseClient::parse_tab_separated_with_names("a\nsecret\\xFF\n")
+            .expect_err("invalid utf-8");
+        let message = error.to_string();
+        assert!(message.contains("row 1"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[rstest]
+    #[case::short_row("a\tb\n1\n", 1, 1, 2)]
+    #[case::long_row("a\tb\n1\t2\n1\t2\t3\n", 2, 3, 2)]
+    #[case::blank_record_in_wide_result("a\tb\n\n", 1, 1, 2)]
+    fn wrong_width_is_an_error_naming_row_and_counts(
+        #[case] payload: &str,
+        #[case] row: usize,
+        #[case] got: usize,
+        #[case] expected: usize,
+    ) {
+        let error = ClickHouseClient::parse_tab_separated_with_names(payload)
+            .expect_err("bad width")
+            .to_string();
+        assert!(
+            error.contains(&format!("row {row} has {got} fields, expected {expected}")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn width_errors_never_include_cell_contents() {
+        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\nhunter2\n")
+            .expect_err("bad width")
+            .to_string();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn structured_result_keeps_array_looking_text_but_display_formats_it() {
+        let client = test_client_with_auth(None, None);
+        let structured = parse("a\n[1,2,3]\n");
+        // The structured result (exports, JSON) is the decoded text itself
+        assert_eq!(structured.rows, vec![cells(&[Some("[1,2,3]")])]);
+        // The legacy display applies the historical complex formatting
+        let display = client.display_rows(structured);
+        assert_eq!(display[0], vec!["a".to_string()]);
+        assert_ne!(display[1], vec!["[1,2,3]".to_string()]);
     }
 
     fn test_client_with_auth(username: Option<&str>, password: Option<&str>) -> ClickHouseClient {

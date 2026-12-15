@@ -229,6 +229,12 @@ dbcrust session://prod -o csv -c "SELECT * FROM users" > users.csv
 
 In one-shot mode stdout carries results only (status messages go to stderr and the pager never engages), so output pipes cleanly into `jq`, files, and other tools.
 
+#### ClickHouse values and NULLs
+
+ClickHouse results are read as `TabSeparatedWithNames`, byte for byte: leading and trailing spaces and empty values are kept, a result with column names and no rows is an empty result (not a fake row), and TabSeparated escapes (`\t`, `\n`, `\\`, `\xHH`, …) are decoded exactly once. A result row whose width differs from its header is reported as an error rather than truncated.
+
+The desktop app reads the structured result, where SQL NULL is a real NULL and the string `\N` (sent by ClickHouse as `\\N`) stays a string. The CLI (table, `-o json`, `-o csv`, the Python API) renders from the legacy display rows, where NULL is written `\N`, so a NULL and the text `\N` look the same there.
+
 ### Guardrails and exit codes
 
 ```bash
