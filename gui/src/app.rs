@@ -258,6 +258,7 @@ pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     changed |= crate::settings::tick(s, clock, tx);
     changed |= crate::tabs::autosave_tick(s, clock, tx);
     changed |= crate::tabs::commit_blurred_renames(s);
+    changed |= crate::query::completion::close_unfocused(s);
     crate::tray::sync(s);
     let title = match s.front() {
         Some(t) if !matches!(t.kind, TabKind::Home) => format!("{} — DBCrust", t.title()),

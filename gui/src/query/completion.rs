@@ -51,6 +51,19 @@ impl Completion {
     }
 }
 
+/// From `poll`: a list whose editor lost the focus closes.
+pub fn close_unfocused(s: &mut App) -> bool {
+    let tab = s.active_tab;
+    let Some(q) = s.query_mut(tab) else {
+        return false;
+    };
+    let stale = q.completion.open && !q.editor.focused;
+    if stale {
+        q.completion.close();
+    }
+    stale
+}
+
 /// After an edit: open or refresh the list when the typed text asks for it.
 pub fn on_edit(s: &mut App, tab: TabId, typed: Option<&str>) {
     let keep_open = s.query(tab).is_some_and(|q| q.completion.open);
@@ -229,7 +242,8 @@ pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut 
     let Some(q) = s.query(tab) else { return };
     let c = &q.completion;
     let Some([x, y, _, h]) = caret else { return };
-    if !c.open || c.items.is_empty() {
+    // The popup keeps the focus in the editor, so without it the list is stale.
+    if !c.open || c.items.is_empty() || !q.editor.focused {
         return;
     }
     layer.push(

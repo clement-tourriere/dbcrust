@@ -536,6 +536,27 @@ fn a_large_buffer_is_highlighted_once_per_text() {
 }
 
 #[test]
+fn completion_closes_when_the_editor_loses_the_focus() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    rt.update(move |s, _| {
+        s.query_mut(tab)
+            .expect("a query tab")
+            .set_text("sel".to_string());
+        crate::query::completion::open(s, tab);
+    });
+    rt.frame(1.0 / 60.0);
+    let open = |rt: &Runtime<App>| rt.state.query(tab).expect("a query tab").completion.open;
+    assert!(open(&rt));
+    rt.update(|s, _| crate::explorer::focus_filter(s));
+    rt.update(move |s, _| s.query_mut(tab).expect("a query tab").editor.focused = false);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!open(&rt));
+}
+
+#[test]
 fn the_tray_never_shows_an_address() {
     use dbcrust_gui_core::store::{RecentEntry, SessionEntry};
     let mut rt = runtime();
