@@ -1112,3 +1112,23 @@ fn a_session_is_never_written_before_its_read_only_label() {
     let saved = dbcrust_gui_core::gui_state::GuiState::load();
     assert!(saved.launcher.meta(&key).is_some_and(|m| m.read_only));
 }
+
+#[test]
+fn settings_opened_while_the_store_is_busy_load_once_it_is_free() {
+    let mut rt = runtime();
+    let store = rt.state.store.clone();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        store.update(|_| {
+            locked.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    is_locked.recv().unwrap();
+    rt.update(|s, _| crate::tabs::open_settings(s, None));
+    assert!(rt.state.settings.config.is_none(), "the store is busy");
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    wait(&mut rt, "the settings", |s| s.settings.config.is_some());
+}

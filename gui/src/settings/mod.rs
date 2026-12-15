@@ -9,6 +9,7 @@ pub mod tunnels;
 
 use crate::app::App;
 use crate::icons;
+use crate::tabs::TabKind;
 use crate::tray::model::Wording;
 use crate::widgets;
 use dbcrust_gui_core::dbcrust_app::config::Config;
@@ -193,15 +194,16 @@ fn spec_value(s: &App, spec: &FieldSpec) -> String {
 
 /// Set `path` to `value`: in memory now, written soon.
 pub fn set(s: &mut App, path: &'static str, value: &str) {
-    let result = s
-        .store
-        .try_update_settings(|c| config_editor::apply_value(c, path, value).map(|_| ()));
+    // Reapplied from the store: the controls' copy may not be loaded yet
+    let result = s.store.try_update_settings(|c| {
+        config_editor::apply_value(c, path, value)
+            .map(|_| config_editor::reapply_runtime_setting(c, path))
+    });
     match result {
         Ok(()) => {
             s.settings.errors.remove(path);
             if let Some(c) = s.settings.config.as_mut() {
                 let _ = config_editor::apply_value(c, path, value);
-                config_editor::reapply_runtime_setting(c, path);
             }
             s.settings.save_due = Some(Instant::now() + SAVE_DELAY);
         }
@@ -213,6 +215,16 @@ pub fn set(s: &mut App, path: &'static str, value: &str) {
 
 /// From `poll`: write `config.toml` when an edit burst is over.
 pub fn tick(s: &mut App, _clock: f64, tx: &mut Tx) -> bool {
+    // The store was busy when the page opened: the controls are still empty
+    let open = |s: &App| s.tabs.iter().any(|t| matches!(t.kind, TabKind::Settings));
+    if s.settings.config.is_none() && open(s) {
+        ensure_loaded(s);
+        if s.settings.config.is_none() {
+            tx.wake_after(Duration::from_millis(50));
+        } else {
+            return true;
+        }
+    }
     let Some(due) = s.settings.save_due else {
         return false;
     };
