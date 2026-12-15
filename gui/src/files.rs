@@ -4,6 +4,7 @@
 
 use crate::app::App;
 use crate::query::SaveTarget;
+use crate::writes::Written;
 use dbcrust_gui_core::TabId;
 use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
 use rune::{FileDialogOptions, Tx};
@@ -171,15 +172,23 @@ pub fn save_to_file(s: &mut App, tab: TabId, tx: &mut Tx) {
 }
 
 fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
-    let Some(q) = s.query(tab) else { return };
+    let Some(q) = s.query_mut(tab) else { return };
+    q.saving += 1;
+    let saving = q.saving;
+    let before = q.target.clone();
     let text = q.text().to_string();
     let written = text.clone();
-    let target = path.clone();
+    let write = s.writes.file(&path);
     s.tasks.blocking(
-        move || std::fs::write(&target, written.as_bytes()).map_err(|e| e.to_string()),
+        move || write.run(|| written),
         move |s, result, _| match result {
-            Ok(()) => {
-                if let Some(q) = s.query_mut(tab) {
+            Written::Superseded => {}
+            Written::Done => {
+                // Not a tab that saved again or was bound elsewhere since.
+                if let Some(q) = s
+                    .query_mut(tab)
+                    .filter(|q| q.saving == saving && q.target == before)
+                {
                     q.target = Some(SaveTarget::File(path.clone()));
                     q.saved_text = Some(text);
                     if q.title.starts_with("Query ") {
@@ -194,9 +203,11 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
                     .unwrap_or_default();
                 s.notices.success(format!("Saved {name}"), None);
             }
-            Err(e) => s
-                .notices
-                .error(format!("Couldn't write {}", path.display()), e),
+            Written::Failed { number, error } => {
+                s.writes.told(number);
+                s.notices
+                    .error(format!("Couldn't write {}", path.display()), error)
+            }
         },
     );
 }

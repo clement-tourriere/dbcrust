@@ -3,6 +3,7 @@
 //! drafts that survive a restart, and closed tabs that can come back.
 
 use crate::app::App;
+use crate::dialogs::{Confirm, ConfirmAction, Dialog};
 use crate::inspector::TableTab;
 use crate::query::QueryTab;
 use dbcrust_gui_core::gui_state::Draft;
@@ -56,6 +57,16 @@ impl Tab {
 
     pub fn closable(&self) -> bool {
         !matches!(self.kind, TabKind::Home)
+    }
+
+    /// The connection of each statement running for this tab.
+    pub fn running_on(&self) -> impl Iterator<Item = ConnectionId> {
+        let running = match &self.kind {
+            TabKind::Query(q) => [q.running.as_ref().map(|r| r.conn), None],
+            TabKind::Table(t) => [t.data_request, t.count_request].map(|r| r.map(|_| t.conn)),
+            _ => [None, None],
+        };
+        running.into_iter().flatten()
     }
 }
 
@@ -229,7 +240,7 @@ pub fn close(s: &mut App, id: TabId, _tx: &mut Tx) {
                     .with_action(n, "Reopen", crate::notices::NoticeAction::ReopenClosedTab);
             }
         }
-        TabKind::Table(t) => crate::inspector::cancel_all(&t),
+        TabKind::Table(t) => crate::inspector::cancel_all(s, &t),
         _ => {}
     }
     s.tab_mru.retain(|t| *t != id);
@@ -252,10 +263,40 @@ pub fn close_others(s: &mut App, keep: TabId, tx: &mut Tx) {
         .filter(|t| t.id != keep && t.closable())
         .map(|t| t.id)
         .collect();
+    close_several(s, ids, Some(keep), tx);
+}
+
+/// Close `ids` and show `front`, asking first when that cancels a statement.
+fn close_several(s: &mut App, ids: Vec<TabId>, front: Option<TabId>, tx: &mut Tx) {
+    let running: usize = ids
+        .iter()
+        .filter_map(|id| s.tab(*id))
+        .map(|t| t.running_on().count())
+        .sum();
+    if running == 0 {
+        close_all(s, ids, front, tx);
+        return;
+    }
+    let body = match running {
+        1 => "A query is still running in one of them. Closing cancels it.".to_string(),
+        n => format!("{n} queries are still running in them. Closing cancels them."),
+    };
+    s.dialog = Some(Dialog::Confirm(Confirm {
+        title: "Close tabs while a query is running?".into(),
+        body,
+        confirm: "Close tabs".into(),
+        danger: true,
+        action: ConfirmAction::CloseTabs(ids, front),
+    }));
+}
+
+pub(crate) fn close_all(s: &mut App, ids: Vec<TabId>, front: Option<TabId>, tx: &mut Tx) {
     for id in ids {
         close(s, id, tx);
     }
-    activate(s, keep);
+    if let Some(front) = front {
+        activate(s, front);
+    }
 }
 
 pub fn close_to_the_right(s: &mut App, of: TabId, tx: &mut Tx) {
@@ -267,9 +308,7 @@ pub fn close_to_the_right(s: &mut App, of: TabId, tx: &mut Tx) {
         .filter(|t| t.closable())
         .map(|t| t.id)
         .collect();
-    for id in ids {
-        close(s, id, tx);
-    }
+    close_several(s, ids, None, tx);
 }
 
 pub fn reopen_closed(s: &mut App, _tx: &mut Tx) {

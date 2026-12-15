@@ -51,6 +51,10 @@ pub struct App {
     pub palette: Option<Palette>,
     pub menu: Option<OpenMenu>,
     pub dialog: Option<Dialog>,
+    /// A question about closing or quitting. It shows above `dialog`, so
+    /// nothing opening a dialog can replace it: it can hold a quit the system
+    /// is waiting for.
+    pub question: Option<Dialog>,
     pub notices: Notices,
     /// Seconds since launch, as of the last frame (virtual when headless).
     pub clock: f64,
@@ -68,6 +72,8 @@ pub struct App {
     pub tray: crate::tray::TrayState,
     /// The OS appearance as the last frame saw it (handlers have no `Cx`).
     pub system_dark: std::cell::Cell<bool>,
+    /// `.sql` files and exports on their way to disk; a quit waits for them.
+    pub writes: crate::writes::FileWrites,
 }
 
 impl App {
@@ -119,6 +125,7 @@ impl App {
             palette: None,
             menu: None,
             dialog: None,
+            question: None,
             notices: Notices::default(),
             clock: 0.0,
             quitting: false,
@@ -128,6 +135,7 @@ impl App {
             tray: crate::tray::TrayState::default(),
             window_title: String::new(),
             system_dark: std::cell::Cell::new(true),
+            writes: Default::default(),
         };
         if demo {
             app.home.docker = dbcrust_gui_core::launcher::DockerListState::Ready {
@@ -214,10 +222,7 @@ impl App {
 
     /// Running statements across every tab.
     pub fn running_queries(&self) -> usize {
-        self.tabs
-            .iter()
-            .filter(|t| matches!(&t.kind, TabKind::Query(q) if q.is_running()))
-            .count()
+        self.tabs.iter().map(|t| t.running_on().count()).sum()
     }
 }
 

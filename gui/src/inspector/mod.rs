@@ -184,7 +184,14 @@ pub fn on_schema_refreshed(s: &mut App, conn: ConnectionId) {
 }
 
 /// Closing the tab: stop its requests.
-pub fn cancel_all(_t: &TableTab) {}
+pub fn cancel_all(s: &App, t: &TableTab) {
+    let Some(handle) = s.conn(t.conn).and_then(|l| l.handle.as_ref()) else {
+        return;
+    };
+    for request in [t.data_request, t.count_request].into_iter().flatten() {
+        handle.cancel(request);
+    }
+}
 
 fn load_data(s: &mut App, id: TabId) {
     let Some(t) = tab(s, id) else { return };
@@ -262,7 +269,7 @@ fn cancel_count(s: &mut App, id: TabId) {
     }
 }
 
-fn select_section(s: &mut App, id: TabId, section: Section) {
+pub(crate) fn select_section(s: &mut App, id: TabId, section: Section) {
     if let Some(t) = tab_mut(s, id) {
         t.section = section;
         if section == Section::Data && matches!(t.data, Load::Idle) {

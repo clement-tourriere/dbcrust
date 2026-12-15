@@ -115,6 +115,8 @@ pub struct QueryTab {
     pub inspect_row: Option<usize>,
     /// Bumped by each run: replies of earlier runs are dropped.
     pub generation: u64,
+    /// Bumped on every write to a file, so only the last one rebinds the tab.
+    pub saving: u64,
     index: RefCell<Option<(u64, SplitConfig, Arc<StatementIndex>)>>,
 }
 
@@ -147,6 +149,7 @@ impl QueryTab {
             completion_len: 0,
             inspect_row: None,
             generation: 0,
+            saving: 0,
             index: RefCell::new(None),
         }
     }

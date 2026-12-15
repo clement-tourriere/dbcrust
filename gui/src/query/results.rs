@@ -8,6 +8,7 @@ use crate::icons;
 use crate::menus::{self, Entry};
 use crate::theme;
 use crate::widgets;
+use crate::writes::Written;
 use dbcrust_gui_core::export::{self, ExportFormat};
 use dbcrust_gui_core::history::format_duration;
 use dbcrust_gui_core::types::ResultSet;
@@ -867,16 +868,12 @@ pub fn export(s: &mut App, tab: TabId, format: Option<ExportFormat>, tx: &mut Tx
         let rows = rs.row_count();
         let rs = rs.clone();
         let order = order.clone();
+        let write = s.writes.file(&path);
         s.tasks.blocking(
-            {
-                let path = path.clone();
-                move || {
-                    std::fs::write(&path, format.render(&rs, order.as_deref()))
-                        .map_err(|e| e.to_string())
-                }
-            },
+            move || write.run(|| format.render(&rs, order.as_deref())),
             move |s, result, _| match result {
-                Ok(()) => {
+                Written::Superseded => {}
+                Written::Done => {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -890,9 +887,11 @@ pub fn export(s: &mut App, tab: TabId, format: Option<ExportFormat>, tx: &mut Tx
                         crate::notices::NoticeAction::RevealPath(path.clone()),
                     );
                 }
-                Err(e) => s
-                    .notices
-                    .error(format!("Couldn't write {}", path.display()), e),
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    s.notices
+                        .error(format!("Couldn't write {}", path.display()), error)
+                }
             },
         );
     });

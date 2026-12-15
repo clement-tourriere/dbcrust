@@ -432,6 +432,11 @@ pub fn tab_number(ev: &KeyEvent) -> Option<usize> {
 pub fn run(s: &mut App, command: Command, tx: &mut Tx) {
     use Command::*;
     s.menu = None;
+    // A question about quitting is modal for commands too: a key or the menu
+    // bar must not act behind it.
+    if s.question.is_some() && !matches!(command, CancelQuery | Quit) {
+        return;
+    }
     match command {
         NewQuery => crate::tabs::new_query(s, tx),
         NewConnection => crate::home::open_new_form(s),

@@ -30,6 +30,7 @@ pub mod tabs;
 pub mod theme;
 pub mod tray;
 pub mod widgets;
+pub mod writes;
 
 #[cfg(test)]
 mod tests;
@@ -42,7 +43,7 @@ pub const TITLE: &str = "DBCrust";
 /// Keys nothing focused took (and global shortcuts).
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette.is_none()
-        && s.dialog.is_none()
+        && dialogs::shown(s).is_none()
         && matches!(s.front().map(|t| &t.kind), Some(tabs::TabKind::Home))
         && home::key(s, ev, tx)
     {

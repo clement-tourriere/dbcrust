@@ -27,7 +27,7 @@ pub struct Palette {
 }
 
 pub fn open(s: &mut App, mode: Mode) {
-    if s.dialog.is_some() {
+    if crate::dialogs::shown(s).is_some() {
         return;
     }
     let mut query = TextEdit::new("");

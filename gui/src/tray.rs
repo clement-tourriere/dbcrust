@@ -264,6 +264,11 @@ pub fn perform(s: &mut App, command: TrayCommand, tx: &mut Tx) {
     if s.quitting {
         return;
     }
+    // Asked about quitting: show the question instead of acting behind it.
+    if s.question.is_some() && !matches!(command, TrayCommand::Open | TrayCommand::Quit) {
+        crate::lifecycle::reveal(s, None);
+        return;
+    }
     if command.shows_window() {
         crate::lifecycle::reveal(s, None);
         s.menu = None;

@@ -9,6 +9,7 @@
 use crate::app::App;
 use crate::dialogs::{Confirm, ConfirmAction, Dialog};
 use crate::tray::model::{CloseContext, CloseDecision, Wording, close_decision};
+use crate::writes::bounded;
 use dbcrust_gui_core::ConnectionId;
 use dbcrust_gui_core::gui_state::ThemeModeSetting;
 use rune::{CloseResponse, QuitReason, QuitResponse, Tx};
@@ -35,14 +36,14 @@ fn close_context(s: &App) -> CloseContext {
 
 /// Is a question about closing or quitting on screen?
 fn is_asking(s: &App) -> bool {
-    matches!(
-        s.dialog,
-        Some(Dialog::FirstClose { .. })
-            | Some(Dialog::Confirm(Confirm {
-                action: ConfirmAction::Quit | ConfirmAction::QuitAnyway,
-                ..
-            }))
-    )
+    s.question.is_some()
+}
+
+/// Put a question up, with nothing over it that could act behind its back.
+fn ask(s: &mut App, question: Dialog) {
+    s.menu = None;
+    s.palette = None;
+    s.question = Some(question);
 }
 
 /// `App::on_close_request`: the close button, Alt+F4, ⌘W — before the window
@@ -57,7 +58,8 @@ pub fn close_requested(s: &mut App, tx: &mut Tx) -> CloseResponse {
         }
         CloseDecision::Ignore => CloseResponse::Defer,
         CloseDecision::ExplainFirst => {
-            s.dialog = Some(first_close_dialog(s));
+            let question = first_close_dialog(s);
+            ask(s, question);
             CloseResponse::Defer
         }
         CloseDecision::Hide => {
@@ -74,7 +76,7 @@ pub fn close_requested(s: &mut App, tx: &mut Tx) -> CloseResponse {
 /// What happens around a hide: keep the drafts, leave the Dock if asked.
 fn put_away(s: &mut App) {
     crate::tabs::snapshot(s);
-    if let Err(e) = s.prefs.flush_blocking() {
+    if let Err(e) = save_state(s) {
         // Still running: the writer tries again.
         tracing::warn!("gui_state.toml not saved while hiding: {e}");
     }
@@ -156,7 +158,7 @@ pub(crate) fn first_close_dialog(s: &App) -> Dialog {
 
 /// "Keep running" in the first-close dialog.
 pub fn keep_running_chosen(s: &mut App) {
-    s.dialog = None;
+    s.question = None;
     s.prefs.change(|g| g.tray_notice_shown = true);
     // The tray may have gone while the question was up.
     if !s.tray.ready() {
@@ -174,7 +176,7 @@ pub fn keep_running_chosen(s: &mut App) {
 
 /// "Quit DBCrust" in the first-close dialog.
 pub fn quit_chosen(s: &mut App, tx: &mut Tx) {
-    s.dialog = None;
+    s.question = None;
     s.prefs.change(|g| g.tray_notice_shown = true);
     request_quit(s, tx);
 }
@@ -229,47 +231,85 @@ pub fn on_quit(s: &mut App, _tx: &mut Tx) {
     crate::tray::remove(s);
 }
 
-fn ask_quit(s: &mut App) {
+pub(crate) fn ask_quit(s: &mut App) {
     let body = match s.running_queries() {
         0 | 1 => "A query is still running. Quitting cancels it.".to_string(),
         running => format!("{running} queries are still running. Quitting cancels them."),
     };
     reveal(s, None);
-    s.dialog = Some(Dialog::Confirm(Confirm {
-        title: "Quit while a query is running?".into(),
-        body,
-        confirm: "Quit".into(),
-        danger: true,
-        action: ConfirmAction::Quit,
-    }));
+    ask(
+        s,
+        Dialog::Confirm(Confirm {
+            title: "Quit while a query is running?".into(),
+            body,
+            confirm: "Quit".into(),
+            danger: true,
+            action: ConfirmAction::Quit,
+        }),
+    );
 }
 
 fn ask_quit_unsaved(s: &mut App, error: &str) {
     reveal(s, None);
-    s.dialog = Some(Dialog::Confirm(Confirm {
-        title: "Couldn’t save before quitting".into(),
-        body: format!(
-            "{error} Quitting now loses what is not saved: the text of your query tabs or recent settings changes."
-        ),
-        confirm: "Quit anyway".into(),
-        danger: true,
-        action: ConfirmAction::QuitAnyway,
-    }));
+    let running = s.running_queries();
+    ask(
+        s,
+        Dialog::Confirm(Confirm {
+            title: "Couldn’t save before quitting".into(),
+            body: format!(
+                "{error} Quitting now loses what is not saved: the text of your query tabs or recent settings changes."
+            ),
+            confirm: "Quit anyway".into(),
+            danger: true,
+            action: ConfirmAction::QuitAnyway { running },
+        }),
+    );
 }
 
-/// Write what is pending, within a deadline.
+/// "Quit anyway": the save is given up, but not work started since the
+/// question was asked.
+pub fn quit_anyway(s: &mut App, acknowledged: usize, tx: &mut Tx) {
+    if s.running_queries() > acknowledged {
+        ask_quit(s);
+    } else {
+        quit_now(s, tx);
+    }
+}
+
+/// Write the state file, within a deadline.
+fn save_state(s: &mut App) -> Result<(), String> {
+    let Some((revision, write)) = s.prefs.pending_write() else {
+        return Ok(());
+    };
+    bounded(FINAL_SAVE, write)?;
+    s.prefs.wrote(revision);
+    Ok(())
+}
+
+/// Write what is pending and wait for the files being written, within a
+/// deadline: the disk work runs on a thread of its own.
 fn final_save(s: &mut App) -> Result<(), String> {
     crate::tabs::snapshot(s);
-    let settings = if s.demo {
-        Ok(())
-    } else {
-        s.store
-            .save_settings_until_clean(Instant::now() + FINAL_SAVE)
-            .map_err(|e| e.to_string())
-    };
-    // Both are tried: one failing does not cost the other.
-    let state = s.prefs.flush_blocking();
-    settings.and(state)
+    let deadline = Instant::now() + FINAL_SAVE;
+    let store = (!s.demo).then(|| s.store.clone());
+    let state = s.prefs.pending_write();
+    let revision = state.as_ref().map(|(revision, _)| *revision);
+    let files = s.writes.clone();
+    bounded(FINAL_SAVE, move || {
+        // All are tried: one failing does not cost the others.
+        let settings = store.map_or(Ok(()), |store| {
+            store
+                .save_settings_until_clean(deadline)
+                .map_err(|e| e.to_string())
+        });
+        let state = state.map_or(Ok(()), |(_, write)| write());
+        let files = files.wait(deadline);
+        settings.and(state).and(files)
+    })?;
+    if let Some(revision) = revision {
+        s.prefs.wrote(revision);
+    }
+    Ok(())
 }
 
 /// Save, then quit; say so instead when saving fails.
@@ -291,10 +331,11 @@ pub fn quit_now(s: &mut App, tx: &mut Tx) {
 
 /// Disconnect `ids`, asking first if a statement runs on them.
 pub fn request_disconnect(s: &mut App, ids: Vec<ConnectionId>) {
-    let running: usize = s
+    let running = s
         .tabs
         .iter()
-        .filter(|t| matches!(&t.kind, crate::tabs::TabKind::Query(q) if q.is_running() && q.conn.is_some_and(|c| ids.contains(&c))))
+        .flat_map(|t| t.running_on())
+        .filter(|conn| ids.contains(conn))
         .count();
     if running == 0 {
         for id in ids {

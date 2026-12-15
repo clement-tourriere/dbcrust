@@ -576,6 +576,139 @@ mod window {
         tab
     }
 
+    #[test]
+    fn a_running_tab_keeps_its_connection() {
+        let mut rt = explained();
+        let tab = running(&mut rt);
+        rt.update(move |s, _| {
+            let q = s.query_mut(tab).expect("a query tab");
+            let other = dbcrust_gui_core::ConnectionId::next();
+            assert!(!q.switch_connection(other, None));
+            assert_eq!(q.conn, None);
+            q.running = None;
+            assert!(q.switch_connection(other, None));
+            assert_eq!(q.conn, Some(other));
+        });
+    }
+
+    #[test]
+    fn quitting_waits_for_a_file_being_written() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("q.sql");
+        let mut rt = explained();
+        let write = rt.state.writes.file(&path);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            write.run(|| "select 1;".into());
+        });
+        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        assert!(rt.state.quitting);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("written"),
+            "select 1;"
+        );
+        writer.join().expect("the writer");
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_written_is_said_before_quitting() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut rt = explained();
+        rt.state
+            .writes
+            .file(&dir.path().join("no/such/q.sql"))
+            .run(String::new);
+        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        assert!(!rt.state.quitting);
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
+    }
+
+    #[rstest]
+    #[case::about(true)]
+    #[case::another_opener(false)]
+    fn nothing_replaces_the_quit_question(#[case] command: bool) {
+        let mut rt = explained();
+        running(&mut rt);
+        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+        rt.update(move |s, tx| {
+            if command {
+                crate::commands::run(s, crate::commands::Command::About, tx);
+                assert!(s.dialog.is_none(), "commands wait");
+            } else {
+                // A background result opening its own dialog.
+                s.dialog = Some(Dialog::About);
+            }
+        });
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+        rt.update(|s, tx| crate::dialogs::confirm(s, tx));
+        assert!(rt.state.quitting);
+    }
+
+    #[test]
+    fn quit_anyway_asks_again_about_work_started_since() {
+        let mut rt = explained();
+        rt.update(|s, _| s.prefs.fail_with = Some("Disk full.".into()));
+        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
+        running(&mut rt);
+        rt.update(|s, tx| crate::dialogs::confirm(s, tx));
+        assert!(!rt.state.quitting);
+        assert!(asks(&rt.state, &ConfirmAction::Quit));
+    }
+
+    #[test]
+    fn closing_other_tabs_asks_before_cancelling_a_query() {
+        let mut rt = explained();
+        let busy = running(&mut rt);
+        let keep = draft(&mut rt, "select 1;");
+        rt.update(move |s, tx| crate::tabs::close_others(s, keep, tx));
+        assert!(rt.state.tab(busy).is_some());
+        assert!(asks(
+            &rt.state,
+            &ConfirmAction::CloseTabs(vec![busy], Some(keep))
+        ));
+        rt.update(crate::dialogs::confirm);
+        assert!(rt.state.tab(busy).is_none());
+        assert_eq!(rt.state.active_tab, keep);
+    }
+
+    #[test]
+    fn closing_an_inspector_cancels_its_requests_which_count_as_running() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut rt = explained();
+        let tab = connect(&mut rt, sqlite_url(&dir));
+        run_all(
+            &mut rt,
+            tab,
+            "CREATE VIEW slow AS WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+             FROM n WHERE x < 500000000) SELECT count(*) AS c FROM n;",
+        );
+        let conn = rt.state.conns[0].id;
+        rt.update(move |s, _| {
+            let view = dbcrust_gui_core::types::TableEntry {
+                schema: None,
+                name: "slow".into(),
+                kind: dbcrust_gui_core::types::TableKind::View,
+                owner: None,
+            };
+            crate::tabs::open_table(s, conn, view);
+        });
+        let inspector = rt.state.active_tab;
+        rt.update(move |s, _| {
+            crate::inspector::select_section(s, inspector, crate::inspector::Section::Data);
+        });
+        assert_eq!(rt.state.running_queries(), 1);
+        rt.update(move |s, _| crate::lifecycle::request_disconnect(s, vec![conn]));
+        assert!(asks(&rt.state, &ConfirmAction::Disconnect(vec![conn])));
+        escape(&mut rt);
+        let handle = rt.state.conns[0].handle.clone().expect("a handle");
+        rt.update(move |s, tx| crate::tabs::close(s, inspector, tx));
+        wait(&mut rt, "the request to stop", |_| {
+            handle.pending_operations() == 0
+        });
+    }
+
     fn escape(rt: &mut Runtime<App>) {
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent {
@@ -586,11 +719,14 @@ mod window {
     }
 
     fn asks_first_close(s: &App) -> bool {
-        matches!(s.dialog, Some(Dialog::FirstClose { .. }))
+        matches!(s.question, Some(Dialog::FirstClose { .. }))
     }
 
     fn asks(s: &App, wanted: &ConfirmAction) -> bool {
-        matches!(&s.dialog, Some(Dialog::Confirm(Confirm { action, .. })) if action == wanted)
+        matches!(
+            crate::dialogs::shown(s),
+            Some(Dialog::Confirm(Confirm { action, .. })) if action == wanted
+        )
     }
 
     fn settings_tabs(s: &App) -> usize {
@@ -614,7 +750,10 @@ mod window {
         // The window stays up until the process ends.
         assert_eq!(rt.request_close(), CloseResponse::Defer);
         assert!(rt.state.quitting && !rt.state.tray.hidden);
-        assert!(rt.state.dialog.is_none(), "nothing to explain");
+        assert!(
+            crate::dialogs::shown(&rt.state).is_none(),
+            "nothing to explain"
+        );
         assert_eq!(rt.request_close(), CloseResponse::Close);
     }
 
@@ -627,7 +766,7 @@ mod window {
         assert_eq!(rt.request_close(), CloseResponse::Defer);
         assert!(asks_first_close(&rt.state));
         escape(&mut rt);
-        assert!(rt.state.dialog.is_none());
+        assert!(crate::dialogs::shown(&rt.state).is_none());
         assert!(!rt.state.prefs.state.tray_notice_shown);
         assert!(!rt.state.quitting && !rt.state.tray.hidden);
         assert_eq!(rt.request_close(), CloseResponse::Defer);
@@ -657,7 +796,7 @@ mod window {
         let mut rt = explained();
         assert_eq!(rt.request_close(), CloseResponse::Close);
         assert!(rt.state.tray.hidden && !rt.state.quitting);
-        assert!(rt.state.dialog.is_none());
+        assert!(crate::dialogs::shown(&rt.state).is_none());
         rt.update(|s, tx| assert!(lifecycle::reopen(s, false, tx)));
         assert!(!rt.state.tray.hidden);
     }
@@ -710,7 +849,7 @@ mod window {
         assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
         assert!(asks(&rt.state, &ConfirmAction::Quit));
         escape(&mut rt);
-        assert!(rt.state.dialog.is_none());
+        assert!(crate::dialogs::shown(&rt.state).is_none());
         // The close button, and again while the question is up.
         assert_eq!(rt.request_close(), CloseResponse::Defer);
         assert_eq!(rt.request_close(), CloseResponse::Defer);
@@ -749,15 +888,15 @@ mod window {
         draft(&mut rt, "select 1;");
         rt.update(|s, _| s.prefs.fail_with = Some("Disk full.".into()));
         assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
-        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway));
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
         assert!(!rt.state.quitting);
         assert!(matches!(
-            &rt.state.dialog,
+            &rt.state.question,
             Some(Dialog::Confirm(c)) if c.title == "Couldn’t save before quitting"
                 && c.body.starts_with("Disk full.")
         ));
         escape(&mut rt);
-        assert!(rt.state.dialog.is_none() && !rt.state.quitting);
+        assert!(crate::dialogs::shown(&rt.state).is_none() && !rt.state.quitting);
         // Asked again, then given up on.
         rt.update(lifecycle::request_quit);
         rt.update(crate::dialogs::confirm);

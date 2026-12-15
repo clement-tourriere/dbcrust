@@ -17,9 +17,14 @@ pub enum ConfirmAction {
     DeleteSession(String, String),
     RemoveRecent(String, String),
     Disconnect(Vec<ConnectionId>),
+    /// Close these tabs, then show the second.
+    CloseTabs(Vec<TabId>, Option<TabId>),
     Quit,
-    /// Quit although the final save failed.
-    QuitAnyway,
+    /// Quit although the final save failed; `running` statements were running
+    /// when that was asked.
+    QuitAnyway {
+        running: usize,
+    },
     ClearRecents,
     ClearVaultCache,
     DeleteSavedQuery(String),
@@ -63,14 +68,23 @@ pub enum Dialog {
     About,
 }
 
+/// The dialog on screen: a question about quitting sits above the others.
+pub fn shown(s: &App) -> Option<&Dialog> {
+    s.question.as_ref().or(s.dialog.as_ref())
+}
+
 /// Put the dialog away without doing what it asks.
 fn dismiss(s: &mut App) {
+    let Some(question) = s.question.take() else {
+        s.dialog = None;
+        return;
+    };
     let asked_to_quit = matches!(
-        s.dialog,
-        Some(Dialog::Confirm(Confirm {
-            action: ConfirmAction::Quit | ConfirmAction::QuitAnyway,
+        question,
+        Dialog::Confirm(Confirm {
+            action: ConfirmAction::Quit | ConfirmAction::QuitAnyway { .. },
             ..
-        }))
+        })
     );
     if asked_to_quit {
         // Tell the system its quit request is over.
@@ -78,7 +92,6 @@ fn dismiss(s: &mut App) {
             h.cancel_quit();
         }
     }
-    s.dialog = None;
 }
 
 pub fn open_save_session(s: &mut App) {
@@ -152,7 +165,7 @@ pub fn open_database(s: &mut App, conn: ConnectionId) {
 }
 
 pub(crate) fn confirm(s: &mut App, tx: &mut Tx) {
-    let Some(Dialog::Confirm(c)) = s.dialog.take() else {
+    let Some(Dialog::Confirm(c)) = s.question.take().or_else(|| s.dialog.take()) else {
         return;
     };
     match c.action {
@@ -163,8 +176,9 @@ pub(crate) fn confirm(s: &mut App, tx: &mut Tx) {
                 crate::conns::disconnect(s, id);
             }
         }
+        ConfirmAction::CloseTabs(ids, front) => crate::tabs::close_all(s, ids, front, tx),
         ConfirmAction::Quit => crate::lifecycle::finish_quit(s, tx),
-        ConfirmAction::QuitAnyway => crate::lifecycle::quit_now(s, tx),
+        ConfirmAction::QuitAnyway { running } => crate::lifecycle::quit_anyway(s, running, tx),
         ConfirmAction::ClearRecents => crate::settings::clear_recents(s),
         ConfirmAction::ClearVaultCache => crate::settings::clear_vault_cache(s),
         ConfirmAction::DeleteSavedQuery(key) => crate::settings::saved_queries::delete(s, key),
@@ -244,7 +258,7 @@ fn footer(k: &Kit, cancel: &str, ok: El) -> El {
 }
 
 pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
-    let Some(d) = &s.dialog else { return };
+    let Some(d) = shown(s) else { return };
     let c = &k.c;
     match d {
         Dialog::Confirm(conf) => {
@@ -259,7 +273,10 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                 .build(k);
             let cancel = if matches!(
                 conf.action,
-                ConfirmAction::Quit | ConfirmAction::QuitAnyway | ConfirmAction::Disconnect(_)
+                ConfirmAction::Quit
+                    | ConfirmAction::QuitAnyway { .. }
+                    | ConfirmAction::Disconnect(_)
+                    | ConfirmAction::CloseTabs(..)
             ) {
                 "Keep working"
             } else {
@@ -303,7 +320,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                 .description(body.clone())
                 .child(buttons)
                 // Esc keeps the window; the next close asks again.
-                .on_close(|s: &mut App| s.dialog = None)
+                .on_close(|s: &mut App| dismiss(s))
                 .build(k, layer);
         }
         Dialog::SaveSession { conn, name, error } => {

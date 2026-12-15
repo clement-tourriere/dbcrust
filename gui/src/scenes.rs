@@ -486,7 +486,7 @@ fn first_close(s: &mut App) {
     query(s);
     s.tray.stand_in = Some(Some(true));
     // A demo run has no window: nothing closes, the dialog only shows.
-    s.dialog = Some(crate::lifecycle::first_close_dialog(s));
+    s.question = Some(crate::lifecycle::first_close_dialog(s));
 }
 
 fn saved_queries(s: &mut App) {
