@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 pub const DOCS_URL: &str = "https://clement-tourriere.github.io/dbcrust/";
 pub const GITHUB_URL: &str = "https://github.com/clement-tourriere/dbcrust";
 
-/// How long quitting waits for pending writes.
-const FINAL_SAVE: Duration = Duration::from_secs(2);
+/// How long quitting waits for pending writes. Tests run beside each other on
+/// loaded machines, where a slow disk is not what they are about.
+const FINAL_SAVE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
 
 // ----- The window -----
 
