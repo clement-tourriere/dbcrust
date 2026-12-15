@@ -26,7 +26,7 @@ cargo install --path . --locked --no-default-features --features standard,duckdb
 cargo run --features duckdb -- duckdb:///tmp/test.duckdb   # from a checkout
 ```
 
-See [Build features](/user-guide/development/#build-features) for the measured cost, and the
+See [Build features](/dbcrust/user-guide/development/#build-features) for the measured cost, and the
 [Python wheels and the 32-bit build](#builds-wheels-and-ci) note below.
 
 Until this connector existed, `duckdb://` was routed to the Parquet/CSV/JSON engine (Apache
@@ -107,7 +107,7 @@ spliced into the catalog queries: they travel as parameters.
 
 ## Read-only
 
-`--read-only` (and the AI agent, and the [agent broker](/user-guide/agent-connections/)) opens the
+`--read-only` (and the AI agent, and the [agent broker](/dbcrust/user-guide/agent-connections/)) opens the
 file with the engine's own protections, not with a filter in front of it:
 
 | Setting | Effect |
@@ -121,7 +121,7 @@ That makes read-only **engine-enforced** for a file database, which is rare amon
 engines. In-memory databases cannot be opened read-only (DuckDB refuses), so `--read-only
 duckdb://:memory:` is an error rather than a promise it cannot keep.
 
-On top of that the usual [textual guard](/ai-agents/safety/) runs, so a refused statement gets a
+On top of that the usual [textual guard](/dbcrust/ai-agents/safety/) runs, so a refused statement gets a
 clear message before it is sent: only `SELECT`, `WITH … SELECT`, `FROM … SELECT`, `VALUES`,
 `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PIVOT`, `EXPLAIN` and read-only `PRAGMA`s
 (`table_info`, `database_size`, `show_tables`…) pass; the file and network table functions
@@ -155,7 +155,7 @@ at connect time the path must still resolve to it, otherwise the alias asks to b
 takes no options, no password and no `--allow-writes` (there is no writable DuckDB profile that
 keeps `COPY`, `ATTACH` and the file functions closed, so agents never get one), and refuses
 `:memory:`, DuckLake and extensions. The gateway connects with the profile above and classifies
-each statement with the broker's lexer on top; see [Agent Connections](/user-guide/agent-connections/).
+each statement with the broker's lexer on top; see [Agent Connections](/dbcrust/user-guide/agent-connections/).
 A broker built without the `duckdb` feature refuses the alias with the usual *"not compiled"*
 message.
 
@@ -211,7 +211,7 @@ the extension): `DUCKLAKE_TEST=1 cargo test -p dbcrust-driver-duckdb ducklake_ro
 
 - **Cold build**: the engine's C++ amalgamation is compiled by the `cc` crate: about 15 CPU-minutes
   (4 minutes of wall time on 12 cores), and +19 MB in a release binary (figures in
-  [Build features](/user-guide/development/#build-features)). Mr Boxington cannot cache that
+  [Build features](/dbcrust/user-guide/development/#build-features)). Mr Boxington cannot cache that
   build script, so while hacking on the connector use a dedicated target directory
   (`CARGO_TARGET_DIR=.target-duckdb cargo test -p dbcrust-driver-duckdb`), where rebuilds are
   incremental. Set `CARGO_BUILD_JOBS` if a small machine runs out of memory.

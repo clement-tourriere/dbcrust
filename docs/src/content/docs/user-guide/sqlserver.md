@@ -16,7 +16,7 @@ dbcrust 'sqlserver://app:secret@myserver.database.windows.net/mydb?encrypt=stric
 ```
 
 SQL Server joined the **default build** (`bundled`) in this release; the `standard` preset
-does not contain it. See [Build features](/user-guide/development/#build-features).
+does not contain it. See [Build features](/dbcrust/user-guide/development/#build-features).
 
 ## Connecting
 

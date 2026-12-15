@@ -19,7 +19,7 @@ Redshift is part of the **default build** (`bundled`) and not of the `standard` 
 no crate: it uses the same `sqlx` PostgreSQL stack as the PostgreSQL driver, but its own client,
 because Redshift is a PostgreSQL 8.0.2 descendant and a stock PostgreSQL client leans on things
 it does not have (see [How it differs from PostgreSQL](#how-it-differs-from-postgresql)). See
-[Build features](/user-guide/development/#build-features).
+[Build features](/dbcrust/user-guide/development/#build-features).
 
 ## Connecting
 
@@ -47,7 +47,7 @@ not set `require_ssl` would otherwise receive the password in clear text. A save
 the host, port, user, database and `sslmode`; the password stays in the secret store **bound to
 that exact host, port, database, user and TLS mode**, so it is never offered to a connection that
 stopped requiring TLS. Reaching a cluster in a private VPC through a bastion works with the
-[SSH tunnel patterns](/advanced/ssh-tunneling/) like any other engine.
+[SSH tunnel patterns](/dbcrust/advanced/ssh-tunneling/) like any other engine.
 
 **Not supported yet:** IAM authentication (`GetClusterCredentials`, Serverless
 `GetCredentials`, IAM identity-center / federated sign-in) and the Redshift Data API. Use a
@@ -122,7 +122,7 @@ GRANT USAGE ON SCHEMA sales TO reporting;
 GRANT SELECT ON ALL TABLES IN SCHEMA sales TO reporting;
 ```
 
-The [agent broker](/user-guide/agent-connections/) refuses to enroll Redshift
+The [agent broker](/dbcrust/user-guide/agent-connections/) refuses to enroll Redshift
 (`unsupported_engine`: *"Redshift enrollment for agents is not supported yet: the server has no
 session-level read-only mode to enforce"*). A broker alias promises a server-enforced limit, and
 for Redshift only the user's grants provide one.

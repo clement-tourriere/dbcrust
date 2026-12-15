@@ -153,7 +153,7 @@ agentic_max_rows_per_tool = 50      # Rows from one tool query fed back to the m
 | `agentic_max_iterations` | Integer | `8` | Max tool-call turns for `???` investigations |
 | `agentic_max_rows_per_tool` | Integer | `50` | Rows from one `???` tool query fed to the model |
 
-API keys are **not** stored in `config.toml` — they resolve from environment variables, then the [secret store](../user-guide/secret-storage.md) (with a read-only fallback to the legacy locations until `dbcrust secrets migrate`).
+API keys are **not** stored in `config.toml` — they resolve from environment variables, then the [secret store](/dbcrust/user-guide/secret-storage/) (with a read-only fallback to the legacy locations until `dbcrust secrets migrate`).
 
 For Python/Django AI entrypoints, ChatGPT-subscription auth can also be auto-detected from `~/.codex/auth.json`. In Docker, run `codex login` on the host and mount the host `~/.codex` directory read-only to the container user's home to avoid a dbcrust-specific config volume.
 

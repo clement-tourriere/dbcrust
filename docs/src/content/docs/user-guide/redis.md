@@ -16,7 +16,7 @@ dbcrust 'rediss://app:secret@cache.example.com:6380/0' --read-only -c 'INFO keys
 ```
 
 Redis joined the **default build** (`bundled`) in this release; the `standard` preset does not
-contain it. See [Build features](/user-guide/development/#build-features).
+contain it. See [Build features](/dbcrust/user-guide/development/#build-features).
 
 ## Connecting
 

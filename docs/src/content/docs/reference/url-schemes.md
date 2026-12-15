@@ -177,7 +177,7 @@ dbcrust 'white-dragon://user:password@search.example.com:443?tls=true'
 - Structured JSON policies for `named_field` sorting and generic column aggregations
 - Safe use with `--read-only` because White Dragon exposes search-only operations
 
-See the [White Dragon guide](/user-guide/white-dragon/) for examples.
+See the [White Dragon guide](/dbcrust/user-guide/white-dragon/) for examples.
 
 **Redis / Valkey**
 
@@ -200,7 +200,7 @@ dbcrust 'redis+unix:///run/redis.sock?db=1'
 - `--read-only` accepts only a read-command allowlist and refuses `KEYS`, `FLUSHALL`, `CONFIG`, scripting and blocking commands
 - Valkey, KeyDB and Dragonfly work unchanged
 
-See the [Redis guide](/user-guide/redis/) for details.
+See the [Redis guide](/dbcrust/user-guide/redis/) for details.
 
 **SQL Server / Azure SQL**
 
@@ -227,7 +227,7 @@ dbcrust 'mssql://sa:Passw0rd!@localhost/master?trustServerCertificate=true'
 - `--read-only` accepts a single `SELECT` / `WITH … SELECT` and refuses procedures, linked servers, files, DDL and batches
 - Statements past the timeout or Ctrl-C are cancelled on the server (TDS attention)
 
-Windows / integrated and Azure AD sign-in are not supported yet. See the [SQL Server guide](/user-guide/sqlserver/) for details.
+Windows / integrated and Azure AD sign-in are not supported yet. See the [SQL Server guide](/dbcrust/user-guide/sqlserver/) for details.
 
 **Amazon Redshift**
 
@@ -251,7 +251,7 @@ dbcrust 'redshift://awsuser:secret@127.0.0.1:15439/dev?sslmode=disable'
 - `--read-only` accepts a single `SELECT` / `WITH … SELECT` / `SHOW` / `EXPLAIN` inside `BEGIN READ ONLY`
 - Ctrl-C and the query timeout cancel on the server (`pg_cancel_backend`)
 
-IAM authentication and the Redshift Data API are not supported yet. See the [Redshift guide](/user-guide/redshift/) for details.
+IAM authentication and the Redshift Data API are not supported yet. See the [Redshift guide](/dbcrust/user-guide/redshift/) for details.
 
 **libSQL / Turso**
 
@@ -277,7 +277,7 @@ dbcrust 'libsql+http://localhost:8080/tenant1'
 - Metadata from `sqlite_schema` and the `pragma_*` functions (`\dt`, `\d table`); `EXPLAIN` returns `EXPLAIN QUERY PLAN` as a tree
 - `--read-only` accepts a single read statement and asks the server (`describe`) before running it; a read-only token is the hard limit
 
-Local files stay `sqlite:///path`; embedded replicas and the agent broker are not supported yet. See the [libSQL & Turso guide](/user-guide/libsql/) for details.
+Local files stay `sqlite:///path`; embedded replicas and the agent broker are not supported yet. See the [libSQL & Turso guide](/dbcrust/user-guide/libsql/) for details.
 
 **InfluxDB**
 
@@ -304,7 +304,7 @@ dbcrust 'influxdb2s://:MY_TOKEN@localhost/telemetry?org=acme&language=influxql&v
 - `\l`, `\dt`, `\d` from `SHOW …`, the Flux `schema` package or `information_schema`
 - `--read-only` accepts reads only, lexed per language (no `INTO`, `to()`, `http`/`sql`/`secrets` imports…); InfluxDB 1.x does not enforce the `GET` split itself, so use a read-only credential
 
-See the [InfluxDB guide](/user-guide/influxdb/) for details.
+See the [InfluxDB guide](/dbcrust/user-guide/influxdb/) for details.
 
 **Amazon S3, Cloudflare R2, MinIO** *(opt-in build: `--features aws`, Rust ≥ 1.94.1)*
 
@@ -332,7 +332,7 @@ dbcrust 's3://test:test@bucket?endpoint=http://localhost:4566&region=us-east-1'
 - `\l` buckets, `\dt` prefixes and objects at the current prefix, `\d KEY` metadata
 - `--read-only` accepts every S3 command and refuses anything else; IAM is the server-side limit. The credential broker does not enrol S3 yet
 
-See the [S3 guide](/user-guide/s3/) for details.
+See the [S3 guide](/dbcrust/user-guide/s3/) for details.
 
 **Amazon DynamoDB** *(opt-in build: `--features aws` or `dynamodb`, Rust ≥ 1.94.1)*
 
@@ -360,7 +360,7 @@ dbcrust 'dynamodb://us-east-1?endpoint=http://localhost:4566'
 - Credentials, region, `?endpoint=`, `?profile=`, `?role_arn=`, `?ca_cert=` as for S3; TLS is rustls on ring only
 - `\l`/`\dt` tables, `\d` keys and indexes. The credential broker does not enrol DynamoDB yet
 
-See the [DynamoDB guide](/user-guide/dynamodb/) for details.
+See the [DynamoDB guide](/dbcrust/user-guide/dynamodb/) for details.
 
 **Amazon CloudWatch Logs** *(opt-in build: `--features aws` or `cloudwatch`, Rust ≥ 1.94.1)*
 
@@ -380,7 +380,7 @@ dbcrust 'cloudwatch://eu-west-1?groups=/aws/lambda/a,/aws/lambda/b&since=15m&max
 - Credentials and region as for S3 and DynamoDB; TLS is rustls on ring only
 - `\l`/`\dt` log groups, `\d` group details and recent streams. The credential broker does not enrol CloudWatch Logs yet
 
-See the [CloudWatch Logs guide](/user-guide/cloudwatch-logs/) for details.
+See the [CloudWatch Logs guide](/dbcrust/user-guide/cloudwatch-logs/) for details.
 
 **DuckDB** (opt-in build: `cargo install --path . --locked --features duckdb`)
 
@@ -408,7 +408,7 @@ dbcrust 'duckdb://:memory:?ducklake=sqlite:/srv/lake/meta.sqlite&data_path=/srv/
 - `--read-only` and the agent broker (local files only) are enforced by DuckDB: `access_mode=READ_ONLY`, external access off, configuration locked
 - Without the `duckdb` feature the URL answers "DuckDB support is not compiled into this build"; it is no longer served by the Parquet/CSV/JSON engine
 
-See the [DuckDB & DuckLake guide](/user-guide/duckdb/) for details.
+See the [DuckDB & DuckLake guide](/dbcrust/user-guide/duckdb/) for details.
 
 ### File Format Schemes
 

@@ -97,7 +97,7 @@ Scenes: `home`, `home-new`, `home-first-run`, `home-docker-failed`, `query`, `qu
 
 `mise run gui:screenshots` builds the release binary and renders every image in `docs/public/screenshots/gui-*.png` at `--scale 2` (`gui/scripts/screenshots.sh`). Pass scene or image names to render only those, e.g. `mise run gui:screenshots -- query explain`.
 
-See [Desktop GUI](gui.md) for full details.
+See [Desktop GUI](/dbcrust/user-guide/gui/) for full details.
 
 #### Signed macOS release
 

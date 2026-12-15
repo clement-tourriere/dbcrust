@@ -24,7 +24,7 @@ dbcrust 'influxdb3://:MY_TOKEN@localhost:8181/mydb' -c 'SELECT * FROM cpu WHERE 
 
 InfluxDB joined the **default build** (`bundled`) in this release; the `standard` preset does not
 contain it. It adds no third-party crate (a thin HTTP client on the `reqwest` and `csv-core`
-already in the tree), see [Build features](/user-guide/development/#build-features).
+already in the tree), see [Build features](/dbcrust/user-guide/development/#build-features).
 
 ## Connecting
 

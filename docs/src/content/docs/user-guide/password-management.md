@@ -4,7 +4,7 @@ title: "Password Management"
 
 # Password Management
 
-DBCrust remembers database passwords for all supported database types. Saved passwords live in the **secret store** (OS keychain, or a passphrase-encrypted file on Linux) — see [Secret Storage](secret-storage.md). The older universal `.dbcrust` file is still **read** (and can be migrated with `dbcrust secrets migrate`) but DBCrust never writes to it or encrypts it any more.
+DBCrust remembers database passwords for all supported database types. Saved passwords live in the **secret store** (OS keychain, or a passphrase-encrypted file on Linux) — see [Secret Storage](/dbcrust/user-guide/secret-storage/). The older universal `.dbcrust` file is still **read** (and can be migrated with `dbcrust secrets migrate`) but DBCrust never writes to it or encrypts it any more.
 
 ## 🔐 Overview
 
@@ -211,7 +211,7 @@ DBCrust no longer encrypts ~/.dbcrust ... Run `dbcrust secrets migrate` to move 
 
 ## 🔒 Security Model
 
-Saved passwords are protected by the [secret store](secret-storage.md), not by a key derived from your machine:
+Saved passwords are protected by the [secret store](/dbcrust/user-guide/secret-storage/), not by a key derived from your machine:
 
 - **macOS / Windows**: the OS keychain (service `dbcrust.store`).
 - **Linux**: `secrets.enc`, AES-256-GCM under an Argon2id key derived from a passphrase only you know; the unlocked key is cached in the kernel session keyring until you log out (`dbcrust secrets unlock` / `lock`).
@@ -219,7 +219,7 @@ Saved passwords are protected by the [secret store](secret-storage.md), not by a
 - **Never plaintext, never machine-derived**: legacy `enc:` values are only ever decrypted to be migrated.
 - **Memory**: secret values are zeroized after use.
 
-See [Secret Storage](secret-storage.md) for the threat model, `dbcrust secrets audit` and the migration walk-through.
+See [Secret Storage](/dbcrust/user-guide/secret-storage/) for the threat model, `dbcrust secrets audit` and the migration walk-through.
 
 ## 🌐 Cross-Platform Usage
 
@@ -357,8 +357,8 @@ DEBUG [dbcrust] Connection successful with looked-up password
 
 ## 🔗 Related Features
 
-- **[Secret Storage](secret-storage.md)**: Where passwords live, `dbcrust secrets status|audit|migrate|unlock|lock`
-- **[Vault Integration](../advanced/vault-integration.md)**: For dynamic database credentials
-- **[Session Management](../user-guide/advanced-features.md#session-management)**: Save complete connection configurations
+- **[Secret Storage](/dbcrust/user-guide/secret-storage/)**: Where passwords live, `dbcrust secrets status|audit|migrate|unlock|lock`
+- **[Vault Integration](/dbcrust/advanced/vault-integration/)**: For dynamic database credentials
+- **[Session Management](/dbcrust/user-guide/advanced-features/#-session-management)**: Save complete connection configurations
 - **[Agent connections](/dbcrust/user-guide/agent-connections/)**: Let AI agents query without ever seeing a password
-- **[Configuration](../configuration.md)**: General configuration options
+- **[Configuration](/dbcrust/configuration/)**: General configuration options

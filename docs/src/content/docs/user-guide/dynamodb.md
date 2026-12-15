@@ -27,7 +27,7 @@ cargo build --features dynamodb                         # DynamoDB only
 ```
 
 A default build answers *"Amazon DynamoDB support is not compiled into this build (enable the
-`dynamodb` cargo feature, or install a full build)"*. See [Build features](/user-guide/development/#build-features).
+`dynamodb` cargo feature, or install a full build)"*. See [Build features](/dbcrust/user-guide/development/#build-features).
 :::
 
 ## Connecting
@@ -43,7 +43,7 @@ ddb://…                                                                       
 |---|---|
 | `region` | `eu-west-1`, `us-gov-west-1`… A host shaped like a region is the region; any other host is a custom endpoint. Or leave it out and use `?region=`, a profile's region or `AWS_REGION` |
 | `/table` | the default table of `scan`, `get`, `query`, `describe`. Leave it out to start without one; `\c TABLE` switches |
-| `ACCESS_KEY:SECRET_KEY@` | static credentials. The secret key is the connection's **password**: it goes to the [secret store](/user-guide/secret-storage/), is bound to the endpoint, region and table it was saved for, and is redacted everywhere. With neither region nor endpoint host: `dynamodb://KEY:SECRET@?region=eu-west-1` |
+| `ACCESS_KEY:SECRET_KEY@` | static credentials. The secret key is the connection's **password**: it goes to the [secret store](/dbcrust/user-guide/secret-storage/), is bound to the endpoint, region and table it was saved for, and is redacted everywhere. With neither region nor endpoint host: `dynamodb://KEY:SECRET@?region=eu-west-1` |
 | `?region=` | the region. Order: the URL host, `?region=`, the region of an explicit `?profile=`, then the environment (`AWS_REGION`) and the default profile |
 | `?endpoint=` | a non-AWS endpoint: `https://host[:port]` or `http://host[:port]` (a bare `host:port` is HTTPS). It becomes the connection's host, port and TLS flag |
 | `?profile=` | a named profile of `~/.aws/config` (SSO, assumed roles, keys, `credential_process`) |
@@ -53,7 +53,7 @@ ddb://…                                                                       
 | `?connect_timeout=`, `operation_timeout=`, `max_attempts=` | seconds to connect (default 10), seconds per operation (default: the query timeout), attempts (default 3) |
 | `?consistent_read=true` | strongly consistent reads (twice the capacity of an eventually consistent read; not available on global indexes) |
 
-Credentials are resolved exactly as for [S3](/user-guide/s3/#credentials): static keys, an explicit
+Credentials are resolved exactly as for [S3](/dbcrust/user-guide/s3/#credentials): static keys, an explicit
 `?profile=` (which wins over `AWS_ACCESS_KEY_ID`), or the AWS default chain (environment, shared config
 and SSO, web identity, ECS, instance metadata). Contradictions are refused rather than resolved
 silently. Without a region and with a custom endpoint, DBCrust signs for `us-east-1` (DynamoDB Local
@@ -193,14 +193,14 @@ does not stop the connection (a policy that only grants `GetItem` and `Query` on
 works); an unknown table, bad or expired credentials or an unreachable endpoint do, and say why: the
 DynamoDB error code, a hint, the request id.
 
-The [credential broker](/user-guide/agent-connections/) **refuses** DynamoDB for now
+The [credential broker](/dbcrust/user-guide/agent-connections/) **refuses** DynamoDB for now
 (`unsupported_engine`): IAM cannot be proven read-only from the client, and an SDK client would inherit
 the broker process' `AWS_*` environment and `~/.aws`.
 
 ## Sessions and secrets
 
 Saved sessions and recent connections keep the table, endpoint, region, profile and the access key id;
-the **secret access key and the session token go to the [secret store](/user-guide/secret-storage/)**,
+the **secret access key and the session token go to the [secret store](/dbcrust/user-guide/secret-storage/)**,
 bound to the endpoint host and port, the table, the access key id, the transport and the region. A key
 saved for `eu-west-1` is never offered to `us-east-1`, to another table or endpoint, to a plain-HTTP
 endpoint, or to S3. Errors, `Debug` output and logs mask keys, tokens and anything shaped like an

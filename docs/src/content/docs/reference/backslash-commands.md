@@ -321,7 +321,7 @@ Note: a relative SQLite file literally named `config` must be opened as `sqlite:
 
 #### `dbcrust secrets` - Secret Store, Audit and Migration
 
-Inspect and manage saved passwords, AI keys and tokens, with no database connection and without ever printing a value (see [Secret Storage](../user-guide/secret-storage.md)):
+Inspect and manage saved passwords, AI keys and tokens, with no database connection and without ever printing a value (see [Secret Storage](/dbcrust/user-guide/secret-storage/)):
 
 ```bash
 dbcrust secrets status [-o json]      # backend, lock state, record counts, index drift
@@ -873,7 +873,7 @@ Session 'production' saved successfully
 
 :::note[Password Security]
 Sessions never store passwords in `sessions.toml`. DBCrust integrates with:
-- The secret store (OS keychain / passphrase-encrypted file; see [Secret Storage](../user-guide/secret-storage.md)) and, read-only, the legacy `.dbcrust` file
+- The secret store (OS keychain / passphrase-encrypted file; see [Secret Storage](/dbcrust/user-guide/secret-storage/)) and, read-only, the legacy `.dbcrust` file
 - PostgreSQL: `.pgpass` file
 - MySQL: `.my.cnf` file
 - Saved-session `password_command` for dynamic secret stores
@@ -1345,4 +1345,3 @@ Efficient column selection workflows:
 \csthreshold 10         -- Reset to default threshold
 ```
 :::
-

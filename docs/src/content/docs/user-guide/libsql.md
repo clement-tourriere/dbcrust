@@ -18,7 +18,7 @@ dbcrust 'libsql+http://localhost:8080'          # a local sqld
 
 libSQL joined the **default build** (`bundled`); the `standard` preset does not contain it. It
 adds no crate: the client is a few hundred lines on the `reqwest` DBCrust already ships, with no
-libSQL SDK. See [Build features](/user-guide/development/#build-features).
+libSQL SDK. See [Build features](/dbcrust/user-guide/development/#build-features).
 
 Only **remote** databases are in scope here. A local SQLite file is `sqlite:///path/to.db`;
 embedded replicas and sync are not supported.
@@ -43,7 +43,7 @@ libsql+http://host[:port][/namespace][?options]   # plain HTTP (default port 808
 
 **The auth token is a secret.** DBCrust moves it out of the URL into the connection's password
 slot, so it follows the same rules as every other password: it is saved to the
-[secret store](/user-guide/secret-storage/) (`\savepass`, `session://`), **bound to the exact
+[secret store](/dbcrust/user-guide/secret-storage/) (`\savepass`, `session://`), **bound to the exact
 host, port, namespace and transport** (a token stored for `https` is never offered to the same
 host over plain HTTP), and it never appears in a saved session, a recent connection, a log line
 or an error message (`authToken` is redacted wherever a URL is shown). Prefer the prompt or the
@@ -108,7 +108,7 @@ anything an agent or a reporting job touches. `\serverinfo` shows what the token
 itself (`token_access_claim`) — an unverified claim, because a client cannot prove that the
 server checks it.
 
-The [agent broker](/user-guide/agent-connections/) refuses to enroll libSQL
+The [agent broker](/dbcrust/user-guide/agent-connections/) refuses to enroll libSQL
 (`unsupported_engine`: *"libSQL enrollment for agents is not supported yet: a read-only token is
 the only server-enforced limit and cannot be proven from the client"*). Proving it would need a
 write, and a `sqld` without authentication ignores a token's claims altogether.

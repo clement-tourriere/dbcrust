@@ -51,7 +51,7 @@ The dashboard's own polling requests are recognized (by URL namespace) and exclu
 
 ## Investigate with AI
 
-When a request has slow queries or flagged issues, the detail pane shows a **🤖 Investigate with AI** button. One click hands the request's slow queries, detected issues, and your Django models to the [AI assistant](/dbcrust/user-guide/ai-assistant/#investigating-with-), which investigates the **live database** read-only (running `EXPLAIN`, inspecting indexes) and returns a Django-aware analysis — root cause plus the concrete fix (`select_related` / `db_index` / …) and the underlying SQL.
+When a request has slow queries or flagged issues, the detail pane shows a **🤖 Investigate with AI** button. One click hands the request's slow queries, detected issues, and your Django models to the [AI assistant](/dbcrust/user-guide/ai-assistant/#investigating-with), which investigates the **live database** read-only (running `EXPLAIN`, inspecting indexes) and returns a Django-aware analysis — root cause plus the concrete fix (`select_related` / `db_index` / …) and the underlying SQL.
 
 It can reuse your existing AI setup (`dbcrust` → `\ai setup`). In Docker, a mounted Codex login (`codex login` on the host, mounted to the Django user's `~/.codex/auth.json`) is enough for ChatGPT-subscription auth. Notes:
 

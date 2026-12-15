@@ -27,7 +27,7 @@ cargo build --features cloudwatch                       # CloudWatch Logs only
 ```
 
 A default build answers *"Amazon CloudWatch Logs support is not compiled into this build (enable the
-`cloudwatch` cargo feature, or install a full build)"*. See [Build features](/user-guide/development/#build-features).
+`cloudwatch` cargo feature, or install a full build)"*. See [Build features](/dbcrust/user-guide/development/#build-features).
 :::
 
 ## Connecting
@@ -44,14 +44,14 @@ cwlogs://…                                                               # sho
 | `region` | `eu-west-1`, `us-gov-west-1`… A host shaped like a region is the region; any other host is a custom endpoint. Or leave it out and use `?region=`, a profile's region or `AWS_REGION` |
 | `/log-group-or-prefix` | the log group(s) queries run on. AWS-managed groups start with `/aws/`, so `cloudwatch://eu-west-1/aws/lambda/orders` means `/aws/lambda/orders` (any other leading slash is written twice: `cloudwatch://eu-west-1//my-app`). If a group of exactly that name exists it is the only one selected; otherwise every group that **starts with** it (at most 50). Leave it out to start without a group and choose with `use` |
 | `?groups=` | a comma-separated list of names, or `prefix*`, selected in addition |
-| `ACCESS_KEY:SECRET_KEY@` | static credentials. The secret key is the connection's **password**: it goes to the [secret store](/user-guide/secret-storage/), is bound to the endpoint, region and log group it was saved for, and is redacted everywhere. With neither region nor endpoint host: `cloudwatch://KEY:SECRET@?region=eu-west-1` |
-| `?region=`, `?profile=`, `?endpoint=`, `?session_token=`, `?role_arn=`, `?ca_cert=`, timeouts | exactly as for [DynamoDB](/user-guide/dynamodb/#connecting) and [S3](/user-guide/s3/#connecting) |
+| `ACCESS_KEY:SECRET_KEY@` | static credentials. The secret key is the connection's **password**: it goes to the [secret store](/dbcrust/user-guide/secret-storage/), is bound to the endpoint, region and log group it was saved for, and is redacted everywhere. With neither region nor endpoint host: `cloudwatch://KEY:SECRET@?region=eu-west-1` |
+| `?region=`, `?profile=`, `?endpoint=`, `?session_token=`, `?role_arn=`, `?ca_cert=`, timeouts | exactly as for [DynamoDB](/dbcrust/user-guide/dynamodb/#connecting) and [S3](/dbcrust/user-guide/s3/#connecting) |
 | `?since=` | the default time window of a query without one (default `1h`) |
 | `?max_window=` | the widest window a query may ask for (default `7d`) |
 | `?max_scan_gb=` | stop an Insights query that has scanned more than this many GiB (default: no budget) |
 | `?query_timeout=` | seconds before a query is stopped (`0`: the service's own 60 minutes). Default: the configured `query_timeout_seconds`, **30 s**: raise it for long queries |
 
-Credentials are resolved exactly as for [S3](/user-guide/s3/#credentials): static keys, an explicit
+Credentials are resolved exactly as for [S3](/dbcrust/user-guide/s3/#credentials): static keys, an explicit
 `?profile=`, or the AWS default chain. Without a region and with a custom endpoint, DBCrust signs for
 `us-east-1`; against AWS itself a missing region is an error that says how to set one.
 
@@ -180,7 +180,7 @@ Connecting runs a `DescribeLogGroups`; being **denied** it does not stop the con
 that only grants `StartQuery` on one group still works), bad or expired credentials or an unreachable
 endpoint do, and say why: the service error code, a hint, the request id.
 
-The [credential broker](/user-guide/agent-connections/) **refuses** CloudWatch Logs for now
+The [credential broker](/dbcrust/user-guide/agent-connections/) **refuses** CloudWatch Logs for now
 (`unsupported_engine`): IAM cannot be proven from the client, and an SDK client would inherit the broker
 process' `AWS_*` environment and `~/.aws`.
 
@@ -188,7 +188,7 @@ process' `AWS_*` environment and `~/.aws`.
 
 Saved sessions and recent connections keep the log group or prefix, endpoint, region, profile, the
 window options and the access key id; the **secret access key and the session token go to the
-[secret store](/user-guide/secret-storage/)**, bound to the endpoint, the log group, the access key id,
+[secret store](/dbcrust/user-guide/secret-storage/)**, bound to the endpoint, the log group, the access key id,
 the transport and the region. A key saved for `eu-west-1` is never offered to `us-east-1`, to another
 group or endpoint, to a plain-HTTP endpoint, or to S3 or DynamoDB. Errors, `Debug` output and logs mask
 keys, tokens and anything shaped like an access key id.
