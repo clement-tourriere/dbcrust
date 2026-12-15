@@ -69,7 +69,7 @@ finish() {
     [ "$($openssl x509 -in "$tmp/cert.pem" -noout -issuer_hash)" = "$($openssl x509 -in "$tmp/g2.pem" -noout -subject_hash)" ] ||
         die "the certificate does not come from the G2 Sub-CA: create it again and choose G2"
 
-    echo "Checking the App Store Connect key with Apple…"
+    echo "Checking the App Store Connect key with Apple..."
     xcrun notarytool history --key "$p8" --key-id "$key_id" --issuer "$issuer" >/dev/null ||
         die "Apple refused the key: check the issuer id, and that it is a Team key"
 
@@ -78,7 +78,7 @@ finish() {
     $openssl pkcs12 -export -inkey "$key" -in "$tmp/cert.pem" -certfile "$tmp/g2.pem" \
         -name "DBCrust Developer ID" -passout "file:$dir/developer-id.password" -out "$p12"
 
-    echo "Storing the secrets in the GitHub environment '$environment' of $repo…"
+    echo "Storing the secrets in the GitHub environment '$environment' of ${repo}..."
     gh api --silent -X PUT "repos/$repo/environments/$environment" --input - <<'JSON'
 {"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
 JSON
