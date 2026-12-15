@@ -2946,7 +2946,6 @@ mod mongo_command_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbcrust_core::database::DatabaseError;
     use rstest::rstest;
 
     // -- docker:// pinning (the connect flow lives here, the daemon code in
