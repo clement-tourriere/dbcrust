@@ -22,7 +22,7 @@ with connect() as connection:
     print(f"Connected to: {server_info.database_type} {server_info.version}")
 
     with connection.cursor() as cursor:
-        cursor.execute("SELECT * FROM auth_user WHERE is_active = %s", (True,))
+        cursor.execute("SELECT * FROM auth_user WHERE is_active = true")
         active_users = cursor.fetchall()
         print(f"Found {len(active_users)} active users")
 ```
@@ -37,7 +37,7 @@ from dbcrust.django import connect
 # Use specific database alias
 with connect("analytics") as connection:
     with connection.cursor() as cursor:
-        cursor.execute("SELECT COUNT(*) FROM events WHERE date >= %s", (last_month,))
+        cursor.execute("SELECT COUNT(*) FROM events WHERE date >= '2025-01-01'")
         event_count = cursor.fetchone()[0]
 
 # Connect to all configured databases
@@ -60,8 +60,8 @@ Connect to a Django database using automatic configuration discovery.
 **Parameters:**
 - `database` (str, optional): Database alias from `DATABASES` setting (default: 'default')
 - `alias` (str, optional): Alternative parameter name for database
-- `timeout` (float, optional): Connection timeout in seconds
-- `auto_commit` (bool, optional): Enable auto-commit mode
+- `timeout` (float, optional): Seconds a query may run before it is stopped
+- `auto_commit` (bool, optional): Leave unset. `False` is refused, because there are no transactions
 - `cache_connections` (bool): Cache connections per thread (default: True)
 
 **Returns:** `Connection` object with enhanced cursor API
@@ -76,7 +76,7 @@ with connect() as conn:
 with connect("secondary") as conn:
     pass
 
-# Custom timeout for long operations
+# Allow queries up to a minute
 with connect("reporting", timeout=60) as conn:
     pass
 ```
@@ -95,16 +95,7 @@ for alias, conn in connections.items():
 
 #### `transaction(database=None, **kwargs)`
 
-Context manager for database transactions.
-
-```python
-from dbcrust.django import transaction
-
-with transaction() as cursor:
-    cursor.execute("INSERT INTO users (name) VALUES (%s)", ("Alice",))
-    cursor.execute("UPDATE profiles SET updated_at = NOW() WHERE user_id = %s", (user_id,))
-    # Automatically commits on success, rolls back on error
-```
+Not supported: it raises `NotImplementedError`. DBCrust connections commit every statement as it runs and cannot roll back. Use Django's own `django.db.transaction.atomic()` for transactions.
 
 ### Information Functions
 
@@ -247,81 +238,6 @@ def generate_user_analytics_report():
                 print(f"  {i}. {username}: {orders} orders, ${spent:.2f} spent (last: {last_order})")
 
     return {"summary": summary, "top_customers": top_customers}
-```
-
-### Multi-Database ETL Operations
-
-```python
-from dbcrust.django import connect
-from datetime import datetime, timedelta
-
-def sync_analytics_data():
-    """Sync data between main database and analytics warehouse."""
-
-    last_sync = datetime.now() - timedelta(days=1)
-
-    # Extract from main database
-    with connect() as main_db:
-        with main_db.cursor() as cursor:
-            cursor.execute("""
-                SELECT
-                    id, user_id, product_id, quantity,
-                    price, created_at, status
-                FROM myapp_order
-                WHERE created_at >= %s
-                ORDER BY created_at
-            """, (last_sync,))
-
-            new_orders = cursor.fetchall()
-            print(f"Found {len(new_orders)} new orders to sync")
-
-    # Load into analytics database
-    if new_orders:
-        with connect("analytics") as analytics_db:
-            with analytics_db.cursor() as cursor:
-                # Prepare analytics schema
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS order_events (
-                        order_id INTEGER,
-                        user_id INTEGER,
-                        product_id INTEGER,
-                        quantity INTEGER,
-                        revenue DECIMAL(10,2),
-                        event_date DATE,
-                        status VARCHAR(50),
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-
-                # Bulk insert with transformation
-                for order in new_orders:
-                    order_id, user_id, product_id, qty, price, created_at, status = order
-
-                    cursor.execute("""
-                        INSERT INTO order_events
-                        (order_id, user_id, product_id, quantity, revenue, event_date, status)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """, (order_id, user_id, product_id, qty, price * qty,
-                          created_at.date(), status))
-
-                print(f"Synced {len(new_orders)} orders to analytics database")
-
-                # Generate summary report
-                cursor.execute("""
-                    SELECT
-                        event_date,
-                        COUNT(*) as orders,
-                        SUM(revenue) as daily_revenue
-                    FROM order_events
-                    WHERE event_date >= %s
-                    GROUP BY event_date
-                    ORDER BY event_date
-                """, (last_sync.date(),))
-
-                daily_stats = cursor.fetchall()
-                print("\n📈 Daily Revenue Summary:")
-                for date, orders, revenue in daily_stats:
-                    print(f"  {date}: {orders} orders, ${revenue:.2f} revenue")
 ```
 
 ### Django Management Command Integration
@@ -520,8 +436,8 @@ class DatabaseIntegrationTestCase(TestCase):
         with connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute("""
-                    SELECT COUNT(*) FROM auth_user WHERE username = %s
-                """, ('testuser',))
+                    SELECT COUNT(*) FROM auth_user WHERE username = 'testuser'
+                """)
 
                 user_count = cursor.fetchone()[0]
                 self.assertEqual(user_count, 1)
@@ -551,5 +467,5 @@ for alias, db_info in databases.items():
 ## 📚 See Also
 
 - **[Python API Overview](/dbcrust/python-api/overview/)** - General Python API patterns
-- **[Examples & Use Cases](/dbcrust/python-api/examples/)** - More integration examples
-- **[Error Handling](/dbcrust/python-api/error-handling/)** - Comprehensive error handling guide
+- **[Django ORM analyzer](/dbcrust/django-analyzer/)** - Find N+1 queries and other ORM problems
+- **[Management commands](/dbcrust/django/management-commands/)** - `manage.py dbcrust` and friends
