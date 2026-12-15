@@ -15,6 +15,7 @@ use dbcrust_core::options::is_dbcrust_internal_connection_option;
 use dbcrust_core::password_sanitizer::sanitize_connection_url;
 use dbcrust_core::performance_analyzer::PerformanceAnalyzer;
 use dbcrust_core::regex_operators::{RegexTarget, translate_regex_operators};
+use sqlx::mysql::types::MySqlTime;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::types::Decimal;
 use sqlx::{Column, Row};
@@ -1531,8 +1532,16 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
         return Ok(val.format("%Y-%m-%d").to_string());
     }
 
-    if let Ok(val) = row.try_get::<chrono::NaiveTime, _>(column_index) {
-        return Ok(val.format("%H:%M:%S").to_string());
+    // TIME is an interval in MySQL (-838:59:59 to 838:59:59, with fractional
+    // seconds), not a time of day: `NaiveTime` cannot hold most of that range.
+    if let Ok(val) = row.try_get::<MySqlTime, _>(column_index) {
+        return Ok(format_mysql_time(
+            val.sign().is_negative(),
+            val.hours(),
+            val.minutes(),
+            val.seconds(),
+            val.microseconds(),
+        ));
     }
 
     // Binary-flagged columns: real binary data or `_bin` text (date/time and numeric
@@ -1579,13 +1588,36 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
             ))),
         },
         _ => {
-            // Final fallback: return a descriptive message for unknown types
-            Ok(format!(
-                "[MySQL {} type - conversion not implemented]",
+            // A cell must not become descriptive text that looks like data:
+            // fail the query and say which column. What reaches here is what
+            // sqlx cannot decode at all (for example a zero date such as
+            // 0000-00-00); selecting it as text still works.
+            Err(DatabaseError::QueryError(format!(
+                "Unable to decode a {} value at column {column_index}; \
+                 select it as text (CAST(<column> AS CHAR))",
                 type_info.name()
-            ))
+            )))
         }
     }
+}
+
+/// A `TIME` value the way MySQL prints it: `[-]HH:MM:SS[.ffffff]`, hours
+/// padded to two digits (three for 100-838), fraction without trailing zeros.
+fn format_mysql_time(
+    negative: bool,
+    hours: u32,
+    minutes: u8,
+    seconds: u8,
+    microseconds: u32,
+) -> String {
+    let mut text = format!(
+        "{}{hours:02}:{minutes:02}:{seconds:02}",
+        if negative { "-" } else { "" }
+    );
+    if microseconds != 0 {
+        text.push_str(format!(".{microseconds:06}").trim_end_matches('0'));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -1593,6 +1625,29 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use sqlx::{MySql, Type};
+
+    #[rstest]
+    #[case(false, 0, 0, 0, 0, "00:00:00")]
+    #[case(false, 12, 5, 9, 0, "12:05:09")]
+    #[case(false, 838, 59, 59, 0, "838:59:59")]
+    #[case(true, 838, 59, 59, 0, "-838:59:59")]
+    #[case(true, 1, 2, 3, 0, "-01:02:03")]
+    #[case(false, 1, 2, 3, 500_000, "01:02:03.5")]
+    #[case(false, 1, 2, 3, 123_456, "01:02:03.123456")]
+    #[case(true, 0, 0, 0, 1, "-00:00:00.000001")]
+    fn time_is_printed_like_mysql(
+        #[case] negative: bool,
+        #[case] hours: u32,
+        #[case] minutes: u8,
+        #[case] seconds: u8,
+        #[case] micros: u32,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            format_mysql_time(negative, hours, minutes, seconds, micros),
+            expected
+        );
+    }
 
     #[rstest]
     #[case(b"edge_sys".as_slice(), "edge_sys")]

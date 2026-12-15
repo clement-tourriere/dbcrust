@@ -239,6 +239,10 @@ The desktop app reads the structured result, where SQL NULL is a real NULL and t
 
 `timetz` (time with time zone) values are shown the way PostgreSQL prints them: the time, with its fractional seconds when there are any, then the UTC offset as `±HH`, `±HH:MM` or `±HH:MM:SS` (`12:34:56+02`, `08:00:00-03:30`, `12:34:56.5+05:30`). `24:00:00` is kept as written, `NULL` is an empty cell, and `timetz[]` columns show each element the same way.
 
+#### Values a driver cannot decode
+
+SQLite and MySQL never show a placeholder in a cell. A value that cannot be decoded fails the query with the column number, and selecting it as text (`CAST(col AS TEXT)` in SQLite, `CAST(col AS CHAR)` in MySQL) shows it. MySQL `TIME` values are read in full (`-838:59:59` to `838:59:59`, with fractional seconds).
+
 ### Guardrails and exit codes
 
 ```bash

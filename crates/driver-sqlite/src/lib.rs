@@ -1175,11 +1175,15 @@ fn format_sqlite_value(row: &SqliteRow, column_index: usize) -> Result<String, D
             }
         }
         _ => {
-            // Final fallback: return a descriptive message for unknown types
-            Ok(format!(
-                "[SQLite {} type - conversion not implemented]",
+            // Every storage class (integer, real, text, blob) decodes above,
+            // so this is not expected to be reached. If it ever is, a cell
+            // must not become descriptive text that looks like data: fail the
+            // query and say which column.
+            Err(DatabaseError::QueryError(format!(
+                "Unable to decode a {} value at column {column_index}; \
+                 select it as text (CAST(<column> AS TEXT)) or as hex (hex(<column>))",
                 type_info.name()
-            ))
+            )))
         }
     }
 }
@@ -1274,6 +1278,91 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Declared types are only affinity hints in SQLite: whatever a column is
+    /// called, every stored value must come back as itself, never as a
+    /// "conversion not implemented" placeholder.
+    #[tokio::test]
+    async fn every_storage_class_decodes_whatever_the_declared_type() {
+        let (dir, file) = temp_database("types");
+        let client = client_for(&file).await;
+        client
+            .execute_query(
+                "CREATE TABLE t (i INTEGER, r REAL, s TEXT, b BLOB, bo BOOLEAN, d DATE, \
+                 dt DATETIME, ts TIMESTAMP, dec DECIMAL(10,2), num NUMERIC, j JSON, \
+                 u UNSIGNED BIG INT, n VARCHAR(20), anything MYTYPE, bare)",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "INSERT INTO t VALUES (9223372036854775807, 1.5, 'é text', x'00ff10', 1, \
+                 '2024-01-15', '2024-01-15 10:30:00', '2024-01-15T10:30:00Z', 12.34, '7', \
+                 '{\"a\":1}', 18446744073709551615, 'v', 'custom', 'free')",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
+                 NULL, NULL, NULL, NULL, NULL, NULL)",
+            )
+            .await
+            .unwrap();
+        // typed ints stored in text-declared columns and the reverse
+        client
+            .execute_query(
+                "INSERT INTO t (i, s, b, dt, anything) VALUES ('seven', 42, 'text', 20240115, x'')",
+            )
+            .await
+            .unwrap();
+
+        let rows = client
+            .execute_query("SELECT * FROM t ORDER BY rowid")
+            .await
+            .unwrap();
+        let all: Vec<&String> = rows.iter().flatten().collect();
+        assert!(
+            all.iter().all(|cell| !cell.contains("not implemented")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[1],
+            [
+                "9223372036854775807",
+                "1.5",
+                "é text",
+                "\\x00ff10",
+                "1",
+                "2024-01-15",
+                "2024-01-15 10:30:00",
+                "2024-01-15T10:30:00Z",
+                "12.34",
+                "7",
+                "{\"a\":1}",
+                // 2^64-1 does not fit INTEGER: SQLite keeps it as a REAL
+                "18446744073709552000",
+                "v",
+                "custom",
+                "free",
+            ]
+        );
+        assert!(rows[2].iter().all(String::is_empty), "NULLs are empty");
+        assert_eq!(rows[3][0], "seven");
+        assert_eq!(rows[3][2], "42");
+        assert_eq!(rows[3][6], "20240115");
+
+        // expressions have no declared type at all
+        let rows = client
+            .execute_query(
+                "SELECT 1 + 1, 'a' || 'b', 2.5 * 2, x'0a', NULL, typeof(1.0), date('2024-01-15')",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["2", "ab", "5", "\\x0a", "", "real", "2024-01-15"]);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
