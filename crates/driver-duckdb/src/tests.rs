@@ -361,6 +361,29 @@ async fn ctrl_c_interrupts_a_running_statement() {
     set_thread_interrupt_flag(None);
 }
 
+/// The caller drops the future of a running statement (an outer time limit):
+/// the engine is interrupted, so the next statement does not queue behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_does_not_keep_the_session_busy() {
+    let db = memory().await;
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        db.execute_query(ENDLESS),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the outer limit dropped the request");
+    // Without the interrupt this statement queues behind the abandoned one
+    // for as long as it runs
+    let after = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        db.execute_query_structured("SELECT 'alive'"),
+    )
+    .await
+    .expect("the next statement queued behind the abandoned one")
+    .unwrap();
+    assert_eq!(first_cell(&after), Some("alive"));
+}
+
 // ----- files and persistence -------------------------------------------------
 
 #[tokio::test]
