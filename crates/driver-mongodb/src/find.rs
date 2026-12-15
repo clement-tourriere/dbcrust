@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use bson::{Bson, Document};
 use dbcrust_core::database::{DatabaseError, StructuredQueryResult};
 use dbcrust_core::mongodb_command::{DEFAULT_FIND_LIMIT, Find};
+use dbcrust_core::mongodb_sql::MongoSelect;
 use mongodb::options::FindOptions;
 
 /// Everything one `find` sends to the server. The same value drives the
@@ -52,12 +53,35 @@ impl FindPlan {
         }
     }
 
-    /// A filter and a limit, nothing else (the SQL path).
-    pub fn filtered(filter: Document, limit: i64) -> Result<Self, DatabaseError> {
+    /// From a translated SQL `SELECT`. `LIMIT 0` gives a plan with limit 1
+    /// that the caller must not send: it answers LIMIT 0 itself (an empty
+    /// table) because MongoDB reads `limit(0)` as "no limit".
+    pub fn from_select(select: &MongoSelect) -> Result<Self, DatabaseError> {
+        let limit = match select.limit {
+            None => DEFAULT_FIND_LIMIT,
+            Some(n) => i64::try_from(n)
+                .map_err(|_| DatabaseError::QueryError("LIMIT is too large".to_string()))?
+                .max(1),
+        };
         Ok(Self {
-            filter,
-            limit: checked_limit(Some(limit))?,
-            ..Self::everything()
+            filter: select
+                .filter
+                .as_deref()
+                .map(|text| parse_document(text, "filter"))
+                .transpose()?
+                .unwrap_or_default(),
+            projection: select
+                .projection
+                .as_deref()
+                .map(|text| parse_document(text, "projection"))
+                .transpose()?,
+            sort: select
+                .sort
+                .as_deref()
+                .map(|text| parse_document(text, "sort"))
+                .transpose()?,
+            skip: select.skip,
+            limit,
         })
     }
 
@@ -272,7 +296,75 @@ mod tests {
     #[case(Some(-3))]
     fn a_non_positive_limit_is_rejected_not_unlimited(#[case] limit: Option<i64>) {
         assert!(FindPlan::from_json(None, None, limit).is_err());
-        assert!(FindPlan::filtered(Document::new(), limit.unwrap()).is_err());
+    }
+
+    fn sql_plan(sql: &str) -> (FindPlan, MongoSelect) {
+        let select = dbcrust_core::mongodb_sql::translate(sql).unwrap();
+        (FindPlan::from_select(&select).unwrap(), select)
+    }
+
+    #[test]
+    fn a_select_becomes_one_set_of_find_options() {
+        let (plan, select) = sql_plan(
+            "SELECT name, age FROM users WHERE age BETWEEN 18 AND 30 AND role IN ('a', 'b') \
+             ORDER BY age DESC, name LIMIT 5 OFFSET 10",
+        );
+        assert_eq!(select.collection, "users");
+        assert_eq!(
+            plan.filter,
+            doc! { "$and": [
+                { "age": { "$gte": 18, "$lte": 30 } },
+                { "role": { "$in": ["a", "b"] } },
+            ] }
+        );
+        let options = plan.options();
+        assert_eq!(options.limit, Some(5));
+        assert_eq!(options.skip, Some(10));
+        assert_eq!(
+            options.projection,
+            Some(doc! { "name": 1, "age": 1, "_id": 0 })
+        );
+        let sort = options.sort.unwrap();
+        assert_eq!(sort.keys().collect::<Vec<_>>(), ["age", "name"]);
+        assert_eq!(
+            sort.values()
+                .map(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from)).unwrap())
+                .collect::<Vec<_>>(),
+            [-1, 1]
+        );
+    }
+
+    #[test]
+    fn a_select_without_limit_gets_the_default_and_one_without_clauses_gets_none() {
+        let (plan, _) = sql_plan("SELECT * FROM users");
+        assert_eq!(plan, FindPlan::everything());
+        assert_eq!(plan.options().limit, Some(100));
+    }
+
+    #[test]
+    fn selected_columns_are_the_result_columns() {
+        let (plan, _) = sql_plan("SELECT age, name FROM users");
+        let documents = vec![doc! { "age": 3, "name": "Ada", "extra": true }];
+        let table = plan.table(&documents);
+        // exactly what was selected, in that order, and no `_id`
+        assert_eq!(table.columns, ["age", "name"]);
+        assert_eq!(table.rows, vec![row(&["3", "Ada"])]);
+        // …and the headers survive an empty result (LIMIT 0 is answered this way)
+        assert_eq!(plan.table(&[]).columns, ["age", "name"]);
+    }
+
+    #[test]
+    fn selecting_id_keeps_it_first_where_asked() {
+        let (plan, _) = sql_plan("SELECT name, _id FROM users");
+        let table = plan.table(&[doc! { "_id": 7, "name": "x" }]);
+        assert_eq!(table.columns, ["name", "_id"]);
+    }
+
+    #[test]
+    fn limit_zero_is_flagged_for_the_caller_and_never_unlimited() {
+        let (plan, select) = sql_plan("SELECT * FROM users LIMIT 0");
+        assert_eq!(select.limit, Some(0));
+        assert!(plan.limit > 0, "the plan must not carry limit(0)");
     }
 
     #[test]

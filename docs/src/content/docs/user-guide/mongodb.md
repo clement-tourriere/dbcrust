@@ -85,16 +85,49 @@ SELECT * FROM users LIMIT 5;
 
 ## 🔍 SQL-to-MongoDB Query Translation
 
-DBCrust's key feature is translating familiar SQL syntax into MongoDB operations seamlessly.
+A `SELECT` is parsed with a real SQL parser and run as one MongoDB `find`.
+DBCrust supports a defined subset and **rejects everything else with an
+error before sending anything** — it never runs a query different from the one you
+typed.
+
+```text
+SELECT * | field [, field …]
+FROM collection                 -- a dotted name is one collection: events.archive
+[WHERE condition]
+[ORDER BY field [ASC | DESC] [, …]]
+[LIMIT n] [OFFSET m]
+```
+
+- **Fields** are identifiers or dotted paths into nested documents
+  (`profile.city`); `"double quotes"` quote names with spaces or punctuation. A field
+  cannot start with `$` (that is a query operator, e.g. `$where`). `SELECT a, b` returns
+  exactly those columns, in that order, and no `_id` unless you select it.
+- **Conditions** combine `AND`, `OR`, `NOT` and parentheses over
+  `field <op> literal` (`=  !=  <>  <  <=  >  >=`, the literal may be on either side),
+  `IN (…)`, `NOT IN (…)`, `BETWEEN … AND …`, `IS [NOT] NULL`, `LIKE`/`ILIKE` and the
+  regex operators below.
+- **Literals** are numbers, `'single-quoted strings'` and `true`/`false`. A quoted
+  string stays a string (`zip = '02134'` is text, `age = 25` is a number); the one
+  conversion is `_id = '<24 hex digits>'`, which is an ObjectId. `= NULL` is rejected
+  (it never matches in SQL): write `IS NULL`.
+- **`LIMIT n`** caps the rows; without it a query returns at most **100** documents.
+  `LIMIT 0` returns no rows. A malformed limit (`LIMIT abc`, `LIMIT -1`, `LIMIT ALL`)
+  is an error, not the default. `OFFSET m` skips documents.
+- **Not supported** (each is an error): `JOIN`, several collections in `FROM`,
+  subqueries, `UNION`, `WITH`, `GROUP BY`/`HAVING`, aggregate functions such as
+  `COUNT(*)`, `DISTINCT`, column aliases, expressions and function calls, comparing
+  two fields, `REGEXP`, `LIMIT a, b`. Use `db.<collection>.aggregate([...])` for
+  grouping and counting.
 
 ### Basic SELECT Queries
 
 ```sql
--- SQL syntax that everyone knows
 SELECT * FROM users;
+-- db.users.find({}).limit(100)
 
--- Translates to MongoDB find operation
--- db.users.find({})
+SELECT name, "profile.city" FROM users WHERE age >= 18 ORDER BY name LIMIT 20 OFFSET 40;
+-- db.users.find({"age": {"$gte": 18}}, {"name": 1, "profile.city": 1, "_id": 0})
+--          .sort({"name": 1}).skip(40).limit(20)
 ```
 
 ### Advanced WHERE Clause Support
@@ -118,19 +151,20 @@ SELECT * FROM orders WHERE created_at >= '2024-01-01';
 ```sql
 -- SQL LIKE patterns translate to MongoDB regex
 SELECT * FROM users WHERE name LIKE 'John%';
--- → {"name": {"$regex": "John.*", "$options": "i"}}
+-- → {"name": {"$regex": "^John.*$", "$options": "is"}}
 
 SELECT * FROM products WHERE description LIKE '%wireless%';
--- → {"description": {"$regex": ".*wireless.*", "$options": "i"}}
+-- → {"description": {"$regex": "^.*wireless.*$", "$options": "is"}}
 
 SELECT * FROM codes WHERE code LIKE 'A_B%';
--- → {"code": {"$regex": "A.B.*", "$options": "i"}}
+-- → {"code": {"$regex": "^A.B.*$", "$options": "is"}}
 ```
 
 **Pattern Translation:**
 - `%` (wildcard) → `.*` (regex any characters)
 - `_` (single char) → `.` (regex single character)
-- Case-insensitive by default with `$options: "i"`
+- The pattern must match the **whole** value (anchored with `^…$`), as in SQL
+- Case-insensitive by default (`$options: "is"`: `i` plus `.` matching newlines)
 - Regex special characters are automatically escaped
 
 #### Regex Operators
@@ -144,7 +178,7 @@ SELECT * FROM users WHERE name ~* '^john';
 -- → {"name": {"$regex": "^john", "$options": "i"}}
 
 SELECT * FROM logs WHERE line !~ '^DEBUG';
--- → {"line": {"$not": /^DEBUG/}}
+-- → {"line": {"$not": /^DEBUG/}}   (a regular-expression value)
 ```
 
 - `~` case-sensitive match, `~*` case-insensitive (`$options: "i"`)
@@ -198,12 +232,13 @@ SELECT * FROM profiles WHERE bio IS NOT NULL;
 ### Complex Query Examples
 
 ```sql
--- Combining multiple conditions
+-- Combining multiple conditions (AND binds tighter than OR)
 SELECT * FROM shipwrecks
 WHERE feature_type LIKE '%Visible%'
   AND depth BETWEEN 0 AND 50
   AND watlev IN ('always dry', 'covers and uncovers')
   OR coordinates IS NOT NULL;
+-- → {"$or": [{"$and": [{…LIKE…}, {…BETWEEN…}, {…IN…}]}, {…IS NOT NULL…}]}
 
 -- Pattern matching with range filtering
 SELECT * FROM products
@@ -439,7 +474,7 @@ DBCrust automatically handles MongoDB ObjectIds:
 ```sql
 -- Query by ObjectId (automatically detected and converted)
 SELECT * FROM users WHERE _id = '507f1f77bcf86cd799439011';
--- → {"_id": ObjectId("507f1f77bcf86cd799439011")}
+-- → {"_id": ObjectId("507f1f77bcf86cd799439011")}   (24 hex digits only; other strings stay text)
 
 -- ObjectIds display as hex strings for readability
 ```
@@ -579,7 +614,7 @@ CREATE DATABASE myapp;
 \collections
 
 -- 2. Collection has data
-SELECT COUNT(*) FROM users;
+db.users.aggregate([{"$count": "n"}])
 
 -- 3. Query conditions are correct
 SELECT * FROM users LIMIT 5;

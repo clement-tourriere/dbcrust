@@ -1186,14 +1186,14 @@ is sent. See the [MongoDB guide](/user-guide/mongodb/#shell-commands) for the
 
 #### Advanced MongoDB Queries
 
-DBCrust supports advanced SQL-to-MongoDB translation with sophisticated filtering:
+DBCrust translates a defined subset of `SELECT` (fields, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) to a MongoDB `find` and rejects anything else with an error (see the [MongoDB guide](/user-guide/mongodb/#-sql-to-mongodb-query-translation)):
 
 **LIKE Pattern Matching:**
 
 ```sql
 -- SQL LIKE translates to MongoDB $regex
 SELECT * FROM users WHERE name LIKE 'John%';
--- → MongoDB: {"name": {"$regex": "John.*", "$options": "i"}}
+-- → MongoDB: {"name": {"$regex": "^John.*$", "$options": "is"}}
 ```
 
 **IN Operator:**

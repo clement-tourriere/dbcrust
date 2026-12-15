@@ -1,6 +1,6 @@
 //! MongoDB implementation of the database abstraction layer
 use async_trait::async_trait;
-use bson::{Bson, Document, doc, raw::cstr};
+use bson::{Bson, Document, doc};
 use dbcrust_core::complex_display::{
     ArrayDisplayAdapter, ComplexDataDisplay, ComplexDataType, ComplexDisplayConfig,
     ComplexTypeDetector, GenericComplexTypeDetector,
@@ -11,8 +11,9 @@ use dbcrust_core::database::{
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
-use dbcrust_core::model::{ColumnInfo, IndexInfo, TableDetails, unquote_metadata_identifier};
+use dbcrust_core::model::{ColumnInfo, IndexInfo, TableDetails};
 use dbcrust_core::mongodb_command::{self, MongoCommand};
+use dbcrust_core::mongodb_sql;
 use dbcrust_core::options::is_dbcrust_internal_connection_option;
 use dbcrust_core::password_sanitizer::{redact_error, redact_url};
 use futures_util::stream::TryStreamExt;
@@ -741,430 +742,6 @@ impl MongoDBClient {
         self.drop_collection(collection_name).await
     }
 
-    /// Parse SQL WHERE clause from a SQL query
-    fn parse_sql_where_clause(&self, sql: &str) -> Option<String> {
-        // Quote-aware scans, so quoted names and string literals containing
-        // WHERE/LIMIT/... don't truncate or invent clause boundaries.
-        let where_start = Self::find_sql_keyword(sql, "WHERE")?;
-        let after_where = sql.get(where_start + 5..)?;
-
-        // Find the end of WHERE clause (before ORDER BY, GROUP BY, LIMIT, etc.)
-        let end_keywords = ["ORDER BY", "GROUP BY", "HAVING", "LIMIT", "OFFSET"];
-        let mut where_end = after_where.len();
-
-        for keyword in end_keywords.iter() {
-            if let Some(pos) = Self::find_sql_keyword(after_where, keyword) {
-                where_end = where_end.min(pos);
-            }
-        }
-
-        let where_clause = after_where.get(..where_end)?.trim();
-        if where_clause.is_empty() {
-            None
-        } else {
-            Some(where_clause.to_string())
-        }
-    }
-
-    /// Convert simple SQL WHERE conditions to MongoDB filter document
-    fn sql_condition_to_mongodb_filter(&self, condition: &str) -> Result<Document, DatabaseError> {
-        debug!(
-            "[sql_condition_to_mongodb_filter] Parsing condition: {}",
-            condition
-        );
-
-        // Regex operators (~, ~*, !~, !~*) must be checked before the generic
-        // comparison scan: a regex pattern may itself contain =, < or >
-        if let Some(filter) = parse_regex_condition(condition) {
-            return Ok(filter);
-        }
-
-        // Handle simple comparison operators
-        let operators = [
-            (">=", "$gte"),
-            ("<=", "$lte"),
-            ("!=", "$ne"),
-            ("<>", "$ne"),
-            ("=", ""),
-            (">", "$gt"),
-            ("<", "$lt"),
-        ];
-
-        for (sql_op, mongo_op) in operators.iter() {
-            if let Some(op_pos) = condition.find(sql_op) {
-                let field = Self::unquote_field_path(condition[..op_pos].trim());
-                let value_str = condition[op_pos + sql_op.len()..].trim();
-
-                // Remove surrounding quotes if present
-                let value_str = value_str.trim_matches('\'').trim_matches('"');
-
-                let bson_value = self.convert_sql_value_to_bson(&field, value_str)?;
-
-                if mongo_op.is_empty() {
-                    // Simple equality
-                    return Ok(doc! { field: bson_value });
-                } else {
-                    // Comparison operator
-                    return Ok(doc! { field: { mongo_op.to_string(): bson_value } });
-                }
-            }
-        }
-
-        // Handle LIKE operator
-        if let Some(like_pos) = condition.to_uppercase().find(" LIKE ") {
-            return self.parse_like_condition(condition, like_pos);
-        }
-
-        // Handle AND conditions (simple case)
-        if condition.to_uppercase().contains(" AND ") {
-            return self.parse_and_conditions(condition);
-        }
-
-        // Handle OR conditions
-        if condition.to_uppercase().contains(" OR ") {
-            return self.parse_or_conditions(condition);
-        }
-
-        // Handle IN operator
-        if condition.to_uppercase().contains(" IN ") {
-            return self.parse_in_condition(condition);
-        }
-
-        // Handle BETWEEN operator
-        if condition.to_uppercase().contains(" BETWEEN ") {
-            return self.parse_between_condition(condition);
-        }
-
-        // Handle IS NULL / IS NOT NULL
-        if condition.to_uppercase().contains(" IS NULL") {
-            return self.parse_null_condition(condition, false);
-        }
-        if condition.to_uppercase().contains(" IS NOT NULL") {
-            return self.parse_null_condition(condition, true);
-        }
-
-        Err(DatabaseError::QueryError(format!(
-            "Unsupported WHERE condition: {condition}"
-        )))
-    }
-
-    /// Parse AND conditions in WHERE clause
-    fn parse_and_conditions(&self, condition: &str) -> Result<Document, DatabaseError> {
-        let parts: Vec<&str> = condition.split(" AND ").collect();
-        let mut filter_doc = Document::new();
-
-        for part in parts {
-            let part_filter = self.sql_condition_to_mongodb_filter(part.trim())?;
-
-            // Merge filters (simple case - assume no conflicting fields)
-            for (key, value) in part_filter {
-                filter_doc.insert(key, value);
-            }
-        }
-
-        Ok(filter_doc)
-    }
-
-    /// Parse LIKE condition and convert to MongoDB $regex
-    fn parse_like_condition(
-        &self,
-        condition: &str,
-        like_pos: usize,
-    ) -> Result<Document, DatabaseError> {
-        let field = Self::unquote_field_path(condition[..like_pos].trim());
-        let pattern = condition[like_pos + 6..].trim(); // Skip " LIKE "
-
-        // Remove surrounding quotes
-        let pattern = pattern.trim_matches('\'').trim_matches('"');
-
-        // Convert SQL LIKE pattern to regex
-        let regex_pattern = self.sql_like_to_regex(pattern);
-
-        Ok(doc! {
-            field: {
-                "$regex": regex_pattern,
-                "$options": "i"  // Case insensitive by default
-            }
-        })
-    }
-
-    /// Convert SQL LIKE pattern to MongoDB regex pattern
-    fn sql_like_to_regex(&self, pattern: &str) -> String {
-        let mut regex = String::new();
-        for ch in pattern.chars() {
-            match ch {
-                '%' => regex.push_str(".*"),
-                '_' => regex.push('.'),
-                '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
-                | '\\' => {
-                    // Escape regex special characters
-                    regex.push('\\');
-                    regex.push(ch);
-                }
-                _ => regex.push(ch),
-            }
-        }
-
-        regex
-    }
-
-    /// Parse OR conditions in WHERE clause
-    fn parse_or_conditions(&self, condition: &str) -> Result<Document, DatabaseError> {
-        let parts: Vec<&str> = condition.split(" OR ").collect();
-        let mut or_conditions = Vec::new();
-
-        for part in parts {
-            let part_filter = self.sql_condition_to_mongodb_filter(part.trim())?;
-            or_conditions.push(part_filter);
-        }
-
-        Ok(doc! { "$or": or_conditions })
-    }
-
-    /// Parse IN condition
-    fn parse_in_condition(&self, condition: &str) -> Result<Document, DatabaseError> {
-        if let Some(in_pos) = condition.to_uppercase().find(" IN ") {
-            let field = Self::unquote_field_path(condition[..in_pos].trim());
-            let values_part = condition[in_pos + 4..].trim(); // Skip " IN "
-
-            // Remove surrounding parentheses
-            let values_part = values_part.trim_start_matches('(').trim_end_matches(')');
-
-            // Parse comma-separated values
-            let mut values = Vec::new();
-            for value_str in values_part.split(',') {
-                let value_str = value_str.trim().trim_matches('\'').trim_matches('"');
-                let bson_value = self.convert_sql_value_to_bson(&field, value_str)?;
-                values.push(bson_value);
-            }
-
-            return Ok(doc! { field: { "$in": values } });
-        }
-
-        Err(DatabaseError::QueryError(
-            "Invalid IN condition format".to_string(),
-        ))
-    }
-
-    /// Parse BETWEEN condition
-    fn parse_between_condition(&self, condition: &str) -> Result<Document, DatabaseError> {
-        if let Some(between_pos) = condition.to_uppercase().find(" BETWEEN ") {
-            let field = Self::unquote_field_path(condition[..between_pos].trim());
-            let range_part = condition[between_pos + 9..].trim(); // Skip " BETWEEN "
-
-            if let Some(and_pos) = range_part.to_uppercase().find(" AND ") {
-                let min_str = range_part[..and_pos]
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"');
-                let max_str = range_part[and_pos + 5..]
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"'); // Skip " AND "
-
-                let min_value = self.convert_sql_value_to_bson(&field, min_str)?;
-                let max_value = self.convert_sql_value_to_bson(&field, max_str)?;
-
-                return Ok(doc! {
-                    field: {
-                        "$gte": min_value,
-                        "$lte": max_value
-                    }
-                });
-            }
-        }
-
-        Err(DatabaseError::QueryError(
-            "Invalid BETWEEN condition format".to_string(),
-        ))
-    }
-
-    /// Parse NULL condition
-    fn parse_null_condition(
-        &self,
-        condition: &str,
-        is_not_null: bool,
-    ) -> Result<Document, DatabaseError> {
-        let field = if is_not_null {
-            Self::unquote_field_path(condition.replace(" IS NOT NULL", "").trim())
-        } else {
-            Self::unquote_field_path(condition.replace(" IS NULL", "").trim())
-        };
-
-        if is_not_null {
-            // Field exists and is not null
-            Ok(doc! {
-                field: {
-                    "$exists": true,
-                    "$ne": bson::Bson::Null
-                }
-            })
-        } else {
-            // Field is null or doesn't exist
-            Ok(doc! {
-                "$or": [
-                    { field.clone(): bson::Bson::Null },
-                    { field: { "$exists": false } }
-                ]
-            })
-        }
-    }
-
-    /// Convert SQL value string to appropriate BSON value
-    fn convert_sql_value_to_bson(
-        &self,
-        field: &str,
-        value_str: &str,
-    ) -> Result<bson::Bson, DatabaseError> {
-        // Handle _id field specially - convert to ObjectId if it looks like one
-        if field == "_id" && value_str.len() == 24 {
-            match bson::oid::ObjectId::parse_str(value_str) {
-                Ok(oid) => return Ok(bson::Bson::ObjectId(oid)),
-                Err(_) => {
-                    // If it's not a valid ObjectId, treat as string
-                    return Ok(bson::Bson::String(value_str.to_string()));
-                }
-            }
-        }
-
-        // Try to parse as number first
-        if let Ok(int_val) = value_str.parse::<i32>() {
-            return Ok(bson::Bson::Int32(int_val));
-        }
-
-        if let Ok(int_val) = value_str.parse::<i64>() {
-            return Ok(bson::Bson::Int64(int_val));
-        }
-
-        if let Ok(float_val) = value_str.parse::<f64>() {
-            return Ok(bson::Bson::Double(float_val));
-        }
-
-        // Handle boolean values
-        match value_str.to_lowercase().as_str() {
-            "true" => return Ok(bson::Bson::Boolean(true)),
-            "false" => return Ok(bson::Bson::Boolean(false)),
-            "null" => return Ok(bson::Bson::Null),
-            _ => {}
-        }
-
-        // Default to string
-        Ok(bson::Bson::String(value_str.to_string()))
-    }
-
-    /// Find a keyword outside quoted identifiers (`"…"`, `` `…` ``, `[…]`) and
-    /// single-quoted string literals, so names like `"rate-limit-events"` or a
-    /// literal `'rate limit exceeded'` never match FROM/LIMIT/WHERE.
-    fn find_sql_keyword(query: &str, keyword: &str) -> Option<usize> {
-        let mut quote: Option<char> = None;
-        let mut characters = query.char_indices().peekable();
-        while let Some((index, character)) = characters.next() {
-            match quote {
-                Some(closing) if character == closing => {
-                    // `''`/`""`/`` `` `` escape a quote by doubling it.
-                    if closing != ']' && characters.peek().is_some_and(|(_, next)| *next == closing)
-                    {
-                        characters.next();
-                    } else {
-                        quote = None;
-                    }
-                }
-                Some(_) => {}
-                None => match character {
-                    '\'' | '"' | '`' => quote = Some(character),
-                    '[' => quote = Some(']'),
-                    _ => {
-                        let Some(candidate) = query.get(index..index + keyword.len()) else {
-                            continue;
-                        };
-                        if !candidate.eq_ignore_ascii_case(keyword) {
-                            continue;
-                        }
-                        let before = query[..index].chars().next_back();
-                        let after = query[index + keyword.len()..].chars().next();
-                        let is_boundary = |character: Option<char>| {
-                            character.is_none_or(|value| !value.is_alphanumeric() && value != '_')
-                        };
-                        if is_boundary(before) && is_boundary(after) {
-                            return Some(index);
-                        }
-                    }
-                },
-            }
-        }
-        None
-    }
-
-    /// Strip identifier quotes from a (possibly dotted) field path, so the
-    /// quoted completions the CLI/GUI generate (`"order"`, `profile."desc"`)
-    /// resolve to the actual document keys.
-    fn unquote_field_path(field: &str) -> String {
-        let field = field.trim();
-        let mut segments: Vec<String> = Vec::new();
-        let mut segment_start = 0;
-        let mut quote: Option<char> = None;
-        let mut characters = field.char_indices().peekable();
-        while let Some((index, character)) = characters.next() {
-            match quote {
-                Some(closing) if character == closing => {
-                    if closing != ']' && characters.peek().is_some_and(|(_, next)| *next == closing)
-                    {
-                        characters.next();
-                    } else {
-                        quote = None;
-                    }
-                }
-                Some(_) => {}
-                None => match character {
-                    '"' | '`' => quote = Some(character),
-                    '[' => quote = Some(']'),
-                    '.' => {
-                        segments.push(unquote_metadata_identifier(&field[segment_start..index]));
-                        segment_start = index + 1;
-                    }
-                    _ => {}
-                },
-            }
-        }
-        segments.push(unquote_metadata_identifier(&field[segment_start..]));
-        segments.join(".")
-    }
-
-    fn extract_collection_name_from_sql(query: &str) -> Option<String> {
-        let from_position = Self::find_sql_keyword(query, "FROM")?;
-        let after_from = query[from_position + 4..].trim_start();
-        let first = after_from.chars().next()?;
-        let closing = match first {
-            '"' => '"',
-            '`' => '`',
-            '[' => ']',
-            _ => {
-                return Some(
-                    after_from
-                        .split_whitespace()
-                        .next()?
-                        .trim_end_matches(';')
-                        .to_string(),
-                );
-            }
-        };
-
-        let mut name = String::new();
-        let mut characters = after_from[first.len_utf8()..].chars().peekable();
-        while let Some(character) = characters.next() {
-            if character == closing {
-                if characters.peek().is_some_and(|next| *next == closing) {
-                    name.push(character);
-                    characters.next();
-                    continue;
-                }
-                return Some(name);
-            }
-            name.push(character);
-        }
-        None
-    }
-
     /// The collection a query reads, or `None` when it names none
     /// (`dbStats`). Errors are exactly the ones execution would give.
     fn query_collection(query: &str) -> Result<Option<String>, DatabaseError> {
@@ -1181,70 +758,31 @@ impl MongoDBClient {
             });
         }
         if query.to_uppercase().starts_with("SELECT") {
-            return Self::extract_collection_name_from_sql(query)
-                .map(Some)
-                .ok_or_else(|| {
-                    DatabaseError::QueryError("SELECT needs a FROM <collection> clause".to_string())
-                });
+            return Ok(Some(translate_select(query)?.collection));
         }
         let name = query.trim_end_matches(';').trim_end();
         reject_call_like(name)?;
         Ok(Some(name.to_string()))
     }
 
-    /// Execute SQL SELECT query with proper WHERE clause handling
+    /// Run a SQL `SELECT` as one `find`. The subset is
+    /// `dbcrust_core::mongodb_sql`; anything outside it is an error before
+    /// any request is made.
     async fn execute_sql_select(
         &self,
         query: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         debug!(
-            "[MongoDBClient::execute_sql_select] Parsing SQL query: {}",
+            "[MongoDBClient::execute_sql_select] Translating SQL query: {}",
             query
         );
-
-        // Parse collection name from the FROM clause, including quoted names
-        // generated by the GUI for spaces, reserved words, and punctuation.
-        let Some(collection_name) = Self::extract_collection_name_from_sql(query) else {
-            return Ok(StructuredQueryResult::from_display_rows(vec![
-                vec!["Error".to_string()],
-                vec!["Invalid SQL query format - missing or invalid FROM target".to_string()],
-            ]));
-        };
-
-        // Parse LIMIT clause
-        let limit = if let Some(limit_pos) = Self::find_sql_keyword(query, "LIMIT") {
-            let limit_str = query[limit_pos + 5..].trim().trim_end_matches(';').trim();
-            limit_str.parse::<i64>().unwrap_or(100)
-        } else {
-            100 // Default limit
-        };
-
-        // Parse WHERE clause and convert to MongoDB filter
-        let filter_doc = if let Some(where_clause) = self.parse_sql_where_clause(query) {
-            debug!("[execute_sql_select] Found WHERE clause: {}", where_clause);
-            match self.sql_condition_to_mongodb_filter(&where_clause) {
-                Ok(filter) => {
-                    debug!(
-                        "[execute_sql_select] Converted to MongoDB filter: {:?}",
-                        filter
-                    );
-                    filter
-                }
-                Err(e) => {
-                    return Ok(StructuredQueryResult::from_display_rows(vec![
-                        vec!["Error".to_string()],
-                        vec![format!("Failed to parse WHERE clause: {}", e)],
-                    ]));
-                }
-            }
-        } else {
-            debug!("[execute_sql_select] No WHERE clause found, using empty filter");
-            Document::new()
-        };
-
-        // Execute the query with the filter
-        self.execute_find(&collection_name, FindPlan::filtered(filter_doc, limit)?)
-            .await
+        let select = translate_select(query)?;
+        let plan = FindPlan::from_select(&select)?;
+        if select.limit == Some(0) {
+            // MongoDB reads limit(0) as "no limit", so LIMIT 0 is answered here
+            return Ok(plan.table(&[]));
+        }
+        self.execute_find(&select.collection, plan).await
     }
 }
 
@@ -1567,85 +1105,10 @@ fn reject_call_like(name: &str) -> Result<(), DatabaseError> {
     Ok(())
 }
 
-/// Parse a PostgreSQL-style regex condition (`field ~ 'pattern'`, `~*`
-/// case-insensitive, `!~` / `!~*` negated) into a MongoDB `$regex` filter.
-///
-/// Returns `None` when the condition is not a single regex comparison (no
-/// unquoted `~`, or extra content after the pattern) so combined conditions
-/// fall through to the AND/OR handlers.
-fn parse_regex_condition(condition: &str) -> Option<Document> {
-    // Locate the first tilde outside of quotes
-    let mut in_quote: Option<char> = None;
-    let mut tilde = None;
-    for (i, ch) in condition.char_indices() {
-        match in_quote {
-            Some(q) if ch == q => in_quote = None,
-            Some(_) => {}
-            None => match ch {
-                '\'' | '"' => in_quote = Some(ch),
-                '~' => {
-                    tilde = Some(i);
-                    break;
-                }
-                _ => {}
-            },
-        }
-    }
-    let tilde = tilde?;
-
-    let bytes = condition.as_bytes();
-    let negated = tilde > 0 && bytes[tilde - 1] == b'!';
-    let case_insensitive = tilde + 1 < bytes.len() && bytes[tilde + 1] == b'*';
-
-    let raw_field = condition[..if negated { tilde - 1 } else { tilde }].trim();
-    if raw_field.is_empty() {
-        return None;
-    }
-    // Whitespace is only valid inside a quoted identifier.
-    let quoted = matches!(raw_field.chars().next(), Some('"' | '`' | '['));
-    if !quoted && raw_field.contains(char::is_whitespace) {
-        return None;
-    }
-    let field = MongoDBClient::unquote_field_path(raw_field);
-
-    let raw_pattern = condition[tilde + if case_insensitive { 2 } else { 1 }..].trim();
-    // The pattern must be a single quoted literal (or bare token) reaching the
-    // end of the condition
-    let pattern = if let Some(quote) = ['\'', '"'].iter().find(|q| raw_pattern.starts_with(**q)) {
-        let inner = raw_pattern.strip_prefix(*quote)?.strip_suffix(*quote)?;
-        if inner.contains(*quote) {
-            return None;
-        }
-        inner
-    } else if raw_pattern.is_empty() || raw_pattern.contains(char::is_whitespace) {
-        return None;
-    } else {
-        raw_pattern
-    };
-
-    let filter = if negated {
-        // BSON regex patterns are C strings: a pattern with a NUL byte cannot
-        // be sent, so it is not a regex condition
-        let pattern = pattern.try_into().ok()?;
-        let options = if case_insensitive {
-            cstr!("i")
-        } else {
-            cstr!("")
-        };
-        doc! {
-            field: {
-                "$not": Bson::RegularExpression(bson::Regex {
-                    pattern,
-                    options: options.to_owned(),
-                })
-            }
-        }
-    } else if case_insensitive {
-        doc! { field: { "$regex": pattern, "$options": "i" } }
-    } else {
-        doc! { field: { "$regex": pattern } }
-    };
-    Some(filter)
+/// `dbcrust_core::mongodb_sql::translate`, with its error as a query error.
+fn translate_select(query: &str) -> Result<mongodb_sql::MongoSelect, DatabaseError> {
+    mongodb_sql::translate(query)
+        .map_err(|e| DatabaseError::QueryError(format!("Unsupported MongoDB SELECT: {e}")))
 }
 
 #[cfg(test)]
@@ -1722,49 +1185,6 @@ mod tests {
             cell_from_bson(field, document.get(field)),
             expected.map(str::to_string)
         );
-    }
-
-    #[rstest]
-    #[case(
-        "SELECT * FROM \"audit events.2026\" LIMIT 10",
-        Some("audit events.2026")
-    )]
-    #[case("SELECT * FROM events.archive", Some("events.archive"))]
-    #[case("SELECT from_date FROM events", Some("events"))]
-    #[case("SELECT * FROM \"limit\" LIMIT 5", Some("limit"))]
-    #[case("SELECT \"from\" FROM events", Some("events"))]
-    fn sql_collection_parser_supports_quoted_names(
-        #[case] query: &str,
-        #[case] expected: Option<&str>,
-    ) {
-        assert_eq!(
-            MongoDBClient::extract_collection_name_from_sql(query).as_deref(),
-            expected
-        );
-    }
-
-    #[rstest]
-    #[case("SELECT * FROM \"limit\" LIMIT 5", "LIMIT", Some(22))]
-    #[case("SELECT * FROM \"rate-limit-events\" LIMIT 10", "LIMIT", Some(34))]
-    #[case("SELECT * FROM logs WHERE msg = 'rate limit exceeded'", "LIMIT", None)]
-    #[case("SELECT \"from\" FROM events", "FROM", Some(14))]
-    #[case("SELECT * FROM logs", "LIMIT", None)]
-    fn keyword_scan_skips_quoted_regions(
-        #[case] query: &str,
-        #[case] keyword: &str,
-        #[case] expected: Option<usize>,
-    ) {
-        assert_eq!(MongoDBClient::find_sql_keyword(query, keyword), expected);
-    }
-
-    #[rstest]
-    #[case("\"order\"", "order")]
-    #[case("profile.\"desc\"", "profile.desc")]
-    #[case("`status-code`", "status-code")]
-    #[case("\"weird\"\"name\"", "weird\"name")]
-    #[case("plain_field", "plain_field")]
-    fn field_paths_lose_identifier_quotes(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(MongoDBClient::unquote_field_path(input), expected);
     }
 
     /// A client that never connects: every call below must answer before any
@@ -1872,76 +1292,5 @@ mod tests {
             MongoDBClient::query_collection(query).is_err(),
             "{query} was accepted"
         );
-    }
-
-    #[test]
-    fn test_parse_regex_condition_match() {
-        assert_eq!(
-            parse_regex_condition("name ~ 'AKIA[0-9A-Z]{16}'"),
-            Some(doc! { "name": { "$regex": "AKIA[0-9A-Z]{16}" } })
-        );
-        // Quoted identifiers (as generated by completion) resolve to the
-        // actual document key, including names with spaces.
-        assert_eq!(
-            parse_regex_condition("\"user-agent\" ~ 'bot'"),
-            Some(doc! { "user-agent": { "$regex": "bot" } })
-        );
-        assert_eq!(
-            parse_regex_condition("\"user agent\" ~ 'bot'"),
-            Some(doc! { "user agent": { "$regex": "bot" } })
-        );
-    }
-
-    #[test]
-    fn test_parse_regex_condition_case_insensitive() {
-        assert_eq!(
-            parse_regex_condition("name ~* 'akia'"),
-            Some(doc! { "name": { "$regex": "akia", "$options": "i" } })
-        );
-    }
-
-    #[rstest]
-    #[case("name !~ 'x'", "")]
-    #[case("name !~* 'x'", "i")]
-    fn test_parse_regex_condition_negated(#[case] condition: &str, #[case] options: &str) {
-        assert_eq!(
-            parse_regex_condition(condition),
-            Some(doc! {
-                "name": {
-                    "$not": Bson::RegularExpression(bson::Regex {
-                        pattern: "x".try_into().unwrap(),
-                        options: options.try_into().unwrap(),
-                    })
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_regex_condition_pattern_may_contain_comparison_chars() {
-        assert_eq!(
-            parse_regex_condition("line ~ 'a=b<c>'"),
-            Some(doc! { "line": { "$regex": "a=b<c>" } })
-        );
-    }
-
-    #[test]
-    fn test_parse_regex_condition_dotted_field() {
-        assert_eq!(
-            parse_regex_condition("address.city ~ '^Par'"),
-            Some(doc! { "address.city": { "$regex": "^Par" } })
-        );
-    }
-
-    #[rstest]
-    // No regex operator at all
-    #[case("name = 'joe'")]
-    // Tilde inside a quoted value is not an operator
-    #[case("name = 'a ~ b'")]
-    // Combined conditions must fall through to the AND/OR handlers
-    #[case("name ~ 'x' AND age > 3")]
-    #[case("age > 3 AND name ~ 'x'")]
-    fn test_parse_regex_condition_rejects(#[case] condition: &str) {
-        assert_eq!(parse_regex_condition(condition), None);
     }
 }
