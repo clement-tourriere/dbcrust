@@ -149,7 +149,6 @@ pub enum Command {
         database: Option<String>,
         username: Option<String>,
     },
-    EncryptPasswords,
 
     // Database-specific commands
     ListUsers,
@@ -364,7 +363,6 @@ pub enum CommandShortcut {
     Savepass,
     Listpass,
     Deletepass,
-    Encryptpass,
     // Complex display commands (minimal set)
     Cd,
     Cdj,
@@ -446,7 +444,6 @@ impl CommandShortcut {
             CommandShortcut::Savepass => "\\savepass",
             CommandShortcut::Listpass => "\\listpass",
             CommandShortcut::Deletepass => "\\deletepass",
-            CommandShortcut::Encryptpass => "\\encryptpass",
             // Complex display commands (minimal set)
             CommandShortcut::Cd => "\\cd",
             CommandShortcut::Cdj => "\\cdj",
@@ -528,7 +525,6 @@ impl CommandShortcut {
             CommandShortcut::Savepass => "Save password to the secure store",
             CommandShortcut::Listpass => "List stored passwords (without showing passwords)",
             CommandShortcut::Deletepass => "Delete stored password",
-            CommandShortcut::Encryptpass => "Deprecated: explains `dbcrust secrets migrate`",
             // Complex display commands (minimal set)
             CommandShortcut::Cd => "Set complex data display mode",
             CommandShortcut::Cdj => "Toggle JSON pretty printing",
@@ -602,8 +598,7 @@ impl CommandShortcut {
             // Password management
             CommandShortcut::Savepass
             | CommandShortcut::Listpass
-            | CommandShortcut::Deletepass
-            | CommandShortcut::Encryptpass => CommandCategory::PasswordManagement,
+            | CommandShortcut::Deletepass => CommandCategory::PasswordManagement,
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er
             | CommandShortcut::Ef
@@ -1096,7 +1091,6 @@ impl CommandParser {
                     username: None,
                 })
             }
-            "encryptpass" => Ok(Command::EncryptPasswords),
 
             // Schema viewer
             "sv" => Ok(Command::SchemaViewer),
@@ -2639,13 +2633,6 @@ impl CommandExecutor for Command {
                 }
             }
 
-            Command::EncryptPasswords => Ok(CommandResult::Output(
-                "DBCrust no longer encrypts ~/.dbcrust: its machine-derived key protected nothing from other processes of your user.\n\
-                 Saved passwords now live in the secure store (OS keychain, or a passphrase-encrypted file on Linux).\n\
-                 Run `dbcrust secrets migrate` to move existing entries; `dbcrust secrets status` shows where secrets are kept."
-                    .to_string(),
-            )),
-
             Command::ShowPoolStats => {
                 let db = database.lock().unwrap();
                 let connection_status = if db.is_connected().await {
@@ -3249,7 +3236,6 @@ impl CommandExecutor for Command {
             Command::SavePassword { .. } => "Save password to the secure store (interactive)",
             Command::ListPasswords => "List stored passwords (without showing passwords)",
             Command::DeletePassword { .. } => "Delete stored password (interactive)",
-            Command::EncryptPasswords => "Deprecated: explains `dbcrust secrets migrate`",
             // MongoDB-specific commands
             Command::ListCollections => "List collections in current database",
             Command::DescribeCollection { .. } => "Describe collection structure",
@@ -3346,7 +3332,6 @@ impl CommandExecutor for Command {
             Command::SavePassword { .. } => "\\savepass",
             Command::ListPasswords => "\\listpass",
             Command::DeletePassword { .. } => "\\deletepass",
-            Command::EncryptPasswords => "\\encryptpass",
             // MongoDB-specific commands
             Command::ListCollections => "\\collections",
             Command::DescribeCollection { .. } => "\\dc <collection_name>",
@@ -3438,8 +3423,7 @@ impl CommandExecutor for Command {
             // Password management commands
             Command::SavePassword { .. }
             | Command::ListPasswords
-            | Command::DeletePassword { .. }
-            | Command::EncryptPasswords => CommandCategory::PasswordManagement,
+            | Command::DeletePassword { .. } => CommandCategory::PasswordManagement,
             // MongoDB-specific commands
             Command::ListCollections => CommandCategory::DatabaseNavigation,
             Command::DescribeCollection { .. } => CommandCategory::DatabaseNavigation,
@@ -4443,10 +4427,10 @@ mod tests {
                 username: None,
             }
         );
-        assert_eq!(
-            CommandParser::parse("\\encryptpass").unwrap(),
-            Command::EncryptPasswords
-        );
+        // `\encryptpass` is gone (deprecated since the secret store): it is
+        // an unknown command now, not a pointer to `dbcrust secrets migrate`
+        assert!(CommandParser::parse("\\encryptpass").is_err());
+        assert!(!CommandParser::get_command_names().contains(&"\\encryptpass"));
     }
 
     #[test]
