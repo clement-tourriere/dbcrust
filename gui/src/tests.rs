@@ -1306,3 +1306,27 @@ fn an_opened_file_lands_where_the_open_started() {
     let q = rt.state.query(tab).unwrap();
     assert_eq!((q.text(), q.conn), ("select 1", Some(conn)));
 }
+
+#[test]
+fn saving_and_deleting_queries_do_not_wait_for_a_busy_store() {
+    let mut rt = saved_queries_page();
+    edit_name(&mut rt, "gamma");
+    let store = rt.state.store.clone();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        store.update(|_| {
+            locked.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    is_locked.recv().unwrap();
+    let started = Instant::now();
+    rt.update(|s, _| saved_queries::save(s));
+    assert!(started.elapsed() < Duration::from_secs(5), "⌘S waited");
+    assert!(rt.state.settings.saved.saving);
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    wait(&mut rt, "the save", |s| !s.settings.saved.saving);
+    assert!(rt.state.store.saved_query("global::gamma").is_some());
+}

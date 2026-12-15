@@ -900,6 +900,33 @@ pub fn open_in_tab(s: &mut App, key: &str) {
 mod tests {
     use super::*;
 
+    #[rstest::rstest]
+    #[case(ScopeFilter::All, &["a", "p", "s"])]
+    #[case(ScopeFilter::Global, &["a"])]
+    #[case(ScopeFilter::Engine(DatabaseType::PostgreSQL), &["p"])]
+    #[case(ScopeFilter::Sessions, &["s"])]
+    fn the_scope_filter_narrows_the_list(#[case] filter: ScopeFilter, #[case] names: &[&str]) {
+        let query = |name: &str, scope| SavedQuery {
+            key: NamedQueriesStorage::generate_key(name, &scope),
+            name: name.into(),
+            query: "select 1".into(),
+            scope,
+            description: None,
+            created_at: None,
+        };
+        let manager = Manager {
+            all: Arc::new(vec![
+                query("a", NamedQueryScope::Global),
+                query("p", NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL)),
+                query("s", NamedQueryScope::Session("prod".into())),
+            ]),
+            filter,
+            ..Default::default()
+        };
+        let listed: Vec<&str> = shown(&manager).iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(listed, names);
+    }
+
     #[test]
     fn parameters_are_listed_in_numeric_order() {
         assert_eq!(
