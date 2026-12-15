@@ -706,7 +706,9 @@ pub enum Shell {
     Bash,
     Zsh,
     Fish,
-    #[usage(aliases("powershell", "pwsh"))]
+    // Spelled `powershell` (the shell's own name); the former `power-shell`
+    // keeps working
+    #[usage(name = "powershell", aliases("power-shell", "pwsh"))]
     PowerShell,
     #[usage(alias = "nu")]
     Nushell,
@@ -1196,7 +1198,25 @@ mod tests {
         assert_eq!(args.completions, Some(Shell::PowerShell));
         let args = Args::parse_from_argv(["dbcrust", "--completions", "power-shell"]).unwrap();
         assert_eq!(args.completions, Some(Shell::PowerShell));
+        let args = Args::parse_from_argv(["dbcrust", "--completions", "powershell"]).unwrap();
+        assert_eq!(args.completions, Some(Shell::PowerShell));
         assert!(Args::parse_from_argv(["dbcrust", "--completions", "elvish"]).is_err());
+    }
+
+    /// `--help` and the completion spec name the value `powershell`, not `power-shell`
+    #[test]
+    fn test_powershell_is_spelled_powershell_in_the_spec() {
+        let spec = Args::usage_spec();
+        let start = spec
+            .find("--completions")
+            .expect("--completions in the spec");
+        // the flag's block: up to the next flag
+        let block = &spec[start..];
+        let block = &block[..block[1..].find("flag ").map_or(block.len(), |n| n + 1)];
+        assert!(block.contains("choice powershell"), "{block}");
+        // the old spelling is only an accepted, hidden alias
+        assert!(!block.contains("choice power-shell"), "{block}");
+        assert!(block.contains("alias power-shell hide=#true"), "{block}");
     }
 
     #[test]
