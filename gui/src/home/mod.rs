@@ -14,6 +14,7 @@ use crate::app::App;
 use crate::prefs::Prefs;
 use attempts::{Attempt, AttemptKind};
 use dbcrust_gui_core::docker::{DockerDaemon, DockerSnapshot};
+use dbcrust_gui_core::gui_state::GuiState;
 use dbcrust_gui_core::launcher::{
     self, ConnectionMeta, DockerListState, EnvTag, Filter, LauncherState, Listing, Source, Sources,
     TargetIdentity,
@@ -539,6 +540,23 @@ pub fn set_meta(s: &mut App, meta: ConnectionMeta) {
     s.home.launcher.set_meta(meta);
     let launcher = s.home.launcher.clone().sanitized();
     s.prefs.change(|g| g.launcher = launcher);
+}
+
+/// Label a session about to be saved. The returned write stores the labels:
+/// run it before the session is written, so quitting (or a crash) in between
+/// never leaves a session meant to be read-only writable.
+pub fn session_meta_write(
+    s: &mut App,
+    name: &str,
+    env: Option<EnvTag>,
+    read_only: bool,
+) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+    let mut meta = s.home.meta(&launcher::session_key(name));
+    meta.set_env(env);
+    meta.read_only = read_only;
+    set_meta(s, meta);
+    let launcher = s.home.launcher.clone().sanitized();
+    move || GuiState::update(|g| g.launcher = launcher).map_err(|e| e.to_string())
 }
 
 /// Keys on the page (list and search; the form handles its own).

@@ -633,21 +633,23 @@ pub fn save(s: &mut App) {
     let generation = s.home.form.generation;
     let env = s.home.form.env.clone();
     let read_only = s.home.form.read_only;
+    let write_meta = super::session_meta_write(s, &sub.name, env, read_only);
     s.home.form.saving = true;
     s.tasks.blocking(
-        move || save_session(&store, &name, &url, renamed_from.clone()).map(|()| renamed_from),
+        move || {
+            write_meta()?;
+            save_session(&store, &name, &url, renamed_from.clone()).map(|()| renamed_from)
+        },
         move |s, result, _| {
             s.home.form.saving = false;
             match result {
                 Ok(renamed_from) => {
                     let key = launcher::session_key(&sub.name);
                     if let Some(old) = renamed_from {
-                        s.home.launcher.rename(&launcher::session_key(&old), &key);
+                        s.home.launcher.forget(&launcher::session_key(&old));
+                        let launcher = s.home.launcher.clone().sanitized();
+                        s.prefs.change(|g| g.launcher = launcher);
                     }
-                    let mut meta = s.home.meta(&key);
-                    meta.set_env(env);
-                    meta.read_only = read_only;
-                    super::set_meta(s, meta);
                     super::reload_from_store(s);
                     if s.home.form.generation == generation {
                         s.home.form.touched = false;

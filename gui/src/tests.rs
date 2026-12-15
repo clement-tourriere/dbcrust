@@ -1091,3 +1091,24 @@ fn toggle_read_only_changes_the_connection_the_front_tab_shows() {
     assert!(rt.state.conn(shown).unwrap().summary.read_only);
     assert!(!rt.state.conn(other).unwrap().summary.read_only);
 }
+
+#[test]
+fn a_session_is_never_written_before_its_read_only_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = runtime();
+    connect(&mut rt, sqlite_url(&dir));
+    let id = rt.state.conns[0].id;
+    rt.update(move |s, _| {
+        crate::conns::set_read_only(s, id, true);
+        crate::conns::save_session(s, id, "read-only-shop".into());
+    });
+    // Poll the store, not the app: no callback of the app has run yet when
+    // the session appears
+    let store = rt.state.store.clone();
+    wait(&mut rt, "the session", move |_| {
+        store.read(|c| c.get_session("read-only-shop").is_some())
+    });
+    let key = launcher::session_key("read-only-shop");
+    let saved = dbcrust_gui_core::gui_state::GuiState::load();
+    assert!(saved.launcher.meta(&key).is_some_and(|m| m.read_only));
+}
