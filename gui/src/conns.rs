@@ -41,6 +41,11 @@ pub struct Live {
 }
 
 impl Live {
+    /// Counts the schema listings asked for.
+    pub(crate) fn schema_generation(&self) -> u64 {
+        self.schema_generation
+    }
+
     pub fn tables(&self) -> Option<&Arc<Vec<TableEntry>>> {
         match &self.schema {
             SchemaState::Ready(t) => Some(t),

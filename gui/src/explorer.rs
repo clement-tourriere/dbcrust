@@ -17,8 +17,11 @@ use rune::{
 };
 use rune_kit::{Kit, TextInput};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const ROW_H: f32 = 26.0;
 const INDENT: f32 = 14.0;
@@ -31,6 +34,74 @@ pub struct Explorer {
     /// Rows closed by hand (open by default otherwise).
     pub closed: HashSet<String>,
     pub selected: Option<String>,
+    /// The tree as last laid out: rebuilt only when what it shows changes.
+    cache: RefCell<Option<Tree>>,
+}
+
+struct Tree {
+    filter: String,
+    open: HashSet<String>,
+    closed: HashSet<String>,
+    conns: Vec<ConnKey>,
+    nodes: Rc<Vec<Node>>,
+    /// Changes whenever any row's id does.
+    version: u64,
+}
+
+/// What the tree shows of a connection.
+#[derive(PartialEq)]
+struct ConnKey {
+    id: ConnectionId,
+    listing: u64,
+    state: std::mem::Discriminant<SchemaState>,
+    described: u64,
+}
+
+impl ConnKey {
+    fn of(live: &crate::conns::Live) -> Self {
+        let described = live.details.iter().fold(0, |all, (name, details)| {
+            let mut h = DefaultHasher::new();
+            name.hash(&mut h);
+            std::mem::discriminant(details).hash(&mut h);
+            if let Details::Ready(d) = details {
+                Arc::as_ptr(d).hash(&mut h);
+            }
+            all ^ h.finish()
+        });
+        ConnKey {
+            id: live.id,
+            listing: live.schema_generation(),
+            state: std::mem::discriminant(&live.schema),
+            described,
+        }
+    }
+}
+
+/// The rows of the tree and their version.
+pub(crate) fn tree(s: &App) -> (Rc<Vec<Node>>, u64) {
+    let ex = &s.explorer;
+    let conns: Vec<ConnKey> = s.conns.iter().map(ConnKey::of).collect();
+    let mut cache = ex.cache.borrow_mut();
+    if let Some(t) = cache.as_ref().filter(|t| {
+        t.filter == ex.filter.text && t.open == ex.open && t.closed == ex.closed && t.conns == conns
+    }) {
+        return (t.nodes.clone(), t.version);
+    }
+    let nodes = Rc::new(flatten(s));
+    let mut h = DefaultHasher::new();
+    for n in nodes.iter() {
+        n.id.hash(&mut h);
+    }
+    let version = h.finish();
+    *cache = Some(Tree {
+        filter: ex.filter.text.clone(),
+        open: ex.open.clone(),
+        closed: ex.closed.clone(),
+        conns,
+        nodes: nodes.clone(),
+        version,
+    });
+    (nodes, version)
 }
 
 impl Explorer {
@@ -39,9 +110,12 @@ impl Explorer {
     }
 
     pub fn forget(&mut self, id: ConnectionId) {
-        let prefix = conn_id(id);
-        self.open.retain(|k| !k.starts_with(&prefix));
-        self.closed.retain(|k| !k.starts_with(&prefix));
+        let conn = conn_id(id);
+        let rows = format!("{conn}|");
+        // Not a bare prefix: "c1" is one too of "c10".
+        let other = |k: &String| *k != conn && !k.starts_with(&rows);
+        self.open.retain(other);
+        self.closed.retain(other);
     }
 
     fn is_open(&self, id: &str, default_open: bool, filtering: bool) -> bool {
@@ -105,8 +179,8 @@ enum Kind {
 }
 
 #[derive(Clone)]
-struct Node {
-    id: String,
+pub(crate) struct Node {
+    pub(crate) id: String,
     conn: ConnectionId,
     depth: usize,
     kind: Kind,
@@ -685,8 +759,9 @@ pub fn view(s: &App, k: &Kit, cx: &mut rune::Cx<App>, layer: &mut Vec<El>) -> El
                     .wrap(),
             );
     }
-    let nodes = Rc::new(flatten(s));
-    for n in nodes.iter() {
+    let (nodes, version) = tree(s);
+    let menu_row = s.menu.as_ref().and_then(|m| m.id.strip_prefix("ex:"));
+    if let Some(n) = menu_row.and_then(|id| nodes.iter().find(|n| n.id == id)) {
         // A menu opened from a row's "…" button drops down from the row.
         let fallback = cx
             .window_layout(&n.id)
@@ -711,15 +786,6 @@ pub fn view(s: &App, k: &Kit, cx: &mut rune::Cx<App>, layer: &mut Vec<El>) -> El
     }
     let filter = filter.build(k);
     let count = nodes.len();
-    // Rows are keyed by id: the version must change whenever any id does.
-    let version = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for n in nodes.iter() {
-            n.id.hash(&mut h);
-        }
-        h.finish()
-    };
     let key_nodes = nodes.clone();
     let build_nodes = nodes.clone();
     let kit = k.clone();
@@ -1054,4 +1120,28 @@ fn copy_ddl(s: &mut App, conn: ConnectionId, entry: TableEntry, _tx: &mut Tx) {
                 .error("Could not describe the table", e.to_string()),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_a_connection_keeps_the_rows_of_others() {
+        let ids: Vec<_> = (0..20).map(|_| ConnectionId::next()).collect();
+        // Some pair where one id's text starts the other's ("c1", "c10").
+        let (short, long) = ids
+            .iter()
+            .flat_map(|a| ids.iter().map(move |b| (*a, *b)))
+            .find(|(a, b)| a != b && conn_id(*b).starts_with(&conn_id(*a)))
+            .expect("ids like c1 and c10");
+        let mut ex = Explorer::default();
+        for id in [short, long] {
+            ex.open.insert(format!("{}|t:users", conn_id(id)));
+            ex.closed.insert(conn_id(id));
+        }
+        ex.forget(short);
+        assert_eq!(ex.open, [format!("{}|t:users", conn_id(long))].into());
+        assert_eq!(ex.closed, [conn_id(long)].into());
+    }
 }

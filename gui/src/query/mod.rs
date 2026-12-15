@@ -117,7 +117,9 @@ pub struct QueryTab {
     pub generation: u64,
     /// Bumped on every write to a file, so only the last one rebinds the tab.
     pub saving: u64,
-    index: RefCell<Option<(u64, SplitConfig, Arc<StatementIndex>)>>,
+    index: RefCell<Option<Arc<StatementIndex>>>,
+    /// The editor's colours and line numbers, for the text of `index`.
+    pub(crate) drawing: RefCell<Option<std::rc::Rc<editor::Drawing>>>,
 }
 
 impl QueryTab {
@@ -151,6 +153,7 @@ impl QueryTab {
             generation: 0,
             saving: 0,
             index: RefCell::new(None),
+            drawing: RefCell::new(None),
         }
     }
 
@@ -194,19 +197,14 @@ impl QueryTab {
 
     /// The statement index of the current text (cached per text and split).
     pub fn index(&self, config: SplitConfig) -> Arc<StatementIndex> {
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.editor.text.hash(&mut h);
-            h.finish()
-        };
-        if let Some((cached, cfg, index)) = &*self.index.borrow() {
-            if *cached == hash && *cfg == config {
+        // Comparing is cheaper than hashing, and cannot collide.
+        if let Some(index) = &*self.index.borrow() {
+            if index.config() == config && index.text() == self.editor.text {
                 return index.clone();
             }
         }
         let index = Arc::new(StatementIndex::new(&self.editor.text, config));
-        *self.index.borrow_mut() = Some((hash, config, index.clone()));
+        *self.index.borrow_mut() = Some(index.clone());
         index
     }
 

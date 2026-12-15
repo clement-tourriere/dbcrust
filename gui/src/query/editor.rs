@@ -7,12 +7,16 @@ use crate::app::App;
 use crate::tabs::TabKind;
 use crate::theme;
 use dbcrust_gui_core::TabId;
+use dbcrust_gui_core::statements::StatementIndex;
 use rune::{
     Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Span, TextEdit, TextStyle, Tx, col, el, rich, row,
     text_input,
 };
 use rune_kit::Kit;
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
+use std::fmt::Write as _;
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// Space above the first line and left of the text.
 const PAD_TOP: f32 = 10.0;
@@ -40,6 +44,64 @@ pub fn edit_of(s: &mut App, tab: TabId) -> &mut TextEdit {
     &mut s.scratch_edit
 }
 
+/// What the editor draws from its text alone. Highlighting a large buffer
+/// and numbering its lines is too slow to redo every frame.
+pub struct Drawing {
+    /// The text it was made for: a new index means a new text.
+    index: Arc<StatementIndex>,
+    dark: bool,
+    syntax: Vec<Span>,
+    /// One text for every line number.
+    gutter: Rc<str>,
+    lines: usize,
+}
+
+pub(crate) fn drawing(q: &QueryTab, index: &Arc<StatementIndex>, k: &Kit) -> Rc<Drawing> {
+    if let Some(d) = &*q.drawing.borrow() {
+        if Arc::ptr_eq(&d.index, index) && d.dark == k.dark {
+            return d.clone();
+        }
+    }
+    let text = index.text();
+    let highlights = Highlighter::builtin().highlight(Some("sql"), text);
+    let lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
+    let d = Rc::new(Drawing {
+        index: index.clone(),
+        dark: k.dark,
+        syntax: SyntaxTheme::from_kit(k).spans(&highlights, 0),
+        gutter: line_numbers(lines).into(),
+        lines,
+    });
+    *q.drawing.borrow_mut() = Some(d.clone());
+    d
+}
+
+fn line_numbers(lines: usize) -> String {
+    let mut numbers = String::with_capacity(gutter_offset(lines + 1));
+    for n in 1..=lines {
+        if n > 1 {
+            numbers.push('\n');
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(numbers, "{n}");
+    }
+    numbers
+}
+
+/// Where the number of `line` (from 1) starts in [`line_numbers`].
+fn gutter_offset(line: usize) -> usize {
+    // A newline per line before it, and a digit for each power of ten a
+    // number has reached.
+    let before = line - 1;
+    let mut offset = before;
+    let mut lowest = 1;
+    while lowest <= before {
+        offset += before - lowest + 1;
+        lowest *= 10;
+    }
+    offset
+}
+
 pub fn view(
     s: &App,
     tab: TabId,
@@ -51,7 +113,6 @@ pub fn view(
     let c = &k.c;
     let st = style(s, k);
     let surfaces = theme::surfaces(k);
-    let text = q.text();
 
     let mut spans: Vec<Span> = Vec::new();
     let config = super::split_config(s, q);
@@ -61,23 +122,16 @@ pub fn view(
             spans.push(Span::new(range.start, range.end).bg(surfaces.statement, 1.0));
         }
     }
-    let highlights = Highlighter::builtin().highlight(Some("sql"), text);
-    spans.extend(SyntaxTheme::from_kit(k).spans(&highlights, 0));
+    let drawn = drawing(q, &index, k);
+    spans.extend_from_slice(&drawn.syntax);
 
-    // One text for every line number: cheap however long the buffer is.
-    let lines = text.matches('\n').count() + 1;
+    let lines = drawn.lines;
     let (caret_line, _) = q.caret_position();
-    let mut numbers = String::with_capacity(lines * 4);
     let mut number_spans = Vec::new();
-    for n in 1..=lines {
-        let start = numbers.len();
-        numbers.push_str(&n.to_string());
-        if n == caret_line && q.editor.focused {
-            number_spans.push(Span::new(start, numbers.len()).color(c.text_muted));
-        }
-        if n < lines {
-            numbers.push('\n');
-        }
+    if q.editor.focused {
+        let start = gutter_offset(caret_line);
+        let end = start + caret_line.to_string().len();
+        number_spans.push(Span::new(start, end).color(c.text_muted));
     }
     let digits = lines.to_string().len().max(2) as f32;
     let gutter_w = 20.0 + digits * st.size * 0.6;
@@ -90,7 +144,7 @@ pub fn view(
         .sticky_left(0.0)
         .fill(surfaces.panel)
         .child(
-            rich(numbers, number_spans)
+            rich(drawn.gutter.clone(), number_spans)
                 .font(st)
                 .color(c.text_faint)
                 .align(rune::Align::End),
@@ -289,4 +343,24 @@ fn indent(s: &mut App, tab: TabId, outdent: bool) {
     q.editor.set_selection(first, last_end);
     q.editor.insert(&replaced);
     q.editor.set_selection(first, first + replaced.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case(1)]
+    #[case(9)]
+    #[case(10)]
+    #[case(100)]
+    #[case(12_345)]
+    fn gutter_offsets_name_their_line(#[case] lines: usize) {
+        let numbers = line_numbers(lines);
+        for line in [1, lines / 2 + 1, lines] {
+            let at = gutter_offset(line);
+            assert!(numbers[at..].starts_with(&line.to_string()), "{line}");
+            assert!(at == 0 || numbers[..at].ends_with('\n'), "{line}");
+        }
+    }
 }

@@ -464,6 +464,78 @@ fn the_run_button_survives_multibyte_selections(#[case] sql: &str) {
 }
 
 #[test]
+fn the_explorer_tree_is_laid_out_again_only_when_it_changes() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&dir));
+    run_all(&mut rt, tab, "CREATE TABLE users (id INTEGER PRIMARY KEY);");
+    let conn = rt.state.conns[0].id;
+    rt.update(move |s, _| crate::conns::refresh_schema(s, conn));
+    wait(&mut rt, "the tables", |s| {
+        s.conns[0].tables().is_some_and(|t| !t.is_empty())
+    });
+    let ids = |s: &App| -> Vec<String> {
+        let (nodes, _) = crate::explorer::tree(s);
+        nodes.iter().map(|n| n.id.clone()).collect()
+    };
+    let (first, version) = crate::explorer::tree(&rt.state);
+    let (again, _) = crate::explorer::tree(&rt.state);
+    assert!(std::rc::Rc::ptr_eq(&first, &again));
+
+    // Opening the table, then its description arriving.
+    let table = ids(&rt.state)
+        .into_iter()
+        .find(|id| id.ends_with("|t:main.users"))
+        .unwrap_or_else(|| panic!("the table's row in {:?}", ids(&rt.state)));
+    let row = table.clone();
+    let entry = rt.state.conns[0].tables().expect("tables")[0].clone();
+    let key = dbcrust_gui_core::schema::describe_name(&rt.state.conns[0].summary.db_type, &entry);
+    let asked = key.clone();
+    rt.update(move |s, _| {
+        s.explorer.open.insert(row);
+        crate::conns::describe(s, conn, &asked, false);
+    });
+    assert!(ids(&rt.state).contains(&format!("{table}|loading")));
+    wait(&mut rt, "the columns", |s| {
+        s.conns[0].details(&key).is_some()
+    });
+    assert!(ids(&rt.state).contains(&format!("{table}|col:id")));
+    assert_ne!(crate::explorer::tree(&rt.state).1, version);
+
+    rt.update(|s, _| s.explorer.filter.replace_text("nothing like it"));
+    assert!(ids(&rt.state).iter().any(|id| id.ends_with("|note")));
+}
+
+#[test]
+fn a_large_buffer_is_highlighted_once_per_text() {
+    let mut rt = runtime();
+    let line = "SELECT id, name, 'a note' FROM customers WHERE total > 100; -- kept\n";
+    let sql = line.repeat((1 << 20) / line.len());
+    rt.update(move |s, _| {
+        crate::tabs::open_query(s, None, None, sql);
+    });
+    let tab = rt.state.active_tab;
+    let drawn = |rt: &Runtime<App>| {
+        let q = rt.state.query(tab).expect("a query tab");
+        q.drawing.borrow().clone().expect("drawn")
+    };
+    let t0 = Instant::now();
+    rt.frame(1.0 / 60.0);
+    let first = t0.elapsed();
+    let made = drawn(&rt);
+    let t0 = Instant::now();
+    rt.frame(1.0 / 60.0);
+    eprintln!(
+        "1 MiB editor frame: first {first:?}, unchanged text {:?}",
+        t0.elapsed()
+    );
+    assert!(std::rc::Rc::ptr_eq(&made, &drawn(&rt)));
+    rt.update(move |s, _| s.query_mut(tab).expect("a query tab").editor.insert("x"));
+    rt.frame(1.0 / 60.0);
+    assert!(!std::rc::Rc::ptr_eq(&made, &drawn(&rt)));
+}
+
+#[test]
 fn the_tray_never_shows_an_address() {
     use dbcrust_gui_core::store::{RecentEntry, SessionEntry};
     let mut rt = runtime();
