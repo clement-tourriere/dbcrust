@@ -188,9 +188,10 @@ import dbcrust
 dbcrust.run_command("postgres://user:pass@localhost/mydb", "SELECT * FROM users LIMIT 5")
 dbcrust.run_cli("postgres://user:pass@localhost/mydb")     # full interactive REPL
 
-from dbcrust import PostgresClient
-client = PostgresClient(host="localhost", user="postgres", dbname="myapp")
-tables = client.list_tables()
+rows = dbcrust.quick_query("postgres://postgres@localhost/myapp", "SELECT * FROM users LIMIT 5")
+with dbcrust.connect("postgres://postgres@localhost/myapp") as conn:
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1")
 ```
 
 DBCrust for Django catches ORM performance bugs before production: N+1 queries, duplicate queries, missing `select_related` / `prefetch_related`, slow views, and index opportunities, with recommendations tied back to code locations.
