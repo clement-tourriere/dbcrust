@@ -57,15 +57,20 @@ pub struct QueryResultsWithInfo {
     /// the engine's NULL text already in `data`. Empty when the result went
     /// through column selection or EXPLAIN, which only tables display.
     pub nulls: NullMask,
+    /// The automatic row limit (`--max-rows`) cut this result: the engine had
+    /// at least one more row. Known, not guessed: the statement is run with
+    /// one row of headroom. A statement with its own `LIMIT` never sets it.
+    pub more_rows: bool,
 }
 
 impl QueryResultsWithInfo {
-    /// A result with no NULL information.
+    /// A result with no NULL information that nothing cut.
     pub fn plain(data: Vec<Vec<String>>) -> Self {
         Self {
             data,
             column_info: None,
             nulls: NullMask::default(),
+            more_rows: false,
         }
     }
 }
@@ -1715,14 +1720,31 @@ impl Database {
             let query_with_limit = self.maybe_add_limit(query);
             debug!("[database_client] Original query: {}", query);
             debug!("[database_client] Query with limit: {}", query_with_limit);
+            // When the automatic limit applied, ask for one row more: seeing
+            // it is how we know the result was cut. The extra row is dropped
+            // below, so the rows returned are exactly the limit's.
+            let auto_limit =
+                (self.default_limit > 0 && query_with_limit != query).then_some(self.default_limit);
+            let query_to_run = match auto_limit {
+                Some(limit) => {
+                    add_engine_default_limit(&self.get_database_type(), query, limit + 1)
+                }
+                None => query_with_limit,
+            };
             let DisplayRows {
-                rows: results,
+                rows: mut results,
                 nulls,
-            } = database_client
-                .execute_query_display(&query_with_limit)
-                .await?;
+            } = database_client.execute_query_display(&query_to_run).await?;
+            let mut more_rows = false;
+            if let Some(limit) = auto_limit
+                && results.len() > limit + 1
+            {
+                results.truncate(limit + 1);
+                more_rows = true;
+            }
             let mut with_info =
                 self.apply_column_selection_if_needed_with_info(results, interrupt_flag)?;
+            with_info.more_rows = more_rows;
             // Column selection rewrites the columns the mask indexes: only
             // an untouched result keeps its NULL information
             if with_info.column_info.is_none() {
@@ -2680,6 +2702,7 @@ impl Database {
             data: filtered_data,
             column_info,
             nulls: NullMask::default(),
+            more_rows: false,
         })
     }
 }

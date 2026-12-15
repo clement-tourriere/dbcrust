@@ -188,6 +188,20 @@ pub fn render_query_results(
     expanded: bool,
     nulls: &NullMask,
 ) -> String {
+    render_query_results_with_limit(data, column_info, format, expanded, nulls, false)
+}
+
+/// [`render_query_results`] for a result that an automatic row limit cut:
+/// `more_rows` says the engine had more rows than were returned. `json` and
+/// `jsonl` report it as `truncated` (the other formats show the rows only).
+pub fn render_query_results_with_limit(
+    data: &[Vec<String>],
+    column_info: Option<&ColumnFilteringInfo>,
+    format: OutputFormat,
+    expanded: bool,
+    nulls: &NullMask,
+    more_rows: bool,
+) -> String {
     match format {
         OutputFormat::Table | OutputFormat::Expanded => {
             if expanded || format == OutputFormat::Expanded {
@@ -201,8 +215,8 @@ pub fn render_query_results(
             }
         }
         OutputFormat::Csv => format_query_results_csv(data),
-        OutputFormat::Json => format_query_results_json(data, nulls),
-        OutputFormat::Jsonl => format_query_results_jsonl(data, nulls),
+        OutputFormat::Json => format_query_results_json_with_limit(data, nulls, more_rows),
+        OutputFormat::Jsonl => format_query_results_jsonl_with_limit(data, nulls, more_rows),
     }
 }
 
@@ -252,6 +266,16 @@ fn push_json_row(out: &mut String, cells: &[String], data_row: usize, nulls: &Nu
 /// data rows in the result; `truncated` is true when the row/byte guards
 /// dropped rows from `rows`.
 pub fn format_query_results_json(data: &[Vec<String>], nulls: &NullMask) -> String {
+    format_query_results_json_with_limit(data, nulls, false)
+}
+
+/// [`format_query_results_json`] with `more_rows`: the engine had rows beyond
+/// the automatic limit, which makes the result `truncated` too.
+pub fn format_query_results_json_with_limit(
+    data: &[Vec<String>],
+    nulls: &NullMask,
+    more_rows: bool,
+) -> String {
     let total_rows = data.len().saturating_sub(1);
     let mut out = String::from("{\"columns\":");
     match data.first() {
@@ -272,7 +296,7 @@ pub fn format_query_results_json(data: &[Vec<String>], nulls: &NullMask) -> Stri
         out.push_str(&row_buf);
         emitted += 1;
     }
-    let truncated = emitted < total_rows;
+    let truncated = emitted < total_rows || more_rows;
     out.push_str(&format!(
         "],\"row_count\":{total_rows},\"truncated\":{truncated}}}"
     ));
@@ -285,6 +309,16 @@ pub fn format_query_results_json(data: &[Vec<String>], nulls: &NullMask) -> Stri
 /// `{"_truncated":true,"_row_count":n}` so consumers can detect it. A SQL
 /// NULL (per `nulls`) is the JSON `null`.
 pub fn format_query_results_jsonl(data: &[Vec<String>], nulls: &NullMask) -> String {
+    format_query_results_jsonl_with_limit(data, nulls, false)
+}
+
+/// [`format_query_results_jsonl`] with `more_rows`: the engine had rows beyond
+/// the automatic limit, which ends the stream with the truncation line too.
+pub fn format_query_results_jsonl_with_limit(
+    data: &[Vec<String>],
+    nulls: &NullMask,
+    more_rows: bool,
+) -> String {
     let Some(header) = data.first() else {
         return String::new();
     };
@@ -309,7 +343,7 @@ pub fn format_query_results_jsonl(data: &[Vec<String>], nulls: &NullMask) -> Str
         }
         lines.push(line);
     }
-    if lines.len() < total_rows {
+    if lines.len() < total_rows || (more_rows && total_rows > 0) {
         lines.push(format!(
             "{{\"_truncated\":true,\"_row_count\":{total_rows}}}"
         ));
@@ -1737,6 +1771,57 @@ mod tests {
                 .collect(),
         }
         .into_display(null_text)
+    }
+
+    /// `more_rows` (the engine had rows past the automatic limit) is what
+    /// `truncated` means for json and jsonl; the other formats ignore it.
+    #[test]
+    fn more_rows_past_the_limit_is_truncated_in_json_and_jsonl() {
+        let data = rows(&[&["a"], &["1"], &["2"]]);
+        assert_eq!(
+            render_query_results_with_limit(
+                &data,
+                None,
+                OutputFormat::Json,
+                false,
+                &NO_NULLS,
+                true
+            ),
+            r#"{"columns":["a"],"rows":[["1"],["2"]],"row_count":2,"truncated":true}"#
+        );
+        assert_eq!(
+            render_query_results_with_limit(
+                &data,
+                None,
+                OutputFormat::Json,
+                false,
+                &NO_NULLS,
+                false
+            ),
+            r#"{"columns":["a"],"rows":[["1"],["2"]],"row_count":2,"truncated":false}"#
+        );
+        assert_eq!(
+            render_query_results_with_limit(
+                &data,
+                None,
+                OutputFormat::Jsonl,
+                false,
+                &NO_NULLS,
+                true
+            ),
+            "{\"a\":\"1\"}\n{\"a\":\"2\"}\n{\"_truncated\":true,\"_row_count\":2}"
+        );
+        for format in [
+            OutputFormat::Table,
+            OutputFormat::Csv,
+            OutputFormat::Expanded,
+        ] {
+            assert_eq!(
+                render_query_results_with_limit(&data, None, format, false, &NO_NULLS, true),
+                render_query_results(&data, None, format, false, &NO_NULLS),
+                "{format:?}"
+            );
+        }
     }
 
     #[test]

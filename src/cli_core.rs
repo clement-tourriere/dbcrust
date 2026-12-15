@@ -1891,12 +1891,13 @@ impl CliCore {
                         // One-shot output is printed plain: the pager must
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
-                        let output = crate::format::render_query_results(
+                        let output = crate::format::render_query_results_with_limit(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
                             database.output_format(),
                             database.is_expanded_display(),
                             &results_with_info.nulls,
+                            results_with_info.more_rows,
                         );
                         self.emit_stdout(&output);
                     }
@@ -3543,6 +3544,58 @@ mod tests {
         let code = core.handle_command_mode(&args).await.unwrap();
         let captured = core.captured.lock().unwrap().take().unwrap();
         (code, captured)
+    }
+
+    /// With `--max-rows` reached and more rows behind it, json says
+    /// `truncated: true` and still returns exactly `max-rows` rows; a result
+    /// with exactly that many rows, or the user's own LIMIT, is not truncated.
+    #[tokio::test]
+    async fn test_max_rows_marks_the_result_truncated_only_when_rows_were_cut() {
+        let run = |query: &'static str, limit: usize| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("rows.db");
+            std::fs::File::create(&db_path).unwrap();
+            let url = format!("sqlite://{}", db_path.display());
+            let mut core = CliCore::new();
+            core.run_overrides.format = crate::cli::OutputFormat::Json;
+            core.run_overrides.max_rows = Some(limit);
+            let setup = one_shot_args(
+                &url,
+                vec!["CREATE TABLE n(i int); INSERT INTO n VALUES (1),(2),(3),(4),(5);".into()],
+            );
+            core.handle_database_connection(&setup).await.unwrap();
+            assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec![query.to_string()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            serde_json::from_str::<serde_json::Value>(&out.stdout[0]).unwrap()
+        };
+
+        // 5 rows, limit 3: cut
+        let v = run("SELECT i FROM n ORDER BY i", 3).await;
+        assert_eq!(v["rows"], serde_json::json!([["1"], ["2"], ["3"]]));
+        assert_eq!(v["row_count"], 3);
+        assert_eq!(v["truncated"], true);
+        // exactly the limit: nothing behind it
+        let v = run("SELECT i FROM n ORDER BY i", 5).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+        // under the limit
+        let v = run("SELECT i FROM n ORDER BY i", 100).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+        // the user's own LIMIT is not the automatic one
+        let v = run("SELECT i FROM n ORDER BY i LIMIT 2", 100).await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], false);
+        let v = run("SELECT i FROM n ORDER BY i LIMIT 4", 3).await;
+        assert_eq!(v["row_count"], 4);
+        assert_eq!(v["truncated"], false);
+        // the limit disabled
+        let v = run("SELECT i FROM n ORDER BY i", 0).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
     }
 
     /// `-o json` and `-o jsonl` write a SQL NULL as `null`, for every
