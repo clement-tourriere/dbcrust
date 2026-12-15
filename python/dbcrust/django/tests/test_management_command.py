@@ -487,7 +487,7 @@ class TestManagementCommand(unittest.TestCase):
         self.assertEqual(args, expected)
     
     def test_build_command_args_with_debug(self):
-        """Test building command arguments with debug flag."""
+        """--debug is the command's own switch: the binary refuses that flag."""
         options = {
             'debug': True,
             'dbcrust_args': [],
@@ -495,8 +495,8 @@ class TestManagementCommand(unittest.TestCase):
         
         args = self.command._build_command_args('/usr/local/bin/dbcrust', 'postgres://localhost/test', options)
         
-        expected = ['/usr/local/bin/dbcrust', '--debug', 'postgres://localhost/test']
-        self.assertEqual(args, expected)
+        self.assertNotIn('--debug', args)
+        self.assertEqual(args, ['/usr/local/bin/dbcrust', 'postgres://localhost/test'])
     
     def test_build_command_args_with_extra_args(self):
         """Test building command arguments with extra DBCrust args."""

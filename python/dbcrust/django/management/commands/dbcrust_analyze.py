@@ -5,8 +5,6 @@ This command allows you to see complete analysis results without truncation.
 """
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
-import logging
 
 
 class Command(BaseCommand):
@@ -31,7 +29,7 @@ class Command(BaseCommand):
         parser.add_argument(
             '--all-issues',
             action='store_true',
-            help='Show all detected issues without limit'
+            help='Show every detected issue instead of the first 10'
         )
         parser.add_argument(
             '--verbose',
@@ -48,25 +46,77 @@ class Command(BaseCommand):
         self.stdout.write('🔍 DBCrust Performance Analysis')
         self.stdout.write('=' * 50)
 
-        if options['model_query']:
+        if options['query']:
+            self._analyze_raw_query(options['query'], options)
+        elif options['model_query']:
             self._analyze_model_query(options['model_query'], options)
         elif options['code_file']:
             self._analyze_code_file(options['code_file'], options)
         else:
             self._show_usage_examples()
 
+    @staticmethod
+    def _model_namespace():
+        """Names an ORM expression can use: every installed model by its class
+        name, and the usual query helpers (``Q``, ``F``, ``Count``, ...)."""
+        from django.apps import apps
+        from django.db import models
+
+        namespace = {
+            name: getattr(models, name)
+            for name in (
+                'Q', 'F', 'Count', 'Sum', 'Avg', 'Max', 'Min', 'Prefetch', 'Value',
+                'Case', 'When', 'Exists', 'OuterRef', 'Subquery',
+            )
+            if hasattr(models, name)
+        }
+        for model in apps.get_models():
+            namespace.setdefault(model.__name__, model)
+        return namespace
+
     def _analyze_model_query(self, query_code, options):
-        """Analyze a Django ORM query string."""
+        """Analyze a Django ORM expression such as ``User.objects.all()``."""
         self.stdout.write(f'\n📊 Analyzing query: {query_code}')
         self.stdout.write('-' * 30)
 
         try:
+            from django.db.models import QuerySet
+
+            from dbcrust.django import analyzer
+
+            namespace = self._model_namespace()
+            with analyzer.analyze() as analysis:
+                try:
+                    value = eval(query_code, {'__builtins__': __builtins__}, namespace)
+                    if isinstance(value, QuerySet):
+                        # Querysets are lazy: nothing runs until they are read
+                        list(value)
+                except Exception as e:
+                    self.stdout.write(f'❌ Query execution failed: {e}')
+                    return
+
+            results = analysis.get_results()
+            self._display_results(results, options)
+
+        except Exception as e:
+            self.stdout.write(f'❌ Analysis failed: {e}')
+
+    def _analyze_raw_query(self, sql, options):
+        """Analyze one raw SQL statement run through Django's connection."""
+        self.stdout.write(f'\n📊 Analyzing SQL: {sql}')
+        self.stdout.write('-' * 30)
+
+        try:
+            from django.db import connection
+
             from dbcrust.django import analyzer
 
             with analyzer.analyze() as analysis:
-                # Execute the query code safely
                 try:
-                    exec(f"result = {query_code}")
+                    with connection.cursor() as cursor:
+                        cursor.execute(sql)
+                        if cursor.description:
+                            cursor.fetchall()
                 except Exception as e:
                     self.stdout.write(f'❌ Query execution failed: {e}')
                     return
@@ -93,11 +143,16 @@ class Command(BaseCommand):
                 return
 
             self.stdout.write(f'🔍 Found {len(issues)} potential issues:')
-            for i, issue in enumerate(issues, 1):
+            max_issues = len(issues) if options['all_issues'] else 10
+            for i, issue in enumerate(issues[:max_issues], 1):
                 self.stdout.write(f'\n{i}. {issue.issue_type}')
                 self.stdout.write(f'   Line {issue.line_number}: {issue.description}')
                 if options['verbose'] and hasattr(issue, 'recommendation'):
                     self.stdout.write(f'   💡 {issue.recommendation}')
+
+            remaining = len(issues) - max_issues
+            if remaining > 0:
+                self.stdout.write(f'\n... and {remaining} more issues (use --all-issues to see all)')
 
         except ImportError:
             self.stdout.write('❌ Code analysis not available (requires ENABLE_CODE_ANALYSIS=True)')
@@ -188,6 +243,8 @@ class Command(BaseCommand):
         examples = [
             ('Analyze a simple query:',
              'python manage.py dbcrust_analyze --model-query "User.objects.all()"'),
+            ('Analyze a raw SQL statement:',
+             'python manage.py dbcrust_analyze --query "SELECT * FROM auth_user"'),
             ('Analyze with joins:',
              'python manage.py dbcrust_analyze --model-query "Book.objects.select_related(\'author\')"'),
             ('Show all issues:',
