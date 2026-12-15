@@ -100,6 +100,7 @@ export default defineConfig({
             { label: 'Backslash Commands', slug: 'reference/backslash-commands' },
             { label: 'URL Schemes', slug: 'reference/url-schemes' },
             { label: 'Configuration Reference', slug: 'reference/configuration-reference' },
+            { label: 'Stability', slug: 'reference/stability' },
           ],
         },
       ],
