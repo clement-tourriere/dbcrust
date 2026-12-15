@@ -1,3 +1,18 @@
+## v0.40.0 (2026-12-15)
+
+### Feat
+
+- **gui**: signed and notarized macOS app on GitHub Releases (#44)
+- **gui**: rebuild the desktop app on Rune, with a tray on macOS, Windows and Linux (#35)
+- **agents**: publish an installable DBCrust Agent Skill (#34)
+
+### Fix
+
+- **ai**: reduce URLs in provider errors to scheme, host and port (#22)
+- **ai**: resolve provider, model and key in one place (#21)
+- **ai**: never run or replay truncated tool calls (#20)
+- **deps**: bump serde_json from 1.0.151 to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) (#28)
+
 ## v0.39.3 (2026-12-01)
 
 ### Fix
