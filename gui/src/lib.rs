@@ -33,6 +33,10 @@ pub mod widgets;
 pub mod writes;
 
 #[cfg(test)]
+mod editor_tests;
+#[cfg(test)]
+mod test_util;
+#[cfg(test)]
 mod tests;
 
 use app::App;
