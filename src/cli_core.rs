@@ -414,13 +414,18 @@ impl CliCore {
     /// (`{"error":{"code":…,"message":…}}`) when the output format is
     /// json/jsonl, plain text otherwise.
     fn emit_one_shot_error(&self, code: &str, message: &str) {
+        eprintln!("{}", self.one_shot_error_text(code, message));
+    }
+
+    /// What [`Self::emit_one_shot_error`] prints: a `{"error": …}` object under
+    /// `-o json|jsonl`, the plain (redacted) message otherwise.
+    fn one_shot_error_text(&self, code: &str, message: &str) -> String {
         let message = &redact_text(message);
         match self.run_overrides.format {
             crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
-                let error = serde_json::json!({"error": {"code": code, "message": message}});
-                eprintln!("{error}");
+                serde_json::json!({"error": {"code": code, "message": message}}).to_string()
             }
-            _ => eprintln!("{message}"),
+            _ => message.to_string(),
         }
     }
 
@@ -1983,6 +1988,11 @@ impl CliCore {
         last_script: &mut String,
         prompt: &mut DbPrompt,
     ) -> Result<(), CliError> {
+        // A Ctrl-C'd query leaves the process-wide flag set; connecting to
+        // libSQL or Redis polls it and would fail at once. A Ctrl-C during the
+        // switch itself sets it again and is still honoured.
+        crate::database::interrupt_flag().store(false, std::sync::atomic::Ordering::SeqCst);
+
         // `--read-only` is published process-wide at startup, before any driver
         // is built, so the candidate is hardened while connecting; a stricter
         // state of the live connection is carried over on top of it
@@ -1995,6 +2005,9 @@ impl CliCore {
         if was_read_only {
             candidate.set_read_only(true);
         }
+        // The user's display toggles (`\x`, `\e`, `\ev`, `\cs`, …) belong to the
+        // session at the keyboard, not to one connection
+        candidate.carry_display_state_from(&db_arc.lock().unwrap());
 
         let username = candidate.get_username().to_string();
         let db_name = candidate.get_current_db();
@@ -2083,13 +2096,15 @@ impl CliCore {
                 CommandModeOutcome::Success
             }
             Ok(CommandResult::Error(error)) => {
-                eprintln!("Command error: {error}");
                 // A switch that did not happen (unknown session) must stop the
                 // run like one that failed: the next source would otherwise
-                // run on the wrong database
+                // run on the wrong database, and a JSON consumer gets the same
+                // connection_error object
                 if is_session_switch {
+                    self.emit_one_shot_error("connection_error", &error);
                     CommandModeOutcome::Stop
                 } else {
+                    eprintln!("Command error: {error}");
                     CommandModeOutcome::Failed
                 }
             }
@@ -2176,6 +2191,26 @@ impl CliCore {
                 )
             }
         }
+    }
+
+    /// After `\s <name>`: history and completion belong to the connection, so
+    /// reopen them for the new one. This run's commands are flushed to the old
+    /// history file first; otherwise they would be missing when the new history
+    /// is the same file (switching to the same connection again) and
+    /// reachable only after the next sync.
+    fn reopen_for_switched_connection(
+        &self,
+        mut line_editor: reedline::Reedline,
+        db_arc: &Arc<Mutex<Database>>,
+        config_arc: &Arc<Mutex<DbCrustConfig>>,
+        full_line_buffer: &Arc<Mutex<Option<String>>>,
+    ) -> reedline::Reedline {
+        if let Err(e) = line_editor.sync_history() {
+            debug!("Could not flush the history before switching: {e}");
+        }
+        line_editor
+            .with_history(self.build_history(db_arc))
+            .with_completer(self.build_completer(db_arc, config_arc, full_line_buffer))
     }
 
     /// The SQL completer over the database `db_arc` currently holds (a fresh
@@ -2416,15 +2451,12 @@ impl CliCore {
                         {
                             Ok(InteractiveOutcome::Exit) => break,
                             Ok(InteractiveOutcome::Switched) => {
-                                // History and completion belong to the
-                                // connection: reopen them for the new one
-                                line_editor = line_editor
-                                    .with_history(self.build_history(&db_arc))
-                                    .with_completer(self.build_completer(
-                                        &db_arc,
-                                        &config_arc,
-                                        &full_line_buffer,
-                                    ));
+                                line_editor = self.reopen_for_switched_connection(
+                                    line_editor,
+                                    &db_arc,
+                                    &config_arc,
+                                    &full_line_buffer,
+                                );
                             }
                             Ok(InteractiveOutcome::Continue) => {}
                             Err(e) => {
@@ -2476,11 +2508,13 @@ impl CliCore {
                                 Err(e) => {
                                     eprintln!("Error executing named query: {e}");
                                 }
-                                Ok(
-                                    CommandResult::Exit
-                                    | CommandResult::Continue
-                                    | CommandResult::ConnectSession(_),
-                                ) => {}
+                                Ok(CommandResult::Exit | CommandResult::Continue) => {}
+                                // A named query only runs SQL and never answers
+                                // with a switch; if that ever changes it must
+                                // not be dropped silently
+                                Ok(CommandResult::ConnectSession(_)) => {
+                                    eprintln!("Named query error: unexpected session switch");
+                                }
                             }
                             continue;
                         }
@@ -4070,6 +4104,231 @@ mod tests {
         // "check_migration" should NOT match "check"
         let result = resolve_named_query("check_migration arg1", &config, None, None);
         assert_eq!(result, None);
+    }
+
+    // -- session switch: display state, interrupt flag, interactive outcome --
+
+    use reedline::Prompt as _;
+
+    fn rendered(prompt: &DbPrompt) -> String {
+        prompt.render_prompt_left().into_owned()
+    }
+
+    /// The user's runtime toggles survive a switch; a Ctrl-C'd query's leftover
+    /// interrupt flag does not make the switch fail.
+    #[tokio::test]
+    async fn test_switch_keeps_display_toggles_and_clears_a_stale_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-toggles", dir.path());
+        let mut core = CliCore::new();
+        sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+        let url_a = format!("sqlite://{}", dir.path().join("a.db").display());
+        core.handle_database_connection(&one_shot_args(&url_a, vec![]))
+            .await
+            .unwrap();
+        {
+            let db = core.database.as_mut().unwrap();
+            db.toggle_expanded_display();
+            db.toggle_explain_mode();
+            db.toggle_column_select_mode();
+            db.set_output_format(crate::cli::OutputFormat::Json);
+        }
+        // The flag of this thread (the process-wide one is shared by the
+        // parallel tests): a Ctrl-C'd query leaves it set
+        let flag = Arc::new(AtomicBool::new(true));
+        crate::database::set_thread_interrupt_flag(Some(flag.clone()));
+
+        let db_arc = Arc::new(Mutex::new(core.database.take().unwrap()));
+        let mut script = String::from("SELECT 1");
+        let mut prompt = DbPrompt::new("u".into(), "a".into());
+        let switched = core
+            .switch_session(&session, &db_arc, &mut script, &mut prompt)
+            .await;
+        crate::database::set_thread_interrupt_flag(None);
+        switched.unwrap();
+
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        let db = db_arc.lock().unwrap();
+        assert!(db.is_expanded_display());
+        assert!(db.is_explain_mode());
+        assert!(db.is_column_select_mode());
+        assert_eq!(db.output_format(), crate::cli::OutputFormat::Json);
+        assert!(db.get_current_db().ends_with("b.db") || db.get_current_db().contains('b'));
+    }
+
+    /// The interactive `\s <name>` end to end as far as no terminal is needed:
+    /// the outcome is `Switched`, the pending script and AI state are gone, the
+    /// prompt names the new database, the shared config carries the recent
+    /// connection, and the rebuilt history/completer belong to the new
+    /// connection and still hold this run's commands.
+    #[tokio::test]
+    async fn test_interactive_switch_rebuilds_everything_tied_to_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-repl", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        let url_b = sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+        core.handle_database_connection(&one_shot_args(&url_a, vec![]))
+            .await
+            .unwrap();
+        let db_arc = Arc::new(Mutex::new(core.database.take().unwrap()));
+        let config_arc = Arc::new(Mutex::new(core.config.clone()));
+        let full_line_buffer = Arc::new(Mutex::new(None::<String>));
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let (user, db_name) = {
+            let db = db_arc.lock().unwrap();
+            (db.get_username().to_string(), db.get_current_db())
+        };
+        let mut prompt = DbPrompt::new(user, db_name);
+        let before = rendered(&prompt);
+        let mut script = String::from("SELECT pending");
+        #[cfg(feature = "ai")]
+        {
+            core.ai_conversation
+                .add_exchange("how many orders", "SELECT count(*) FROM orders");
+            core.agentic_conversation
+                .add_exchange("why slow", "because");
+        }
+
+        // The history of a, with a command typed in this run
+        let history_a = core.build_history(&db_arc);
+        let mut editor = reedline::Reedline::create().with_history(history_a);
+        editor
+            .history_mut()
+            .save(reedline::HistoryItem::from_command_line(
+                "SELECT typed_before_the_switch",
+            ))
+            .unwrap();
+
+        let outcome = core
+            .execute_backslash_command_interactive(
+                &format!("\\s {session}"),
+                &db_arc,
+                &config_arc,
+                &mut script,
+                &interrupt,
+                &mut prompt,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, InteractiveOutcome::Switched);
+        assert!(
+            script.is_empty(),
+            "the pending script belongs to the old connection"
+        );
+        assert_ne!(rendered(&prompt), before);
+        #[cfg(feature = "ai")]
+        assert!(core.ai_conversation.is_empty() && core.agentic_conversation.is_empty());
+        let b_path = dir.path().join("b.db").display().to_string();
+        assert!(
+            config_arc
+                .lock()
+                .unwrap()
+                .get_recent_connections()
+                .iter()
+                .any(|r| r.connection_url.contains(&b_path)),
+            "the shared config got the recent connection back"
+        );
+        assert!(url_b.contains(&b_path));
+
+        // Rebuild: the new history is the new connection's, the completer is a
+        // fresh one, and nothing typed so far is lost
+        let mut editor =
+            core.reopen_for_switched_connection(editor, &db_arc, &config_arc, &full_line_buffer);
+        let _ = &mut editor;
+        // a's history file kept the command typed before the switch
+        let mut again = reedline::Reedline::create().with_history({
+            let a_core_db = {
+                let mut other = CliCore::new();
+                other
+                    .handle_database_connection(&one_shot_args(&url_a, vec![]))
+                    .await
+                    .unwrap();
+                Arc::new(Mutex::new(other.database.take().unwrap()))
+            };
+            core.build_history(&a_core_db)
+        });
+        let items = again
+            .history_mut()
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Backward,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.command_line == "SELECT typed_before_the_switch"),
+            "the old connection's history was flushed before it was replaced"
+        );
+        // ...and the new editor serves b's own (empty) history
+        let b_items = editor
+            .history_mut()
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Backward,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            !b_items
+                .iter()
+                .any(|i| i.command_line == "SELECT typed_before_the_switch")
+        );
+    }
+
+    /// Switching to the connection that is already open reopens the same
+    /// history file: this run's commands must still be there afterwards.
+    #[tokio::test]
+    async fn test_switch_to_the_same_connection_keeps_this_runs_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-same", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", Some(&session)).await;
+        core.handle_database_connection(&one_shot_args(&url_a, vec![]))
+            .await
+            .unwrap();
+        let db_arc = Arc::new(Mutex::new(core.database.take().unwrap()));
+        let config_arc = Arc::new(Mutex::new(core.config.clone()));
+        let full_line_buffer = Arc::new(Mutex::new(None::<String>));
+
+        let mut editor = reedline::Reedline::create().with_history(core.build_history(&db_arc));
+        editor
+            .history_mut()
+            .save(reedline::HistoryItem::from_command_line(
+                "SELECT still_reachable_after_the_switch",
+            ))
+            .unwrap();
+        let mut editor =
+            core.reopen_for_switched_connection(editor, &db_arc, &config_arc, &full_line_buffer);
+        let items = editor
+            .history_mut()
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Backward,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.command_line == "SELECT still_reachable_after_the_switch"),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn test_one_shot_error_is_a_json_object_under_json_formats() {
+        let mut core = CliCore::new();
+        core.run_overrides.format = crate::cli::OutputFormat::Jsonl;
+        let text = core.one_shot_error_text("connection_error", "Session 'x' not found.");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["error"]["code"], "connection_error");
+        assert_eq!(value["error"]["message"], "Session 'x' not found.");
+        core.run_overrides.format = crate::cli::OutputFormat::Table;
+        assert_eq!(
+            core.one_shot_error_text("connection_error", "Session 'x' not found."),
+            "Session 'x' not found."
+        );
     }
 
     #[test]

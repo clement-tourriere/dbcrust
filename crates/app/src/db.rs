@@ -2045,6 +2045,24 @@ impl Database {
         });
     }
 
+    /// Take over the display toggles of the connection this one replaces
+    /// (`\x`, `\e`, `\ev`, `\cs`, the output format, the row limit, autocomplete
+    /// and the column views): they are the user's, not the connection's.
+    /// `--read-only` is handled by the caller.
+    pub fn carry_display_state_from(&mut self, previous: &Database) {
+        self.expanded_display = previous.expanded_display;
+        self.output_format = previous.output_format;
+        self.explain_mode = previous.explain_mode;
+        self.explain_tui_mode = previous.explain_tui_mode;
+        self.column_select_mode = previous.column_select_mode;
+        self.column_selection_threshold = previous.column_selection_threshold;
+        self.column_selection_default_all = previous.column_selection_default_all;
+        self.column_views = previous.column_views.clone();
+        self.last_view_key = previous.last_view_key.clone();
+        self.default_limit = previous.default_limit;
+        self.autocomplete_enabled = previous.autocomplete_enabled;
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
