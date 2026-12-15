@@ -463,6 +463,57 @@ fn the_run_button_survives_multibyte_selections(#[case] sql: &str) {
     });
 }
 
+#[test]
+fn the_tray_never_shows_an_address() {
+    use dbcrust_gui_core::store::{RecentEntry, SessionEntry};
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.home.sessions = ["shop@db.example.com", "shop@staging.example.com", "Prod"]
+            .map(|name| SessionEntry {
+                name: name.into(),
+                target: "app@db.example.com:5432/shop".into(),
+                db_type: dbcrust_gui_core::DatabaseType::PostgreSQL,
+                user: "app".into(),
+                database: "shop".into(),
+            })
+            .into();
+        let url = "postgres://app:se%2Fcret@db.example.com";
+        s.home.recents = vec![RecentEntry {
+            display_name: "app@db.example.com".into(),
+            url: url.into(),
+            db_type: dbcrust_gui_core::DatabaseType::PostgreSQL,
+            timestamp: Default::default(),
+            connection: dbcrust_gui_core::dbcrust_app::config::RecentConnection {
+                connection_url: url.into(),
+                display_name: "app@db.example.com".into(),
+                timestamp: Default::default(),
+                database_type: dbcrust_gui_core::DatabaseType::PostgreSQL,
+                success: true,
+                options: Default::default(),
+            },
+        }];
+    });
+    let shown = format!(
+        "{:?}",
+        crate::tray::model::build_menu(&crate::tray::snapshot(&rt.state))
+    );
+    let labels: Vec<&str> = shown
+        .split("label: \"")
+        .skip(1)
+        .filter_map(|part| part.split('"').next())
+        .collect();
+    assert!(
+        labels.contains(&"Prod") && labels.contains(&"shop (2)"),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .all(|l| !l.contains('@') && !l.contains("example.com") && !l.contains("cret")),
+        "{labels:?}"
+    );
+}
+
 mod window {
     use super::*;
     use crate::dialogs::{Confirm, ConfirmAction, Dialog};

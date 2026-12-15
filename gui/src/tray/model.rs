@@ -284,46 +284,84 @@ pub fn recent_key(url: &str) -> u64 {
 
 /// What a connection is called in the menu: the saved session's name, else
 /// the database (a file's base name), else the engine. Never a URL, a host
-/// or a user.
+/// or a user, so a session named like one (DBCrust suggests `db@host`) is
+/// shown by its database.
 pub fn safe_label(session_name: Option<&str>, database: &str, engine: &str) -> String {
-    if let Some(name) = session_name.map(str::trim).filter(|n| !n.is_empty()) {
+    if let Some(name) = session_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !is_address(n))
+    {
         return name.to_string();
     }
     let database = database.split(['?', '#']).next().unwrap_or_default().trim();
-    let base = database
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default();
+    let base = base_name(database);
     // Anything that still reads like part of an address is not a name.
-    if base.is_empty() || base.contains('@') || database.contains("://") {
+    if base.is_empty() || database.contains("://") || is_address(base) {
         engine.to_string()
     } else {
         base.to_string()
     }
 }
 
+/// Does `name` read like an address: a URL, `user@host`, `host:port`, an IP
+/// or a dotted host name?
+fn is_address(name: &str) -> bool {
+    const FILE_EXTENSIONS: &[&str] = &[
+        "csv", "db", "ddb", "duckdb", "gz", "json", "jsonl", "ndjson", "parquet", "sql", "sqlite",
+        "sqlite3", "tsv",
+    ];
+    if name.contains('@') || name.contains("://") || name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let has_port = name.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+    });
+    let dotted_host = name.rsplit_once('.').is_some_and(|(_, last)| {
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && last.len() >= 2
+            && last.chars().all(|c| c.is_ascii_alphabetic())
+            && !FILE_EXTENSIONS.iter().any(|e| last.eq_ignore_ascii_case(e))
+    });
+    has_port || dotted_host
+}
+
+fn base_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+}
+
 /// The database a stored URL names (its path, never its authority), for
-/// [`safe_label`]. An S3 bucket is the authority, and a name.
+/// [`safe_label`]. An S3 bucket is the authority, and a name. The URL is cut
+/// before anything is decoded: an encoded `/` in a password stays there.
 pub fn url_database(url: &str) -> String {
     let url = url.split(" # ").next().unwrap_or(url).trim();
     let url = url.split(['?', '#']).next().unwrap_or_default();
-    let (scheme, rest) = match url.split_once("://") {
-        Some((scheme, rest)) => (scheme, rest),
-        // A bare file path.
-        None => ("file", url),
-    };
-    let rest = percent_decode(rest);
-    let rest = rest.trim_end_matches('/');
-    match rest.split_once('/') {
-        Some((bucket, _)) if scheme == "s3" => bucket
-            .rsplit_once('@')
-            .map_or(bucket, |(_, b)| b)
-            .to_string(),
-        Some((_, path)) => path.rsplit('/').next().unwrap_or_default().to_string(),
-        None if scheme == "s3" => rest.rsplit_once('@').map_or(rest, |(_, b)| b).to_string(),
-        None => String::new(),
+    let (scheme, rest) = url.split_once("://").unwrap_or(("file", url));
+    if matches!(
+        scheme,
+        "file" | "sqlite" | "duckdb" | "parquet" | "csv" | "json"
+    ) {
+        let path = percent_decode(rest);
+        let name = base_name(&path);
+        return if name == ":memory:" {
+            String::new()
+        } else {
+            name.to_string()
+        };
     }
+    // Past the credentials, whatever they hold.
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+    let rest = rest.trim_end_matches('/');
+    let name = match rest.split_once('/') {
+        Some((bucket, _)) if scheme == "s3" => bucket,
+        Some((_, path)) => path.rsplit('/').next().unwrap_or_default(),
+        None if scheme == "s3" => rest,
+        None => "",
+    };
+    percent_decode(name)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -391,6 +429,8 @@ pub struct TrayConnection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraySession {
     pub name: String,
+    /// What the menu shows: [`safe_label`], never an address.
+    pub label: String,
     /// A live connection was opened from it.
     pub open: bool,
 }
@@ -499,6 +539,20 @@ fn connect_menu(snapshot: &TraySnapshot) -> MenuEntry {
     sessions.dedup_by(|a, b| a.name == b.name);
     let mut cut = sessions.len() > MAX_SESSIONS;
     sessions.truncate(MAX_SESSIONS);
+    // Two sessions can be left with the same label: number the later ones.
+    let mut labels: std::collections::HashMap<&str, usize> = Default::default();
+    let sessions: Vec<(&TraySession, String)> = sessions
+        .into_iter()
+        .map(|s| {
+            let n = labels.entry(s.label.as_str()).or_default();
+            *n += 1;
+            let label = match *n {
+                1 => shorten(&s.label),
+                n => format!("{} ({n})", shorten(&s.label)),
+            };
+            (s, label)
+        })
+        .collect();
 
     let saved: HashSet<String> = snapshot
         .sessions
@@ -521,9 +575,9 @@ fn connect_menu(snapshot: &TraySnapshot) -> MenuEntry {
     let mut items = Vec::new();
     if !sessions.is_empty() {
         items.push(MenuEntry::Label("Saved".into()));
-        items.extend(sessions.into_iter().map(|s| MenuEntry::Action {
+        items.extend(sessions.into_iter().map(|(s, label)| MenuEntry::Action {
             command: TrayCommand::ConnectSession(s.name.clone()),
-            label: shorten(&s.name),
+            label,
             enabled: true,
             checked: s.open,
         }));
@@ -606,6 +660,7 @@ mod tests {
     fn session(name: &str) -> TraySession {
         TraySession {
             name: name.into(),
+            label: name.into(),
             open: false,
         }
     }
@@ -822,6 +877,13 @@ mod tests {
     #[case(None, "", "SQLite")]
     #[case(None, "app@db.internal", "SQLite")]
     #[case(None, "postgres://db.internal/shop", "SQLite")]
+    #[case(Some("shop@db.example.com"), "shop", "shop")]
+    #[case(Some("db.example.com"), "", "SQLite")]
+    #[case(Some("10.0.0.5"), "shop", "shop")]
+    #[case(Some("dbhost:5432"), "", "SQLite")]
+    #[case(Some("sales.parquet"), "", "sales.parquet")]
+    #[case(Some("shop (vault)"), "", "shop (vault)")]
+    #[case(None, "db.example.com", "SQLite")]
     fn labels_are_names(
         #[case] session: Option<&str>,
         #[case] database: &str,
@@ -841,6 +903,13 @@ mod tests {
     #[case("s3://KEY@bucket/prefix", "bucket")]
     #[case("s3://bucket", "bucket")]
     #[case("duckdb://:memory:", "")]
+    #[case("postgres://app:se%2Fcret@db.internal", "")]
+    #[case("postgres://app:se/cret@db.internal/shop", "shop")]
+    #[case("s3://KEY:se/cret@bucket/prefix", "bucket")]
+    #[case("shop.db", "shop.db")]
+    #[case("data/shop.db", "shop.db")]
+    #[case("C:\\data\\shop.db", "shop.db")]
+    #[case("sqlite://shop.db", "shop.db")]
     fn url_database_is_the_path(#[case] url: &str, #[case] expected: &str) {
         assert_eq!(url_database(url), expected);
     }
@@ -993,6 +1062,7 @@ mod tests {
             .collect();
         sessions.push(TraySession {
             name: "Alpha".into(),
+            label: "Alpha".into(),
             open: true,
         });
         sessions.push(session("beta"));

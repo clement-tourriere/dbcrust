@@ -126,6 +126,7 @@ pub fn snapshot(s: &App) -> TraySnapshot {
             .iter()
             .map(|x| TraySession {
                 name: x.name.clone(),
+                label: model::safe_label(Some(&x.name), &x.database, x.db_type.display_name()),
                 open: open(&x.name),
             })
             .collect(),
