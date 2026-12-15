@@ -44,7 +44,7 @@ chrono = { workspace = true }
 
 [features]
 default = []
-# The opt-in DuckDB engine (a C++ build, +20 MB): `cargo build -p dbcrust-gui --features duckdb`
+# The opt-in DuckDB engine (a C++ build, +20 MB): `cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --features duckdb`
 duckdb = ["dbcrust-drivers/duckdb"]
 
 [dev-dependencies]

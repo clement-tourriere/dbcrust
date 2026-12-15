@@ -1,6 +1,8 @@
 /target
 # `maturin sdist` runs `cargo package --list` in the vendored crate
 /third_party/tiberius/target
+# The desktop app is its own workspace
+/gui/target
 .cargo/*
 !.cargo/audit.toml
 dist/

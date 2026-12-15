@@ -21,6 +21,11 @@ local linters = new Mapping<String, Step> {
         // Same flags as CI (ci.yml); structural allows live in Cargo.toml [workspace.lints.clippy]
         check = "cargo clippy --all-targets -- -D warnings"
     }
+    // gui/ is its own workspace, which the root clippy above does not reach
+    ["cargo-clippy-gui"] {
+        glob = "gui/**/*.rs"
+        check = "cargo clippy --manifest-path gui/Cargo.toml -p dbcrust-gui -p dbcrust-gui-core --all-targets --no-deps -- -D warnings"
+    }
     ["ruff"] {
         glob = "python/**/*.py"
         // Same rule selection as CI (ci.yml "ruff (errors only)")

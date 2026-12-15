@@ -7,9 +7,14 @@ revision in `gui/Cargo.toml`) on top of the shared DBCrust crates the CLI is bui
 never depends on the CLI crate (`dbcrust`: REPL, `inquire`, TUIs, broker): logic both front
 ends need belongs in those crates.
 
+`gui/` is its own Cargo workspace (`gui/Cargo.toml`, `gui/Cargo.lock`, `gui/target/`), so that
+CLI builds and installs never fetch Rune: from the repository root, use `mise run gui:*` or
+`--manifest-path gui/Cargo.toml`. The shared crates are path dependencies that still inherit
+from the root workspace.
+
 ```
 gui/
-├── core/   dbcrust-gui-core — no UI framework. Workers, storage, pure models. `cargo test -p dbcrust-gui-core`
+├── core/   dbcrust-gui-core — no UI framework. Workers, storage, pure models. `cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core`
 └── src/    dbcrust-gui      — the Rune app (lib + `dbcrust-gui` bin; headless scenes for screenshots)
 ```
 
@@ -30,12 +35,13 @@ Rune is pre-release and published only as a Git repository. `gui/Cargo.toml` pin
 revision of its fast-forward-only `dev` branch for `rune`, `rune-kit` and
 `rune-theme-opencode`. Rune also needs five forks of crates.io crates (`winit`,
 `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`), and Cargo does not inherit `[patch]`
-from a dependency, so the root `Cargo.toml` lists them under `[patch.crates-io]` at the same
+from a dependency, so `gui/Cargo.toml` lists them under `[patch.crates-io]` at the same
 revision. Moving the pin is a reviewed change: pick a `dev` commit at least a day old, update
-the revisions in `gui/Cargo.toml`, the root patches and the exact source string in
+the revisions and patches in `gui/Cargo.toml` and the exact source string in
 `.github/scripts/check_cargo_cooldown.py` (`REVIEWED_GIT_SOURCES`) together, run the cooldown
-check, `cargo audit` and `cargo tree --locked -i aws-lc-rs` (must stay empty), and re-render
-the scenes.
+check, `cargo audit --file gui/Cargo.lock` and
+`cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all -i aws-lc-rs`
+(must stay empty), and re-render the scenes.
 
 ## Backend (`gui/core`)
 

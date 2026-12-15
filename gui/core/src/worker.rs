@@ -1345,7 +1345,7 @@ mod tests {
     }
 
     /// Needs a running, unpublished postgres container:
-    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_CONTAINER=<name> cargo test -p dbcrust-gui-core docker_container_end_to_end`
+    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_CONTAINER=<name> cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core docker_container_end_to_end`
     #[test]
     fn docker_container_end_to_end() {
         let Some(container) = std::env::var("DBCRUST_DOCKER_IT_CONTAINER")
@@ -1484,7 +1484,7 @@ mod tests {
     }
 
     /// Destructive for the named container (it is restarted):
-    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_RESTART=<disposable container> cargo test -p dbcrust-gui-core docker_container_restart`
+    /// `DBCRUST_DOCKER_IT=1 DBCRUST_DOCKER_IT_RESTART=<disposable container> cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core docker_container_restart`
     #[test]
     fn docker_container_restart_surfaces_an_error_and_reconnecting_works() {
         let Some(container) = std::env::var("DBCRUST_DOCKER_IT_RESTART")

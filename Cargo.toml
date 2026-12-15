@@ -200,23 +200,6 @@ opt-level = 0          # No optimization for faster compile times during develop
 debug = true           # Include debug info
 split-debuginfo = "unpacked"  # macOS: faster incremental builds (up to 70% faster)
 
-# Desktop app builds (`mise run gui:*`). Rune lays out and shapes text on the
-# CPU, and the editor highlights SQL whenever the view is built: size-optimised
-# (`release`) or unoptimised (`dev`) code makes typing and scrolling lag.
-[profile.gui-release]
-inherits = "release"
-opt-level = 3
-
-# `mise run gui:dev`: dependencies (Rune, wgpu, parley, taffy…) optimised once
-# and cached; the app's own crates stay quick to rebuild and debuggable.
-[profile.gui-dev]
-inherits = "dev"
-opt-level = 1
-
-[profile.gui-dev.package."*"]
-opt-level = 3
-debug = false
-
 [profile.bench]
 opt-level = 3     # Maximum optimization for benchmarks
 lto = true        # Enable Link Time Optimization
@@ -242,26 +225,15 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [lints]
 workspace = true
 
-# Rune (the desktop app's UI framework, gui/Cargo.toml) needs these five forks of
-# crates.io crates, and Cargo does not inherit `[patch]` from a dependency. Same
-# URL and revision as `rune` in gui/Cargo.toml: move them together. Only the
-# desktop app's tree uses these crates; the CLI builds without any of them.
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-
 [workspace]
 resolver = "3"
-# The desktop GUI (Rune) is opt-in: `cargo build`/`cargo test` at the root
-# only build the CLI and the agent client. Use `mise run gui:*` or
-# `-p dbcrust-gui[-core]` for the GUI.
-members = ["crates/*", "gui", "gui/core"]
+# The desktop app (`gui/`) is a separate workspace with its own lockfile: its UI
+# framework is a Git dependency that CLI builds must not fetch. Use
+# `mise run gui:*` or `--manifest-path gui/Cargo.toml`.
+members = ["crates/*"]
 # Vendored upstream crates are path dependencies, not workspace members: they
 # keep their own manifest and are exempt from the workspace lints
-exclude = ["third_party/tiberius"]
+exclude = ["third_party/tiberius", "gui"]
 # `dbcrust-agent` is the credential-free thin client shipped next to the CLI;
 # the library crates are listed so `cargo test`/`clippy` at the root cover them
 default-members = [

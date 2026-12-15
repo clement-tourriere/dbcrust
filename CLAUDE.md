@@ -13,7 +13,7 @@ mise run build            # release build
 mise run build:slim       # release build of the slim `standard` preset (PostgreSQL, MySQL, SQLite)
 mise run check:features   # cargo check of zero-engine, standard and each feature alone
 mise run install          # install dbcrust + dbc into ~/.cargo/bin
-mise run test             # run tests
+mise run test             # run tests (root workspace; the desktop app: gui:test)
 cargo test -- --nocapture # tests with output
 cargo run -- postgres://localhost/test  # run CLI directly
 
@@ -21,7 +21,9 @@ cargo run -- postgres://localhost/test  # run CLI directly
 mise run py:dev           # maturin dev build
 mise run py:build         # wheel
 
-# Desktop app (Rune, pure Rust) — see gui/ARCHITECTURE.md
+# Desktop app (Rune, pure Rust) — see gui/ARCHITECTURE.md. gui/ is its own Cargo
+# workspace (gui/Cargo.lock, gui/target): `-p dbcrust-gui` at the root does not exist,
+# use these tasks or `--manifest-path gui/Cargo.toml`
 mise run gui:dev          # run it
 mise run gui:test         # dbcrust-gui-core + dbcrust-gui end-to-end tests (headless: no GPU, no display)
 mise run gui:lint         # clippy on both GUI crates (--no-deps, -D warnings)
@@ -94,8 +96,9 @@ mise run cache:gc         # reclaim disk space (`-- --dry-run` to preview)
 | `src/database_datafusion.rs` | File format queries (Parquet, CSV, JSON) |
 | `crates/docker/` | `dbcrust-docker` (lib `dbcrust_docker`, layer 1: core + bollard only): `docker` (`DockerClient`, `DockerError`, discovery; `From<DockerError> for DatabaseError` lives here), `docker_endpoint` picks the daemon (contexts), `docker_route` probes routes (published port → OrbStack domain → container IP), `docker_tunnel` + `docker_relay.pl` relay through `docker exec` when none answers. It never names `Database`: the caller passes the handshake as a closure (`connect_container`). `DockerTarget`/`PINNED_DAEMON_OPTION` stay in core. Root re-exports the four modules (`dbcrust::docker::…`); `Database::connect_docker_container` + its tests live in `crates/app/src/db.rs` |
 | `src/named_queries.rs` | Parameterized queries (`$1`, `$*`, `$@`) |
+| `gui/Cargo.toml`, `gui/Cargo.lock` | The desktop app's **own workspace** (root `exclude`s it) so that CLI builds never fetch Rune: its own `[workspace.package]`/`[workspace.dependencies]`/lints/profiles (checked against the root by `gui/core/src/manifest_sync.rs`) and the Rune `[patch]`es. `crates/*` are path deps that inherit from the root workspace, so a root dependency change usually needs `gui/Cargo.lock` refreshed too |
 | `gui/core/` | `dbcrust-gui-core`: desktop app backend with no UI framework — per-connection workers (`ConnectionHandle`: one OS thread + current-thread runtime + `LocalSet`), `ConfigStore`, `gui_state.toml`, pure statement/completion/schema/plan/export models. Depends on the shared layers only (`dbcrust-app` [`docker`], `dbcrust-core` [`tls`], `dbcrust-drivers` with the `bundled` engines, `dbcrust-docker`, `dbcrust-secrets`), **never the root `dbcrust` crate**, and re-exports them for `gui/src` (`dbcrust_gui_core::dbcrust_app::…`). Shared logic belongs in those crates, not in the GUI |
-| `gui/src/` | `dbcrust-gui`: the Rune desktop app (`rune`, `rune-kit`, `rune-theme-opencode`, one pinned `dev` revision; OpenCode design language). The window is a pure function of one `App` state (`shell::view`); handlers mutate it between frames, backend futures run on `bridge::Tasks` and land through `poll` (never block the UI thread). `commands.rs` is the strum command catalogue → key bindings, macOS menu bar/Dock menu (`menubar.rs`), ⌘K palette. The menu bar / tray icon is `tray.rs` over the pure `tray/model.rs`; `lifecycle.rs` owns close/hide/reveal/quit (a hidden app always has a way back, drafts are never lost silently). Headless runs (`--snap`/`--tree`/`--script`, `--scene NAME` from `scenes.rs`) use demo data and an empty temp `DBCRUST_CONFIG_DIR`; `tests.rs` drives the real state and view in Rune's `Runtime` against a SQLite file (`cargo test -p dbcrust-gui`, no GPU). Module map and rules in `gui/ARCHITECTURE.md` |
+| `gui/src/` | `dbcrust-gui`: the Rune desktop app (`rune`, `rune-kit`, `rune-theme-opencode`, one pinned `dev` revision; OpenCode design language). The window is a pure function of one `App` state (`shell::view`); handlers mutate it between frames, backend futures run on `bridge::Tasks` and land through `poll` (never block the UI thread). `commands.rs` is the strum command catalogue → key bindings, macOS menu bar/Dock menu (`menubar.rs`), ⌘K palette. The menu bar / tray icon is `tray.rs` over the pure `tray/model.rs`; `lifecycle.rs` owns close/hide/reveal/quit (a hidden app always has a way back, drafts are never lost silently). Headless runs (`--snap`/`--tree`/`--script`, `--scene NAME` from `scenes.rs`) use demo data and an empty temp `DBCRUST_CONFIG_DIR`; `tests.rs` drives the real state and view in Rune's `Runtime` against a SQLite file (`mise run gui:test`, no GPU). Module map and rules in `gui/ARCHITECTURE.md` |
 
 ## Connection URL Types
 
@@ -186,18 +189,19 @@ Root `default = ["bundled"]` ships every engine and add-on (owner decision D3); 
 
 - Gate call sites with `#[cfg(feature = "…")]`; a disabled add-on answers `crate::features::FeatureNotCompiled`, a disabled engine `DatabaseError::ConnectorNotBuilt`. Commands keep their `Command` variants (so `\ai`/`\docker` explain themselves instead of "unknown command").
 - Hide disabled engines from completion/help with `dbcrust_drivers::is_compiled` / `UrlScheme::is_available`; never hardcode lists.
-- **New connector** = driver crate + optional dep and feature in `dbcrust-drivers` + one `connectors!` row + root feature forwarding to it + a decision on `bundled`: light connectors are added to `bundled` explicitly (changelog note) and to the engine list of `gui/core/Cargo.toml` (the desktop app enables engines on `dbcrust-drivers` directly), heavy ones (DuckDB, AWS) stay opt-in. Add it to the CI matrix (`rust-features`) and `mise run check:features`.
+- **New connector** = driver crate + optional dep and feature in `dbcrust-drivers` + one `connectors!` row + root feature forwarding to it + a decision on `bundled`: light connectors are added to `bundled` explicitly (changelog note) and to the engine list of `gui/core/Cargo.toml` (the desktop app enables engines on `dbcrust-drivers` directly; refresh `gui/Cargo.lock` too), heavy ones (DuckDB, AWS) stay opt-in. Add it to the CI matrix (`rust-features`) and `mise run check:features`.
 - Verify with `mise run check:features` (zero-engine, `standard`, each feature alone) and `cargo test -p dbcrust --no-default-features --features standard`; tests that need a disabled engine/add-on are `#[cfg]`-gated, not deleted. Release binaries and wheels use `bundled` explicitly; gui-core lists the same engines on `dbcrust-drivers`. In `dbcrust-app`, gate engine-dependent tests at run time with `dbcrust_drivers::is_compiled` (its features are not the root's).
 
 ## Rust dependency policy
 
+- There are two lockfiles (`Cargo.lock`, `gui/Cargo.lock`): the cooldown script checks both against the base, `cargo audit` needs `--file gui/Cargo.lock` as well, and the `aws-lc-rs` check applies to both trees.
 - Do not run blanket dependency upgrades. Review release notes, provenance/maintainer changes, RustSec advisories, and newly introduced transitive crates; keep breaking migrations separate.
 - New crate releases must be at least **24 hours old**, including security updates. Use `cargo update -p CRATE --precise VERSION`, then `python3 .github/scripts/check_cargo_cooldown.py --base HEAD` before compiling (Python 3.11+). CI checks lockfile additions against the PR base, including transitive and target-only entries, with no security-PR exemption.
 - Use `--locked` for validation/builds. Run `cargo audit`, `cargo machete --with-metadata`, and `cargo +nightly udeps --workspace --all-targets --all-features --locked` when reviewing removals. `prettytable-rs` is imported as `prettytable`; never remove it based on a name-only false positive.
 - `.cargo/audit.toml` documents the narrowly justified SQLx/MySQL RSA exception; do not suppress additional advisories to make CI green. See [dependency review notes](docs/src/content/docs/user-guide/development.md#rust-dependency-updates) for residual upstream warnings.
 - `tiberius` is **vendored** in `third_party/tiberius` (0.13.0 + a small patch: `tokio-rustls` without default features + `ring`, so no `aws-lc-rs`; and `usize::MAX - 1` for the XML size literal that overflows on i686): upstream hard-codes aws-lc, does not compile for 32-bit, and 0.12.3 carries RUSTSEC-2026-0104/0098/0099. Re-vendor on a release as `DBCRUST_PATCH.md` says, keep `cargo tree --locked -i aws-lc-rs` empty, and drop the copy once upstream has a ring feature. Its registry dependencies still go through the cooldown script and `cargo audit`.
 - ClickHouse is exactly pinned to **0.15.1**: 0.15.2's unconditionally compiled Native reader overflows a `usize` constant on i686. Keep the pin until an upstream fix is reviewed and **Rust · 32-bit Python compatibility** passes. Confirm that CI check before tagging dependency releases; a successful 64-bit build does not validate our 32-bit Python wheels.
-- **Rune** (the desktop app's UI framework) is a pre-release **Git** dependency: `gui/Cargo.toml` pins one revision of its fast-forward-only `dev` branch for `rune`, `rune-kit` and `rune-theme-opencode`, and `.github/scripts/check_cargo_cooldown.py` allow-lists that exact source string (`REVIEWED_GIT_SOURCES`; any other non-crates.io source fails closed). Rune's five forked crates are patched at the same revision in the root `Cargo.toml` `[patch.crates-io]`. Moving it is a reviewed change: a `dev` commit at least a day old, the three `rev`s in `gui/Cargo.toml` + the root patches + the allow-list entry together, then the cooldown check, `cargo audit`, `cargo tree --locked -i aws-lc-rs` (empty) and re-rendered screenshots (`gui/ARCHITECTURE.md`, "The pin"). Its crates.io dependencies go through the cooldown like any other.
+- **Rune** (the desktop app's UI framework) is a pre-release **Git** dependency, in the `gui/` workspace only: `gui/Cargo.toml` pins one revision of its fast-forward-only `dev` branch for `rune`, `rune-kit` and `rune-theme-opencode`, and `.github/scripts/check_cargo_cooldown.py` allow-lists that exact source string for `gui/Cargo.lock` only (`REVIEWED_GIT_SOURCES`; any other non-crates.io source, and this one in the root lock, fails closed). Rune's five forked crates are patched at the same revision in `gui/Cargo.toml` `[patch.crates-io]` — never in the root manifest, which would make every CLI build fetch Rune. Moving it is a reviewed change: a `dev` commit at least a day old, the three `rev`s + the patches in `gui/Cargo.toml` + the allow-list entry together, then the cooldown check, `cargo audit --file gui/Cargo.lock`, `cargo tree --locked --manifest-path gui/Cargo.toml -i aws-lc-rs` (empty) and re-rendered screenshots (`gui/ARCHITECTURE.md`, "The pin"). Its crates.io dependencies go through the cooldown like any other.
 
 ## Adding a New Feature Checklist
 
@@ -206,7 +210,7 @@ Root `default = ["bundled"]` ships every engine and add-on (owner decision D3); 
 - [ ] Config field with `#[serde(default)]` + `save_with_documentation` entry
 - [ ] `inquire` for any interactive prompts
 - [ ] Unit tests in the module's `#[cfg(test)]` block
-- [ ] `cargo test && cargo clippy` clean
+- [ ] `cargo test && cargo clippy` clean (and `mise run gui:test` / `gui:lint` when shared crates change)
 - [ ] Update `docs/src/content/docs/reference/backslash-commands.md` if new `\cmd` added
 
 ## Python CLI

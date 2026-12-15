@@ -31,7 +31,9 @@ jobs:
         with:
           version: "1.24.1"
       - name: rustfmt
-        run: cargo fmt --check
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path gui/Cargo.toml -p dbcrust-gui -p dbcrust-gui-core --check
       - name: clippy
         run: mbx clippy --locked --all-targets -- -D warnings
       - name: tests
@@ -218,6 +220,9 @@ jobs:
           fallback: none
       - name: Audit Cargo.lock
         run: cargo audit
+      # The desktop app's own lockfile; same exceptions (.cargo/audit.toml)
+      - name: Audit gui/Cargo.lock
+        run: cargo audit --file gui/Cargo.lock
 
   python:
     name: Python · Django toolkit tests
@@ -253,11 +258,22 @@ jobs:
         uses: jdx/mr-boxington-action@adc5c234c02592f7edd008bf81d5bc0e9584dc03 # v1.2.0
         with:
           version: "1.24.1"
+      # The one-TLS-stack rule of the CLI (`rust-slim`), on the app's own tree
+      - name: one TLS stack (rustls on ring) in the desktop app
+        if: runner.os == 'Linux'
+        run: |
+          cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all > /dev/null
+          for crate in aws-lc-rs aws-lc-sys openssl native-tls; do
+            if cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all -i "$crate" > /dev/null 2>&1; then
+              echo "::error::$crate is in the desktop app's dependency tree"
+              exit 1
+            fi
+          done
       # dbcrust-gui-core has no UI framework dependency: it builds anywhere
       - name: clippy
-        run: mbx clippy --locked -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
+        run: mbx clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
       - name: tests
-        run: mbx test --locked -p dbcrust-gui-core
+        run: mbx test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core
 
   gui-app:
     name: GUI · desktop app clippy + tests (${{ matrix.os }})
@@ -283,10 +299,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - name: clippy
-        run: mbx clippy --locked -p dbcrust-gui --all-targets --no-deps -- -D warnings
+        run: mbx clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --all-targets --no-deps -- -D warnings
       # End-to-end tests in Rune's headless runtime: no GPU, no display
       - name: tests
-        run: mbx test --locked -p dbcrust-gui
+        run: mbx test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
 
   # The tray, window and file code have Windows-only paths: compile them.
   gui-windows:
@@ -297,4 +313,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: check
-        run: cargo check --locked -p dbcrust-gui --all-targets
+        run: cargo check --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --all-targets

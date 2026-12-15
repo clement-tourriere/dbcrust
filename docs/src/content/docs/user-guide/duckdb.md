@@ -217,7 +217,7 @@ the extension): `DUCKLAKE_TEST=1 cargo test -p dbcrust-driver-duckdb ducklake_ro
   incremental. Set `CARGO_BUILD_JOBS` if a small machine runs out of memory.
 - **Wheels and the desktop app** are built with `bundled`, which does not include `duckdb`, so
   they stay free of the C++ build. Build the app yourself with
-  `cargo build -p dbcrust-gui --features duckdb`; the DuckDB entry then appears in the engine
+  `cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --features duckdb`; the DuckDB entry then appears in the engine
   list. DuckDB does not target 32-bit platforms: the 32-bit Python check never enables it.
 - **CI** has a dedicated `DuckDB` workflow (manual, weekly, and on changes to the connector)
   rather than a slot in the per-pull-request feature matrix, because even `cargo check` runs the

@@ -13,12 +13,12 @@ The app is built from source for now. You need a Rust toolchain ([rustup](https:
 
 ```bash
 mise run gui:dev        # run the app (dev build, optimised dependencies)
-mise run gui:build      # optimised build → target/gui-release/dbcrust-gui
+mise run gui:build      # optimised build → gui/target/gui-release/dbcrust-gui
 mise run gui:install    # install dbcrust-gui into ~/.cargo/bin
-mise run gui:bundle     # macOS: target/gui-release/bundle/DBCrust.app
+mise run gui:bundle     # macOS: gui/target/gui-release/bundle/DBCrust.app
 ```
 
-Builds run through [Mr Boxington](https://mr-boxington.jdx.dev/), so rebuilds — and builds in other worktrees and branches — restore cached crates instead of compiling them again. Without mise: `cargo run -p dbcrust-gui` from the repository root (uncached).
+Builds run through [Mr Boxington](https://mr-boxington.jdx.dev/), so rebuilds — and builds in other worktrees and branches — restore cached crates instead of compiling them again. Without mise: `cargo run --manifest-path gui/Cargo.toml -p dbcrust-gui` from the repository root (uncached; `gui/` is its own Cargo workspace).
 
 ## Connections
 
@@ -42,7 +42,7 @@ The **Connections** page (`⇧⌘H`) is where every connection starts. On the le
 
 **New** (`⌘N`) opens the form:
 
-- **Engine**: a searchable list grouped into *Servers* (PostgreSQL, MySQL, ClickHouse, MongoDB, Elasticsearch, White Dragon, Redis, SQL Server, Redshift, libSQL, InfluxDB) and *Files* (SQLite, Parquet, CSV, JSON, and DuckDB when the build includes it). The form lists the engines compiled into the app; the opt-in connectors are not part of it unless built in (the AWS connectors S3, DynamoDB and CloudWatch Logs: use the CLI; DuckDB: `cargo build -p dbcrust-gui --features duckdb`). The fields start with real defaults: `localhost`, the engine's port and default user. File engines get **Browse…**, and CSV a delimiter and a header switch.
+- **Engine**: a searchable list grouped into *Servers* (PostgreSQL, MySQL, ClickHouse, MongoDB, Elasticsearch, White Dragon, Redis, SQL Server, Redshift, libSQL, InfluxDB) and *Files* (SQLite, Parquet, CSV, JSON, and DuckDB when the build includes it). The form lists the engines compiled into the app; the opt-in connectors are not part of it unless built in (the AWS connectors S3, DynamoDB and CloudWatch Logs: use the CLI; DuckDB: `cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --features duckdb`). The fields start with real defaults: `localhost`, the engine's port and default user. File engines get **Browse…**, and CSV a delimiter and a header switch.
 - **Paste connection URL…** fills the form from any URL DBCrust understands (`postgres://…`, `docker://…`, `vault://…`, file paths), and keeps options the form has no field for.
 - **Name** is what the connection is called in the list when you save it.
 - **Encryption** summarises the TLS/SSL mode; open it for the details.

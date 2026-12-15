@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 out=docs/public/screenshots
-bin="${CARGO_TARGET_DIR:-target}/gui-release/dbcrust-gui"
+bin="${CARGO_TARGET_DIR:-gui/target}/gui-release/dbcrust-gui"
 
 # image (docs/public/screenshots/<image>.png), scene, theme
 shots=(
@@ -78,7 +78,7 @@ elif command -v mise >/dev/null 2>&1; then
 else
     cargo=(./bin/mise exec -- cargo)
 fi
-"${cargo[@]}" build -p dbcrust-gui --profile gui-release
+"${cargo[@]}" build --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release
 
 mkdir -p "$out"
 for shot in "${shots[@]}"; do

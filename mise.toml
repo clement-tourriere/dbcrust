@@ -54,8 +54,11 @@ description = "Run clippy linting (same flags as CI)"
 run = "cargo clippy --all-targets -- -D warnings"
 
 [tasks."fmt"]
-description = "Format all Rust code"
-run = "cargo fmt"
+description = "Format all Rust code (both workspaces)"
+run = [
+  "cargo fmt",
+  "cargo fmt --manifest-path gui/Cargo.toml -p dbcrust-gui -p dbcrust-gui-core",
+]
 
 [tasks."check"]
 description = "Run fmt + clippy + tests + Python lint/type-check/tests (CI parity)"
@@ -73,36 +76,38 @@ done
 
 # ══════════════════════════════════════════════════════════════════════════════
 # GUI Tasks
+# `gui/` is its own workspace (its own Cargo.lock and gui/target): every Cargo
+# call names its manifest
 # ══════════════════════════════════════════════════════════════════════════════
 
 [tasks."gui:dev"]
 description = "Run the desktop app (Rune: debug build of the app, optimised dependencies)"
-run = "cargo run -p dbcrust-gui --profile gui-dev"
+run = "cargo run --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-dev"
 
 [tasks."gui:build"]
-description = "Build the desktop app (Rune) in release mode (target/gui-release/dbcrust-gui)"
-run = "cargo build -p dbcrust-gui --profile gui-release"
+description = "Build the desktop app (Rune) in release mode (gui/target/gui-release/dbcrust-gui)"
+run = "cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release"
 
 [tasks."gui:install"]
 description = "Install the desktop app binary (dbcrust-gui) into ~/.cargo/bin"
 run = "cargo install --path gui --bin dbcrust-gui --profile gui-release --locked --force"
 
 [tasks."gui:bundle"]
-description = "Build a macOS DBCrust.app bundle into target/gui-release/bundle/"
+description = "Build a macOS DBCrust.app bundle into gui/target/gui-release/bundle/"
 run = "bash gui/bundle/macos/bundle.sh"
 
 [tasks."gui:test"]
 description = "Run the desktop app tests: backend (dbcrust-gui-core) and headless end-to-end (dbcrust-gui, Rune runtime, no GPU or display)"
 run = [
-  "cargo test -p dbcrust-gui-core",
-  "cargo test -p dbcrust-gui",
+  "cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core",
+  "cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui",
 ]
 
 [tasks."gui:lint"]
 description = "Clippy on both desktop app crates (same flags as CI)"
 run = [
-  "cargo clippy -p dbcrust-gui-core --all-targets --no-deps -- -D warnings",
-  "cargo clippy -p dbcrust-gui --all-targets --no-deps -- -D warnings",
+  "cargo clippy --manifest-path gui/Cargo.toml -p dbcrust-gui-core --all-targets --no-deps -- -D warnings",
+  "cargo clippy --manifest-path gui/Cargo.toml -p dbcrust-gui --all-targets --no-deps -- -D warnings",
 ]
 
 [tasks."gui:screenshots"]
@@ -111,7 +116,7 @@ run = "bash gui/scripts/screenshots.sh"
 
 [tasks."gui:clean"]
 description = "Remove desktop app build artifacts"
-run = "cargo clean -p dbcrust-gui -p dbcrust-gui-core"
+run = "cargo clean --manifest-path gui/Cargo.toml -p dbcrust-gui -p dbcrust-gui-core"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Python Tasks
@@ -192,8 +197,9 @@ depends = ["build", "gui:build", "py:build"]
 description = "Clean all build artifacts"
 run = """
 cargo clean
+cargo clean --manifest-path gui/Cargo.toml
 mbx clean
-rm -rf target
+rm -rf target gui/target
 """
 
 # ══════════════════════════════════════════════════════════════════════════════

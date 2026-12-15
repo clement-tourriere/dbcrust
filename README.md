@@ -234,7 +234,7 @@ A native, GPU-rendered desktop app built with [Rune](https://github.com/anomalyc
 
 ```bash
 mise run gui:dev                       # run the app
-mise run gui:build                     # optimised build (target/gui-release/dbcrust-gui)
+mise run gui:build                     # optimised build (gui/target/gui-release/dbcrust-gui)
 mise run gui:bundle                    # macOS DBCrust.app
 ```
 
@@ -282,7 +282,7 @@ src/                Rust core — CLI, REPL, database backends, AI assistant
 ├── commands.rs     backslash command system (enum + strum)
 ├── database_*.rs   per-database implementations
 └── explain_tui/    interactive EXPLAIN visualizer (ratatui)
-gui/                desktop app (Rune) — core/ is the backend, with no UI framework
+gui/                desktop app (Rune), its own Cargo workspace — core/ is the backend, with no UI framework
 python/             Python bindings (PyO3 + maturin) and Django integration
 docs/               documentation site (Astro Starlight)
 ```
