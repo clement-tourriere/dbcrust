@@ -109,8 +109,16 @@ struct Planned {
 /// all see the SQL that runs. One call that cannot run refuses the whole
 /// batch, before anything is sent.
 fn expand(s: &App, q: &QueryTab, statements: Vec<String>) -> Result<Vec<Planned>, Failure> {
-    let config = super::split_config(s, q);
     let callable = super::callable(s, q);
+    // Without saved queries nothing is a call: the SQL goes as written, not
+    // lexed or parsed once more here.
+    if callable.is_empty() {
+        return Ok(statements
+            .into_iter()
+            .map(|sql| Planned { sql, saved: None })
+            .collect());
+    }
+    let config = super::split_config(s, q);
     let mut plans = Vec::new();
     for text in statements {
         match calls::expand_statement(&text, config, &callable) {
@@ -126,7 +134,7 @@ fn expand(s: &App, q: &QueryTab, statements: Vec<String>) -> Result<Vec<Planned>
                 let message = match refused {
                     Refused::Arguments { message, sql } => format!("{message}\n\n{sql}"),
                     Refused::NotAlone { name } => format!(
-                        "{name} is a saved query: its call must be a statement of its own. Put ; between it and the rest."
+                        "{name} is a saved query: its call must be a statement of its own. Put ; between it and the rest. If {name} was meant as a column or an alias in this SQL, only remove the blank line before it."
                     ),
                 };
                 return Err(Failure {
@@ -172,6 +180,15 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
             return;
         }
     };
+    // A saved query that is only comments, or `$*` with nothing to put in
+    // it, stands for no statement: nothing runs and nothing is cleared.
+    if plans.is_empty() {
+        s.notices.info(
+            "Nothing to run",
+            Some("The saved query holds no statement (only comments or blank text).".into()),
+        );
+        return;
+    }
     let mut kind = kind;
     if matches!(kind, RunKind::Explain { .. }) {
         if plans.len() > 1 {

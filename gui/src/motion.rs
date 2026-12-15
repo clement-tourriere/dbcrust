@@ -45,6 +45,9 @@ const MODAL_LAYERS: &[&str] = &[
     "save-query-layer",
     "open-database-layer",
     "about-layer",
+    "vault-layer",
+    "docker-details-layer",
+    "discard-saved-query-layer",
 ];
 
 /// The overlay layer as the window mounts it: every layer root lands at

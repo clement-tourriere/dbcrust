@@ -402,10 +402,12 @@ fn run(s: &mut App, action: Action, tx: &mut Tx) {
         Action::Recent(url) => crate::home::connect_recent(s, &url),
         Action::Table(conn, t) => crate::tabs::open_table(s, conn, t),
         Action::Saved { conn, key } => {
-            // In the query tab that is open, else in a new one.
+            // In the query tab that is open when it is on the connection the
+            // query was chosen for (the saved queries listed are that
+            // connection's), else in a new tab on it.
             let tab = match s.query(s.active_tab) {
-                Some(_) => s.active_tab,
-                None => crate::tabs::open_query(s, conn, None, String::new()),
+                Some(q) if q.conn == conn => s.active_tab,
+                _ => crate::tabs::open_query(s, conn, None, String::new()),
             };
             crate::files::use_saved_query(s, tab, &key);
         }

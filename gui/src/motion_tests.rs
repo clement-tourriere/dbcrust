@@ -363,3 +363,41 @@ fn colours_follow_a_theme_change_on_the_first_frame() {
     assert_ne!(before, settled, "the theme changed");
     assert_eq!(first, settled, "no colour needed more frames to arrive");
 }
+
+/// Switching between query tabs back and forth: at every frame of each
+/// switch the old tab paints nothing, the new one is whole, and nothing is
+/// left leaving or flying from one place to another (an animation that would
+/// outlast the switch).
+#[test]
+fn switching_between_tabs_leaves_no_animation_behind() {
+    let mut rt = scene_runtime("query", (1440.0, 900.0), 1.0, true);
+    let a = rt.state.active_tab;
+    let b = tab_ids(&rt)
+        .into_iter()
+        .find(|t| *t != a && rt.state.query(*t).is_some())
+        .expect("a second query tab");
+    for (from, to) in [(a, b), (b, a), (a, b)] {
+        animated(&mut rt, move |s, _| crate::tabs::activate(s, to));
+        let old = format!("query-{}", from.as_u64());
+        let new = format!("query-{}", to.as_u64());
+        for step in 0..=6 {
+            if step > 0 {
+                rt.frame(DT);
+            }
+            let ghosts = ink_of(&rt, &old);
+            assert!(
+                ghosts.is_empty(),
+                "frame {step}: {:#?}",
+                &ghosts[..ghosts.len().min(3)]
+            );
+            assert_eq!(live_root_opacity(&rt, &new), Some(1.0), "frame {step}");
+            let moving: Vec<String> = rt
+                .elements()
+                .iter()
+                .filter(|e| (e.exiting || e.flying) && inked(e))
+                .map(|e| e.path.clone())
+                .collect();
+            assert!(moving.is_empty(), "frame {step}: still moving {moving:#?}");
+        }
+    }
+}

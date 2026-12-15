@@ -107,6 +107,10 @@ pub struct StatementIndex {
     /// declined to cut at (worked out once, here, so that asking for the
     /// highlight never rescans the text).
     single_with_blank_line: bool,
+    /// The saved-query names a blank-line paragraph may call (empty without
+    /// saved queries); kept so that a selection split on its own text
+    /// ([`Self::all`]) reads calls like the whole buffer does.
+    known: Arc<[String]>,
 }
 
 impl StatementIndex {
@@ -117,24 +121,26 @@ impl StatementIndex {
     /// [`Self::new`] over text the caller already owns (a snapshot of the
     /// editor taken off the UI thread): the text is not copied again.
     pub fn from_shared(text: Arc<str>, config: SplitConfig) -> Self {
-        Self::build(text, config, &|_| false)
+        Self::build(text, config, Arc::from(Vec::new()))
     }
 
     /// [`Self::new`] where a blank-line-separated piece may also be a call of
     /// one of `callable` (see [`calls`](crate::calls)): `select 1` and
     /// `table_size users` on paragraphs of their own are two statements.
     pub fn with_calls(text: Arc<str>, config: SplitConfig, callable: &[SavedQuery]) -> Self {
-        let known = |name: &str| callable.iter().any(|q| q.name == name);
-        Self::build(text, config, &|piece| {
-            named_query::parse_call_block(piece, &known).is_some()
-        })
+        let known: Vec<String> = callable.iter().map(|q| q.name.clone()).collect();
+        Self::build(text, config, Arc::from(known))
     }
 
-    fn build(text: Arc<str>, config: SplitConfig, is_call: &dyn Fn(&str) -> bool) -> Self {
+    fn build(text: Arc<str>, config: SplitConfig, known: Arc<[String]>) -> Self {
+        let is_known = |name: &str| known.iter().any(|k| k == name);
+        let is_call = |piece: &str| {
+            !known.is_empty() && named_query::parse_call_block(piece, &is_known).is_some()
+        };
         let spans = if config.unsplit {
             Vec::new()
         } else {
-            split_statement_spans_calls(&text, config.mode, is_call)
+            split_statement_spans_calls(&text, config.mode, &is_call)
         };
         let single_with_blank_line = matches!(spans.as_slice(), [only] if has_blank_line_separator(&text[only.range.clone()]));
         Self {
@@ -142,6 +148,7 @@ impl StatementIndex {
             config,
             spans,
             single_with_blank_line,
+            known,
         }
     }
 
@@ -258,7 +265,11 @@ impl StatementIndex {
         if self.config.unsplit {
             return self.document(selection).into_iter().collect();
         }
-        let scoped = StatementIndex::new(&self.text[selection.clone()], self.config);
+        let scoped = StatementIndex::build(
+            Arc::from(&self.text[selection.clone()]),
+            self.config,
+            self.known.clone(),
+        );
         let count = scoped.spans.len();
         scoped
             .spans
@@ -678,5 +689,49 @@ mod tests {
             assert_eq!(dialect_of(Some(&db)), expected);
         }
         assert_eq!(dialect_of(None), SqlDialect::Generic);
+    }
+
+    fn saved(name: &str) -> SavedQuery {
+        SavedQuery {
+            key: format!("global::{name}"),
+            name: name.into(),
+            query: "select 1".into(),
+            scope: dbcrust_app::config::NamedQueryScope::Global,
+            description: None,
+            created_at: None,
+        }
+    }
+
+    /// `select 1` / blank / `count_people` also parses as one statement (an
+    /// alias): only the saved name tells it apart, so a selection split on
+    /// its own text must know the names too.
+    #[test]
+    fn a_selection_is_split_with_the_saved_names_of_the_buffer() {
+        let text = "select 1\n\ncount_people\n\nselect 2";
+        let index = StatementIndex::with_calls(
+            Arc::from(text),
+            SplitConfig::new(
+                StatementSeparators::SemicolonsAndBlankLines,
+                Some(&DatabaseType::SQLite),
+                false,
+            ),
+            &[saved("count_people")],
+        );
+        let pieces = |selection: Range<usize>| {
+            index
+                .all(selection)
+                .into_iter()
+                .map(|e| e.sql)
+                .collect::<Vec<_>>()
+        };
+        let want = vec!["select 1", "count_people", "select 2"];
+        assert_eq!(pieces(0..0), want, "the whole buffer");
+        assert_eq!(pieces(0..text.len()), want, "a selection of all of it");
+        assert_eq!(
+            pieces(0.."select 1\n\ncount_people".len()),
+            vec!["select 1", "count_people"],
+            "a part of it"
+        );
+        assert_eq!(index.count_in(0..text.len()), 3);
     }
 }

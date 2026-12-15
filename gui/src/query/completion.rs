@@ -11,12 +11,13 @@ use dbcrust_gui_core::completion::{
     self as engine, CallCandidate, Candidate, CandidateKind, ColumnCandidate, CompletionNames,
     SchemaView,
 };
-use dbcrust_gui_core::dbcrust_core::named_query::Signature;
+use dbcrust_gui_core::dbcrust_core::named_query::{Signature, arg_index_at, is_callable_name};
 use dbcrust_gui_core::schema;
 use dbcrust_gui_core::store::SavedQuery;
 use dbcrust_gui_core::types::TableEntry;
 use rune::{El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, PopupItem, PopupList};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,6 +35,9 @@ pub struct Completion {
     pub waiting: Vec<String>,
     /// Esc hid the argument hint under the caret of this saved query's call.
     pub hint_hidden_for: Option<String>,
+    /// What each saved query asks for, by key, with the text it was read
+    /// from: lexing a query is far too slow to repeat every frame.
+    signatures: RefCell<HashMap<String, (String, Signature)>>,
     names: Option<(Arc<Vec<TableEntry>>, Arc<CompletionNames>)>,
 }
 
@@ -43,6 +47,25 @@ impl Completion {
         self.items.clear();
         self.waiting.clear();
         self.active = 0;
+    }
+
+    /// What `saved` asks for, read once per version of its text.
+    pub fn signature(&self, saved: &SavedQuery) -> Signature {
+        let mut cache = self.signatures.borrow_mut();
+        if let Some((text, signature)) = cache.get(&saved.key) {
+            if *text == saved.query {
+                return *signature;
+            }
+        }
+        let signature = Signature::of(&saved.query);
+        cache.insert(saved.key.clone(), (saved.query.clone(), signature));
+        signature
+    }
+
+    /// How many saved queries have been read for their parameters.
+    #[cfg(test)]
+    pub fn signatures_read(&self) -> usize {
+        self.signatures.borrow().len()
     }
 
     fn names(&mut self, tables: &Arc<Vec<TableEntry>>) -> Arc<CompletionNames> {
@@ -72,20 +95,35 @@ pub fn close_unfocused(s: &mut App) -> bool {
 
 /// After an edit: open or refresh the list when the typed text asks for it.
 pub fn on_edit(s: &mut App, tab: TabId, typed: Option<&str>) {
-    // A hint Esc hid comes back with the next call.
-    if s.query(tab)
-        .is_some_and(|q| q.completion.hint_hidden_for.is_some() && call_written(s, q).is_none())
-    {
-        if let Some(q) = s.query_mut(tab) {
-            q.completion.hint_hidden_for = None;
-        }
-    }
+    let _ = reset_hidden_hint(s, tab);
     let keep_open = s.query(tab).is_some_and(|q| q.completion.open);
     let triggered = typed.is_some_and(engine::is_trigger);
     if !keep_open && !triggered {
         return;
     }
     refresh(s, tab, true);
+}
+
+/// A hint Esc hid stays hidden for that call only: it comes back once the
+/// caret is anywhere else (another call, plain SQL, a selection). True when
+/// it was shown again.
+pub fn reset_hidden_hint(s: &mut App, tab: TabId) -> bool {
+    let leaves = s.query(tab).is_some_and(|q| {
+        q.completion.hint_hidden_for.is_some()
+            && call_written(s, q).map(|c| c.query.name) != q.completion.hint_hidden_for
+    });
+    if leaves {
+        if let Some(q) = s.query_mut(tab) {
+            q.completion.hint_hidden_for = None;
+        }
+    }
+    leaves
+}
+
+/// From `poll`, after every key and click: the caret may have left the call.
+pub fn forget_hidden_hint(s: &mut App) -> bool {
+    let tab = s.active_tab;
+    reset_hidden_hint(s, tab)
 }
 
 /// ⌃Space: open the list wherever the caret is.
@@ -104,10 +142,14 @@ pub fn refresh(s: &mut App, tab: TabId, describe_missing: bool) {
     let callable = super::callable(s, q);
     let index = q.index(config, &callable);
     let caret = q.editor.focus.min(q.text().len());
-    let calls = call_candidates(&callable);
+    let known = |name: &str| {
+        callable
+            .iter()
+            .any(|c| c.name == name && is_callable_name(name))
+    };
     // Past a saved query's name the arguments are written: the hint under
     // the caret says what they are, and SQL words would only be in the way.
-    if engine::call_before_caret(&index, caret, &calls).is_some() {
+    if engine::call_before_caret(&index, caret, &known).is_some() {
         if let Some(q) = s.query_mut(tab) {
             q.completion.close();
         }
@@ -147,6 +189,7 @@ pub fn refresh(s: &mut App, tab: TabId, describe_missing: bool) {
         }
     }
     let Some(q) = s.query_mut(tab) else { return };
+    let calls = call_candidates(&callable, &q.completion);
     let names = (!tables.is_empty()).then(|| q.completion.names(&tables));
     let mut items = engine::suggest_with_calls(
         &plan,
@@ -215,13 +258,15 @@ pub fn accept(s: &mut App, tab: TabId, index: Option<usize>) {
     q.completion.hint_hidden_for = None;
 }
 
-/// The saved queries completion offers where a statement starts.
-fn call_candidates(callable: &[SavedQuery]) -> Vec<CallCandidate<'_>> {
+/// The saved queries completion offers where a statement starts: only the
+/// names that typing calls (see `is_callable_name`).
+fn call_candidates<'a>(callable: &'a [SavedQuery], c: &Completion) -> Vec<CallCandidate<'a>> {
     callable
         .iter()
+        .filter(|q| is_callable_name(&q.name))
         .map(|q| CallCandidate {
             name: &q.name,
-            hint: Signature::of(&q.query).hint(),
+            hint: c.signature(q).hint(),
         })
         .collect()
 }
@@ -239,23 +284,36 @@ pub fn call_at_caret(s: &App, q: &super::QueryTab) -> Option<CallAtCaret> {
     (q.completion.hint_hidden_for.as_deref() != Some(call.query.name.as_str())).then_some(call)
 }
 
-/// [`call_at_caret`] whether or not Esc hid its hint.
+/// [`call_at_caret`] whether or not Esc hid its hint. It runs every frame:
+/// the name at the caret is found first, and only that query is read.
 fn call_written(s: &App, q: &super::QueryTab) -> Option<CallAtCaret> {
-    if !q.editor.focused || q.completion.open {
+    if !q.editor.focused || q.completion.open || !q.selection().is_empty() {
         return None;
     }
     let callable = super::callable(s, q);
+    if callable.is_empty() {
+        return None;
+    }
     let index = super::index_of(s, q);
-    let calls = call_candidates(&callable);
     let caret = q.editor.focus.min(q.text().len());
-    let found = engine::call_before_caret(&index, caret, &calls)?;
-    let query = callable.iter().find(|c| c.name == found.name)?.clone();
-    // Arguments already written before the caret, from the call's name on.
-    let before = &q.text()[..caret];
-    let from = before.rfind(&query.name).unwrap_or(0) + query.name.len();
-    let written = dbcrust_gui_core::dbcrust_core::named_query::split_args(&before[from..]);
-    let argument = written.len() + usize::from(before.ends_with(char::is_whitespace));
-    Some(CallAtCaret { query, argument })
+    let known = |name: &str| {
+        callable
+            .iter()
+            .any(|c| c.name == name && is_callable_name(name))
+    };
+    let found = engine::call_before_caret(&index, caret, &known)?;
+    let query = callable.iter().find(|c| c.name == found.name)?;
+    // A query that takes nothing has nothing to say about arguments.
+    if !q.completion.signature(query).has_parameters() {
+        return None;
+    }
+    let text = q.text();
+    let at = caret.min(text.len()) - found.line.start;
+    let argument = arg_index_at(&text[found.line], at).map_or(0, |i| i + 1);
+    Some(CallAtCaret {
+        query: query.clone(),
+        argument,
+    })
 }
 
 /// Esc on the hint under the caret: hide it until the caret leaves the call.
@@ -319,9 +377,62 @@ fn kind_label(kind: CandidateKind) -> (&'static str, f32) {
     }
 }
 
+/// How many lines of the saved SQL the card previews.
+const PREVIEW_LINES: usize = 5;
+/// The longest a previewed line is, in characters.
+const PREVIEW_COLUMNS: usize = 60;
+
+/// The argument line of the card: `<$1> <$2> [more…]` with the one being
+/// written lit. `current` is the argument (1-based) the caret is in; past
+/// the numbered ones it is the `[more…]` that takes them.
+fn argument_row(k: &Kit, signature: Signature, current: Option<usize>) -> El {
+    use dbcrust_gui_core::dbcrust_core::named_query::HINT_PLACEHOLDERS;
+    let c = &k.c;
+    let tone = |lit: bool| if lit { c.text_accent } else { c.text_muted };
+    let mut hint = row().gap(6.0);
+    for n in 1..=signature.positional.min(HINT_PLACEHOLDERS) {
+        hint = hint.child(
+            text(format!("<${n}>"))
+                .font(k.ty.mono)
+                .color(tone(current == Some(n))),
+        );
+    }
+    if signature.positional > HINT_PLACEHOLDERS {
+        hint = hint.child(text("…").font(k.ty.mono).color(c.text_muted));
+    }
+    if signature.rest {
+        let more = current.is_some_and(|n| n > signature.positional);
+        hint = hint.child(text("[more…]").font(k.ty.mono).color(tone(more)));
+    }
+    hint
+}
+
+/// The first lines of the saved SQL for the card: at most
+/// [`PREVIEW_LINES`] of at most [`PREVIEW_COLUMNS`] characters, `…` where cut.
+fn preview(sql: &str) -> String {
+    let sql = sql.trim();
+    let mut lines: Vec<String> = sql
+        .lines()
+        .take(PREVIEW_LINES)
+        .map(|line| {
+            let line = line.trim_end();
+            match line.char_indices().nth(PREVIEW_COLUMNS) {
+                Some((at, _)) => format!("{}…", &line[..at]),
+                None => line.to_string(),
+            }
+        })
+        .collect();
+    if sql.lines().count() > PREVIEW_LINES {
+        lines.push("…".to_string());
+    }
+    lines.join("\n")
+}
+
 /// What a saved query asks for and runs: shown beside the list while a saved
 /// query is the active candidate and under the caret while its arguments are
-/// written. `current` is the argument (1-based) the caret is in.
+/// written. `current` is the argument (1-based) the caret is in. It floats
+/// (an elevated surface) and never takes a press: the editor under it keeps
+/// the click and the focus.
 pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
     let c = &k.c;
     let signature = Signature::of(&q.query);
@@ -330,18 +441,6 @@ pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
         line_height: 18.0,
         ..k.ty.mono
     };
-    let mut hint = row().gap(6.0);
-    for n in 1..=signature.positional {
-        let active = current == Some(n);
-        hint = hint.child(text(format!("${n}")).font(k.ty.mono).color(if active {
-            c.text_accent
-        } else {
-            c.text_muted
-        }));
-    }
-    if signature.rest {
-        hint = hint.child(text("[more…]").font(k.ty.mono).color(c.text_muted));
-    }
     let tint = crate::theme::tint(20.0, k.dark);
     let mut card = col()
         .key("saved-card")
@@ -365,15 +464,18 @@ pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
                         .min_w(0.0),
                 )
                 .child(el().grow(1.0))
-                .child(crate::widgets::chip(
-                    k,
-                    crate::settings::saved_queries::scope_chip(&q.scope),
-                    c.text_muted,
-                    c.layer_02,
-                )),
+                .child(
+                    crate::widgets::chip(
+                        k,
+                        crate::settings::saved_queries::scope_chip(&q.scope),
+                        c.text_muted,
+                        c.layer_02,
+                    )
+                    .max_w(110.0),
+                ),
         );
     if signature.has_parameters() {
-        card = card.child(hint);
+        card = card.child(argument_row(k, signature, current));
     }
     if let Some(description) = q.description.as_deref().filter(|d| !d.trim().is_empty()) {
         card = card.child(
@@ -384,16 +486,8 @@ pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
                 .max_lines(2),
         );
     }
-    let mut preview: Vec<&str> = q.query.trim().lines().take(6).collect();
-    if q.query.trim().lines().count() > 6 {
-        preview.push("…");
-    }
-    card.child(
-        text(preview.join("\n"))
-            .font(mono)
-            .color(c.text_muted)
-            .wrap(),
-    )
+    let card = card.child(text(preview(&q.query)).font(mono).color(c.text_muted));
+    k.elevate(card, &k.elevation.floating).inert()
 }
 
 /// The saved query the list highlights, if it is one.
@@ -416,9 +510,14 @@ pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut 
     // The arguments of a call being written: what they are, under the caret.
     if let Some(call) = call_at_caret(s, q) {
         layer.push(
+            el().key("caret-anchor")
+                .absolute(x, y)
+                .size(1.0, h.max(1.0)),
+        );
+        layer.push(
             saved_card(k, &call.query, Some(call.argument).filter(|n| *n > 0))
                 .key("saved-hint")
-                .absolute(x, y + h + 4.0),
+                .anchored_fit("caret-anchor", rune::Side::Bottom, rune::Align::Start, 6.0),
         );
     }
     // The popup keeps the focus in the editor, so without it the list is stale.
@@ -429,7 +528,12 @@ pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut 
         layer.push(
             saved_card(k, &saved, None)
                 .key("saved-card-beside")
-                .absolute(x + 368.0, y + h + 2.0),
+                .anchored_fit(
+                    "completion-content",
+                    rune::Side::Right,
+                    rune::Align::Start,
+                    8.0,
+                ),
         );
     }
     layer.push(

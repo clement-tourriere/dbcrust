@@ -301,20 +301,29 @@ fn preview_sql(sql: &str, lines: usize) -> String {
 /// A tab bound to a saved query that has parameters runs it as written: the
 /// error is likely `$1` itself, so say how to run it with values.
 fn bound_note(s: &App, tab: TabId, f: &Failure) -> Option<String> {
+    use dbcrust_gui_core::dbcrust_core::named_query::{Signature, is_callable_name};
     if !matches!(f.error, GuiError::Query(_)) {
         return None;
     }
     let q = s.query(tab)?;
-    let super::SaveTarget::Saved { name, .. } = q.target.as_ref()? else {
+    let super::SaveTarget::Saved { name, key } = q.target.as_ref()? else {
         return None;
     };
-    let signature =
-        dbcrust_gui_core::dbcrust_core::named_query::Signature::of(q.saved_text.as_deref()?);
-    signature.has_parameters().then(|| {
+    let signature = Signature::of(q.saved_text.as_deref()?);
+    if !signature.has_parameters() {
+        return None;
+    }
+    // Calling by name works only for a name that reads as a call and that
+    // this connection resolves to this very query.
+    let callable = super::callable(s, q);
+    let by_name = is_callable_name(name) && callable.iter().any(|c| &c.key == key);
+    Some(if by_name {
         format!(
             "This tab runs the saved query as written. To run it with values, call it by name: {name} {}",
             signature.hint()
         )
+    } else {
+        "This tab runs the saved query as written, with its parameters unfilled. Write values in their place to run it here.".to_string()
     })
 }
 

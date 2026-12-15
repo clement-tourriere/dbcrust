@@ -282,43 +282,9 @@ pub fn duplicate(s: &mut App) {
     m.error = None;
 }
 
+/// The parameters of `sql`, read as a call reads them.
 fn params(sql: &str) -> Vec<String> {
-    let mut numbered: Vec<u32> = Vec::new();
-    let mut star = false;
-    let mut at = false;
-    let bytes: Vec<char> = sql.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == '$' {
-            let mut j = i + 1;
-            let mut n = String::new();
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                n.push(bytes[j]);
-                j += 1;
-            }
-            if let Ok(v) = n.parse::<u32>() {
-                if !numbered.contains(&v) {
-                    numbered.push(v);
-                }
-            } else if j < bytes.len() && bytes[j] == '*' {
-                star = true;
-            } else if j < bytes.len() && bytes[j] == '@' {
-                at = true;
-            }
-            i = j.max(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    numbered.sort();
-    let mut out: Vec<String> = numbered.into_iter().map(|n| format!("${n}")).collect();
-    if star {
-        out.push("$*".into());
-    }
-    if at {
-        out.push("$@".into());
-    }
-    out
+    dbcrust_gui_core::dbcrust_core::named_query::parameters(sql)
 }
 
 /// Save the edited query (the button, ⌘S).
@@ -538,6 +504,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             .take(120)
             .collect::<String>();
         let mut r = col()
+            .key(format!("saved-row:{}", sq.name))
             .w_full()
             .px(10.0)
             .py(8.0)
@@ -550,17 +517,19 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                     .center_y()
                     .child(
                         text(sq.name.clone())
+                            .key(format!("saved-row-name:{}", sq.name))
                             .font(k.ty.ui_medium)
                             .color(c.text_base)
                             .grow(1.0)
-                            .truncate(),
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     )
-                    .child(widgets::chip(
-                        k,
-                        scope_chip(&sq.scope),
-                        c.text_muted,
-                        c.layer_02,
-                    )),
+                    .child(
+                        widgets::chip(k, scope_chip(&sq.scope), c.text_muted, c.layer_02)
+                            .key(format!("saved-row-scope:{}", sq.name))
+                            .max_w(96.0),
+                    ),
             )
             .child(
                 text(preview)
@@ -644,7 +613,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             } else {
                 "Select a saved query to edit it"
             },
-            "Use $1, $2 for parameters; $* takes them all. The command line runs them with \\n name.",
+            "Use $1, $2 for parameters; $* takes them all. Type a name and its arguments in a query tab to run one; the command line runs them with \\n name.",
             Some(
                 Button::new("New saved query")
                     .variant(ButtonVariant::Neutral)

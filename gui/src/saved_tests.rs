@@ -217,7 +217,7 @@ fn a_call_glued_to_other_text_is_refused_with_how_to_fix_it() {
     };
     assert_eq!(
         message,
-        "count_people is a saved query: its call must be a statement of its own. Put ; between it and the rest."
+        "count_people is a saved query: its call must be a statement of its own. Put ; between it and the rest. If count_people was meant as a column or an alias in this SQL, only remove the blank line before it."
     );
     assert_eq!(rt.state.history.len(), before);
 }

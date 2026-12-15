@@ -69,11 +69,20 @@ pub fn env_tag(k: &Kit, tag: &EnvTag) -> El {
 pub fn chip(k: &Kit, label: impl Into<String>, ink: Color, fill: Color) -> El {
     row()
         .h(18.0)
+        .shrink()
+        .min_w(0.0)
         .px(6.0)
         .radius(4.0)
         .fill(fill)
         .center_y()
-        .child(text(label.into()).font(k.ty.text_xsmall_medium).color(ink))
+        .child(
+            text(label.into())
+                .font(k.ty.text_xsmall_medium)
+                .color(ink)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
 }
 
 /// A lock and "Read-only", in the warning colour.
@@ -99,6 +108,12 @@ pub fn read_only_chip(k: &Kit) -> El {
 /// ⌘S updates it.
 pub fn editing_chip(k: &Kit, name: &str) -> El {
     let c = &k.c;
+    let save = crate::commands::Command::SaveQuery
+        .shortcut()
+        .map(|keys| format!(" ({keys})"))
+        .unwrap_or_default();
+    // It gives way before anything else on the bar: the name is cut with `…`
+    // (the whole of it is in the help).
     row()
         .key("editing-chip")
         .h(18.0)
@@ -107,16 +122,20 @@ pub fn editing_chip(k: &Kit, name: &str) -> El {
         .radius(4.0)
         .fill(c.layer_02)
         .center_y()
+        .shrink()
+        .min_w(0.0)
+        .max_w(240.0)
         .child(icon(&icons::BOOKMARK, 11.0).color(c.icon_muted))
         .child(
             text(format!("Editing “{name}”"))
                 .font(k.ty.text_xsmall_medium)
                 .color(c.text_muted)
                 .truncate()
-                .max_w(220.0),
+                .shrink()
+                .min_w(0.0),
         )
         .help(format!(
-            "Save (⌘S) updates the saved query “{name}”. Parameters ($1, $*, $@) are filled in only when it is called by name."
+            "Save{save} updates the saved query “{name}”. Parameters ($1, $*, $@) are filled in only when it is called by name."
         ))
 }
 

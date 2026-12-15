@@ -1097,28 +1097,58 @@ pub struct CallCandidate<'a> {
     pub hint: String,
 }
 
-/// The saved query whose name starts the statement at `caret` when the caret
-/// is already past that name (`table_size |`): the place for its argument
+/// A call being written: the saved query's name and the line it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallLine<'a> {
+    pub name: &'a str,
+    /// The caret's own line, as a byte range of the text (without the `\n`).
+    pub line: Range<usize>,
+}
+
+/// The call the caret is writing the arguments of (`table_size |`), where
+/// `known` says which names are saved queries: the place for its argument
 /// hint instead of a list of SQL words.
-pub fn call_before_caret<'a, 'b>(
-    index: &StatementIndex,
+///
+/// Only the caret's own line counts: the call is on it, the caret is past
+/// the name, and the call leads its statement, perhaps after other calls (a
+/// block of one call per line). `cnt`, a blank line, then `sel|` is `sel`
+/// being typed, not `cnt`'s argument.
+pub fn call_before_caret<'a>(
+    index: &'a StatementIndex,
     caret: usize,
-    calls: &'b [CallCandidate<'a>],
-) -> Option<&'b CallCandidate<'a>> {
-    if calls.is_empty() {
-        return None;
-    }
+    known: &dyn Fn(&str) -> bool,
+) -> Option<CallLine<'a>> {
+    use dbcrust_core::named_query::{is_reserved, parse_call};
     let text = index.text();
     let caret = floor_boundary(text, caret);
     let scope = scope_in(index, caret);
-    let before = &text[scope.start..caret.max(scope.start)];
-    let body = crate::statements::strip_leading_comments(before).trim_start();
-    let end = body.find(char::is_whitespace)?;
-    let name = &body[..end];
-    if dbcrust_core::named_query::is_reserved(name) {
+    let from = scope.start.min(caret);
+    let line_start = text[from..caret].rfind('\n').map_or(from, |n| from + n + 1);
+    let lead = text[line_start..caret].trim_start();
+    let name = &lead[..lead.find(char::is_whitespace)?];
+    if name.is_empty() || name.starts_with("--") || is_reserved(name) || !known(name) {
         return None;
     }
-    calls.iter().find(|c| c.name == name)
+    // What comes before on the way from the statement's start: comments, and
+    // calls of the same block; a blank line or any SQL means this line is
+    // inside SQL that merely starts with a word that is also a name.
+    let prior = crate::statements::strip_leading_comments(&text[from..line_start]);
+    for line in prior.lines().map(str::trim) {
+        if line.is_empty() {
+            return None;
+        }
+        if line.starts_with("--") {
+            continue;
+        }
+        if !parse_call(line).is_some_and(|(n, _)| known(n)) {
+            return None;
+        }
+    }
+    let end = text[caret..].find('\n').map_or(text.len(), |n| caret + n);
+    Some(CallLine {
+        name,
+        line: line_start..end,
+    })
 }
 
 /// A column offered for completion (from a described table).
@@ -1480,7 +1510,7 @@ pub fn suggest_with_calls(
             // keywords; once something is typed, `sel` is still `SELECT`.
             out.bonus = if plan.prefix.is_empty() { 5 } else { 3 };
             for call in calls {
-                if dbcrust_core::named_query::is_reserved(call.name) {
+                if !dbcrust_core::named_query::is_callable_name(call.name) {
                     continue;
                 }
                 let (insert, detail) = if call.hint.is_empty() {
@@ -2504,23 +2534,7 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    #[case("is_django_migration_applied |", Some("is_django_migration_applied"))]
-    #[case(
-        "-- note\nis_django_migration_applied \"a\" |",
-        Some("is_django_migration_applied")
-    )]
-    #[case("is_django_migration_applied|", None)]
-    #[case("select |", None)]
-    #[case("unknown_name |", None)]
-    #[case(
-        "select 1; is_django_migration_applied |",
-        Some("is_django_migration_applied")
-    )]
-    fn the_caret_past_a_call_name_finds_its_saved_query(
-        #[case] marked: &str,
-        #[case] expected: Option<&str>,
-    ) {
+    fn call_line(marked: &str) -> Option<(String, String)> {
         let caret = marked.find('|').unwrap();
         let text = marked.replacen('|', "", 1);
         let index = StatementIndex::new(
@@ -2531,13 +2545,36 @@ mod tests {
                 false,
             ),
         );
-        let calls = [CallCandidate {
-            name: "is_django_migration_applied",
-            hint: "<$1> <$2>".into(),
-        }];
+        let known = |name: &str| matches!(name, "is_django_migration_applied" | "cnt" | "app");
+        call_before_caret(&index, caret, &known)
+            .map(|c| (c.name.to_string(), text[c.line].to_string()))
+    }
+
+    #[rstest::rstest]
+    #[case("is_django_migration_applied |", Some(("is_django_migration_applied", "is_django_migration_applied ")))]
+    #[case("is_django_migration_applied a|", Some(("is_django_migration_applied", "is_django_migration_applied a")))]
+    #[case("is_django_migration_applied|", None)]
+    #[case("is_dj|", None)]
+    #[case("unknown_name |", None)]
+    #[case("select 1; cnt |", Some(("cnt", "cnt ")))]
+    #[case("-- note\ncnt |", Some(("cnt", "cnt ")))]
+    #[case("cnt a\napp x |", Some(("app", "app x ")))]
+    // The caret's own line only: a call above never speaks for the line below.
+    #[case("cnt\n\nsel|", None)]
+    #[case("cnt\nsel|", None)]
+    #[case("cnt\n\n\nsel |", None)]
+    #[case("select a,\n\ncnt |", None)]
+    #[case("select\n  cnt |", None)]
+    // A caret before the end of the line still has the whole line.
+    #[case("app x |y z", Some(("app", "app x y z")))]
+    fn the_caret_past_a_call_name_finds_its_saved_query(
+        #[case] marked: &str,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
         assert_eq!(
-            call_before_caret(&index, caret, &calls).map(|c| c.name),
-            expected
+            call_line(marked),
+            expected.map(|(a, b)| (a.to_string(), b.to_string())),
+            "{marked}"
         );
     }
 

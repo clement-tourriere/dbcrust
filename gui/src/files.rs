@@ -372,11 +372,15 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
     );
 }
 
-/// Put a saved query in the editor to run it: its call when it has parameters
-/// (`name ` with the caret after it), its SQL otherwise. Never binds the tab:
-/// ⌘S keeps saving the tab where it was bound, and a saved query is edited
+/// Put a saved query in the editor to run it: its call when typing its name
+/// calls it and it has parameters (`name ` with the caret after it), its SQL
+/// otherwise. Never binds the tab, and never goes into a tab that is bound to
+/// a file or a saved query (⌘S there would write it over what was saved): a
+/// bound tab gets a new tab on its connection for it. A saved query is edited
 /// only by [`crate::settings::saved_queries::edit_saved_query`].
 pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
+    use dbcrust_gui_core::dbcrust_core::named_query::is_callable_name;
+    use dbcrust_gui_core::statements::SplitMode;
     let Some(saved) = s.store.saved_query(key) else {
         s.notices.warning(
             "That saved query is gone",
@@ -384,13 +388,24 @@ pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
         );
         return;
     };
-    let call = if dbcrust_gui_core::dbcrust_core::named_query::Signature::of(&saved.query)
-        .has_parameters()
-    {
+    let Some(q) = s.query(tab) else { return };
+    let tab = if q.target.is_some() || q.pending_file.is_some() {
+        let conn = q.conn;
+        crate::tabs::open_query(s, conn, None, String::new())
+    } else {
+        tab
+    };
+    let Some(q) = s.query(tab) else { return };
+    // Typing the name calls this query, and no other, only when it is the one
+    // the tab's connection resolves the name to and the name reads as a call.
+    let callable = crate::query::callable(s, q);
+    let by_name = is_callable_name(&saved.name) && callable.iter().any(|c| c.key == saved.key);
+    let call = if by_name && q.completion.signature(&saved).has_parameters() {
         format!("{} ", saved.name)
     } else {
         saved.query.clone()
     };
+    let semicolons = matches!(crate::query::split_config(s, q).mode, SplitMode::Semicolons);
     let Some(q) = s.query_mut(tab) else { return };
     let text = q.editor.text.clone();
     if text.trim().is_empty() {
@@ -410,24 +425,47 @@ pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
             line_end
         };
         let (prefix, suffix) = text.split_at(at);
-        let trailing = prefix.len() - prefix.trim_end_matches('\n').len();
+        let content = prefix.trim_end();
         let leading = suffix.len() - suffix.trim_start_matches('\n').len();
         let mut insert = String::new();
-        if !prefix.is_empty() {
-            insert.push_str(&"\n".repeat(2usize.saturating_sub(trailing)));
+        if !content.is_empty() {
+            // Only `;` ends a statement in that mode: close the one before.
+            if semicolons && !ends_with_terminator(content) {
+                insert.push_str(
+                    if dbcrust_gui_core::dbcrust_core::sql_buffer::ends_in_line_comment(content) {
+                        "\n;"
+                    } else {
+                        ";"
+                    },
+                );
+            }
+            insert.push_str("\n\n");
         }
         insert.push_str(&call);
-        let caret_after = at + insert.len();
+        let caret_after = content.len() + insert.len();
         if !suffix.trim().is_empty() {
+            if semicolons && !call.trim_end().ends_with(';') {
+                // What follows must not run into it.
+                insert.push(';');
+            }
             insert.push_str(&"\n".repeat(2usize.saturating_sub(leading)));
         }
-        q.editor.set_selection(at, at);
+        q.editor.set_selection(content.len(), at);
         q.editor.insert(&insert);
         q.editor.set_caret(caret_after);
     }
     q.editor.focused = true;
     q.completion.close();
     q.completion.hint_hidden_for = None;
+}
+
+/// `text` (non-blank, trimmed) ends a statement with its `;`, rather than
+/// leaving one open: a `;` and then nothing but comments.
+fn ends_with_terminator(text: &str) -> bool {
+    use dbcrust_gui_core::dbcrust_core::sql_buffer::{SplitMode, split_statement_spans_with};
+    split_statement_spans_with(text, SplitMode::Semicolons)
+        .last()
+        .is_none_or(|span| span.terminator.is_some())
 }
 
 /// Show a file in the system file manager.

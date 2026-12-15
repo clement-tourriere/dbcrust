@@ -5,10 +5,12 @@
 //! path, so the read-only guard, the history and the results see the SQL
 //! that runs, never the call.
 
-use crate::statements::{SplitConfig, SplitMode, StatementIndex, strip_leading_comments};
+use crate::statements::{
+    SplitConfig, SplitMode, SqlDialect, StatementIndex, strip_leading_comments,
+};
 use crate::store::SavedQuery;
 use dbcrust_core::named_query::{self, Signature};
-use dbcrust_core::sql_buffer::parses_as_single_statement;
+use dbcrust_core::sql_buffer::{ParagraphVerdict, judge_paragraphs};
 
 /// What a statement stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,25 @@ fn first_call<'a>(body: &'a str, callable: &[SavedQuery]) -> Option<&'a str> {
     callable.iter().any(|q| q.name == name).then_some(name)
 }
 
+/// The name of the first call that starts a paragraph of `body`.
+fn paragraph_call(body: &str, callable: &[SavedQuery]) -> Option<String> {
+    let mut after_blank = true;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            after_blank = true;
+            continue;
+        }
+        if after_blank && !line.starts_with("--") {
+            if let Some(name) = first_call(line, callable) {
+                return Some(name.to_string());
+            }
+        }
+        after_blank = false;
+    }
+    None
+}
+
 /// What `text` (one statement as the editor splits them) runs.
 pub fn expand_statement(
     text: &str,
@@ -85,24 +106,23 @@ pub fn expand_statement(
     if let Some(name) = first_call(body, callable) {
         return Err(Refused::NotAlone { name: name.into() });
     }
-    // A region the splitter would have cut at a blank line had its pieces
-    // been SQL: a call on a paragraph of its own inside text that does not
-    // parse as one statement.
-    if let (SplitMode::Smart(dialect), false) = (config.mode, config.unsplit) {
-        if !parses_as_single_statement(body, dialect) {
-            let mut after_blank = true;
-            for line in body.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    after_blank = true;
-                    continue;
-                }
-                if after_blank && first_call(line, callable).is_some() {
-                    let (name, _) = named_query::parse_call(line).unwrap_or(("", vec![]));
-                    return Err(Refused::NotAlone { name: name.into() });
-                }
-                after_blank = false;
+    // Paragraphs of text that is not a block of calls, one of them a call
+    // (the splitter cuts these into statements before they get here; this is
+    // the same judgement for the engines and modes that did not).
+    if !config.unsplit {
+        let dialect = match config.mode {
+            SplitMode::Smart(dialect) => dialect,
+            // No engine to ask: PostgreSQL's parser is the strictest, so a
+            // paragraph it cannot read is left to the database to judge.
+            SplitMode::Semicolons => SqlDialect::PostgreSql,
+        };
+        let is_call = |piece: &str| named_query::parse_call_block(piece, &known).is_some();
+        match judge_paragraphs(body, &(0..body.len()), dialect, &is_call) {
+            ParagraphVerdict::Split(_) | ParagraphVerdict::Refused => {
+                let name = paragraph_call(body, callable).unwrap_or_default();
+                return Err(Refused::NotAlone { name });
             }
+            ParagraphVerdict::OneStatement | ParagraphVerdict::NoCalls => {}
         }
     }
     Ok(Expanded::Sql)
@@ -246,22 +266,55 @@ mod tests {
     }
 
     #[test]
-    fn a_call_after_a_blank_line_in_text_that_is_not_one_statement_is_refused() {
-        assert_eq!(
-            expand("update people set a = 1\n\ncount_people"),
-            Err(Refused::NotAlone {
-                name: "count_people".into()
-            })
-        );
-        // The same text in `;`-only mode is one statement the database judges.
-        assert_eq!(
-            expand_statement(
-                "update people set a = 1\n\ncount_people",
-                SplitConfig::SEMICOLONS,
-                &library()
-            ),
-            Ok(Expanded::Sql)
-        );
+    fn a_call_after_a_blank_line_beside_a_write_is_refused_in_both_modes() {
+        for text in [
+            "update people set a = 1\n\ncount_people",
+            "delete from people\n\ncount_people",
+            "count_people\n\ndelete from people",
+        ] {
+            for config in [SMART, SplitConfig::SEMICOLONS] {
+                assert_eq!(
+                    expand_statement(text, config, &library()),
+                    Err(Refused::NotAlone {
+                        name: "count_people".into()
+                    }),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    /// `select 1` / blank / `count_people` is valid SQL (an alias), so the
+    /// old check let it through as one statement.
+    #[test]
+    fn a_call_after_a_blank_line_beside_a_read_is_not_one_statement() {
+        let text = "select 1\n\ncount_people";
+        assert!(dbcrust_core::sql_buffer::parses_as_single_statement(
+            text,
+            SqlDialect::Generic
+        ));
+        for config in [SMART, SplitConfig::SEMICOLONS] {
+            assert_eq!(
+                expand_statement(text, config, &library()),
+                Err(Refused::NotAlone {
+                    name: "count_people".into()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_between_the_halves_of_a_statement_is_part_of_it() {
+        let postgres = SplitConfig {
+            mode: SplitMode::Smart(SqlDialect::PostgreSql),
+            unsplit: false,
+        };
+        for config in [postgres, SplitConfig::SEMICOLONS] {
+            assert_eq!(
+                expand_statement("select a,\n\ncount_people\n\nfrom t", config, &library()),
+                Ok(Expanded::Sql)
+            );
+        }
     }
 
     #[test]

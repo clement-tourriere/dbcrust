@@ -522,6 +522,15 @@ fn saved_queries(s: &mut App) {
             NamedQueryScope::DatabaseType(DatabaseType::SQLite),
             None,
         ),
+        // A session scope is a long name: it must not crowd out the query's.
+        (
+            "is_django_migration_applied",
+            "select applied from django_migrations where app = '$1' and name like '$2%';",
+            NamedQueryScope::Session(
+                "postgres://app@staging-db.internal.example.com/orders".into(),
+            ),
+            None,
+        ),
     ];
     for (name, sql, scope, desc) in queries {
         let _ = s
