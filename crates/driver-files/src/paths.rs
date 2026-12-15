@@ -264,14 +264,21 @@ fn read_dir_error(dir: &Path, error: &std::io::Error) -> DatabaseError {
     ))
 }
 
-/// Every regular file the pattern matches, sorted and without duplicates.
+/// Every regular file the pattern matches, sorted and without duplicates
+/// (by real path: a symlink to another match is not listed again).
 /// Directories are skipped, and `**` never descends into a directory symlink
 /// (so a link back to an ancestor cannot loop). Any directory that cannot be
 /// read is an error naming it.
 pub(crate) fn expand_glob(plan: &GlobPlan) -> Result<Vec<PathBuf>, DatabaseError> {
     let mut found = BTreeSet::new();
     walk(&plan.root, &plan.segments, &mut found)?;
-    Ok(found.into_iter().collect())
+    // A file reached by its own name and through a symlink is one file: keep
+    // the first name (in sorted order) of every real path.
+    let mut real_paths = BTreeSet::new();
+    Ok(found
+        .into_iter()
+        .filter(|path| real_paths.insert(std::fs::canonicalize(path).unwrap_or(path.clone())))
+        .collect())
 }
 
 fn is_hidden(name: &str) -> bool {

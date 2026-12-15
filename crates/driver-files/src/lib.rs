@@ -183,6 +183,9 @@ struct PreparedInput {
 struct Prepared {
     inputs: Vec<PreparedInput>,
     temps: Vec<tempfile::NamedTempFile>,
+    /// Files left out because they hold nothing at all (0 bytes, blank, or a
+    /// JSON document with no record).
+    skipped: usize,
 }
 
 fn prep_error(label: &str, action: &str, error: impl std::fmt::Display) -> DatabaseError {
@@ -198,6 +201,7 @@ fn prepare_inputs(
     let mut prepared = Prepared {
         inputs: Vec::with_capacity(selected.len()),
         temps: Vec::new(),
+        skipped: 0,
     };
     for file in selected {
         let label = file.path.to_string_lossy().into_owned();
@@ -208,7 +212,9 @@ fn prepare_inputs(
             .unwrap_or_default();
         let (logical, _) = paths::split_compression(&name);
 
-        let mut read_path = file.path.clone();
+        // The file the system would open (`link/../x.csv` resolves the link
+        // first), so the `file:` URL built from it cannot name another file.
+        let mut read_path = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
         match file.compression {
             Compression::None => {}
             Compression::Gzip => {
@@ -216,7 +222,7 @@ fn prepare_inputs(
                     .extension()
                     .map(|ext| format!(".{}", ext.to_string_lossy()))
                     .unwrap_or_default();
-                let temp = decompress_gzip(&file.path, &suffix, &label)?;
+                let temp = decompress_gzip(&read_path, &suffix, &label)?;
                 read_path = temp.path().to_path_buf();
                 prepared.temps.push(temp);
             }
@@ -228,6 +234,14 @@ fn prepare_inputs(
             }
         }
 
+        if family != FileFamily::Parquet
+            && is_blank_file(&read_path).map_err(|e| prep_error(&label, "read", e))?
+        {
+            // Nothing in it: zero rows, and no columns to disagree about.
+            prepared.skipped += 1;
+            continue;
+        }
+
         if family == FileFamily::Json {
             let line_delimited_by_name = [".jsonl", ".ndjson", ".json-lines"]
                 .iter()
@@ -236,6 +250,11 @@ fn prepare_inputs(
                 && !looks_line_delimited(&read_path).map_err(|e| prep_error(&label, "read", e))?
             {
                 let converted = convert_json_file(&read_path, &label)?;
+                if is_blank_file(converted.path()).map_err(|e| prep_error(&label, "read", e))? {
+                    // `[]`: a document with no record
+                    prepared.skipped += 1;
+                    continue;
+                }
                 read_path = converted.path().to_path_buf();
                 prepared.temps.push(converted);
             }
@@ -253,6 +272,53 @@ fn prepare_inputs(
         });
     }
     Ok(prepared)
+}
+
+/// Whether a file holds nothing but whitespace (only small files are read
+/// to find out; a large one is never blank).
+fn is_blank_file(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > LIMIT {
+        return Ok(false);
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    Ok(content.iter().all(u8::is_ascii_whitespace))
+}
+
+/// For each column of a CSV file, whether its first records (as many as
+/// schema inference reads) hold no value at all. Inference calls such a
+/// column text, which would turn the same column of another file into text
+/// too; knowing it carries no information lets the other files decide.
+fn csv_columns_without_values(
+    path: &Path,
+    columns: usize,
+    delimiter: u8,
+    has_header: bool,
+) -> std::io::Result<Vec<bool>> {
+    use datafusion::arrow::csv::ReaderBuilder;
+    use datafusion::arrow::datatypes::Field;
+    let text = Arc::new(Schema::new(
+        (0..columns)
+            .map(|index| Field::new(format!("c{index}"), DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
+    let mut reader = ReaderBuilder::new(text)
+        .with_header(has_header)
+        .with_delimiter(delimiter)
+        .with_batch_size(1000)
+        .build(std::fs::File::open(path)?)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut empty = vec![true; columns];
+    if let Some(batch) = reader.next() {
+        let batch = batch.map_err(|e| std::io::Error::other(e.to_string()))?;
+        for (index, flag) in empty.iter_mut().enumerate() {
+            *flag = batch.column(index).null_count() == batch.num_rows();
+        }
+    }
+    Ok(empty)
 }
 
 /// Stream-decompress a gzip file (concatenated members included) into a new
@@ -366,24 +432,58 @@ fn describe_columns(schema: &Schema) -> String {
         .join(", ")
 }
 
-/// The schema the combined table is read with. CSV and Parquet files must all
-/// have the first file's column names, order and types (they are read by
-/// position or by name, and a file with other columns would be mislabelled or
-/// lose fields); JSON files may each lack optional fields, so their schemas
-/// are merged by name and only a conflicting type is an error.
+/// The type two files' column of the same name widens to: no information
+/// (`Null`) yields to the other side, the same type stays, integers and
+/// floats become floats, and anything else is text.
+fn widen_type(a: &DataType, b: &DataType) -> DataType {
+    match (a, b) {
+        (DataType::Null, other) | (other, DataType::Null) => other.clone(),
+        (a, b) if a == b => a.clone(),
+        (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64) => {
+            DataType::Float64
+        }
+        _ => DataType::Utf8,
+    }
+}
+
+/// The schema the combined table is read with.
+///
+/// CSV files must have the same column names in the same order (they are
+/// read by position); their types are widened with [`widen_type`] (a column
+/// with no value in any file is text). Parquet and JSON files are merged by
+/// column name: a column missing from some files reads as NULL there, and a
+/// column whose types cannot be merged is an error.
 fn common_schema(
     family: FileFamily,
     inputs: &[PreparedInput],
     schemas: &[Arc<Schema>],
 ) -> Result<Arc<Schema>, DatabaseError> {
-    if family == FileFamily::Json {
-        return Schema::try_merge(schemas.iter().map(|schema| schema.as_ref().clone()))
-            .map(Arc::new)
+    use datafusion::arrow::datatypes::Field;
+    if family != FileFamily::Csv {
+        let merged = Schema::try_merge(schemas.iter().map(|schema| schema.as_ref().clone()))
             .map_err(|e| {
                 DatabaseError::ConnectionError(format!(
-                    "The matched JSON files have incompatible schemas: {e}"
+                    "The matched {} files have incompatible schemas: {e}",
+                    family.label()
                 ))
-            });
+            })?;
+        // `try_merge` keeps a column's nullability from the files that have
+        // it; a file without the column reads it as NULL.
+        let fields: Vec<Field> = merged
+            .fields()
+            .iter()
+            .map(|field| {
+                let everywhere = schemas
+                    .iter()
+                    .all(|schema| schema.field_with_name(field.name()).is_ok());
+                if everywhere {
+                    field.as_ref().clone()
+                } else {
+                    field.as_ref().clone().with_nullable(true)
+                }
+            })
+            .collect();
+        return Ok(Arc::new(Schema::new(fields)));
     }
 
     let (Some(first), Some(first_input)) = (schemas.first(), inputs.first()) else {
@@ -391,14 +491,19 @@ fn common_schema(
             "No files to read".to_string(),
         ));
     };
+    let mut types: Vec<DataType> = first
+        .fields()
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect();
     for (schema, input) in schemas.iter().zip(inputs).skip(1) {
-        let same = schema.fields().len() == first.fields().len()
+        let same_names = schema.fields().len() == first.fields().len()
             && schema
                 .fields()
                 .iter()
                 .zip(first.fields())
-                .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
-        if !same {
+                .all(|(a, b)| a.name() == b.name());
+        if !same_names {
             return Err(DatabaseError::ConnectionError(format!(
                 "The matched {} files do not share one schema: '{}' has columns ({}) but '{}' \
                  has ({})",
@@ -409,8 +514,26 @@ fn common_schema(
                 describe_columns(first),
             )));
         }
+        for (widened, field) in types.iter_mut().zip(schema.fields()) {
+            *widened = widen_type(widened, field.data_type());
+        }
     }
-    Ok(Arc::clone(first))
+    Ok(Arc::new(Schema::new(
+        first
+            .fields()
+            .iter()
+            .zip(types)
+            .map(|(field, data_type)| {
+                // A column that no file has a value for is text
+                let data_type = if data_type == DataType::Null {
+                    DataType::Utf8
+                } else {
+                    data_type
+                };
+                Field::new(field.name(), data_type, true)
+            })
+            .collect::<Vec<_>>(),
+    )))
 }
 
 /// DataFusion client for querying file formats (Parquet, CSV, JSON, etc.)
@@ -556,6 +679,8 @@ impl DataFusionClient {
 
         match planned.plan {
             PathPlan::Directory(dir) => {
+                // The directory the system would open (`link/..` follows the link)
+                let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
                 self.register_directory(family, &table_name, &dir).await?;
             }
             PathPlan::File(file) => {
@@ -692,6 +817,16 @@ impl DataFusionClient {
                 DatabaseError::ConnectionError(format!("Preparing files was interrupted: {e}"))
             })??;
 
+        if prepared.inputs.is_empty() {
+            return Err(DatabaseError::ConnectionError(format!(
+                "No usable {} file: the {} matched file{} {} empty",
+                family.label(),
+                prepared.skipped,
+                if prepared.skipped == 1 { "" } else { "s" },
+                if prepared.skipped == 1 { "is" } else { "are" },
+            )));
+        }
+
         let delimiter = match (family, self.csv_delimiter_option()) {
             (FileFamily::Csv, Some(explicit)) => explicit,
             (FileFamily::Csv, None) => common_delimiter(&prepared.inputs)?,
@@ -710,7 +845,13 @@ impl DataFusionClient {
                 .read_files(family, vec![url.clone()], delimiter, None)
                 .await
                 .map_err(|e| read_error(family, &input.label, &e))?;
-            schemas.push(Arc::new(frame.schema().as_arrow().clone()));
+            let mut schema = frame.schema().as_arrow().clone();
+            if family == FileFamily::Csv {
+                schema = self
+                    .mark_columns_without_values(schema, input, delimiter)
+                    .await?;
+            }
+            schemas.push(Arc::new(schema));
         }
         let schema = common_schema(family, &prepared.inputs, &schemas)?;
 
@@ -738,6 +879,48 @@ impl DataFusionClient {
 
         self.temp_files.extend(prepared.temps);
         Ok(())
+    }
+
+    /// The inferred CSV schema with `Null` for every text column that has no
+    /// value in the records inference looked at (see
+    /// [`csv_columns_without_values`]).
+    async fn mark_columns_without_values(
+        &self,
+        schema: Schema,
+        input: &PreparedInput,
+        delimiter: u8,
+    ) -> Result<Schema, DatabaseError> {
+        use datafusion::arrow::datatypes::Field;
+        if !schema
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Utf8 | DataType::Utf8View))
+        {
+            return Ok(schema);
+        }
+        let path = input.read_path.clone();
+        let columns = schema.fields().len();
+        let has_header = self.csv_has_header();
+        let empty = tokio::task::spawn_blocking(move || {
+            csv_columns_without_values(&path, columns, delimiter, has_header)
+        })
+        .await
+        .map_err(|e| DatabaseError::ConnectionError(format!("Reading files was interrupted: {e}")))?
+        .map_err(|e| prep_error(&input.label, "read", e))?;
+        Ok(Schema::new(
+            schema
+                .fields()
+                .iter()
+                .zip(empty)
+                .map(|(field, empty)| {
+                    if empty && matches!(field.data_type(), DataType::Utf8 | DataType::Utf8View) {
+                        Field::new(field.name(), DataType::Null, true)
+                    } else {
+                        field.as_ref().clone()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        ))
     }
 
     /// A lazy read of explicit `file:` URLs (no extension filter, no glob).
@@ -964,8 +1147,9 @@ impl DataFusionClient {
             }
         }
 
+        // `[]` is a document with no record: zero rows, not an error
         if ndjson_lines.is_empty() {
-            return Err("No data to convert".to_string());
+            return Ok(String::new());
         }
 
         Ok(ndjson_lines.join("\n") + "\n")
@@ -2299,17 +2483,235 @@ mod tests {
         assert!(open(Kind::Csv, "e/*.csv", dir.path(), &[]).await.is_err());
     }
 
+    async fn rows(client: &DataFusionClient, sql: &str) -> Vec<Vec<String>> {
+        client
+            .execute_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .into_iter()
+            .skip(1)
+            .collect()
+    }
+
+    fn row(values: &[&str]) -> Vec<String> {
+        strings(values)
+    }
+
     #[tokio::test]
-    async fn parquet_files_with_different_columns_do_not_combine() {
+    async fn parquet_files_with_different_columns_combine_with_nulls() {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::datatypes::Field;
         let dir = tempfile::tempdir().unwrap();
         write_parquet_ids(&dir.path().join("d/a.parquet"), &[1], "id").await;
-        write_parquet_ids(&dir.path().join("d/b.parquet"), &[2], "other").await;
+        // b has an extra column
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("extra", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["x"])),
+            ],
+        )
+        .unwrap();
+        SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .write_parquet(
+                dir.path().join("d/b.parquet").to_str().unwrap(),
+                datafusion::dataframe::DataFrameWriteOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let client = open(Kind::Parquet, "d/*.parquet", dir.path(), &[])
+            .await
+            .expect("different column sets combine");
+        let all = rows(&client, "SELECT id, extra FROM d ORDER BY id").await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0][0], "1");
+        assert_ne!(all[0][1], "x", "the file without the column reads NULL");
+        assert_eq!(all[1], row(&["2", "x"]));
+    }
+
+    #[tokio::test]
+    async fn parquet_files_whose_column_types_conflict_do_not_combine() {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::Field;
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet_ids(&dir.path().join("d/a.parquet"), &[1], "id").await;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec!["x"]))]).unwrap();
+        SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .write_parquet(
+                dir.path().join("d/b.parquet").to_str().unwrap(),
+                datafusion::dataframe::DataFrameWriteOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
         let error = open(Kind::Parquet, "d/*.parquet", dir.path(), &[])
             .await
             .err()
-            .expect("different columns")
+            .expect("conflicting types")
             .to_string();
-        assert!(error.contains("do not share one schema"), "{error}");
+        assert!(error.contains("incompatible"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn csv_empty_files_are_ignored_and_header_only_files_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("d/a.csv"), "id,v\n1,10\n");
+        write_text(&dir.path().join("d/b.csv"), "");
+        write_text(&dir.path().join("d/c.csv"), "id,v\n");
+        write_text(&dir.path().join("d/d.csv"), "id,v\n2,20\n");
+        let client = open(Kind::Csv, "d/*.csv", dir.path(), &[])
+            .await
+            .expect("an empty and a header-only file do not break the set");
+        assert_eq!(
+            rows(&client, "SELECT id, v FROM d ORDER BY id").await,
+            vec![row(&["1", "10"]), row(&["2", "20"])]
+        );
+        // Types stay numeric: the header-only file says nothing about them
+        assert_eq!(
+            rows(&client, "SELECT sum(v) FROM d").await,
+            vec![row(&["30"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn csv_files_with_no_data_at_all_give_an_empty_table_or_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("h/a.csv"), "id,v\n");
+        write_text(&dir.path().join("h/b.csv"), "id,v\n");
+        let client = open(Kind::Csv, "h/*.csv", dir.path(), &[])
+            .await
+            .expect("header-only files are a table without rows");
+        assert!(rows(&client, "SELECT id, v FROM h").await.is_empty());
+
+        write_text(&dir.path().join("z/a.csv"), "");
+        write_text(&dir.path().join("z/b.csv"), "");
+        let error = open(Kind::Csv, "z/*.csv", dir.path(), &[])
+            .await
+            .err()
+            .expect("nothing usable")
+            .to_string();
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn csv_column_types_are_widened_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Int64 + Float64 is Float64
+        write_text(&dir.path().join("n/a.csv"), "id,v\n1,10\n");
+        write_text(&dir.path().join("n/b.csv"), "id,v\n2,2.5\n");
+        let client = open(Kind::Csv, "n/*.csv", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            rows(&client, "SELECT id, v FROM n ORDER BY id").await,
+            vec![row(&["1", "10.0"]), row(&["2", "2.5"])]
+        );
+        assert_eq!(
+            rows(&client, "SELECT sum(v) FROM n").await,
+            vec![row(&["12.5"])]
+        );
+
+        // Anything else is text
+        write_text(&dir.path().join("t/a.csv"), "id,v\n1,10\n");
+        write_text(&dir.path().join("t/b.csv"), "id,v\n2,abc\n");
+        let client = open(Kind::Csv, "t/*.csv", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            rows(&client, "SELECT v FROM t ORDER BY id").await,
+            vec![row(&["10"]), row(&["abc"])]
+        );
+
+        // A column that is empty in one file takes the other file's type
+        write_text(&dir.path().join("e/a.csv"), "id,v\n1,\n");
+        write_text(&dir.path().join("e/b.csv"), "id,v\n2,7\n");
+        let client = open(Kind::Csv, "e/*.csv", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            rows(&client, "SELECT sum(v) FROM e").await,
+            vec![row(&["7"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn json_empty_files_and_empty_arrays_are_zero_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("j/a.json"), "[{\"id\": 1}, {\"id\": 2}]");
+        write_text(&dir.path().join("j/b.json"), "");
+        write_text(&dir.path().join("j/c.json"), "  \n");
+        write_text(&dir.path().join("j/d.json"), "[]");
+        write_text(&dir.path().join("j/e.jsonl"), "{\"id\": 3}\n");
+        let client = open(Kind::Json, "j/*", dir.path(), &[])
+            .await
+            .expect("empty JSON files are zero rows");
+        assert_eq!(ids(&client, "j").await, strings(&["1", "2", "3"]));
+
+        write_text(&dir.path().join("k/a.json"), "[]");
+        write_text(&dir.path().join("k/b.json"), "");
+        let error = open(Kind::Json, "k/*.json", dir.path(), &[])
+            .await
+            .err()
+            .expect("no record anywhere")
+            .to_string();
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::csv(Kind::Csv)]
+    #[case::parquet(Kind::Parquet)]
+    #[case::json(Kind::Json)]
+    #[tokio::test]
+    async fn a_file_reached_directly_and_through_a_symlink_is_read_once(#[case] kind: Kind) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kind.ext();
+        fixture(kind, dir.path(), &format!("d/a.{e}"), &[1]).await;
+        fixture(kind, dir.path(), &format!("d/b.{e}"), &[2]).await;
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("d/a.{e}")),
+            dir.path().join(format!("d/alias.{e}")),
+        )
+        .unwrap();
+        // A link to a directory with the same files, reached by `**`
+        std::fs::create_dir_all(dir.path().join("d/sub")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("d/b.{e}")),
+            dir.path().join(format!("d/sub/b-link.{e}")),
+        )
+        .unwrap();
+
+        let client = open(kind, &format!("d/*.{e}"), dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["1", "2"]));
+        let client = open(kind, &format!("d/**/*.{e}"), dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["1", "2"]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_literal_path_through_a_symlink_opens_what_the_system_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        // link -> other/sub, so `link/..` is `other`, not the directory holding `link`
+        write_text(&dir.path().join("x.csv"), "id\n1\n");
+        write_text(&dir.path().join("other/x.csv"), "id\n2\n");
+        std::fs::create_dir_all(dir.path().join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other/sub"), dir.path().join("link")).unwrap();
+
+        let client = open(Kind::Csv, "link/../x.csv", dir.path(), &[])
+            .await
+            .unwrap();
+        let tables = client.metadata_provider.get_tables(None).await.unwrap();
+        assert_eq!(ids(&client, &tables[0]).await, strings(&["2"]));
     }
 
     #[tokio::test]
