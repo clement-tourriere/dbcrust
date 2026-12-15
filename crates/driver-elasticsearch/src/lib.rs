@@ -985,6 +985,40 @@ impl ElasticsearchClient {
         }
     }
 
+    /// Append the rows of every further page to `body["rows"]`, following
+    /// `cursor` until the server sends none.
+    async fn follow_cursor(&self, body: &mut Value) -> Result<(), DatabaseError> {
+        while let Some(cursor) = body
+            .get("cursor")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let response = self
+                .client
+                .sql()
+                .query()
+                .format("json")
+                .body(json!({ "cursor": cursor }))
+                .send()
+                .await
+                .map_err(|e| DatabaseError::QueryError(format!("SQL query failed: {e}")))?;
+            let page: Value = response.json().await.map_err(|e| {
+                DatabaseError::QueryError(format!("Failed to parse SQL response: {e}"))
+            })?;
+            if let Some(error) = page.get("error") {
+                let reason = error
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the cursor was rejected");
+                return Err(DatabaseError::QueryError(format!(
+                    "Elasticsearch SQL Error: {reason}"
+                )));
+            }
+            merge_page(body, page);
+        }
+        Ok(())
+    }
+
     /// Execute SQL query via Elasticsearch SQL API
     async fn execute_sql_query(&self, sql: &str) -> Result<StructuredQueryResult, DatabaseError> {
         debug!(
@@ -1047,7 +1081,7 @@ impl ElasticsearchClient {
             .await
             .map_err(|e| DatabaseError::QueryError(format!("SQL query failed: {e}")))?;
 
-        let body: Value = response
+        let mut body: Value = response
             .json()
             .await
             .map_err(|e| DatabaseError::QueryError(format!("Failed to parse SQL response: {e}")))?;
@@ -1078,6 +1112,11 @@ impl ElasticsearchClient {
             };
             return Err(DatabaseError::QueryError(error_msg));
         }
+
+        // A page is `fetch_size` rows; the rest of the result (up to the
+        // statement's own LIMIT, which is how the automatic row limit reaches
+        // Elasticsearch) comes through the cursor
+        self.follow_cursor(&mut body).await?;
 
         // Parse SQL API response format
         let mut columns: Vec<String> = Vec::new();
@@ -1456,8 +1495,33 @@ impl ElasticsearchClient {
     }
 }
 
+/// Add the rows of a further page to the first response and take over its
+/// `cursor` (absent on the last page, which ends the walk).
+fn merge_page(body: &mut Value, mut page: Value) {
+    if let Some(rows) = page.get_mut("rows").and_then(Value::as_array_mut) {
+        let taken = std::mem::take(rows);
+        if let Some(all) = body.get_mut("rows").and_then(Value::as_array_mut) {
+            all.extend(taken);
+        }
+    }
+    match page.get_mut("cursor").map(Value::take) {
+        Some(cursor) if !cursor.is_null() => body["cursor"] = cursor,
+        _ => {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("cursor");
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl DatabaseClient for ElasticsearchClient {
+    /// No server-side limit for a SQL request: the limit asked for is the
+    /// limit (the request is dropped at it, the server may finish on its own).
+    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     async fn execute_query_structured(
         &self,
         query: &str,
@@ -1783,5 +1847,22 @@ mod tests {
             ElasticsearchClient::prepare_sql_query("EXPLAIN SELECT * FROM `logs-current`").unwrap(),
             "EXPLAIN SELECT * FROM \"logs-current\""
         );
+    }
+
+    /// The pages after the first are appended to its rows and the walk ends
+    /// when a page carries no cursor: `--max-rows 5000` returns 5000 rows, not
+    /// the first `fetch_size` of them.
+    #[test]
+    fn cursor_pages_are_merged_until_the_last_one() {
+        use crate::merge_page;
+        use serde_json::json;
+        let mut body = json!({"columns": [{"name": "n"}], "rows": [[1], [2]], "cursor": "c1"});
+        merge_page(&mut body, json!({"rows": [[3]], "cursor": "c2"}));
+        assert_eq!(body["rows"], json!([[1], [2], [3]]));
+        assert_eq!(body["cursor"], json!("c2"));
+        merge_page(&mut body, json!({"rows": [[4], [5]]}));
+        assert_eq!(body["rows"], json!([[1], [2], [3], [4], [5]]));
+        assert!(body.get("cursor").is_none(), "the last page ends the walk");
+        assert_eq!(body["columns"], json!([{"name": "n"}]));
     }
 }

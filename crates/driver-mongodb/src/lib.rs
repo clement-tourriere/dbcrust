@@ -355,7 +355,7 @@ impl MongoDBClient {
     }
 
     /// Execute a MongoDB find with a JSON filter, projection and limit
-    /// (default 100). A limit of zero or less is rejected: MongoDB reads
+    /// (none by default). A limit of zero or less is rejected: MongoDB reads
     /// `limit(0)` as "no limit".
     pub async fn mongo_find(
         &self,
@@ -384,16 +384,19 @@ impl MongoDBClient {
             .find(plan.filter.clone())
             .with_options(plan.options())
             .await
-            .map_err(|e| DatabaseError::QueryError(format!("Failed to execute find: {e}")))?;
+            .map_err(|e| operation_error("Failed to execute find", e))?;
 
         let mut documents = Vec::new();
         while let Some(document) = cursor
             .try_next()
             .await
-            .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
+            .map_err(|e| operation_error("Cursor error", e))?
         {
             documents.push(document);
-            if documents.len() as i64 >= plan.limit {
+            if plan
+                .limit
+                .is_some_and(|limit| documents.len() as i64 >= limit)
+            {
                 break;
             }
         }
@@ -424,12 +427,13 @@ impl MongoDBClient {
         let pipeline_docs: Vec<Document> = serde_json::from_str(pipeline)
             .map_err(|e| DatabaseError::QueryError(format!("Invalid pipeline JSON: {e}")))?;
 
-        let mut cursor = collection_handle
-            .aggregate(pipeline_docs)
+        let mut aggregate = collection_handle.aggregate(pipeline_docs);
+        if let Some(limit) = server_time_limit() {
+            aggregate = aggregate.max_time(limit);
+        }
+        let mut cursor = aggregate
             .await
-            .map_err(|e| {
-                DatabaseError::QueryError(format!("Failed to execute aggregation: {e}"))
-            })?;
+            .map_err(|e| operation_error("Failed to execute aggregation", e))?;
 
         let mut results = Vec::new();
         results.push(vec!["result".to_string()]);
@@ -1189,6 +1193,39 @@ async fn read_indexes(
         indexes.push(index_info(&model));
     }
     Ok(indexes)
+}
+
+/// The query timeout as the server's own limit (`maxTimeMS`): MongoDB stops
+/// the operation itself, so a timed-out query does not keep running after
+/// dbcrust gave up on it. `None` when the timeout is off.
+pub(crate) fn server_time_limit() -> Option<std::time::Duration> {
+    dbcrust_core::database::query_timeout()
+}
+
+/// Tests that change the process-wide query timeout take turns.
+#[cfg(test)]
+pub(crate) static TIMEOUT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `MaxTimeMSExpired`
+const MAX_TIME_MS_EXPIRED: i32 = 50;
+
+fn is_max_time_expired(error: &mongodb::error::Error) -> bool {
+    matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::Command(command) if command.code == MAX_TIME_MS_EXPIRED
+    )
+}
+
+/// An operation error: `maxTimeMS` expiring is a timeout, anything else the
+/// engine's own failure.
+fn operation_error(context: &str, error: mongodb::error::Error) -> DatabaseError {
+    if is_max_time_expired(&error) {
+        let secs = server_time_limit().map_or(0, |limit| limit.as_secs());
+        return DatabaseError::Timeout(format!(
+            "query timed out after {secs}s and was stopped by the server"
+        ));
+    }
+    DatabaseError::QueryError(format!("{context}: {error}"))
 }
 
 /// `CommandNotSupportedOnView`
@@ -1994,5 +2031,32 @@ mod tests {
                 .contains(&"bio_text".to_string())
         );
         live_drop(&client, &["dbcrust_live_idx"]).await;
+    }
+
+    fn command_error(code: i32, name: &str) -> mongodb::error::Error {
+        let command: mongodb::error::CommandError = mongodb::bson::deserialize_from_document(
+            doc! { "code": code, "codeName": name, "errmsg": "operation exceeded time limit" },
+        )
+        .expect("a command error document");
+        mongodb::error::Error::from(mongodb::error::ErrorKind::Command(command))
+    }
+
+    /// `MaxTimeMSExpired` (code 50), the answer to `maxTimeMS`, is a timeout
+    /// (exit 124); any other command failure stays a query error.
+    #[test]
+    fn max_time_expired_is_a_timeout_and_other_failures_are_not() {
+        let _turn = TIMEOUT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        dbcrust_core::database::set_query_timeout_seconds(5);
+        let timeout = operation_error(
+            "Failed to execute find",
+            command_error(50, "MaxTimeMSExpired"),
+        );
+        let other = operation_error("Failed to execute find", command_error(2, "BadValue"));
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        assert!(
+            matches!(&timeout, DatabaseError::Timeout(m) if m.contains("after 5s")),
+            "{timeout:?}"
+        );
+        assert!(matches!(other, DatabaseError::QueryError(_)), "{other:?}");
     }
 }

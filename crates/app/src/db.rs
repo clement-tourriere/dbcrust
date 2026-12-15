@@ -90,11 +90,6 @@ impl QueryResultsWithInfo {
     }
 }
 
-/// How long past the query timeout the client-side backstop waits. Engines
-/// that enforce the timeout themselves answer at the limit; this only catches
-/// the ones that cannot (or that fail to).
-const TIMEOUT_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontendMode {
     Cli,
@@ -1728,9 +1723,9 @@ impl Database {
             debug!("[database_client] Query with limit: {}", query_with_limit);
             // When the automatic limit applied, ask for one row more: seeing
             // it is how we know the result was cut. The extra row is dropped
-            // below, so the rows returned are exactly the limit's.
-            let auto_limit =
-                (self.default_limit > 0 && query_with_limit != query).then_some(self.default_limit);
+            // below, so the rows returned are exactly the limit's. A limit too
+            // large to add one to (or for the engine to take) is no limit.
+            let auto_limit = probe_limit(self.default_limit, query_with_limit != query);
             let query_to_run = match auto_limit {
                 Some(limit) => {
                     add_engine_default_limit(&self.get_database_type(), query, limit + 1)
@@ -1738,23 +1733,26 @@ impl Database {
                 None => query_with_limit,
             };
             let run = database_client.execute_query_display(&query_to_run);
+            let grace = database_client.timeout_grace(&query_to_run);
             let DisplayRows {
                 rows: mut results,
                 nulls,
-            } = match dbcrust_core::database::query_timeout() {
-                Some(limit) => {
-                    match tokio::time::timeout(limit + TIMEOUT_BACKSTOP_GRACE, run).await {
-                        Ok(result) => result?,
-                        Err(_) => {
-                            return Err(Box::new(dbcrust_core::database::DatabaseError::Timeout(
-                                format!(
-                                    "query timed out after {}s (the server may still be running it)",
-                                    limit.as_secs()
-                                ),
-                            )));
-                        }
+            } = match dbcrust_core::database::query_timeout()
+                .and_then(|limit| backstop(limit, grace).map(|total| (limit, total)))
+            {
+                Some((limit, total)) => match tokio::time::timeout(total, run).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(Box::new(dbcrust_core::database::DatabaseError::Timeout(
+                            format!(
+                                "query timed out after {}s; the server may still be running it, \
+                                 and a write may still commit",
+                                limit.as_secs()
+                            ),
+                        )));
                     }
-                }
+                },
+                // no timeout, or one too long to count (saturated: never fires)
                 None => run.await?,
             };
             let mut more_rows = false;
@@ -2764,6 +2762,26 @@ fn leading_sql_keyword(query: &str) -> Option<String> {
 }
 
 /// The auto-LIMIT of an engine's dialect.
+/// When the client gives up on a statement: the limit plus the engine's
+/// grace. A limit so long that the sum does not fit is no limit at all (it
+/// would never fire), never an overflow.
+fn backstop(limit: std::time::Duration, grace: std::time::Duration) -> Option<std::time::Duration> {
+    limit.checked_add(grace)
+}
+
+/// The automatic limit to probe with one extra row, when there is one: the
+/// limit is on, the statement actually got it, and `limit + 1` is a number
+/// the engine takes.
+fn probe_limit(default_limit: usize, limit_applied: bool) -> Option<usize> {
+    (default_limit > 0 && limit_applied && default_limit < PROBE_LIMIT_CEILING)
+        .then_some(default_limit)
+}
+
+/// The automatic limit is probed with one extra row (`limit + 1`): a limit at
+/// or past this ceiling (the largest `bigint`) cannot be, and a limit that big
+/// cuts nothing anyway.
+const PROBE_LIMIT_CEILING: usize = i64::MAX as usize;
+
 fn add_engine_default_limit(
     db_type: &dbcrust_core::database::DatabaseType,
     query: &str,
@@ -2780,7 +2798,35 @@ fn add_engine_default_limit(
         // Logs Insights queries are not SQL: they carry their own `limit` command
         // and the driver passes `max_rows` as the query's result limit
         dbcrust_core::database::DatabaseType::CloudWatchLogs => query.to_string(),
+        // Shell text takes `.limit(n)`; SQL goes through the SELECT path
+        dbcrust_core::database::DatabaseType::MongoDB => {
+            add_default_limit_mongodb(query, default_limit)
+        }
         _ => add_default_limit(query, default_limit),
+    }
+}
+
+/// MongoDB shell text without a `.limit()` of its own gets `.limit(n)` (a bare
+/// `db.<collection>` becomes a find); aggregations, stats and anything the
+/// shell grammar does not read are left alone. Anything that is not shell text
+/// is SQL for the `SELECT` translation.
+fn add_default_limit_mongodb(query: &str, default_limit: usize) -> String {
+    use dbcrust_core::mongodb_command::{MongoCommand, is_shell_input, parse};
+    if default_limit == 0 {
+        return query.to_string();
+    }
+    if !is_shell_input(query) {
+        return add_default_limit(query, default_limit);
+    }
+    let trimmed = query.trim_end().trim_end_matches(';').trim_end();
+    match parse(query) {
+        Ok(MongoCommand::Find(find)) if find.limit.is_none() => {
+            format!("{trimmed}.limit({default_limit})")
+        }
+        Ok(MongoCommand::Collection(collection)) => {
+            format!("db.{collection}.find({{}}).limit({default_limit})")
+        }
+        _ => query.to_string(),
     }
 }
 
@@ -2986,6 +3032,67 @@ fn mongo_find_command(
     dbcrust_core::mongodb_command::parse(&query)
         .map_err(|e| format!("Invalid MongoDB find: {e}"))?;
     Ok(query)
+}
+
+#[cfg(test)]
+mod limit_and_timeout_tests {
+    use super::*;
+    use rstest::rstest;
+    use std::time::Duration;
+
+    #[rstest]
+    #[case::shell_find("db.big.find({})", "db.big.find({}).limit(5)")]
+    #[case::shell_find_terminated("db.big.find({\"a\": 1});", "db.big.find({\"a\": 1}).limit(5)")]
+    #[case::bare_collection("db.big", "db.big.find({}).limit(5)")]
+    #[case::own_limit("db.big.find({}).limit(2)", "db.big.find({}).limit(2)")]
+    #[case::aggregate(
+        "db.big.aggregate([{\"$match\": {}}])",
+        "db.big.aggregate([{\"$match\": {}}])"
+    )]
+    #[case::stats("db.stats()", "db.stats()")]
+    #[case::sql("SELECT * FROM big", "SELECT * FROM big LIMIT 5")]
+    #[case::sql_own_limit("SELECT * FROM big LIMIT 2", "SELECT * FROM big LIMIT 2")]
+    fn the_automatic_limit_reaches_mongodb_shell_text_and_sql(
+        #[case] query: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(add_default_limit_mongodb(query, 5), expected);
+        assert_eq!(add_default_limit_mongodb(query, 0), query, "0 = no limit");
+    }
+
+    /// Extreme values never overflow: no probe past the largest bigint, and a
+    /// timeout too long to count is no backstop.
+    #[rstest]
+    #[case::normal(100, true, Some(100))]
+    #[case::off(0, true, None)]
+    #[case::not_applied(100, false, None)]
+    #[case::bigint_max(i64::MAX as usize, true, None)]
+    #[case::usize_max(usize::MAX, true, None)]
+    #[case::just_below(i64::MAX as usize - 1, true, Some(i64::MAX as usize - 1))]
+    fn the_probe_limit_has_a_ceiling(
+        #[case] limit: usize,
+        #[case] applied: bool,
+        #[case] expected: Option<usize>,
+    ) {
+        assert_eq!(probe_limit(limit, applied), expected);
+        if let Some(limit) = probe_limit(limit, applied) {
+            assert!(limit.checked_add(1).is_some_and(|n| n <= i64::MAX as usize));
+        }
+    }
+
+    #[test]
+    fn a_huge_timeout_is_no_backstop_instead_of_an_overflow() {
+        let grace = Duration::from_secs(3);
+        assert_eq!(
+            backstop(Duration::from_secs(2), grace),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(backstop(Duration::from_secs(u64::MAX), grace), None);
+        assert_eq!(
+            backstop(Duration::from_secs(2), Duration::ZERO),
+            Some(Duration::from_secs(2))
+        );
+    }
 }
 
 #[cfg(test)]

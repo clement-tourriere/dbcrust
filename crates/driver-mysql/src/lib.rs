@@ -27,6 +27,27 @@ fn db_err(error: sqlx::Error) -> DatabaseError {
     DatabaseError::driver(DatabaseType::MySQL, error)
 }
 
+/// MySQL error 3024 (`ER_QUERY_TIMEOUT`, `max_execution_time`) and MariaDB's
+/// 1969 (`ER_STATEMENT_TIMEOUT`, `max_statement_time`): the server stopped the
+/// statement at its time limit.
+const SERVER_TIMEOUT_CODES: [&str; 2] = ["3024", "1969"];
+
+/// A statement error: the server's time limit firing is a timeout, anything
+/// else the engine's own error.
+fn statement_err(error: sqlx::Error) -> DatabaseError {
+    if let sqlx::Error::Database(db) = &error
+        && db
+            .code()
+            .is_some_and(|code| SERVER_TIMEOUT_CODES.contains(&code.as_ref()))
+    {
+        return DatabaseError::Timeout(format!(
+            "query timed out after {}s and was stopped by the server",
+            dbcrust_core::database::query_timeout().map_or(0, |limit| limit.as_secs())
+        ));
+    }
+    db_err(error)
+}
+
 /// MySQL metadata provider implementation
 pub struct MySqlMetadataProvider {
     pool: MySqlPool,
@@ -972,7 +993,7 @@ impl MySqlClient {
         let rows = sqlx::query(&sql)
             .fetch_all(&self.pool)
             .await
-            .map_err(db_err)?;
+            .map_err(statement_err)?;
 
         if rows.is_empty() {
             return Ok(StructuredQueryResult::default());
@@ -1018,6 +1039,12 @@ impl MySqlClient {
 
 #[async_trait]
 impl DatabaseClient for MySqlClient {
+    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
+        // No per-statement server limit is sent (yet): the limit asked for is
+        // the limit
+        std::time::Duration::ZERO
+    }
+
     fn null_display(&self) -> &'static str {
         // SQL NULL has always rendered as "" in tables and CSV
         ""
@@ -1977,6 +2004,54 @@ mod tests {
             )
             .await,
             some(&["838:59:59", "-838:59:59", "01:02:03.5", "12:00:00"])
+        );
+    }
+
+    /// A fake server error with a MySQL error number.
+    #[derive(Debug)]
+    struct ServerError(&'static str);
+
+    impl std::fmt::Display for ServerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Query execution was interrupted")
+        }
+    }
+
+    impl std::error::Error for ServerError {}
+
+    impl sqlx::error::DatabaseError for ServerError {
+        fn message(&self) -> &str {
+            "Query execution was interrupted, maximum statement execution time exceeded"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// The server stopping a statement at its own limit (3024, MariaDB 1969)
+    /// is a timeout (exit 124); other server errors are not.
+    #[rstest]
+    #[case::mysql("3024", true)]
+    #[case::mariadb("1969", true)]
+    #[case::syntax("1064", false)]
+    fn the_servers_time_limit_is_a_timeout(#[case] code: &'static str, #[case] timeout: bool) {
+        let error = statement_err(sqlx::Error::Database(Box::new(ServerError(code))));
+        assert_eq!(
+            matches!(error, DatabaseError::Timeout(_)),
+            timeout,
+            "{error:?}"
         );
     }
 }

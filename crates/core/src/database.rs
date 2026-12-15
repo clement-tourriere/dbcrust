@@ -19,6 +19,10 @@ pub fn set_query_timeout_seconds(seconds: u64) {
     QUERY_TIMEOUT_SECONDS.store(seconds, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How long past the query timeout a caller waits for an engine that stops
+/// statements itself (see [`DatabaseClient::timeout_grace`]).
+pub const DEFAULT_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The configured query timeout, or None when timeouts are disabled (0).
 pub fn query_timeout() -> Option<std::time::Duration> {
     match QUERY_TIMEOUT_SECONDS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3349,6 +3353,16 @@ pub trait DatabaseClient: Send + Sync {
     /// display uses it; structured consumers read the mask instead.
     fn null_display(&self) -> &'static str {
         "NULL"
+    }
+
+    /// How long past the query timeout the caller waits for this engine's own
+    /// timeout error before it gives up on the statement itself. Most engines
+    /// stop a statement at the limit and answer with a timeout error; the
+    /// grace keeps the caller from racing that answer. An engine that cannot
+    /// stop `sql` itself (no server-side limit for it) returns zero: the limit
+    /// the user asked for is the limit.
+    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
+        DEFAULT_TIMEOUT_GRACE
     }
 
     /// Execute a query and return the display rows together with the mask of

@@ -25,9 +25,9 @@
 //! A field is an identifier or a dotted path into nested documents, and may
 //! not start with `$` (that would be a query operator, e.g. `$where`).
 //!
-//! Without `LIMIT` a query returns at most
-//! [`DEFAULT_FIND_LIMIT`](crate::mongodb_command::DEFAULT_FIND_LIMIT)
-//! documents. `LIMIT 0` returns no rows (MongoDB itself would treat a limit of
+//! Without `LIMIT` a query has no limit of its own (the automatic row limit of
+//! the front end, `--max-rows`, is added to the text like for every other
+//! engine). `LIMIT 0` returns no rows (MongoDB itself would treat a limit of
 //! 0 as "no limit", so the driver answers it without asking).
 
 use serde_json::{Map, Value as Json, json};

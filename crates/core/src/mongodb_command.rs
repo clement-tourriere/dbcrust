@@ -33,9 +33,6 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::fmt;
 
-/// Documents returned by `find` when no `.limit()` is given.
-pub const DEFAULT_FIND_LIMIT: i64 = 100;
-
 /// Why a piece of MongoDB shell text is not in the supported grammar. The
 /// message never repeats the query (it may hold secrets or be huge).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +57,8 @@ type Result<T> = std::result::Result<T, MongoCommandError>;
 /// One parsed shell command, borrowing the JSON text it was parsed from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MongoCommand<'a> {
-    /// `db.<collection>`: every document, up to the default limit.
+    /// `db.<collection>`: every document (the automatic row limit, when one
+    /// is configured, is added by the caller).
     Collection(&'a str),
     Find(Find<'a>),
     Aggregate(Aggregate<'a>),
@@ -79,7 +77,8 @@ pub struct Find<'a> {
     /// JSON object of `field: 1 | -1`, verbatim (key order is significant).
     pub sort: Option<&'a str>,
     pub skip: Option<u64>,
-    /// Positive; `None` means [`DEFAULT_FIND_LIMIT`].
+    /// Positive; `None` means no limit of its own (the caller's automatic row
+    /// limit, if any, applies).
     pub limit: Option<i64>,
 }
 
@@ -303,7 +302,7 @@ fn parse_limit(text: &str) -> Result<i64> {
     let value = parse_decimal(text, "limit")?;
     if value == 0 {
         return Err(MongoCommandError::new(
-            "limit must be positive (limit(0) means unbounded in MongoDB; omit it for the default of 100)",
+            "limit must be positive (limit(0) means unbounded in MongoDB)",
         ));
     }
     Ok(value)
@@ -730,7 +729,6 @@ mod tests {
     #[test]
     fn limit_defaults_and_skip_zero_is_accepted() {
         assert_eq!(find("db.c.find()").limit, None);
-        assert_eq!(DEFAULT_FIND_LIMIT, 100);
         assert_eq!(find("db.c.find().skip(0)").skip, Some(0));
         assert_eq!(
             find("db.c.find().limit(9223372036854775807)").limit,
