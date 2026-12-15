@@ -1071,3 +1071,23 @@ fn saving_a_selection_keeps_the_tab_unbound() {
     assert_eq!(saved.query, "select 1;");
     assert!(rt.state.query(tab).unwrap().target.is_none());
 }
+
+#[test]
+fn toggle_read_only_changes_the_connection_the_front_tab_shows() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut rt = runtime();
+    let tab = connect(&mut rt, sqlite_url(&first));
+    let shown = rt.state.conns[0].id;
+    let url = sqlite_url(&second);
+    rt.update(move |s, _| crate::conns::connect(s, ConnectRequest::url(url), "other".into()));
+    wait(&mut rt, "the second connection", |s| s.conns.len() == 2);
+    let other = rt.state.conns[1].id;
+    rt.update(move |s, tx| {
+        crate::tabs::activate(s, tab);
+        // The sidebar points elsewhere than the visible query tab
+        s.active_conn = Some(other);
+        crate::commands::run(s, crate::commands::Command::ToggleReadOnly, tx);
+    });
+    assert!(rt.state.conn(shown).unwrap().summary.read_only);
+    assert!(!rt.state.conn(other).unwrap().summary.read_only);
+}
