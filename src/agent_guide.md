@@ -50,7 +50,7 @@ agent runs as the user and the password path is the user's own.
 | URL | Connects to |
 |---|---|
 | `postgres://user:pass@host:5432/db` | PostgreSQL (`mysql://`, `clickhouse://`, `mongodb://`, `elasticsearch://` likewise) |
-| `sqlite:///path/to.db` or `./file.db` | SQLite |
+| `sqlite:///path/to.db`, `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database) |
 | `./data.csv` `./data.parquet` `./data.json` | SQL over files via DataFusion (globs: `'parquet:///data/*.parquet'`) |
 | `session://name` | saved session — the password comes from the secret store (OS keychain, or a passphrase-encrypted file on Linux; locked = fails fast, never prompts); best option for agents |
 | `docker://container/db` | database running in a Docker container |
@@ -82,12 +82,32 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   strings, never NULL. (`table` and `csv` still show the engine's own NULL text:
   empty on PostgreSQL, MySQL, SQLite and libSQL, `NULL` elsewhere, `\N` on
   ClickHouse. Use `json` or `jsonl` when it matters.)
-- `truncated:true` means the output guards dropped rows (10k rows / 32MB).
+- `truncated:true` means rows were left out: the automatic `--max-rows` limit
+  was reached **and the engine had at least one more row** (the statement runs
+  with one row of headroom to know), or the output guards dropped rows (10k
+  rows / 32MB). A statement with its own `LIMIT` is never marked truncated by
+  `--max-rows`, and a result with exactly `--max-rows` rows and nothing behind
+  them is `truncated:false`. Rows returned are the same either way.
 - `-o jsonl` → one `{"col":"value"}` object per row; on truncation the final
   line is `{"_truncated":true,"_row_count":N}`.
-- SQL and connection errors (under `-o json|jsonl`) are a single JSON line,
-  the last one on stderr (plain-text diagnostics may precede it):
-  `{"error":{"code":"query_error|connection_error|read_only_violation|…","message":"…"}}`
+- Errors (under `-o json|jsonl`) are a single JSON line, the last one on
+  stderr (plain-text diagnostics may precede it):
+  `{"error":{"code":"…","message":"…"}}`, with these codes:
+
+  | `code` | Exit | Meaning |
+  |---|---|---|
+  | `query_error` | 1 | the statement failed (the batch stops there) |
+  | `command_error` | 1 | a backslash command or named query failed, does not parse, or belongs to another engine (`\collections` on SQLite) |
+  | `file_error` | 1 | a `-f` file could not be read |
+  | `error` | 1 | any other failure |
+  | `usage_error` | 2 | bad arguments (also: SQL/`-c` given without a connection) |
+  | `connection_error` | 3 | connection or URL-resolution failure (also a failed `\s <name>`) |
+  | `read_only_violation` | 4 | blocked by `--read-only` |
+  | `timeout` | 124 | the statement ran past `--timeout` (any engine) |
+
+- stdout holds results only. Under `-o json|jsonl` status sentences (`\x`
+  toggles, `\s`, `\h`, "No saved sessions…") go to stderr, and a listing with
+  nothing in it is an empty result, not a sentence. `\ddl` is plain SQL text.
 - Statements with no result set (DDL/DML) print nothing — rely on the exit code.
 
 ## Exit codes
@@ -99,7 +119,12 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 | 2 | usage / bad arguments |
 | 3 | connection or URL-resolution failure |
 | 4 | statement blocked by `--read-only` |
-| 130 | interrupted (Ctrl-C) |
+| 124 | a statement ran past `--timeout` (same code as `dbcrust-agent` and `timeout(1)`) |
+
+Ctrl-C (SIGINT) is not caught in one-shot mode: the process dies from the signal,
+prints no JSON error, and reports no exit status of its own. A shell shows
+`130` (128 + 2); `subprocess.run` shows `-2`. A run that was interrupted has no
+trustworthy output — treat it as failed.
 
 ## Safety flags (recommended defaults for agents)
 
@@ -111,9 +136,14 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   (`default_transaction_read_only`). Best-effort textual guard: for hard
   guarantees connect with a read-only database role. `--read-only=false`
   overrides a `read_only_default = true` config.
-- `--timeout SECS` — per-run query timeout (0 disables).
+- `--timeout SECS` — per-run query timeout (0 disables): a statement still
+  running after it fails with `timeout` / exit 124 on every engine. SQLite is
+  interrupted mid-statement (CPU-bound queries included); PostgreSQL, Redshift,
+  ClickHouse and most others stop server-side; for MySQL, MongoDB and
+  Elasticsearch dbcrust gives up after the limit (plus a few seconds) and the
+  server may keep running the statement.
 - `--max-rows N` — auto-LIMIT appended to top-level SELECTs (0 disables;
-  default 100). A result with exactly N rows may have more behind the limit.
+  default 100). `truncated:true` in `-o json|jsonl` says rows were cut.
 - `--no-input` — never open an interactive prompt; fail fast with a hint
   instead (implied when stdin is not a terminal).
 
