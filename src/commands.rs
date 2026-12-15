@@ -334,6 +334,17 @@ pub enum CommandShortcut {
     Pgpass,
     Myconf,
     Docker,
+    // MongoDB commands (listed for every engine, like \du or \pgpass: they
+    // answer with an error on any other engine)
+    Collections,
+    Dc,
+    Dmi,
+    Cmi,
+    Ddmi,
+    Mstats,
+    Find,
+    Aggregate,
+    Search,
     // EXPLAIN variants (Advanced)
     Er,
     Ef,
@@ -415,6 +426,16 @@ impl CommandShortcut {
             CommandShortcut::Pgpass => "\\pgpass",
             CommandShortcut::Myconf => "\\myconf",
             CommandShortcut::Docker => "\\docker",
+            // MongoDB commands
+            CommandShortcut::Collections => "\\collections",
+            CommandShortcut::Dc => "\\dc",
+            CommandShortcut::Dmi => "\\dmi",
+            CommandShortcut::Cmi => "\\cmi",
+            CommandShortcut::Ddmi => "\\ddmi",
+            CommandShortcut::Mstats => "\\mstats",
+            CommandShortcut::Find => "\\find",
+            CommandShortcut::Aggregate => "\\aggregate",
+            CommandShortcut::Search => "\\search",
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er => "\\er",
             CommandShortcut::Ef => "\\ef",
@@ -496,6 +517,19 @@ impl CommandShortcut {
             CommandShortcut::Pgpass => "Show .pgpass info",
             CommandShortcut::Myconf => "Show .my.cnf info",
             CommandShortcut::Docker => "List Docker containers",
+            CommandShortcut::Collections => "(MongoDB) List collections in current database",
+            CommandShortcut::Dc => "(MongoDB) Describe collection structure",
+            CommandShortcut::Dmi => "(MongoDB) List indexes of all collections",
+            CommandShortcut::Cmi => "(MongoDB) Create an index: <collection> <field> [type]",
+            CommandShortcut::Ddmi => "(MongoDB) Drop an index: <collection> <index_name>",
+            CommandShortcut::Mstats => "(MongoDB) Show database statistics",
+            CommandShortcut::Find => {
+                "(MongoDB) Find documents: <collection> [filter] [projection] [limit]"
+            }
+            CommandShortcut::Aggregate => {
+                "(MongoDB) Run an aggregation pipeline: <collection> <pipeline>"
+            }
+            CommandShortcut::Search => "(MongoDB) Text search: <collection> <search_term>",
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er => "Run EXPLAIN query in raw format",
             CommandShortcut::Ef => "Run EXPLAIN query in formatted output",
@@ -589,16 +623,27 @@ impl CommandShortcut {
             | CommandShortcut::Dp
             | CommandShortcut::Pgpass
             | CommandShortcut::Myconf
-            | CommandShortcut::Docker => CommandCategory::DatabaseSpecific,
+            | CommandShortcut::Docker
+            | CommandShortcut::Dmi
+            | CommandShortcut::Cmi
+            | CommandShortcut::Ddmi
+            | CommandShortcut::Mstats
+            | CommandShortcut::Find
+            | CommandShortcut::Aggregate
+            | CommandShortcut::Search => CommandCategory::DatabaseSpecific,
+            // MongoDB navigation (same category as \dt and \d)
+            CommandShortcut::Collections | CommandShortcut::Dc => {
+                CommandCategory::DatabaseNavigation
+            }
             // Vault management
             CommandShortcut::Vc
             | CommandShortcut::Vcc
             | CommandShortcut::Vcr
             | CommandShortcut::Vce => CommandCategory::VaultManagement,
             // Password management
-            CommandShortcut::Savepass
-            | CommandShortcut::Listpass
-            | CommandShortcut::Deletepass => CommandCategory::PasswordManagement,
+            CommandShortcut::Savepass | CommandShortcut::Listpass | CommandShortcut::Deletepass => {
+                CommandCategory::PasswordManagement
+            }
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er
             | CommandShortcut::Ef
@@ -1320,7 +1365,9 @@ impl CommandExecutor for Command {
             Command::ToggleExplainTuiMode => {
                 #[cfg(not(feature = "explain-tui"))]
                 {
-                    Ok(CommandResult::Error(crate::features::FeatureNotCompiled::ExplainTui.to_string()))
+                    Ok(CommandResult::Error(
+                        crate::features::FeatureNotCompiled::ExplainTui.to_string(),
+                    ))
                 }
                 #[cfg(feature = "explain-tui")]
                 {
@@ -1411,7 +1458,9 @@ impl CommandExecutor for Command {
             Command::SchemaViewer => {
                 #[cfg(not(feature = "explain-tui"))]
                 {
-                    Ok(CommandResult::Error(crate::features::FeatureNotCompiled::ExplainTui.to_string()))
+                    Ok(CommandResult::Error(
+                        crate::features::FeatureNotCompiled::ExplainTui.to_string(),
+                    ))
                 }
                 #[cfg(feature = "explain-tui")]
                 {
@@ -1430,7 +1479,8 @@ impl CommandExecutor for Command {
                     drop(db);
 
                     match schema_data {
-                        Ok(data) => match crate::schema_tui::run_schema_tui(data, database.clone()) {
+                        Ok(data) => match crate::schema_tui::run_schema_tui(data, database.clone())
+                        {
                             Ok(_) => Ok(CommandResult::Continue),
                             Err(e) => Ok(CommandResult::Error(format!("Schema viewer error: {e}"))),
                         },
@@ -1553,9 +1603,7 @@ impl CommandExecutor for Command {
                 for (name, detail) in details {
                     match detail {
                         Some(d) => {
-                            out.push_str(&crate::ddl::format_table_ddl(
-                                &d, &db_type,
-                            ));
+                            out.push_str(&crate::ddl::format_table_ddl(&d, &db_type));
                             out.push('\n');
                         }
                         None => {
@@ -2049,7 +2097,9 @@ impl CommandExecutor for Command {
             Command::CopyExplainPlan => {
                 #[cfg(not(feature = "clipboard"))]
                 {
-                    Ok(CommandResult::Error(crate::features::FeatureNotCompiled::Clipboard.to_string()))
+                    Ok(CommandResult::Error(
+                        crate::features::FeatureNotCompiled::Clipboard.to_string(),
+                    ))
                 }
                 #[cfg(feature = "clipboard")]
                 {
@@ -2123,37 +2173,37 @@ impl CommandExecutor for Command {
                 }
                 #[cfg(feature = "docker")]
                 match crate::docker::DockerClient::new() {
-                        Ok(docker_client) => match docker_client.list_database_containers().await {
-                            Ok(containers) => {
-                                if containers.is_empty() {
-                                    Ok(CommandResult::Output(
-                                        "No database containers found.".to_string(),
-                                    ))
-                                } else {
-                                    let output = containers
-                                        .iter()
-                                        .map(|c| {
-                                            let db_type = c
-                                                .database_type
-                                                .as_ref()
-                                                .map(|dt| dt.to_string())
-                                                .unwrap_or_else(|| "Unknown".to_string());
-                                            format!("{} ({})", c.name, db_type)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    Ok(CommandResult::Output(format!(
-                                        "Available database containers:\n{output}"
-                                    )))
-                                }
+                    Ok(docker_client) => match docker_client.list_database_containers().await {
+                        Ok(containers) => {
+                            if containers.is_empty() {
+                                Ok(CommandResult::Output(
+                                    "No database containers found.".to_string(),
+                                ))
+                            } else {
+                                let output = containers
+                                    .iter()
+                                    .map(|c| {
+                                        let db_type = c
+                                            .database_type
+                                            .as_ref()
+                                            .map(|dt| dt.to_string())
+                                            .unwrap_or_else(|| "Unknown".to_string());
+                                        format!("{} ({})", c.name, db_type)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                Ok(CommandResult::Output(format!(
+                                    "Available database containers:\n{output}"
+                                )))
                             }
-                            Err(e) => Ok(CommandResult::Error(format!(
-                                "Failed to list Docker containers: {e}"
-                            ))),
-                        },
+                        }
                         Err(e) => Ok(CommandResult::Error(format!(
-                            "Failed to connect to Docker: {e}"
+                            "Failed to list Docker containers: {e}"
                         ))),
+                    },
+                    Err(e) => Ok(CommandResult::Error(format!(
+                        "Failed to connect to Docker: {e}"
+                    ))),
                 }
             }
 
@@ -3680,6 +3730,55 @@ mod tests {
             "\\cdj command should be in autocomplete"
         );
         assert!(names.len() > 20); // Should have all our commands
+    }
+
+    /// The MongoDB commands are registered like every other command, so help
+    /// and completion list them and say they are MongoDB's.
+    #[rstest::rstest]
+    #[case("\\collections")]
+    #[case("\\dc")]
+    #[case("\\dmi")]
+    #[case("\\cmi")]
+    #[case("\\ddmi")]
+    #[case("\\mstats")]
+    #[case("\\find")]
+    #[case("\\aggregate")]
+    #[case("\\search")]
+    fn test_mongodb_commands_are_registered_shortcuts(#[case] name: &str) {
+        assert!(CommandParser::get_command_names().contains(&name));
+        let help = generate_help_text();
+        let line = help
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} missing from help:\n{help}"));
+        assert!(line.contains("(MongoDB)"), "{line}");
+        // the parser knows the word (a missing argument is not "unknown")
+        assert!(
+            !matches!(
+                CommandParser::parse(name),
+                Err(CommandError::UnknownCommand(_))
+            ),
+            "{name} is unknown to the parser"
+        );
+        assert!(
+            crate::cli_core::CliCore::get_command_completions(&name[..3])
+                .contains(&name.to_string())
+        );
+    }
+
+    /// Everything the help lists is a command the parser knows.
+    #[test]
+    fn test_every_listed_shortcut_is_known_to_the_parser() {
+        for shortcut in CommandShortcut::iter() {
+            let word = shortcut.command();
+            assert!(
+                !matches!(
+                    CommandParser::parse(word),
+                    Err(CommandError::UnknownCommand(_))
+                ),
+                "{word} is listed but the parser does not know it"
+            );
+        }
     }
 
     #[test]
