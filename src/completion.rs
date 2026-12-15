@@ -2862,6 +2862,10 @@ mod tests {
 
     use dbcrust_app::metadata_timeout::testing::{FakeClient, FakeMeta};
 
+    /// The pending hint is process-wide: the tests that stall a catalog or read
+    /// the hint run one at a time.
+    static HINT_LOCK: Mutex<()> = Mutex::new(());
+
     fn completer_over(meta: &FakeMeta) -> SqlCompleter {
         let mut database = Database::new_for_test();
         database.install_client_for_test(
@@ -2892,8 +2896,10 @@ mod tests {
     /// A stalled catalog costs one limit, then the lookup is skipped for 30 s
     /// (no request at all), one hint names the setting, and the lookup is asked
     /// again afterwards: the failure is never remembered as "no columns".
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_timed_out_lookup_is_skipped_for_a_while_and_hinted_once() {
+        let _serial = HINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let meta = FakeMeta::stalling(&["*"]);
         let mut completer = completer_over(&meta);
         let t0 = Instant::now();
@@ -2943,8 +2949,10 @@ mod tests {
     /// An answer is cached; "no such table" is remembered only briefly, so a
     /// typo does not cost a round trip per Tab and a table created later is
     /// found again.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread")]
     async fn answers_are_cached_and_nothing_is_cached_forever_as_empty() {
+        let _serial = HINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let meta = FakeMeta {
             empty: vec!["ghost"],
             ..FakeMeta::default()
@@ -2985,8 +2993,10 @@ mod tests {
     }
 
     /// A provider error (not a timeout) is skipped briefly and says nothing.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failing_lookup_is_skipped_briefly_without_a_hint() {
+        let _serial = HINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let meta = FakeMeta {
             fail_with: Some("catalog exploded".into()),
             ..FakeMeta::default()
