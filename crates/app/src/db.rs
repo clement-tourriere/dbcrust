@@ -1243,13 +1243,7 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Build MongoDB find query
-                    let filter_str = filter.unwrap_or("{}");
-                    let projection_str = projection.map(|p| format!(", {p}")).unwrap_or_default();
-                    let limit_str = limit.map(|l| format!(", limit: {l}")).unwrap_or_default();
-
-                    let query =
-                        format!("db.{collection}.find({filter_str}{projection_str}){limit_str}");
+                    let query = mongo_find_command(collection, filter, projection, limit)?;
 
                     self.execute_query(&query)
                         .await
@@ -1313,8 +1307,10 @@ impl Database {
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
                     // Execute MongoDB text search using $text operator
-                    let filter = format!(r#"{{"$text": {{"$search": "{search_term}"}}}}"#);
-                    self.mongo_find(collection, Some(&filter), None, Some(10))
+                    // The term goes through a JSON serializer: quotes and
+                    // backslashes in it must not change the filter.
+                    let filter = serde_json::json!({ "$text": { "$search": search_term } });
+                    self.mongo_find(collection, Some(&filter.to_string()), None, Some(10))
                         .await
                         .map_err(|e| format!("Error executing text search: {e}").into())
                 }
@@ -2713,6 +2709,38 @@ impl Drop for Database {
     }
 }
 
+/// The shell text for a `\find`: `db.<collection>.find(filter, projection)`
+/// with `.limit(n)`. The text is checked with the shared MongoDB grammar
+/// before it is sent, so a bad collection, JSON or limit is an error here and
+/// not a different query on the server.
+fn mongo_find_command(
+    collection: &str,
+    filter: Option<&str>,
+    projection: Option<&str>,
+    limit: Option<i64>,
+) -> std::result::Result<String, Box<dyn StdError>> {
+    if let Some(limit) = limit
+        && limit <= 0
+    {
+        return Err(format!(
+            "limit must be a positive integer, got {limit} (MongoDB treats a limit of 0 as no limit)"
+        )
+        .into());
+    }
+    let mut arguments = filter.unwrap_or("{}").trim().to_string();
+    if let Some(projection) = projection {
+        arguments.push_str(", ");
+        arguments.push_str(projection.trim());
+    }
+    let mut query = format!("db.{collection}.find({arguments})");
+    if let Some(limit) = limit {
+        query.push_str(&format!(".limit({limit})"));
+    }
+    dbcrust_core::mongodb_command::parse(&query)
+        .map_err(|e| format!("Invalid MongoDB find: {e}"))?;
+    Ok(query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2720,6 +2748,67 @@ mod tests {
 
     // -- docker:// pinning (the connect flow lives here, the daemon code in
     // `dbcrust-docker`) ---------------------------------------------------
+
+    // -- MongoDB command text --------------------------------------------
+
+    #[rstest]
+    #[case("orders", None, None, None, "db.orders.find({})")]
+    #[case(
+        "orders",
+        Some(r#"{"a": 1}"#),
+        None,
+        Some(5),
+        r#"db.orders.find({"a": 1}).limit(5)"#
+    )]
+    #[case(
+        "orders",
+        Some(r#"{"a": 1}"#),
+        Some(r#"{"b": 1}"#),
+        Some(2),
+        r#"db.orders.find({"a": 1}, {"b": 1}).limit(2)"#
+    )]
+    fn mongo_find_text_limits_with_a_method_call(
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+        #[case] expected: &str,
+    ) {
+        let query = mongo_find_command(collection, filter, projection, limit).unwrap();
+        assert_eq!(query, expected);
+        // …and the driver's grammar reads it back as the same find
+        let dbcrust_core::mongodb_command::MongoCommand::Find(find) =
+            dbcrust_core::mongodb_command::parse(&query).unwrap()
+        else {
+            panic!("not a find: {query}");
+        };
+        assert_eq!(find.collection, collection);
+        assert_eq!(find.limit, limit);
+    }
+
+    #[rstest]
+    #[case("orders", None, None, Some(0))]
+    #[case("orders", None, None, Some(-1))]
+    #[case("orders", Some("{"), None, None)]
+    #[case("orders", None, Some("[1]"), None)]
+    #[case("orders.find({}).limit(1); db.other", None, None, None)]
+    fn mongo_find_text_rejects_input_the_driver_would_misread(
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+    ) {
+        assert!(mongo_find_command(collection, filter, projection, limit).is_err());
+    }
+
+    #[rstest]
+    #[case(r#"db.runCommand({ createIndexes: "orders", indexes: [] })"#)]
+    #[case(r#"db.runCommand({ dropIndexes: "orders", index: "x" })"#)]
+    fn index_commands_are_not_silently_accepted(#[case] query: &str) {
+        // The driver answers these with an error (they used to come back as a
+        // successful table whose only cell said "Unsupported").
+        assert!(dbcrust_core::mongodb_command::parse(query).is_err());
+    }
 
     // -- builds without an add-on or a connector ---------------------------
 

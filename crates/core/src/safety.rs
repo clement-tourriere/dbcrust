@@ -766,65 +766,35 @@ fn check_duckdb(query: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// MongoDB commands are not SQL — allowlist the read verbs that
-/// `execute_query` dispatches (see `crates/driver-mongodb`). Unknown commands are
-/// rejected: new write verbs must never pass by default.
+/// MongoDB input is either a SQL `SELECT` (translated by the driver) or shell
+/// text in the grammar of [`crate::mongodb_command`]: the guard accepts exactly
+/// what that parser accepts — `find`, `aggregate`, the stats spellings and the
+/// bare `db.<collection>` shorthand — so a method it does not know (a write,
+/// or one the driver cannot run) is refused by construction. An aggregation
+/// with a `$out` / `$merge` stage (found by decoded key at any depth, never by
+/// searching text) writes and is refused. SQL management statements and raw
+/// unprefixed collection names are refused too.
 fn check_mongodb(query: &str) -> Result<(), String> {
-    const READ_METHODS: [&str; 12] = [
-        "find",
-        "findOne",
-        "aggregate",
-        "count",
-        "countDocuments",
-        "estimatedDocumentCount",
-        "distinct",
-        "getIndexes",
-        "stats",
-        "explain",
-        "getCollectionNames",
-        "getCollectionInfos",
-    ];
+    use crate::mongodb_command::{MongoCommand, is_shell_input, parse};
 
     let trimmed = query.trim();
-    let upper = trimmed.to_uppercase();
-
-    // SQL-to-Mongo translation path
-    if upper.starts_with("SELECT") || upper.starts_with("SHOW") {
+    if trimmed.to_uppercase().starts_with("SELECT") {
         return check_sql(trimmed);
     }
-    if trimmed == "dbStats" || trimmed == "db.stats()" {
-        return Ok(());
+    if !is_shell_input(trimmed) {
+        return Err(
+            "only SELECT, db.<collection>.find(...), db.<collection>.aggregate([...]) and \
+             db.stats() are allowed"
+                .to_string(),
+        );
     }
-
-    if let Some(rest) = trimmed.strip_prefix("db.") {
-        // `aggregate` pipelines can write via $out / $merge stages
-        if upper.contains("$OUT") || upper.contains("$MERGE") {
-            return Err("aggregate stages $out/$merge write to a collection".to_string());
+    match parse(trimmed) {
+        Ok(MongoCommand::Aggregate(aggregate)) if aggregate.writes => {
+            Err("aggregate stages $out/$merge write to a collection".to_string())
         }
-        match rest.split('(').next() {
-            // Bare `db.<collection>` (no call) is a read shorthand. Note the
-            // method is the LAST dot-segment — collection names may contain
-            // dots (`db.my.coll.find(...)`).
-            Some(head) if !rest.contains('(') => {
-                let _ = head;
-                return Ok(());
-            }
-            Some(before_paren) => {
-                let method = before_paren
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(before_paren)
-                    .trim();
-                if READ_METHODS.contains(&method) {
-                    return Ok(());
-                }
-                return Err(format!("MongoDB method '{method}' is not read-only"));
-            }
-            None => {}
-        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("not a supported MongoDB read command: {error}")),
     }
-
-    Err("only find/aggregate/count/distinct/getIndexes/stats commands are allowed".to_string())
 }
 
 /// White Dragon exposes only search operations. Both its SQL and qualifier
@@ -2320,21 +2290,54 @@ mod tests {
 
     #[rstest]
     #[case::find("db.users.find({})", true)]
-    #[case::find_one("db.users.findOne({})", true)]
+    #[case::find_no_args("db.users.find()", true)]
+    #[case::find_modifiers(
+        r#"db.users.find({"a":1},{"b":1}).sort({"z":-1}).skip(2).limit(3);"#,
+        true
+    )]
     #[case::dotted_collection("db.my.coll.find({})", true)]
-    #[case::aggregate("db.orders.aggregate([{ $match: {} }])", true)]
-    #[case::aggregate_out("db.orders.aggregate([{ $out: 'dest' }])", false)]
-    #[case::aggregate_merge("db.orders.aggregate([{ $merge: { into: 'x' } }])", false)]
-    #[case::count("db.users.countDocuments({})", true)]
-    #[case::indexes("db.users.getIndexes()", true)]
+    #[case::aggregate(r#"db.orders.aggregate([{"$match":{}}])"#, true)]
+    #[case::aggregate_empty("db.orders.aggregate([])", true)]
+    #[case::aggregate_out(r#"db.orders.aggregate([{"$out":"dest"}])"#, false)]
+    #[case::aggregate_merge(r#"db.orders.aggregate([{"$merge":{"into":"x"}}])"#, false)]
+    #[case::aggregate_out_escaped(r#"db.orders.aggregate([{"\u0024out":"dest"}])"#, false)]
+    #[case::aggregate_merge_escaped(
+        r#"db.orders.aggregate([{"\u0024merge":{"into":"x"}}])"#,
+        false
+    )]
+    #[case::aggregate_out_nested(r#"db.o.aggregate([{"$facet":{"a":[{"$out":"x"}]}}])"#, false)]
+    #[case::aggregate_out_in_string(r#"db.o.aggregate([{"$match":{"note":"$out $merge"}}])"#, true)]
+    #[case::aggregate_merge_objects(
+        r#"db.o.aggregate([{"$project":{"m":{"$mergeObjects":["$a","$b"]}}}])"#,
+        true
+    )]
+    #[case::aggregate_duplicate_stage_key(r#"db.o.aggregate([{"$match":{},"$out":"x"}])"#, false)]
+    #[case::aggregate_duplicate_key(r#"db.o.aggregate([{"$out":"a","$out":"b"}])"#, false)]
+    #[case::aggregate_chain(r#"db.o.aggregate([{"$match":{}}]).toArray()"#, false)]
     #[case::bare_collection("db.users", true)]
     #[case::db_stats("dbStats", true)]
+    #[case::stats("db.stats()", true)]
+    #[case::run_command_stats("db.runCommand({ dbStats: 1 })", true)]
+    #[case::stats_plus_command("db.runCommand({ dbStats: 1, drop: 1 })", false)]
+    #[case::run_command_other("db.runCommand({ dropDatabase: 1 })", false)]
+    #[case::find_one("db.users.findOne({})", false)]
+    #[case::count("db.users.countDocuments({})", false)]
+    #[case::indexes("db.users.getIndexes()", false)]
+    #[case::pretty("db.users.find({}).pretty()", false)]
+    #[case::remove("db.users.remove({})", false)]
+    #[case::second_statement("db.users.find(); db.users.drop()", false)]
+    #[case::invalid_js("db.users.find({a:1})", false)]
     #[case::insert_one("db.users.insertOne({a: 1})", false)]
     #[case::update_many("db.users.updateMany({}, {$set: {a: 1}})", false)]
     #[case::delete_many("db.users.deleteMany({})", false)]
     #[case::drop("db.users.drop()", false)]
     #[case::create_index("db.users.createIndex({a: 1})", false)]
     #[case::sql_select("SELECT * FROM users", true)]
+    #[case::sql_write("DELETE FROM users", false)]
+    #[case::sql_management("DROP COLLECTION users", false)]
+    #[case::sql_create_database("CREATE DATABASE x", false)]
+    #[case::show("SHOW COLLECTIONS", false)]
+    #[case::raw_collection("users", false)]
     #[case::unknown("resetErrorLog()", false)]
     fn test_check_read_only_mongodb(#[case] cmd: &str, #[case] allowed: bool) {
         assert_eq!(

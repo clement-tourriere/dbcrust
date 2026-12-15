@@ -12,11 +12,15 @@ use dbcrust_core::database::{
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
 use dbcrust_core::model::{ColumnInfo, IndexInfo, TableDetails, unquote_metadata_identifier};
+use dbcrust_core::mongodb_command::{self, MongoCommand};
 use dbcrust_core::options::is_dbcrust_internal_connection_option;
 use dbcrust_core::password_sanitizer::{redact_error, redact_url};
 use futures_util::stream::TryStreamExt;
 use mongodb::{Client, Database as MongoDatabase, options::ClientOptions};
 use tracing::debug;
+
+mod find;
+use find::FindPlan;
 
 #[derive(Default)]
 struct MongoFieldStats {
@@ -366,7 +370,9 @@ impl MongoDBClient {
         Ok(results)
     }
 
-    /// Execute MongoDB find query with filters and projections
+    /// Execute a MongoDB find with a JSON filter, projection and limit
+    /// (default 100). A limit of zero or less is rejected: MongoDB reads
+    /// `limit(0)` as "no limit".
     pub async fn mongo_find(
         &self,
         collection: &str,
@@ -378,83 +384,43 @@ impl MongoDBClient {
             "[MongoDBClient::mongo_find] Executing find on collection: {}",
             collection
         );
-
-        // Parse filter JSON or use empty document
-        let filter_doc = if let Some(filter_str) = filter {
-            serde_json::from_str::<Document>(filter_str)
-                .map_err(|e| DatabaseError::QueryError(format!("Invalid filter JSON: {e}")))?
-        } else {
-            Document::new()
-        };
-
-        let limit_value = limit.unwrap_or(100);
-
-        // If projection is specified, we need to handle it differently
-        // For now, we'll use the dynamic column extraction and handle projection later
-        if projection.is_some() {
-            // Handle projection case - this is more complex as we need to respect the projection
-            return self
-                .mongo_find_with_projection(collection, filter_doc, projection, limit_value)
-                .await;
-        }
-
-        // Use the dynamic column extraction for regular queries
-        self.extract_columns_and_values(collection, filter_doc, limit_value)
-            .await
+        let plan = FindPlan::from_json(filter, projection, limit)?;
+        self.execute_find(collection, plan).await
     }
 
-    /// Execute MongoDB find query with projection handling
-    async fn mongo_find_with_projection(
+    /// Run one find with one set of options and build the table from the
+    /// documents it returned.
+    async fn execute_find(
         &self,
-        collection: &str,
-        filter_doc: Document,
-        projection: Option<&str>,
-        limit: i64,
+        collection_name: &str,
+        plan: FindPlan,
     ) -> Result<StructuredQueryResult, DatabaseError> {
-        let collection_handle = self.database.collection::<Document>(collection);
+        let collection = self.database.collection::<Document>(collection_name);
+        let mut cursor = collection
+            .find(plan.filter.clone())
+            .with_options(plan.options())
+            .await
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to execute find: {e}")))?;
 
-        // Build find options with projection
-        let mut find_options = mongodb::options::FindOptions::default();
-        if let Some(proj_str) = projection {
-            let projection_doc = serde_json::from_str::<Document>(proj_str)
-                .map_err(|e| DatabaseError::QueryError(format!("Invalid projection JSON: {e}")))?;
-            find_options.projection = Some(projection_doc.clone());
-
-            // Extract column names from projection document
-            let projected_columns: Vec<String> = projection_doc.keys().cloned().collect();
-
-            find_options.limit = Some(limit);
-
-            let mut cursor = collection_handle
-                .find(filter_doc)
-                .with_options(find_options)
-                .await
-                .map_err(|e| DatabaseError::QueryError(format!("Failed to execute find: {e}")))?;
-
-            let mut rows = Vec::new();
-
-            while let Some(doc) = cursor
-                .try_next()
-                .await
-                .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
-            {
-                let mut row = Vec::new();
-                for column in &projected_columns {
-                    let value = Self::extract_field_value_with_complex_display(&doc, column);
-                    row.push(value);
-                }
-                rows.push(row);
+        let mut documents = Vec::new();
+        while let Some(document) = cursor
+            .try_next()
+            .await
+            .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
+        {
+            documents.push(document);
+            if documents.len() as i64 >= plan.limit {
+                break;
             }
-
-            return Ok(StructuredQueryResult {
-                columns: projected_columns,
-                rows,
-            });
         }
 
-        // Fallback to regular extraction
-        self.extract_columns_and_values(collection, filter_doc, limit)
-            .await
+        let result = plan.table(&documents);
+        debug!(
+            "[MongoDBClient::execute_find] {} columns, {} rows",
+            result.columns.len(),
+            result.rows.len()
+        );
+        Ok(result)
     }
 
     /// Execute MongoDB aggregation pipeline
@@ -544,7 +510,9 @@ impl MongoDBClient {
 }
 
 impl MongoDBClient {
-    /// Execute MongoDB JavaScript-like commands
+    /// Execute a MongoDB shell command. The grammar is
+    /// `dbcrust_core::mongodb_command`; anything it does not accept is an
+    /// error, never a different query.
     async fn execute_mongodb_command(
         &self,
         command: &str,
@@ -554,255 +522,24 @@ impl MongoDBClient {
             command
         );
 
-        // Handle db.runCommand({ dbStats: 1 })
-        if command.contains("dbStats") {
-            return Ok(StructuredQueryResult::from_display_rows(
+        match mongodb_command::parse(command)
+            .map_err(|e| DatabaseError::QueryError(format!("Unsupported MongoDB command: {e}")))?
+        {
+            MongoCommand::Stats => Ok(StructuredQueryResult::from_display_rows(
                 self.mongo_stats().await?,
-            ));
-        }
-
-        // Handle db.<collection>.find()
-        if let Some(find_match) = self.parse_find_command(command) {
-            let (collection, filter, projection, limit) = find_match;
-            return self
-                .mongo_find(&collection, filter.as_deref(), projection.as_deref(), limit)
-                .await;
-        }
-
-        // Handle db.<collection>.aggregate()
-        if let Some((collection, pipeline)) = self.parse_aggregate_command(command) {
-            return Ok(StructuredQueryResult::from_display_rows(
-                self.mongo_aggregate(&collection, &pipeline).await?,
-            ));
-        }
-
-        // Fallback to simple find if it's just a collection name
-        if command.starts_with("db.") && !command.contains('(') {
-            let collection = command.strip_prefix("db.").unwrap_or(command);
-            return self.execute_simple_find(collection, 100).await;
-        }
-
-        Ok(StructuredQueryResult::from_display_rows(vec![
-            vec!["Error".to_string()],
-            vec![format!("Unsupported MongoDB command: {}", command)],
-        ]))
-    }
-
-    /// Parse MongoDB find command syntax
-    #[allow(clippy::type_complexity)]
-    fn parse_find_command(
-        &self,
-        command: &str,
-    ) -> Option<(String, Option<String>, Option<String>, Option<i64>)> {
-        // Pattern: db.<collection>.find([filter], [projection])
-        if !command.contains(".find(") {
-            return None;
-        }
-
-        // Extract collection name
-        let collection_start = command.find("db.").map(|i| i + 3)?;
-        let collection_end = command[collection_start..]
-            .find(".find(")
-            .map(|i| collection_start + i)?;
-        let collection = command[collection_start..collection_end].to_string();
-
-        // Extract parameters from find()
-        let params_start = collection_end + 6; // After ".find("
-        let params_end = command[params_start..]
-            .rfind(')')
-            .map(|i| params_start + i)?;
-        let params = &command[params_start..params_end];
-
-        // Simple parsing - just look for commas outside of braces
-        // This is a simplified parser and might need enhancement for complex cases
-        let parts: Vec<&str> = params.split(',').collect();
-
-        let filter = if !parts.is_empty() && !parts[0].trim().is_empty() {
-            Some(parts[0].trim().to_string())
-        } else {
-            None
-        };
-
-        let projection = if parts.len() > 1 && !parts[1].trim().is_empty() {
-            Some(parts[1].trim().to_string())
-        } else {
-            None
-        };
-
-        // Check for limit in the command (simplified)
-        let limit = if command.contains("limit:") || command.contains("limit(") {
-            // Try to extract limit value
-            None // For now, use default
-        } else {
-            None
-        };
-
-        Some((collection, filter, projection, limit))
-    }
-
-    /// Parse MongoDB aggregate command syntax
-    fn parse_aggregate_command(&self, command: &str) -> Option<(String, String)> {
-        // Pattern: db.<collection>.aggregate([pipeline])
-        if !command.contains(".aggregate(") {
-            return None;
-        }
-
-        // Extract collection name
-        let collection_start = command.find("db.").map(|i| i + 3)?;
-        let collection_end = command[collection_start..]
-            .find(".aggregate(")
-            .map(|i| collection_start + i)?;
-        let collection = command[collection_start..collection_end].to_string();
-
-        // Extract pipeline
-        let pipeline_start = collection_end + 11; // After ".aggregate("
-        let pipeline_end = command[pipeline_start..]
-            .rfind(')')
-            .map(|i| pipeline_start + i)?;
-        let pipeline = command[pipeline_start..pipeline_end].trim().to_string();
-
-        Some((collection, pipeline))
-    }
-
-    /// Extract columns and values from MongoDB documents for tabular display
-    async fn extract_columns_and_values(
-        &self,
-        collection_name: &str,
-        filter_doc: Document,
-        limit: i64,
-    ) -> Result<StructuredQueryResult, DatabaseError> {
-        let collection = self.database.collection::<Document>(collection_name);
-
-        // First, get column names by sampling documents (reuse the get_columns logic)
-        let mut sample_cursor = collection
-            .find(filter_doc.clone())
-            .limit(10)
-            .await
-            .map_err(|e| {
-                DatabaseError::QueryError(format!("Failed to sample documents for columns: {e}"))
-            })?;
-
-        let mut all_columns = std::collections::BTreeSet::new();
-        let mut sample_count = 0;
-
-        // Collect unique column names from sample documents
-        while let Some(doc) = sample_cursor
-            .try_next()
-            .await
-            .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
-        {
-            if sample_count >= 10 {
-                break;
+            )),
+            MongoCommand::Collection(collection) => {
+                self.execute_find(collection, FindPlan::everything()).await
             }
-            for key in doc.keys() {
-                all_columns.insert(key.clone());
+            MongoCommand::Find(find) => {
+                self.execute_find(find.collection, FindPlan::from_find(&find)?)
+                    .await
             }
-            sample_count += 1;
+            MongoCommand::Aggregate(aggregate) => Ok(StructuredQueryResult::from_display_rows(
+                self.mongo_aggregate(aggregate.collection, aggregate.pipeline)
+                    .await?,
+            )),
         }
-
-        let columns: Vec<String> = all_columns.into_iter().collect();
-
-        // Now get the actual data with the same filter
-        let mut cursor = collection
-            .find(filter_doc)
-            .limit(limit)
-            .await
-            .map_err(|e| DatabaseError::QueryError(format!("Failed to execute find: {e}")))?;
-
-        let mut rows = Vec::new();
-
-        // Add data rows (the column names above are the structured header)
-        let mut row_count = 0;
-        while let Some(doc) = cursor
-            .try_next()
-            .await
-            .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
-        {
-            if row_count >= limit {
-                break;
-            }
-
-            let mut row = Vec::new();
-            for column in &columns {
-                let value = Self::extract_field_value_with_complex_display(&doc, column);
-                row.push(value);
-            }
-            rows.push(row);
-            row_count += 1;
-        }
-
-        debug!(
-            "[MongoDBClient::extract_columns_and_values] Query completed with {} columns and {} rows",
-            columns.len(),
-            rows.len()
-        );
-        Ok(StructuredQueryResult { columns, rows })
-    }
-
-    /// Extract a field value with complex display formatting.
-    ///
-    /// `None` means the field holds an explicit BSON `Null` (SQL NULL). A
-    /// field missing from the document stays `Some("")` so NULL and absent
-    /// remain distinguishable for structured consumers.
-    fn extract_field_value_with_complex_display(doc: &Document, field: &str) -> Option<String> {
-        let raw_value = match doc.get(field) {
-            Some(bson::Bson::String(s)) => s.clone(),
-            Some(bson::Bson::Int32(i)) => i.to_string(),
-            Some(bson::Bson::Int64(i)) => i.to_string(),
-            Some(bson::Bson::Double(d)) => d.to_string(),
-            Some(bson::Bson::Boolean(b)) => b.to_string(),
-            Some(bson::Bson::ObjectId(oid)) => oid.to_hex(),
-            Some(bson::Bson::DateTime(dt)) => dt.to_string(),
-            Some(bson::Bson::Array(arr)) => {
-                // Try to use ArrayDisplayAdapter for better formatting
-                match serde_json::to_string(arr) {
-                    Ok(json_str) => {
-                        if GenericComplexTypeDetector::should_use_complex_display(field, &json_str)
-                        {
-                            if let Some(detected_type) =
-                                GenericComplexTypeDetector::detect_type(&json_str)
-                            {
-                                return Some(Self::format_complex_value(&json_str, detected_type));
-                            }
-                        }
-                        json_str
-                    }
-                    Err(_) => format!("[{} items]", arr.len()),
-                }
-            }
-            Some(bson::Bson::Document(nested_doc)) => {
-                // Try to use JSON or GeoJSON display for better formatting
-                match serde_json::to_string(nested_doc) {
-                    Ok(json_str) => {
-                        if GenericComplexTypeDetector::should_use_complex_display(field, &json_str)
-                        {
-                            if let Some(detected_type) =
-                                GenericComplexTypeDetector::detect_type(&json_str)
-                            {
-                                return Some(Self::format_complex_value(&json_str, detected_type));
-                            }
-                        }
-                        json_str
-                    }
-                    Err(_) => "{}".to_string(),
-                }
-            }
-            Some(bson::Bson::Null) => return None,
-            Some(other) => {
-                // For other BSON types, try to serialize as JSON
-                serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}"))
-            }
-            None => return Some(String::new()), // Field not present in this document
-        };
-
-        // Check if the raw value should use complex display
-        if GenericComplexTypeDetector::should_use_complex_display(field, &raw_value) {
-            if let Some(detected_type) = GenericComplexTypeDetector::detect_type(&raw_value) {
-                return Some(Self::format_complex_value(&raw_value, detected_type));
-            }
-        }
-
-        Some(raw_value)
     }
 
     /// Format a value using the appropriate complex display adapter
@@ -942,17 +679,6 @@ impl MongoDBClient {
                 "Failed to drop collection '{collection_name}': {e}"
             ))),
         }
-    }
-
-    async fn execute_simple_find(
-        &self,
-        collection_name: &str,
-        limit: i64,
-    ) -> Result<StructuredQueryResult, DatabaseError> {
-        // Use the new dynamic column extraction method
-        let filter_doc = Document::new();
-        self.extract_columns_and_values(collection_name, filter_doc, limit)
-            .await
     }
 
     /// Handle DROP DATABASE SQL command
@@ -1456,6 +1182,33 @@ impl MongoDBClient {
         None
     }
 
+    /// The collection a query reads, or `None` when it names none
+    /// (`dbStats`). Errors are exactly the ones execution would give.
+    fn query_collection(query: &str) -> Result<Option<String>, DatabaseError> {
+        let query = query.trim();
+        if mongodb_command::is_shell_input(query) {
+            let command = mongodb_command::parse(query).map_err(|e| {
+                DatabaseError::QueryError(format!("Unsupported MongoDB command: {e}"))
+            })?;
+            return Ok(match command {
+                MongoCommand::Stats => None,
+                MongoCommand::Collection(collection) => Some(collection.to_string()),
+                MongoCommand::Find(find) => Some(find.collection.to_string()),
+                MongoCommand::Aggregate(aggregate) => Some(aggregate.collection.to_string()),
+            });
+        }
+        if query.to_uppercase().starts_with("SELECT") {
+            return Self::extract_collection_name_from_sql(query)
+                .map(Some)
+                .ok_or_else(|| {
+                    DatabaseError::QueryError("SELECT needs a FROM <collection> clause".to_string())
+                });
+        }
+        let name = query.trim_end_matches(';').trim_end();
+        reject_call_like(name)?;
+        Ok(Some(name.to_string()))
+    }
+
     /// Execute SQL SELECT query with proper WHERE clause handling
     async fn execute_sql_select(
         &self,
@@ -1507,7 +1260,7 @@ impl MongoDBClient {
         };
 
         // Execute the query with the filter
-        self.extract_columns_and_values(&collection_name, filter_doc, limit)
+        self.execute_find(&collection_name, FindPlan::filtered(filter_doc, limit)?)
             .await
     }
 }
@@ -1537,8 +1290,8 @@ impl DatabaseClient for MongoDBClient {
         let query = query.trim();
         let query_upper = query.to_uppercase();
 
-        // Handle MongoDB JavaScript-like syntax
-        if query.starts_with("db.") {
+        // Handle MongoDB shell syntax
+        if mongodb_command::is_shell_input(query) {
             return self.execute_mongodb_command(query).await;
         }
 
@@ -1572,22 +1325,28 @@ impl DatabaseClient for MongoDBClient {
             return self.execute_sql_select(query).await;
         }
 
-        // Handle direct collection queries (for backward compatibility)
-        self.execute_simple_find(query, 100).await
+        // A bare collection name (for backward compatibility). Anything that
+        // looks like a call or a document is a mistyped command, not a name.
+        let name = query.trim_end_matches(';').trim_end();
+        reject_call_like(name)?;
+        self.execute_find(name, FindPlan::everything()).await
     }
 
     async fn test_query(&self, query: &str) -> Result<(), DatabaseError> {
         debug!("[MongoDBClient::test_query] Testing query: {}", query);
 
-        // Simple validation - check if collection exists
-        let collection_name = query.trim();
+        // Parse the way execution does, then check the collection exists
+        // (nothing is executed).
+        let Some(collection_name) = Self::query_collection(query)? else {
+            return Ok(());
+        };
 
         let collections =
             self.database.list_collection_names().await.map_err(|e| {
                 DatabaseError::QueryError(format!("Failed to list collections: {e}"))
             })?;
 
-        if collections.contains(&collection_name.to_string()) {
+        if collections.contains(&collection_name) {
             Ok(())
         } else {
             Err(DatabaseError::QueryError(format!(
@@ -1714,6 +1473,93 @@ impl DatabaseClient for MongoDBClient {
             additional_info,
         })
     }
+}
+
+/// A BSON value as a display cell, with the complex-type formatting the
+/// other engines get.
+///
+/// `None` means the field holds an explicit BSON `Null` (SQL NULL). A field
+/// missing from the document (`value` is `None`) stays `Some("")` so NULL and
+/// absent remain distinguishable for structured consumers.
+pub(crate) fn cell_from_bson(field: &str, value: Option<&Bson>) -> Option<String> {
+    let raw_value = match value {
+        Some(bson::Bson::String(s)) => s.clone(),
+        Some(bson::Bson::Int32(i)) => i.to_string(),
+        Some(bson::Bson::Int64(i)) => i.to_string(),
+        Some(bson::Bson::Double(d)) => d.to_string(),
+        Some(bson::Bson::Boolean(b)) => b.to_string(),
+        Some(bson::Bson::ObjectId(oid)) => oid.to_hex(),
+        Some(bson::Bson::DateTime(dt)) => dt.to_string(),
+        Some(bson::Bson::Array(arr)) => {
+            // Try to use ArrayDisplayAdapter for better formatting
+            match serde_json::to_string(arr) {
+                Ok(json_str) => {
+                    if GenericComplexTypeDetector::should_use_complex_display(field, &json_str) {
+                        if let Some(detected_type) =
+                            GenericComplexTypeDetector::detect_type(&json_str)
+                        {
+                            return Some(MongoDBClient::format_complex_value(
+                                &json_str,
+                                detected_type,
+                            ));
+                        }
+                    }
+                    json_str
+                }
+                Err(_) => format!("[{} items]", arr.len()),
+            }
+        }
+        Some(bson::Bson::Document(nested_doc)) => {
+            // Try to use JSON or GeoJSON display for better formatting
+            match serde_json::to_string(nested_doc) {
+                Ok(json_str) => {
+                    if GenericComplexTypeDetector::should_use_complex_display(field, &json_str) {
+                        if let Some(detected_type) =
+                            GenericComplexTypeDetector::detect_type(&json_str)
+                        {
+                            return Some(MongoDBClient::format_complex_value(
+                                &json_str,
+                                detected_type,
+                            ));
+                        }
+                    }
+                    json_str
+                }
+                Err(_) => "{}".to_string(),
+            }
+        }
+        Some(bson::Bson::Null) => return None,
+        Some(other) => {
+            // For other BSON types, try to serialize as JSON
+            serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}"))
+        }
+        None => return Some(String::new()), // Field not present in this document
+    };
+
+    // Check if the raw value should use complex display
+    if GenericComplexTypeDetector::should_use_complex_display(field, &raw_value) {
+        if let Some(detected_type) = GenericComplexTypeDetector::detect_type(&raw_value) {
+            return Some(MongoDBClient::format_complex_value(
+                &raw_value,
+                detected_type,
+            ));
+        }
+    }
+
+    Some(raw_value)
+}
+
+/// A bare collection name never contains a call or a document; text that
+/// does is a mistyped command and must not become a collection lookup.
+fn reject_call_like(name: &str) -> Result<(), DatabaseError> {
+    if name.contains(['(', ')', '{', '}']) {
+        return Err(DatabaseError::QueryError(
+            "Unrecognised MongoDB input. Use db.<collection>.find(...), \
+             db.<collection>.aggregate([...]), db.stats(), a SELECT statement or a collection name"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a PostgreSQL-style regex condition (`field ~ 'pattern'`, `~*`
@@ -1868,7 +1714,7 @@ mod tests {
     ) {
         let document = doc! { "nil": Bson::Null, "text": "NULL", "count": 7 };
         assert_eq!(
-            MongoDBClient::extract_field_value_with_complex_display(&document, field),
+            cell_from_bson(field, document.get(field)),
             expected.map(str::to_string)
         );
     }
@@ -1914,6 +1760,39 @@ mod tests {
     #[case("plain_field", "plain_field")]
     fn field_paths_lose_identifier_quotes(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(MongoDBClient::unquote_field_path(input), expected);
+    }
+
+    #[rstest]
+    #[case("db.orders.find({}).sort({\"a\": 1})", Some("orders"))]
+    #[case("db.orders", Some("orders"))]
+    #[case("db.orders.aggregate([{\"$match\": {}}]);", Some("orders"))]
+    #[case("db.stats()", None)]
+    #[case("dbStats", None)]
+    #[case("SELECT * FROM \"audit events\" LIMIT 3", Some("audit events"))]
+    #[case("orders", Some("orders"))]
+    #[case("orders;", Some("orders"))]
+    fn queries_name_the_collection_they_read(#[case] query: &str, #[case] expected: Option<&str>) {
+        assert_eq!(
+            MongoDBClient::query_collection(query).unwrap().as_deref(),
+            expected
+        );
+    }
+
+    #[rstest]
+    // Unsupported shell input is an error, not a collection lookup
+    #[case("db.orders.insertOne({\"a\": 1})")]
+    #[case("db.orders.find({\"a\": 1}).limit(0)")]
+    #[case("db.orders.find({\"a\": 1}")]
+    #[case("db.runCommand({ ping: 1 })")]
+    // Call-like text is never a collection name
+    #[case("orders.find({})")]
+    #[case("{\"a\": 1}")]
+    #[case("SELECT")]
+    fn queries_that_are_not_commands_are_errors(#[case] query: &str) {
+        assert!(
+            MongoDBClient::query_collection(query).is_err(),
+            "{query} was accepted"
+        );
     }
 
     #[test]

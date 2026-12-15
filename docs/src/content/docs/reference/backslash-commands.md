@@ -103,11 +103,11 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\collections` | List collections in current database | `\collections` |
 | `\dc <collection>` | Describe collection structure | `\dc users` |
 | `\dmi` | List MongoDB indexes | `\dmi` |
-| `\cmi <collection> <field> [type]` | Create MongoDB index | `\cmi users email` |
-| `\ddmi <collection> <index>` | Drop MongoDB index | `\ddmi users email_1` |
+| `\cmi <collection> <field> [type]` | Not supported: fails with an error (create indexes with `mongosh`) | `\cmi users email` |
+| `\ddmi <collection> <index>` | Not supported: fails with an error | `\ddmi users email_1` |
 | `\mstats` | Show MongoDB database statistics | `\mstats` |
-| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query | `\find users {"active": true}` |
-| `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation | `\aggregate users [{"$match": {"active": true}}]` |
+| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query: up to two JSON objects, then a positive limit (default 100) | `\find users {"active": true}` |
+| `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation (the pipeline is one JSON array) | `\aggregate users [{"$match": {"active": true}}]` |
 | `\search <collection> <term>` | MongoDB text search | `\search articles "mongodb tutorial"` |
 
 
@@ -1157,15 +1157,20 @@ Field Structure:
 
 Shows all indexes across collections in the current database.
 
-**`\cmi <collection> <field> [type]` - Create Index:**
+**`\cmi` / `\ddmi` - Create / Drop Index:** not supported. Both fail with an
+`Unsupported MongoDB command` error; create indexes with `mongosh`.
+
+**`\find <collection> [filter] [projection] [limit]` - Find:**
 
 ```sql
--- Create standard index
-\cmi users email
-
--- Create text index for search
-\cmi articles content text
+\find users {"active": true, "age": {"$gte": 18}}
+\find products {"category": "electronics"} {"name": 1, "price": 1} 20
 ```
+
+The filter and projection are JSON objects (spaces allowed), the limit a positive
+integer. A limit of `0`, a third object or leftover text is rejected before anything
+is sent. See the [MongoDB guide](/user-guide/mongodb/#shell-commands) for the
+`db.<collection>.find(…).sort().skip().limit()` form.
 
 **`\search <collection> <term>` - Text Search:**
 

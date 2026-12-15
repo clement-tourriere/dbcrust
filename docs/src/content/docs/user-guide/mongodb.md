@@ -297,20 +297,14 @@ Beyond SQL translation, DBCrust provides native MongoDB commands for advanced op
 ### Index Management
 
 ```sql
--- List all indexes in the database
+-- List the non-default indexes (use \dc <collection> to see one collection's indexes)
 \dmi
-
--- Create an index on a field
-\cmi users email
-\cmi products name
-
--- Create a text index for search
-\cmi articles content text
-\cmi products description text
-
--- Drop an index
-\ddmi users email_1
 ```
+
+Creating and dropping indexes (`\cmi`, `\ddmi`) is **not supported**: the
+MongoDB engine reads data and manages databases and collections only, so
+both commands fail with an `Unsupported MongoDB command` error. Create indexes with
+`mongosh` or your application's migrations.
 
 ### Text Search
 
@@ -333,25 +327,53 @@ DBCrust provides powerful text search capabilities:
 - Multi-word search term support
 - Results limited to 10 by default for performance
 
-### Advanced MongoDB Queries
+### Shell commands
 
-For complex operations, use native MongoDB syntax:
+Native MongoDB queries are typed as `db.<collection>…` shell commands (or with
+`\find` and `\aggregate`). The arguments are **strict JSON**: keys and strings
+are double-quoted, and there are no JavaScript values (`ObjectId(...)`,
+`ISODate(...)`, regex literals). Use extended JSON instead:
+`{"_id": {"$oid": "507f1f77bcf86cd799439011"}}`, `{"$date": "2024-01-15T10:30:00Z"}`.
 
 ```sql
--- MongoDB find with specific filter
-\find users {"active": true, "age": {"$gte": 18}}
-
--- MongoDB aggregation pipeline
-\aggregate orders [
-  {"$match": {"status": "completed"}},
-  {"$group": {"_id": "$user_id", "total": {"$sum": "$amount"}}},
-  {"$sort": {"total": -1}},
-  {"$limit": 10}
-]
-
--- Complex find with projection and limit
-\find products {"category": "electronics"} {"name": 1, "price": 1} 20
+db.users.find({"active": true, "age": {"$gte": 18}})
+db.products.find({"category": "electronics"}, {"name": 1, "price": 1}).sort({"price": -1}).skip(20).limit(20)
+db.orders.aggregate([{"$match": {"status": "completed"}}, {"$group": {"_id": "$user_id", "total": {"$sum": "$amount"}}}])
+db.stats()
+db.users
 ```
+
+| Form | Meaning |
+|------|---------|
+| `db.<collection>` | the first 100 documents |
+| `db.<collection>.find(filter, projection)` | `filter` and `projection` are JSON objects, both optional |
+| `….sort({...})`, `….skip(n)`, `….limit(n)` | after `find`, in any order, each at most once; `sort` values are `1` or `-1` and keep the order you wrote them in; `limit` is a positive integer |
+| `db.<collection>.aggregate([...])` | the pipeline is a JSON array of one-operator stage objects |
+| `db.stats()` / `db.runCommand({ dbStats: 1 })` / `dbStats` | database statistics |
+
+`find` returns at most 100 documents unless you give `limit(n)`. A limit of `0` is
+rejected, because MongoDB treats it as "no limit". Anything outside this grammar
+(another method, a trailing second statement, a JavaScript value) is an error;
+DBCrust never runs a different query than the one you typed.
+
+The same commands are available as backslash commands. Each argument is checked
+before anything is sent:
+
+```sql
+\find users {"active": true, "age": {"$gte": 18}}
+\find products {"category": "electronics"} {"name": 1, "price": 1} 20
+\aggregate orders [{"$match": {"status": "completed"}}, {"$limit": 10}]
+```
+
+`\find <collection> [filter] [projection] [limit]` takes up to two JSON objects (they
+may contain spaces) and an optional final positive integer.
+
+**Columns.** The columns of a `find` are the union of the fields of the documents it
+returned, so a field that only some documents have is still a column. With an
+inclusion projection (`{"name": 1, "age": 1}`) the columns are exactly the fields you
+asked for, in that order, with `_id` first unless you excluded it, and they are kept
+even when no document matches. A missing field shows as an empty cell, a BSON `null` as
+`NULL`.
 
 ## 🏗 Data Types and Schema Handling
 
@@ -381,7 +403,7 @@ DBCrust automatically detects and handles MongoDB's rich data types:
 
 ### Column Detection and Display
 
-DBCrust samples documents to create a unified column view:
+The columns are the union of the fields of the documents a query returns:
 
 ```sql
 SELECT * FROM users LIMIT 3;
@@ -430,22 +452,14 @@ SELECT * FROM users WHERE tags IN ('developer', 'senior');
 -- Works with MongoDB array matching
 
 -- Query nested document fields (use dot notation in native MongoDB commands)
-\find users {"profile.location": "San Francisco"}
+db.users.find({"profile.location": "San Francisco"})
 ```
 
 ### Performance Optimization
 
 #### Index Usage
 
-```sql
--- Create indexes for better query performance
-\cmi users email
-\cmi orders user_id
-\cmi products {"name": 1, "category": 1}  -- Compound index
-
--- Create text indexes for search
-\cmi articles content text
-```
+Create indexes outside DBCrust (`mongosh`, migrations); `\dc <collection>` shows what exists.
 
 #### Query Limits
 
@@ -578,9 +592,7 @@ SELECT * FROM users LIMIT 5;
 -- 1. Check if indexes exist
 \dmi
 
--- 2. Create appropriate indexes
-\cmi users email
-\cmi orders user_id
+-- 2. Create appropriate indexes (with mongosh)
 
 -- 3. Use LIMIT for large result sets
 SELECT * FROM large_collection LIMIT 100;
@@ -595,11 +607,7 @@ SELECT * FROM large_collection LIMIT 100;
    SELECT * FROM users LIMIT 10;
    ```
 
-2. **Create indexes** for frequently queried fields:
-   ```sql
-   \cmi users email
-   \cmi orders {"user_id": 1, "created_at": -1}
-   ```
+2. **Create indexes** for frequently queried fields (with `mongosh`; `\dmi` lists them).
 
 3. **Use specific field selection** when possible:
    ```sql
@@ -614,19 +622,9 @@ SELECT * FROM large_collection LIMIT 100;
    CREATE COLLECTION data;          -- Bad
    ```
 
-2. **Create appropriate indexes early:**
-   ```sql
-   CREATE COLLECTION users;
-   \cmi users email
-   \cmi users {"name": 1, "created_at": -1}
-   ```
+2. **Create appropriate indexes early** (with `mongosh`).
 
-3. **Plan for text search needs:**
-   ```sql
-   CREATE COLLECTION articles;
-   \cmi articles content text
-   \cmi articles title text
-   ```
+3. **Plan for text search needs:** `\search` uses MongoDB's `$text` operator, which needs a text index created outside DBCrust.
 
 ### Session Management
 
@@ -662,34 +660,23 @@ dbcrust mongodb://localhost:27017/ecommerce
 \dc products
 \dc orders
 
-# 4. Create indexes for performance
-\cmi users email
-\cmi products name
-\cmi orders user_id
-\cmi products description text
-
-# 5. Query with advanced filtering
+# 4. Query with advanced filtering
 SELECT * FROM users
 WHERE email LIKE '%@company.com'
   AND active = true
   AND role IN ('admin', 'manager')
 LIMIT 20;
 
-# 6. Perform text search
+# 5. Perform text search
 \search products "wireless bluetooth headphones"
 
-# 7. Use native MongoDB aggregation
-\aggregate orders [
-  {"$match": {"status": "completed"}},
-  {"$group": {"_id": "$product_id", "total_sales": {"$sum": "$amount"}}},
-  {"$sort": {"total_sales": -1}},
-  {"$limit": 10}
-]
+# 6. Use native MongoDB aggregation
+\aggregate orders [{"$match": {"status": "completed"}}, {"$group": {"_id": "$product_id", "total_sales": {"$sum": "$amount"}}}, {"$sort": {"total_sales": -1}}, {"$limit": 10}]
 
-# 8. Database management
+# 7. Database management
 CREATE COLLECTION user_sessions;
 DROP COLLECTION temp_imports;
 
-# 9. Save session for future use
+# 8. Save session for future use
 \ss ecommerce_local
 ```
