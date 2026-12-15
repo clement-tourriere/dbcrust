@@ -862,7 +862,7 @@ Connected to session 'production'.
 `\s <name>` opens the saved session as a new connection, so it can switch to a
 different database engine (a PostgreSQL session to a SQLite file, for example).
 The session's saved SSH tunnel, password command and Vault role are honoured, and
-`--read-only`, the output format and the row limit keep applying. The prompt,
+`--read-only`, the output format and the row limit keep applying, and so do the display toggles you set during the run (`\x`, `\e`, `\ev`, `\cs`, column views). The prompt,
 completion and per-connection history follow the new connection, and any pending
 `\ed`/`\i` script and AI conversation are dropped.
 
@@ -871,7 +871,9 @@ cannot connect, the **current connection stays active and unchanged** and the
 error is printed (without credentials). With `-c '\s name' -c '…'` the status goes
 to stderr, the following commands run on the new database, and a failed switch
 stops the remaining commands with a non-zero exit code (3) so nothing runs on the
-wrong database.
+wrong database. Under `-o json`/`-o jsonl` an unknown session or a failed switch prints the same `{"error": {"code": "connection_error", …}}` object (on stderr) as a failed connect.
+
+Switching to the embedded DuckDB file that is already open does nothing (one file cannot be opened twice in a process), and says so; two read-only openings are not affected.
 
 #### `\ss <name> [--password-command <command>]` - Save Session
 

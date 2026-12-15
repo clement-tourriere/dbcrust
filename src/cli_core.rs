@@ -1987,11 +1987,20 @@ impl CliCore {
         db_arc: &Arc<Mutex<Database>>,
         last_script: &mut String,
         prompt: &mut DbPrompt,
-    ) -> Result<(), CliError> {
+    ) -> Result<SwitchOutcome, CliError> {
         // A Ctrl-C'd query leaves the process-wide flag set; connecting to
         // libSQL or Redis polls it and would fail at once. A Ctrl-C during the
         // switch itself sets it again and is still honoured.
         crate::database::interrupt_flag().store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // The candidate is opened before the old connection is dropped (so a
+        // failed switch keeps it), which would open an embedded DuckDB file
+        // twice in one process: two engine instances on one file, which the
+        // engine refuses (or, worse, shares unlocked). Staying put is the
+        // switch the user asked for.
+        if self.names_the_open_duckdb_file(name, db_arc) {
+            return Ok(SwitchOutcome::AlreadyConnected);
+        }
 
         // `--read-only` is published process-wide at startup, before any driver
         // is built, so the candidate is hardened while connecting; a stricter
@@ -2031,7 +2040,25 @@ impl CliCore {
             // Same database name on another server must not reuse the schema
             self.ai_schema_cache = None;
         }
-        Ok(())
+        Ok(SwitchOutcome::Switched)
+    }
+
+    /// Whether saved session `name` is the DuckDB file the live connection
+    /// already has open (see [`opens_the_same_duckdb_file`]).
+    fn names_the_open_duckdb_file(&self, name: &str, db_arc: &Arc<Mutex<Database>>) -> bool {
+        let Some(candidate) = self
+            .config
+            .get_session(name)
+            .and_then(|session| session.reconstruct_connection_url().ok())
+            .and_then(|url| ConnectionInfo::parse_url(&url).ok())
+        else {
+            return false;
+        };
+        db_arc
+            .lock()
+            .unwrap()
+            .get_connection_info()
+            .is_some_and(|current| opens_the_same_duckdb_file(current, &candidate))
     }
 
     /// Execute a backslash command using the new type-safe command system
@@ -2116,9 +2143,13 @@ impl CliCore {
                 match Box::pin(self.switch_session(&name, &db_arc, &mut last_script, &mut prompt))
                     .await
                 {
-                    Ok(()) => {
+                    Ok(SwitchOutcome::Switched) => {
                         // stderr: stdout carries results only
                         eprintln!("Connected to session '{name}'.");
+                        CommandModeOutcome::Success
+                    }
+                    Ok(SwitchOutcome::AlreadyConnected) => {
+                        eprintln!("{}", already_connected_text(&name));
                         CommandModeOutcome::Success
                     }
                     Err(e) => {
@@ -2363,6 +2394,12 @@ impl CliCore {
                 .read_line(&prompt)
                 .map_err(|e| CliError::CommandError(format!("Read line error: {e}")))?;
 
+            // A completion lookup that timed out while typing: say so now that
+            // the line editor has given the terminal back
+            if let Some(hint) = crate::completion::take_slow_catalog_hint() {
+                eprintln!("{hint}");
+            }
+
             match sig {
                 Signal::Success(buffer) => {
                     let line = buffer.trim();
@@ -2394,12 +2431,6 @@ impl CliCore {
                     // Handle AI agentic investigation prefix (???). Must be checked
                     // BEFORE ?? — "???x".strip_prefix("??") would also match.
                     if let Some(nl) = line.strip_prefix("???") {
-            // A completion lookup that timed out while typing: say so now that
-            // the line editor has given the terminal back
-            if let Some(hint) = crate::completion::take_slow_catalog_hint() {
-                eprintln!("{hint}");
-            }
-
                         let nl = nl.trim();
                         if nl.is_empty() {
                             eprintln!("Usage: ??? <question to investigate>");
@@ -2637,9 +2668,13 @@ impl CliCore {
                     .await;
                 *config_arc.lock().unwrap() = self.config.clone();
                 match switched {
-                    Ok(()) => {
+                    Ok(SwitchOutcome::Switched) => {
                         println!("Connected to session '{name}'.");
                         Ok(InteractiveOutcome::Switched)
+                    }
+                    Ok(SwitchOutcome::AlreadyConnected) => {
+                        println!("{}", already_connected_text(&name));
+                        Ok(InteractiveOutcome::Continue)
                     }
                     Err(e) => {
                         eprintln!(
@@ -4337,6 +4372,50 @@ mod tests {
         );
     }
 
+    /// Switching to the DuckDB file that is already open does nothing instead of
+    /// opening it twice; a different file, memory databases, other engines and
+    /// two read-only openings are not "the same".
+    #[rstest::rstest]
+    #[case::same_file("a.duckdb", "a.duckdb", true)]
+    #[case::same_file_other_spelling("a.duckdb", "sub/../a.duckdb", true)]
+    #[case::other_file("a.duckdb", "b.duckdb", false)]
+    #[case::both_read_only(
+        "a.duckdb?access_mode=read_only",
+        "a.duckdb?access_mode=read_only",
+        false
+    )]
+    #[case::one_read_only("a.duckdb", "a.duckdb?access_mode=read_only", true)]
+    #[case::memory(":memory:", ":memory:", false)]
+    fn test_the_open_duckdb_file_is_recognised(
+        #[case] current: &str,
+        #[case] candidate: &str,
+        #[case] same: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for name in ["a.duckdb", "b.duckdb"] {
+            std::fs::File::create(dir.path().join(name)).unwrap();
+        }
+        let url = |spec: &str| {
+            if spec.starts_with(':') {
+                format!("duckdb://{spec}")
+            } else {
+                format!("duckdb://{}/{spec}", dir.path().display())
+            }
+        };
+        let (a, b) = (
+            ConnectionInfo::parse_url(&url(current)).unwrap(),
+            ConnectionInfo::parse_url(&url(candidate)).unwrap(),
+        );
+        assert_eq!(opens_the_same_duckdb_file(&a, &b), same);
+    }
+
+    #[test]
+    fn test_other_engines_are_never_the_open_duckdb_file() {
+        let sqlite = ConnectionInfo::parse_url("sqlite:///tmp/x.db").unwrap();
+        assert!(!opens_the_same_duckdb_file(&sqlite, &sqlite));
+    }
+
     #[test]
     fn test_sql_keywords_constant_is_uppercase() {
         for keyword in SQL_KEYWORDS {
@@ -4361,6 +4440,58 @@ enum CommandModeOutcome {
     /// A failure after which later sources must not run (a failed `\s <name>`
     /// switch: they would hit the wrong database) — stop, exit non-zero.
     Stop,
+}
+
+/// What a [`CliCore::switch_session`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchOutcome {
+    /// The connection was replaced.
+    Switched,
+    /// The session is the DuckDB file already open: nothing changed.
+    AlreadyConnected,
+}
+
+fn already_connected_text(name: &str) -> String {
+    format!(
+        "Already connected to session '{name}': its DuckDB file is open for this connection, \
+         and one file cannot be opened twice. Nothing changed."
+    )
+}
+
+/// Would opening `candidate` open, a second time, the embedded DuckDB file that
+/// `current` holds open? Two engine instances on one file in one process is
+/// either refused by the engine or unsafe, unless both are read-only. Memory
+/// databases are never "the same".
+fn opens_the_same_duckdb_file(current: &ConnectionInfo, candidate: &ConnectionInfo) -> bool {
+    use crate::database::DatabaseType;
+    fn read_only(info: &ConnectionInfo) -> bool {
+        crate::database::connection_read_only(&info.options)
+            || ["read_only", "readonly"].iter().any(|key| {
+                info.options
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && !matches!(v.trim(), "0" | "false"))
+            })
+            || info.options.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("access_mode") && v.trim().eq_ignore_ascii_case("read_only")
+            })
+    }
+    fn file(info: &ConnectionInfo) -> Option<std::path::PathBuf> {
+        let path = info.file_path.as_deref()?.trim();
+        if path.is_empty() || path == ":memory:" || path.starts_with("md:") {
+            return None;
+        }
+        Some(std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path)))
+    }
+    if current.database_type != DatabaseType::DuckDB
+        || candidate.database_type != DatabaseType::DuckDB
+        || (read_only(current) && read_only(candidate))
+    {
+        return false;
+    }
+    match (file(current), file(candidate)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// What an interactive backslash command asks of the REPL loop.
