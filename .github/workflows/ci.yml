@@ -238,6 +238,7 @@ jobs:
 
   gui-core:
     name: GUI · backend tests + clippy (${{ matrix.os }})
+    needs: security
     strategy:
       fail-fast: false
       matrix:
@@ -260,6 +261,7 @@ jobs:
 
   gui-app:
     name: GUI · desktop app clippy + tests (${{ matrix.os }})
+    needs: security
     strategy:
       fail-fast: false
       matrix:
@@ -285,3 +287,14 @@ jobs:
       # End-to-end tests in Rune's headless runtime: no GPU, no display
       - name: tests
         run: mbx test --locked -p dbcrust-gui
+
+  # The tray, window and file code have Windows-only paths: compile them.
+  gui-windows:
+    name: GUI · desktop app check (windows)
+    needs: security
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: check
+        run: cargo check --locked -p dbcrust-gui --all-targets
