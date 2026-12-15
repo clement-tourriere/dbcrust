@@ -118,9 +118,8 @@ pub struct PyConnection {
     rt: Arc<Runtime>,
     connection_url: String,
     database_type: Option<crate::database::DatabaseType>,
-    auto_commit: bool,
-    // Reserved for future use: connection timeout configuration
-    #[allow(dead_code)]
+    /// Seconds each statement may run (`timeout=`); `None` keeps the
+    /// process-wide default.
     timeout: Option<f64>,
 }
 
@@ -208,6 +207,24 @@ pub struct PyCursor {
     connection: Arc<TokioMutex<Database>>,
     rt: Arc<Runtime>,
     results: CursorResults,
+    /// The connection's `timeout=`, applied to every statement.
+    timeout: Option<f64>,
+}
+
+/// Run `f` with the query timeout set to `timeout` seconds (rounded up to a
+/// whole second; 0 means none), then put the previous setting back. `None`
+/// leaves the process-wide setting alone. The setting is process-wide, like
+/// `--timeout`, so two connections running queries at the same moment share it.
+#[cfg(feature = "python")]
+fn with_query_timeout<T>(timeout: Option<f64>, f: impl FnOnce() -> T) -> T {
+    let Some(seconds) = timeout else {
+        return f();
+    };
+    let previous = crate::database::query_timeout().map_or(0, |limit| limit.as_secs());
+    crate::database::set_query_timeout_seconds(seconds.ceil() as u64);
+    let result = f();
+    crate::database::set_query_timeout_seconds(previous);
+    result
 }
 
 // Define custom Python exceptions
@@ -503,6 +520,17 @@ impl PyConfig {
     }
 }
 
+/// The error for `auto_commit=False` (the message avoids the word the Python
+/// wrapper uses to tell connection failures from argument errors).
+#[cfg(feature = "python")]
+fn auto_commit_refused() -> PyErr {
+    DbcrustArgumentError::new_err(
+        "auto_commit=False is not supported: DBCrust commits every statement as it runs. \
+         Send BEGIN and COMMIT as statements, or use your framework's transaction handling, \
+         if you need a transaction",
+    )
+}
+
 /// Implementation for PyConnection - Enhanced database connection API
 #[cfg(feature = "python")]
 #[pymethods]
@@ -524,12 +552,29 @@ impl PyConnection {
         let rt_arc = Arc::new(rt);
         let rt_clone = rt_arc.clone();
 
+        // Autocommit is the only mode there is: every statement is committed as
+        // it runs. Say so instead of pretending to honour `auto_commit=False`
+        // (callers who ask for it expect to be able to roll back).
+        if auto_commit == Some(false) {
+            return Err(auto_commit_refused());
+        }
+        if let Some(seconds) = timeout
+            && (!seconds.is_finite() || seconds < 0.0)
+        {
+            return Err(DbcrustArgumentError::new_err(format!(
+                "timeout must be a number of seconds, 0 or more (got {seconds})"
+            )));
+        }
+
         let db_instance = rt_arc
             .block_on(async {
-                Database::from_url(
+                // A library, not a terminal: the caller's SELECT returns every
+                // row it selects (limit 0 = none) and nothing is printed
+                Database::from_url_with_mode(
                     connection_url,
-                    None, // Use default limit
+                    Some(0),
                     None, // Use default expanded display
+                    crate::db::FrontendMode::Library,
                 )
                 .await
             })
@@ -540,18 +585,9 @@ impl PyConnection {
                 ))
             })?;
 
-        // Detect database type from URL
-        let database_type = if connection_url.starts_with("postgres://")
-            || connection_url.starts_with("postgresql://")
-        {
-            Some(crate::database::DatabaseType::PostgreSQL)
-        } else if connection_url.starts_with("mysql://") {
-            Some(crate::database::DatabaseType::MySQL)
-        } else if connection_url.starts_with("sqlite://") {
-            Some(crate::database::DatabaseType::SQLite)
-        } else {
-            None
-        };
+        // The engine the connection is really talking to (a `session://`,
+        // `docker://` or file URL says nothing about it)
+        let database_type = Some(db_instance.get_database_type());
 
         Ok(PyConnection {
             inner: Arc::new(TokioMutex::new(db_instance)),
@@ -559,7 +595,6 @@ impl PyConnection {
             // Never keep (or hand back to Python) a URL's password
             connection_url: crate::password_sanitizer::redact_url(connection_url),
             database_type,
-            auto_commit: auto_commit.unwrap_or(true),
             timeout,
         })
     }
@@ -587,6 +622,7 @@ impl PyConnection {
             connection: self.inner.clone(),
             rt: self.rt.clone(),
             results: CursorResults::default(),
+            timeout: self.timeout,
         })
     }
 
@@ -624,18 +660,18 @@ impl PyConnection {
 
     /// Execute a single query immediately (convenience method)
     pub fn execute_immediate(&self, query: &str) -> PyResult<PyResultSet> {
-        let results = self
-            .rt
-            .block_on(async {
+        let results = with_query_timeout(self.timeout, || {
+            self.rt.block_on(async {
                 let mut db = self.inner.lock().await;
                 db.execute_query_with_info_no_column_selection(query).await
             })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "Query execution failed: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
+        })
+        .map_err(|e| {
+            DbcrustCommandError::new_err(format!(
+                "Query execution failed: {}",
+                crate::password_sanitizer::redact_error(&e)
+            ))
+        })?;
 
         // One set: its header, and its rows with NULL cells as None
         let set = CursorSet::from_display(crate::database::DisplayRows {
@@ -675,16 +711,21 @@ impl PyConnection {
         }
     }
 
-    /// Get auto-commit setting
+    /// Auto-commit: always `True` — every statement is committed as it runs
     #[getter]
     pub fn auto_commit(&self) -> bool {
-        self.auto_commit
+        true
     }
 
-    /// Set auto-commit setting
+    /// Setting auto-commit to `False` is refused: there is no transaction
+    /// mode to switch to
     #[setter]
-    pub fn set_auto_commit(&mut self, auto_commit: bool) {
-        self.auto_commit = auto_commit;
+    pub fn set_auto_commit(&mut self, auto_commit: bool) -> PyResult<()> {
+        if auto_commit {
+            Ok(())
+        } else {
+            Err(auto_commit_refused())
+        }
     }
 }
 
@@ -693,19 +734,19 @@ impl PyConnection {
 impl PyCursor {
     /// Run one statement and keep its response as a set.
     fn run_statement(&self, statement: &str, context: &str) -> PyResult<CursorSet> {
-        let display = self
-            .rt
-            .block_on(async {
+        let display = with_query_timeout(self.timeout, || {
+            self.rt.block_on(async {
                 let mut db = self.connection.lock().await;
                 db.execute_query_with_info_no_column_selection(statement)
                     .await
             })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "{context}: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
+        })
+        .map_err(|e| {
+            DbcrustCommandError::new_err(format!(
+                "{context}: {}",
+                crate::password_sanitizer::redact_error(&e)
+            ))
+        })?;
         Ok(CursorSet::from_display(crate::database::DisplayRows {
             rows: display.data,
             nulls: display.nulls,
@@ -1368,6 +1409,121 @@ mod cursor_tests {
         assert_eq!(row.__getitem__(0).unwrap(), None);
         assert_eq!(row.get("n").unwrap(), None);
         assert_eq!(row.get("e").unwrap(), Some(""));
+    }
+
+    fn connect_file(name: &str, timeout: Option<f64>) -> (tempfile::TempDir, PyConnection) {
+        Python::initialize();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(name);
+        std::fs::File::create(&path).expect("create database file");
+        let url = format!("sqlite://{}", path.display());
+        let connection = PyConnection::new(&url, timeout, None).expect("connect");
+        (dir, connection)
+    }
+
+    /// `auto_commit=False` is an error (constructor and setter), never a
+    /// silently ignored setting; `True` (and nothing) is what there is.
+    #[test]
+    fn auto_commit_false_is_refused() {
+        Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ac.db");
+        std::fs::File::create(&path).unwrap();
+        let url = format!("sqlite://{}", path.display());
+
+        let refused = PyConnection::new(&url, None, Some(false))
+            .err()
+            .expect("refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("auto_commit=False is not supported"),
+            "{message}"
+        );
+        assert!(
+            !message.to_lowercase().contains("connect"),
+            "the Python wrapper files messages containing 'connect' under connection errors: {message}"
+        );
+
+        let mut connection = PyConnection::new(&url, None, Some(true)).unwrap();
+        assert!(connection.auto_commit());
+        assert!(connection.set_auto_commit(true).is_ok());
+        assert!(connection.set_auto_commit(false).is_err());
+        assert!(connection.auto_commit());
+    }
+
+    /// The Python API never adds a LIMIT: a SELECT returns all its rows (the
+    /// CLI's automatic limit of 100 stays on the CLI).
+    #[test]
+    fn python_queries_have_no_automatic_limit() {
+        let (_dir, connection) = connect_file("limit.db", None);
+        connection
+            .execute_immediate("CREATE TABLE nums (n INTEGER)")
+            .unwrap();
+        connection
+            .execute_immediate(
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 250) \
+                 INSERT INTO nums SELECT n FROM c",
+            )
+            .unwrap();
+        let result = connection.execute_immediate("SELECT n FROM nums").unwrap();
+        assert_eq!(result.row_count, 250);
+        let mut cursor = connection.cursor().unwrap();
+        assert_eq!(cursor.execute("SELECT n FROM nums").unwrap(), 250);
+    }
+
+    /// `timeout=` is a per-statement deadline: a CPU-bound statement stops
+    /// with a timeout error, then the connection works again.
+    #[test]
+    fn timeout_applies_to_queries() {
+        let (_dir, connection) = connect_file("timeout.db", Some(1.0));
+        let started = std::time::Instant::now();
+        let error = connection
+            .execute_immediate(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0",
+            )
+            .err()
+            .expect("timed out");
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // the same applies through a cursor, and the connection still works
+        let mut cursor = connection.cursor().unwrap();
+        assert_eq!(cursor.execute("SELECT 1 AS one").unwrap(), 1);
+        // and the previous process-wide setting is back
+        assert_eq!(
+            crate::database::query_timeout(),
+            Some(std::time::Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn a_negative_timeout_is_an_argument_error() {
+        Python::initialize();
+        let error = PyConnection::new("sqlite:///nowhere.db", Some(-1.0), None)
+            .err()
+            .expect("refused");
+        assert!(error.to_string().contains("timeout must be"), "{error}");
+    }
+
+    /// `database_type` names the engine really connected to, not a guess from
+    /// the URL prefix (which only knew three schemes).
+    #[test]
+    fn database_type_is_the_engine_in_use() {
+        let (_dir, connection) = connect_file("type.db", None);
+        assert_eq!(connection.database_type(), "SQLite");
+
+        Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("data.csv");
+        std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+        let connection =
+            PyConnection::new(&format!("csv://{}", csv.display()), None, None).unwrap();
+        assert_eq!(connection.database_type(), "CSV");
+
+        let memory = PyConnection::new("sqlite://:memory:", None, None).unwrap();
+        assert_eq!(memory.database_type(), "SQLite");
+        let rows = memory.execute_immediate("SELECT 1 AS one").unwrap();
+        assert_eq!(rows.row_count, 1);
     }
 
     #[test]

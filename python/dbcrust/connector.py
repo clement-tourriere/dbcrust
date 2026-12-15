@@ -53,8 +53,10 @@ def connect(
         user: Database username (or use 'username')
         password: Database password
         database: Database name (or use 'db')
-        timeout: Connection timeout in seconds
-        auto_commit: Enable auto-commit mode (default: True)
+        timeout: Seconds each statement may run before it is stopped with a
+            timeout error (0 disables; default: the configured query timeout)
+        auto_commit: Only ``True`` (the default) is accepted: every statement
+            is committed as it runs. ``False`` raises DbcrustArgumentError.
         **kwargs: Additional database-specific options
 
     Returns:
@@ -237,8 +239,8 @@ class Connection:
 
     @auto_commit.setter
     def auto_commit(self, value: bool):
-        """Set auto-commit setting"""
-        self._connection.set_auto_commit(value)
+        """Auto-commit cannot be turned off: ``False`` raises DbcrustArgumentError"""
+        self._connection.auto_commit = value
 
     @property
     def is_closed(self) -> bool:

@@ -84,15 +84,19 @@ const TIMEOUT_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_se
 pub enum FrontendMode {
     Cli,
     Gui,
+    /// An embedding program (the Python API): no prompts or viewers, and
+    /// nothing written to standard output on its own — not the server-info
+    /// banner on connect, not status lines.
+    Library,
 }
 
 impl FrontendMode {
     /// The prompts and viewers the CLI installed ([`terminal_ui::install`]);
-    /// `None` in GUI mode, or when no front end installed any.
+    /// `None` in GUI and library mode, or when no front end installed any.
     fn terminal_ui(self) -> Option<&'static dyn TerminalUi> {
         match self {
             Self::Cli => terminal_ui::installed(),
-            Self::Gui => None,
+            Self::Gui | Self::Library => None,
         }
     }
 
@@ -3200,8 +3204,17 @@ mod mongo_command_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbcrust_core::database::DatabaseError;
     use rstest::rstest;
+
+    /// A library (the Python API) never prompts and never writes to stdout by
+    /// itself; the CLI does both.
+    #[test]
+    fn library_mode_has_no_prompts_and_no_stdout_status() {
+        assert!(!FrontendMode::Library.allows_stdout_status());
+        assert!(FrontendMode::Library.terminal_ui().is_none());
+        assert!(!FrontendMode::Gui.allows_stdout_status());
+        assert!(FrontendMode::Cli.allows_stdout_status());
+    }
 
     // -- docker:// pinning (the connect flow lives here, the daemon code in
     // `dbcrust-docker`) ---------------------------------------------------
