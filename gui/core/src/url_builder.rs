@@ -149,9 +149,63 @@ impl ConnectionSpec {
         }
     }
 
-    /// TLS requested through any of the options DBCrust understands
-    /// (`ssl`/`tls`/`secure` true, or a strict `sslmode`).
+    /// `redis+unix://`: the spec names a socket `path` instead of a host.
+    pub fn is_unix_socket(&self) -> bool {
+        matches!(self.scheme.as_deref(), Some("redis+unix" | "unix"))
+    }
+
+    fn is_mongo_srv(&self) -> bool {
+        self.scheme.as_deref() == Some("mongodb+srv")
+    }
+
+    /// TLS as the scheme itself spells it (`rediss`, `libsql+http`…); `None`
+    /// when the scheme says nothing about it.
+    fn scheme_tls(&self) -> Option<bool> {
+        match self.scheme.as_deref()? {
+            "rediss" | "valkeys" | "redshift+tls" | "mssql+tls" | "sqlserver+tls" | "influxdbs"
+            | "influxdb+https" | "influxdb2s" | "influxdb2+https" | "influxdb3s"
+            | "influxdb3+https" => Some(true),
+            "libsql+http" | "redis+unix" | "unix" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Drop the TLS word from a scheme that says otherwise than `enabled`.
+    fn follow_scheme_tls(&mut self, enabled: bool) {
+        if self.scheme_tls().is_none_or(|tls| tls == enabled) {
+            return;
+        }
+        let scheme = match self.scheme.as_deref() {
+            Some("valkeys") => Some("valkey"),
+            Some("sqlserver+tls") => Some("sqlserver"),
+            Some("influxdb2s" | "influxdb2+https") => Some("influxdb2"),
+            Some("influxdb3s" | "influxdb3+https") => Some("influxdb3"),
+            _ => None,
+        };
+        self.scheme = scheme.map(str::to_string);
+    }
+
+    /// Choose PostgreSQL's (or Redshift's) `sslmode`; `None` is the default.
+    pub fn set_sslmode(&mut self, mode: Option<&str>) {
+        if matches!(mode, Some("disable" | "allow" | "prefer")) {
+            self.follow_scheme_tls(false);
+        }
+        self.set_option("sslmode", mode);
+    }
+
+    /// TLS requested through the scheme or any of the options DBCrust
+    /// understands (`ssl`/`tls`/`secure` true, or a strict `sslmode`).
     pub fn tls_enabled(&self) -> bool {
+        if let Some(tls) = self.scheme_tls() {
+            return tls;
+        }
+        if self.is_mongo_srv() {
+            // `mongodb+srv` encrypts unless told otherwise
+            return !self.options.iter().any(|(key, value)| {
+                matches!(key.to_ascii_lowercase().as_str(), "ssl" | "tls")
+                    && value.eq_ignore_ascii_case("false")
+            });
+        }
         if self.engine == DatabaseType::SqlServer {
             // SQL Server encrypts unless the URL says `encrypt=false`
             return !self.options.iter().any(|(key, value)| {
@@ -195,6 +249,10 @@ impl ConnectionSpec {
     /// Turn the engine's boolean TLS option on or off (no-op for engines
     /// without one). Clears the aliases so the URL never says both.
     pub fn set_tls(&mut self, enabled: bool) {
+        if self.is_unix_socket() {
+            return;
+        }
+        self.follow_scheme_tls(enabled);
         if self.engine == DatabaseType::SqlServer {
             // Encrypted is the default, so only "off" is written (and
             // `encrypt=strict` stays strict while encryption stays on)
@@ -225,7 +283,11 @@ impl ConnectionSpec {
             self.options.retain(|(k, _)| {
                 !matches!(k.to_ascii_lowercase().as_str(), "ssl" | "tls" | "secure")
             });
-            if enabled {
+            if self.is_mongo_srv() {
+                if !enabled {
+                    self.options.push((key.to_string(), "false".to_string()));
+                }
+            } else if enabled && self.scheme_tls().is_none() {
                 self.options.push((key.to_string(), "true".to_string()));
             }
         }
@@ -451,8 +513,26 @@ fn render_url(spec: &ConnectionSpec, secret: Secret) -> String {
         .as_deref()
         .unwrap_or_else(|| spec.engine.url_scheme());
     let mut url = format!("{scheme}://");
+    // A unix socket has no authority: the other fields ride in the query
+    let mut socket_query = Vec::new();
 
-    if spec.engine.is_file_based() {
+    if spec.is_unix_socket() {
+        url.push_str(&encode_file_path(spec.path.trim()));
+        let database = spec.database.trim();
+        if !database.is_empty() {
+            socket_query.push(format!("db={}", percent_encode(database)));
+        }
+        let user = spec.user.trim();
+        if !user.is_empty() {
+            socket_query.push(format!("user={}", percent_encode(user)));
+        }
+        if !spec.password.is_empty() {
+            socket_query.push(match secret {
+                Secret::Reveal => format!("pass={}", percent_encode(&spec.password)),
+                Secret::Mask => format!("pass={PASSWORD_MASK}"),
+            });
+        }
+    } else if spec.engine.is_file_based() {
         // `scheme:///abs/path`: the path's own leading slash is the third one
         url.push('/');
         url.push_str(&encode_file_path(spec.path.trim().trim_start_matches('/')));
@@ -490,12 +570,13 @@ fn render_url(spec: &ConnectionSpec, secret: Secret) -> String {
         }
     }
 
-    let query: Vec<String> = spec
-        .options
-        .iter()
-        .filter(|(key, _)| !key.is_empty())
-        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
-        .collect();
+    let mut query = socket_query;
+    query.extend(
+        spec.options
+            .iter()
+            .filter(|(key, _)| !key.is_empty())
+            .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value))),
+    );
     if !query.is_empty() {
         url.push('?');
         url.push_str(&query.join("&"));
@@ -661,6 +742,20 @@ pub fn parse_url(url: &str) -> Option<ConnectionSpec> {
     }
     spec.options = parse_query(parts.query);
 
+    if spec.is_unix_socket() {
+        // As `ConnectionInfo::parse_url` reads it
+        spec.path = percent_decode(parts.rest);
+        for (key, value) in std::mem::take(&mut spec.options) {
+            match key.to_ascii_lowercase().as_str() {
+                "db" | "database" => spec.database = value,
+                "user" | "username" => spec.user = value,
+                "pass" | "password" => spec.password = value,
+                _ => spec.options.push((key, value)),
+            }
+        }
+        return Some(spec);
+    }
+
     if engine.is_file_based() {
         // sqlite:///abs, sqlite:////abs, sqlite:///./rel, sqlite://./rel
         let raw = percent_decode(parts.rest);
@@ -817,6 +912,52 @@ pub fn check_unmasked_password(url: &str, password: &str) -> Result<(), String> 
     }
 }
 
+/// Hide every secret of a pasted URL (the userinfo password and
+/// secret-looking query values) behind [`PASSWORD_MASK`]. Returns the URL to
+/// show and the secrets, as written, for [`restore_secrets`].
+pub fn mask_secrets(url: &str) -> (String, Vec<String>) {
+    let mut masked = url.to_string();
+    let mut secrets = Vec::new();
+    if let Some(range) = password_range(&masked)
+        && !range.is_empty()
+    {
+        secrets.push(masked[range.clone()].to_string());
+        masked.replace_range(range, PASSWORD_MASK);
+    }
+    let Some(start) = masked.find('?') else {
+        return (masked, secrets);
+    };
+    let query = masked
+        .split_off(start + 1)
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value))
+                if !value.is_empty()
+                    && dbcrust_core::password_sanitizer::is_secret_key(&percent_decode(key)) =>
+            {
+                secrets.push(value.to_string());
+                format!("{key}={PASSWORD_MASK}")
+            }
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    masked.push_str(&query);
+    (masked, secrets)
+}
+
+/// Put the secrets [`mask_secrets`] took back where the mask still stands.
+pub fn restore_secrets(masked: &str, secrets: &[String]) -> String {
+    let mut secrets = secrets.iter();
+    let mut pieces = masked.split(PASSWORD_MASK);
+    let mut url = pieces.next().unwrap_or_default().to_string();
+    for piece in pieces {
+        url.push_str(secrets.next().map_or(PASSWORD_MASK, String::as_str));
+        url.push_str(piece);
+    }
+    url
+}
+
 // ── Bare paths → URLs ──────────────────────────────────────────────────
 
 /// Engine (and default options) for a data file, judged by extension the way
@@ -916,6 +1057,9 @@ pub fn validate(spec: &ConnectionSpec) -> Result<(), String> {
     if spec.engine.is_file_based() && spec.path.trim().is_empty() {
         return Err(format!("Choose a {} file", spec.engine.display_name()));
     }
+    if spec.is_unix_socket() && !spec.path.trim().starts_with('/') {
+        return Err("Enter the socket's absolute path".to_string());
+    }
     Ok(())
 }
 
@@ -998,6 +1142,7 @@ pub fn suggest_session_name(target: &Target) -> String {
         Target::Database(spec) if spec.engine.is_file_based() => {
             file_name(spec.path.trim()).to_string()
         }
+        Target::Database(spec) if spec.is_unix_socket() => spec.engine.display_name().to_string(),
         Target::Database(spec) => {
             let host = spec.host.trim();
             match (spec.database.trim(), is_local_host(host)) {
@@ -1022,7 +1167,9 @@ pub fn suggest_session_name(target: &Target) -> String {
 /// `user@host:5432/db`, a file path, `docker: container/db`, or the vault URL.
 pub fn describe_target(target: &Target) -> String {
     match target {
-        Target::Database(spec) if spec.engine.is_file_based() => spec.path.clone(),
+        Target::Database(spec) if spec.engine.is_file_based() || spec.is_unix_socket() => {
+            spec.path.clone()
+        }
         Target::Database(spec) => {
             let mut text = String::new();
             if !spec.user.is_empty() {
@@ -1096,6 +1243,7 @@ pub fn same_target(a: &str, b: &str) -> bool {
                         && port(&a) == port(&b)
                         && a.user == b.user
                         && a.database == b.database
+                        && a.path == b.path
                 }
         }
         (Some(Target::Docker(a)), Some(Target::Docker(b))) => {
@@ -1254,6 +1402,9 @@ pub fn describe_kept_options(options: &[(String, String)]) -> Option<String> {
 /// One line on how `spec` treats encryption; `None` for engines without
 /// TLS settings.
 pub fn tls_summary(spec: &ConnectionSpec) -> Option<String> {
+    if spec.is_unix_socket() {
+        return None;
+    }
     match tls_setting(&spec.engine) {
         TlsSetting::None => None,
         TlsSetting::SslMode => Some(
@@ -1316,6 +1467,48 @@ mod tests {
                 assert_eq!(compiled, cfg!(feature = "duckdb"));
             }
         }
+    }
+
+    #[rstest]
+    #[case("rediss://app:pw@cache.internal:6380/2")]
+    #[case("influxdb3s://:token@metrics.internal/telegraf")]
+    #[case("mongodb+srv://app:pw@cluster.example.net/shop")]
+    #[case("libsql+http://localhost:8080")]
+    #[case("redis+unix:///run/redis/redis.sock?db=2&user=app&pass=p%40ss")]
+    fn a_non_canonical_scheme_round_trips(#[case] url: &str) {
+        let spec = parse_url(url).expect("parses");
+        assert_eq!(build_url(&spec), url);
+        ConnectionInfo::parse_url(&build_url(&spec)).expect("dbcrust parses the URL");
+    }
+
+    #[rstest]
+    #[case("rediss://h", true, "redis://h")]
+    #[case("redis://h", false, "redis://h?tls=true")]
+    #[case("influxdb3s://h", true, "influxdb3://h")]
+    #[case("libsql+http://localhost", false, "libsql://localhost")]
+    #[case("mongodb+srv://h", true, "mongodb+srv://h?tls=false")]
+    fn the_tls_switch_agrees_with_the_scheme(
+        #[case] url: &str,
+        #[case] enabled: bool,
+        #[case] toggled: &str,
+    ) {
+        let mut spec = parse_url(url).expect("parses");
+        assert_eq!(spec.tls_enabled(), enabled, "{url}");
+        spec.set_tls(!enabled);
+        assert_eq!(build_url(&spec), toggled);
+        assert_eq!(spec.tls_enabled(), !enabled);
+    }
+
+    #[test]
+    fn pasted_secrets_are_hidden_and_come_back_verbatim() {
+        let url = "libsql://user:p%40ss@host/ns?authToken=tok.en&tls=true";
+        let (masked, secrets) = mask_secrets(url);
+        assert_eq!(
+            masked,
+            "libsql://user:••••••••@host/ns?authToken=••••••••&tls=true"
+        );
+        assert_eq!(restore_secrets(&masked, &secrets), url);
+        assert_eq!(mask_secrets("redis://host").1, Vec::<String>::new());
     }
 
     fn network(engine: DatabaseType, user: &str, password: &str, database: &str) -> ConnectionSpec {
