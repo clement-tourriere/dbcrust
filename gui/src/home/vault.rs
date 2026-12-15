@@ -64,6 +64,31 @@ fn waiting(s: &mut App, generation: u64) -> Option<&mut Wizard> {
     s.home.vault.as_mut().filter(|w| w.generation == generation)
 }
 
+/// A choice is being changed: the connection asked for with the previous one
+/// is no longer wanted (it is closed when it arrives).
+fn abandon_connect(w: &mut Wizard) {
+    if w.connecting {
+        w.generation = next_generation();
+        w.connecting = false;
+    }
+    w.error = None;
+}
+
+fn go_back(s: &mut App, step: Step) {
+    if let Some(w) = s.home.vault.as_mut() {
+        abandon_connect(w);
+        w.step = step;
+    }
+}
+
+fn pick_role(s: &mut App, role: String) {
+    if let Some(w) = s.home.vault.as_mut() {
+        abandon_connect(w);
+        w.role = Some(role);
+        w.step = Step::Confirm;
+    }
+}
+
 /// Open the wizard. From the connection form, its Read-only switch,
 /// environment and `vault://` fields apply.
 pub fn open(s: &mut App) {
@@ -175,9 +200,9 @@ fn pick_database(s: &mut App, database: String) {
     let Some(w) = s.home.vault.as_mut() else {
         return;
     };
+    abandon_connect(w);
     w.generation = next_generation();
     let generation = w.generation;
-    w.connecting = false;
     w.database = Some(database.clone());
     w.role = None;
     w.roles = Load::Loading;
@@ -304,11 +329,9 @@ fn stepper(w: &Wizard, k: &Kit) -> El {
                     }),
             );
         if done {
-            item = item.cursor(Cursor::Pointer).on_press(move |s: &mut App| {
-                if let Some(w) = s.home.vault.as_mut() {
-                    w.step = step;
-                }
-            });
+            item = item
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut App| go_back(s, step));
         }
         r = r.child(item);
         if i + 1 < steps.len() {
@@ -493,12 +516,7 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
                             .font(k.ty.ui_medium)
                             .color(c.text_base),
                     )
-                    .child(list(roles, w.role.as_deref(), k, |s, role| {
-                        if let Some(w) = s.home.vault.as_mut() {
-                            w.role = Some(role);
-                            w.step = Step::Confirm;
-                        }
-                    }));
+                    .child(list(roles, w.role.as_deref(), k, pick_role));
             }
         },
         Step::Confirm => {
@@ -615,6 +633,38 @@ mod tests {
         assert!(w.read_only);
         assert_eq!(w.mount.text, "kv-db");
         assert_eq!(w.database.as_deref(), Some("shop"));
+    }
+
+    #[test]
+    fn changing_a_choice_while_connecting_abandons_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.db");
+        std::fs::File::create(&path).unwrap();
+        let changes: [fn(&mut App); 3] = [
+            |app| go_back(app, Step::Role),
+            |app| pick_role(app, "other".into()),
+            |app| pick_database(app, "other".into()),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for change in changes {
+            let mut app = App::demo();
+            open(&mut app);
+            let w = app.home.vault.as_mut().unwrap();
+            (w.step, w.connecting) = (Step::Confirm, true);
+            let generation = w.generation;
+            change(&mut app);
+            let w = app.home.vault.as_ref().unwrap();
+            assert!(!w.connecting, "Connect is offered again");
+            // Any live connection stands in for Vault's
+            let opened = runtime.block_on(ConnectionHandle::connect(
+                ConnectRequest::url(format!("sqlite://{}", path.display())),
+                app.store.clone(),
+            ));
+            assert!(opened.is_ok());
+            connected(&mut app, generation, opened);
+            assert!(app.conns.is_empty(), "nobody asked for it any more");
+            assert!(app.home.vault.is_some(), "the wizard stays");
+        }
     }
 
     #[test]

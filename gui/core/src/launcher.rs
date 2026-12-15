@@ -236,6 +236,14 @@ pub struct TargetIdentity {
     options: BTreeMap<String, String>,
     /// The Docker daemon a container connection is pinned to.
     daemon: Option<String>,
+    /// The address of the Vault server, which a `vault://` URL does not say.
+    server: Option<String>,
+}
+
+/// One spelling per Vault address; `None` for an empty one.
+fn vault_address(addr: &str) -> Option<String> {
+    let addr = addr.trim().trim_end_matches('/');
+    (!addr.is_empty()).then(|| addr.to_string())
 }
 
 fn kept_options<'a>(
@@ -263,6 +271,7 @@ impl TargetIdentity {
             path: String::new(),
             options: BTreeMap::new(),
             daemon: None,
+            server: None,
         }
     }
 
@@ -446,6 +455,38 @@ impl TargetIdentity {
     /// A container identity that does not say which daemon yet.
     pub fn needs_docker_daemon(&self) -> bool {
         self.is_docker() && self.daemon.is_none()
+    }
+
+    fn is_vault(&self) -> bool {
+        self.scheme == "vault"
+    }
+
+    /// A Vault identity that does not say which server yet gets `addr`, the
+    /// one it is expected to ask ([`crate::vault::planned_server`]).
+    pub fn with_vault_server(mut self, addr: Option<&str>) -> Self {
+        if self.is_vault() && self.server.is_none() {
+            self.server = addr.and_then(vault_address);
+        }
+        self
+    }
+
+    /// The server a Vault connection really asked replaces what was assumed.
+    pub fn with_actual_vault_server(mut self, addr: Option<&str>) -> Self {
+        if let Some(actual) = addr.and_then(vault_address).filter(|_| self.is_vault()) {
+            self.server = Some(actual);
+        }
+        self
+    }
+
+    /// The Vault server of this identity, when it is known.
+    pub fn vault_server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
+    /// Whether an open connection may stand for this target. Not for a Vault
+    /// target that could be on any server.
+    pub fn may_reuse(&self) -> bool {
+        !self.is_vault() || self.server.is_some()
     }
 }
 
@@ -1789,5 +1830,22 @@ mod tests {
         // An older file without the table
         let empty: LauncherState = toml::from_str("").expect("empty");
         assert_eq!(empty, LauncherState::default());
+    }
+
+    #[test]
+    fn a_vault_target_is_only_reused_when_its_server_is_known() {
+        let vault = TargetIdentity::from_url("vault://ro@database/app").expect("vault");
+        assert!(!vault.may_reuse());
+        let a = vault.clone().with_vault_server(Some("https://a:8200/"));
+        assert!(a.may_reuse());
+        assert_eq!(a, vault.clone().with_vault_server(Some("https://a:8200")));
+        assert_ne!(a, vault.clone().with_vault_server(Some("https://b:8200")));
+        // What the connection really asked replaces what was assumed
+        let actual = a.with_actual_vault_server(Some("https://b:8200"));
+        assert_eq!(actual.vault_server(), Some("https://b:8200"));
+        // Nothing else is touched
+        let direct = TargetIdentity::from_url("postgres://u@h/db").expect("postgres");
+        let same = direct.clone().with_actual_vault_server(Some("https://a"));
+        assert!(same == direct && same.may_reuse());
     }
 }

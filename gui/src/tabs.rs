@@ -216,11 +216,16 @@ pub fn fingerprint(live: &Live) -> String {
         .identity
         .as_ref()
         .and_then(|identity| identity.docker_daemon());
-    // A Vault URL does not say which server: the database it led to does
-    let server = summary
-        .display_url
-        .starts_with("vault://")
-        .then(|| format!("{}:{}", summary.host, summary.port));
+    // A Vault URL does not say which server: the Vault address and the
+    // database it led to do
+    let vault = live.identity.as_ref().and_then(|i| i.vault_server());
+    let server = summary.display_url.starts_with("vault://").then(|| {
+        let database = format!("{}:{}", summary.host, summary.port);
+        match vault {
+            Some(vault) => format!("{database} {vault}"),
+            None => database,
+        }
+    });
     let parts = [
         summary.display_url.split(" # ").next().unwrap_or_default(),
         summary.type_name(),

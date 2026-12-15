@@ -110,7 +110,9 @@ impl Prefs {
     }
 
     /// Writes the state as it is now, unless a newer one is written already.
-    fn write(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+    /// Call it directly, off the UI thread, for a change that has to be on
+    /// disk before something else happens.
+    pub fn write(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
         let snapshot = self.state.clone();
         let revision = self.revision;
         let file = self.file.clone();

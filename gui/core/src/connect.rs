@@ -24,6 +24,8 @@ pub(crate) struct Opened {
     pub default_limit: usize,
     /// How a Docker container was reached.
     pub route: Option<DockerRoute>,
+    /// The Vault server that issued the login of a `vault://` connection.
+    pub vault_server: Option<String>,
 }
 
 /// What an attempt is for.
@@ -240,6 +242,7 @@ pub(crate) async fn open(
     } else {
         None
     };
+    let vault_server = vault.as_ref().map(|login| login.server.clone());
     let docker = if vault.is_none() {
         docker_template(&request.target, &url)
     } else {
@@ -379,6 +382,7 @@ pub(crate) async fn open(
         summary,
         default_limit: limit,
         route,
+        vault_server,
     })
 }
 
@@ -558,6 +562,7 @@ fn vault_config_for(mode: ConnectMode, mut config: Config) -> Config {
 struct VaultLogin {
     postgres_url: String,
     info: ConnectionInfo,
+    server: String,
 }
 
 async fn resolve_vault(
@@ -649,7 +654,12 @@ async fn resolve_vault(
         use_tls: template_info.use_tls,
         ..Default::default()
     };
-    Ok(VaultLogin { postgres_url, info })
+    let server = auth.addr().to_string();
+    Ok(VaultLogin {
+        postgres_url,
+        info,
+        server,
+    })
 }
 
 #[cfg(test)]

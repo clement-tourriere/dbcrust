@@ -12,6 +12,7 @@ use crate::icons;
 use crate::tabs::TabKind;
 use crate::tray::model::Wording;
 use crate::widgets;
+use crate::writes::Written;
 use dbcrust_gui_core::dbcrust_app::config::Config;
 use dbcrust_gui_core::dbcrust_app::config_editor::{self, ConfigSection, FieldKind, FieldSpec};
 use dbcrust_gui_core::gui_state::{GuiState, StatementSeparators, ThemeModeSetting};
@@ -950,14 +951,23 @@ fn confirm_clear_vault(s: &mut App) {
 
 pub fn clear_recents(s: &mut App) {
     let store = s.store.clone();
+    let pending = s.writes.pending();
     s.tasks.blocking(
-        move || store.clear_recent_connections().map_err(|e| e.to_string()),
-        |s, r, _| match r {
-            Ok(()) => {
+        move || {
+            pending.run("Couldn't clear recent connections", || {
+                store.clear_recent_connections().map_err(|e| e.to_string())
+            })
+        },
+        |s, written, _| match written {
+            Written::Done(()) => {
                 crate::home::reload_from_store(s);
                 s.notices.success("Cleared recent connections", None);
             }
-            Err(e) => s.notices.error("Couldn't clear recent connections", e),
+            Written::Failed { number, error } => {
+                s.notices.error("Couldn't clear recent connections", error);
+                s.writes.told(number);
+            }
+            Written::Superseded => {}
         },
     );
 }

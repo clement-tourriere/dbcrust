@@ -37,7 +37,13 @@ pub fn live_for(s: &App, key: &str) -> Option<ConnectionId> {
     };
     // Docker sessions and recents open on the current context's daemon
     let pin = s.home.daemon.as_ref().and_then(launcher::daemon_pin);
-    let identity = identity.with_docker_daemon(pin.as_deref());
+    let server = super::planned_vault_server(s);
+    let identity = identity
+        .with_docker_daemon(pin.as_deref())
+        .with_vault_server(server.as_deref());
+    if !identity.may_reuse() {
+        return None;
+    }
     s.conns
         .iter()
         .find(|c| c.identity.as_ref() == Some(&identity))

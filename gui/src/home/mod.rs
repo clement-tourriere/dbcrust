@@ -12,9 +12,9 @@ pub mod vault;
 
 use crate::app::App;
 use crate::prefs::Prefs;
+use crate::writes::Written;
 use attempts::{Attempt, AttemptKind};
 use dbcrust_gui_core::docker::{DockerDaemon, DockerSnapshot};
-use dbcrust_gui_core::gui_state::GuiState;
 use dbcrust_gui_core::launcher::{
     self, ConnectionMeta, DockerListState, EnvTag, Filter, LauncherState, Listing, Source, Sources,
     TargetIdentity,
@@ -49,6 +49,8 @@ pub struct Home {
     pub launcher: LauncherState,
     /// Identities of the saved sessions, by session name.
     pub session_identities: Vec<(String, TargetIdentity)>,
+    /// How many times each session being saved has been labelled.
+    labelling: std::collections::HashMap<String, u64>,
     /// What the "Connection details" dialog of a Docker failure shows.
     pub details_of: Option<String>,
     pub vault: Option<vault::Wizard>,
@@ -75,6 +77,7 @@ impl Home {
             attempts: Vec::new(),
             launcher,
             session_identities: Vec::new(),
+            labelling: Default::default(),
             details_of: None,
             vault: None,
             vault_addr: prefs.state.vault_addr.clone(),
@@ -129,8 +132,10 @@ impl Home {
         // A saved Docker target opens on whichever daemon is current: the
         // one `identity` went through
         let daemon = identity.docker_daemon();
+        let server = identity.vault_server();
         for (name, id) in &self.session_identities {
-            if id.clone().with_docker_daemon(daemon) == *identity {
+            let id = id.clone().with_docker_daemon(daemon);
+            if id.with_vault_server(server) == *identity {
                 if let Some(tag) = self
                     .launcher
                     .meta(&launcher::session_key(name))
@@ -142,7 +147,7 @@ impl Home {
         }
         for r in &self.recents {
             if TargetIdentity::from_url(&r.url)
-                .map(|id| id.with_docker_daemon(daemon))
+                .map(|id| id.with_docker_daemon(daemon).with_vault_server(server))
                 .as_ref()
                 == Some(identity)
             {
@@ -354,12 +359,25 @@ pub fn plan_for(s: &App, key: &str, read_only: bool) -> Option<Plan> {
         .listing_of(Filter::All, "")
         .entry(key)
         .map_or(subject, |entry| entry.title.clone());
+    let server = planned_vault_server(s);
+    let identity = identity.map(|i| i.with_vault_server(server.as_deref()));
     let vault_addr = s.home.vault_addr.clone();
     Some(Plan {
         request: request.read_only(read_only).vault_addr(vault_addr),
         identity,
         subject,
     })
+}
+
+/// The Vault server a `vault://` entry would be asked from now, when that is
+/// known without running anything.
+pub(crate) fn planned_vault_server(s: &App) -> Option<String> {
+    // A busy store cannot say whether a credential process would be asked
+    let process = s
+        .store
+        .try_read(|c| c.vault_credential_process.clone())
+        .unwrap_or_else(|| "unknown".into());
+    dbcrust_gui_core::vault::planned_server(s.home.vault_addr.as_deref(), &process)
 }
 
 /// Settings may force every connection read-only.
@@ -497,10 +515,15 @@ pub fn confirm_remove(s: &mut App, key: &str) {
 pub fn delete_session(s: &mut App, name: String, key: String) {
     let store = s.store.clone();
     let n = name.clone();
+    let pending = s.writes.pending();
     s.tasks.blocking(
-        move || store.delete_session(&n).map_err(|e| e.to_string()),
-        move |s, result, _| match result {
-            Ok(_) => {
+        move || {
+            pending.run("Couldn't remove the session", || {
+                store.delete_session(&n).map_err(|e| e.to_string())
+            })
+        },
+        move |s, written, _| match written {
+            Written::Done(_) => {
                 s.home.launcher.forget(&key);
                 let launcher = s.home.launcher.clone();
                 s.prefs.change(|g| g.launcher = launcher);
@@ -510,7 +533,11 @@ pub fn delete_session(s: &mut App, name: String, key: String) {
                 reload_from_store(s);
                 s.notices.success(format!("Deleted “{name}”"), None);
             }
-            Err(e) => s.notices.error("Couldn't remove", e),
+            Written::Failed { number, error } => {
+                s.notices.error("Couldn't remove", error);
+                s.writes.told(number);
+            }
+            Written::Superseded => {}
         },
     );
 }
@@ -518,10 +545,15 @@ pub fn delete_session(s: &mut App, name: String, key: String) {
 pub fn remove_recent(s: &mut App, recent_key: String, key: String) {
     let store = s.store.clone();
     let k = recent_key.clone();
+    let pending = s.writes.pending();
     s.tasks.blocking(
-        move || store.remove_recent(&k).map_err(|e| e.to_string()),
-        move |s, result, _| match result {
-            Ok(_) => {
+        move || {
+            pending.run("Couldn't remove the recent connection", || {
+                store.remove_recent(&k).map_err(|e| e.to_string())
+            })
+        },
+        move |s, written, _| match written {
+            Written::Done(_) => {
                 s.home.launcher.forget(&key);
                 let launcher = s.home.launcher.clone();
                 s.prefs.change(|g| g.launcher = launcher);
@@ -530,7 +562,11 @@ pub fn remove_recent(s: &mut App, recent_key: String, key: String) {
                 }
                 reload_from_store(s);
             }
-            Err(e) => s.notices.error("Couldn't remove", e),
+            Written::Failed { number, error } => {
+                s.notices.error("Couldn't remove", error);
+                s.writes.told(number);
+            }
+            Written::Superseded => {}
         },
     );
 }
@@ -542,21 +578,70 @@ pub fn set_meta(s: &mut App, meta: ConnectionMeta) {
     s.prefs.change(|g| g.launcher = launcher);
 }
 
-/// Label a session about to be saved. The returned write stores the labels:
-/// run it before the session is written, so quitting (or a crash) in between
-/// never leaves a session meant to be read-only writable.
-pub fn session_meta_write(
+/// The labels of a session being saved; see [`label_session`].
+pub struct SessionLabels {
+    key: String,
+    number: u64,
+    before: Option<ConnectionMeta>,
+    /// What is on disk while the session is written.
+    during: ConnectionMeta,
+    after: ConnectionMeta,
+}
+
+/// Label a session about to be saved. Run the returned write before the
+/// session is written, and [`finish_session_labels`] once it is known whether
+/// it was. Until then the labels are only tightened, so that a quit, a crash
+/// or a failed save never leaves a session meant to be read-only writable.
+pub fn label_session(
     s: &mut App,
     name: &str,
     env: Option<EnvTag>,
     read_only: bool,
-) -> impl FnOnce() -> Result<(), String> + Send + 'static {
-    let mut meta = s.home.meta(&launcher::session_key(name));
-    meta.set_env(env);
-    meta.read_only = read_only;
+) -> (
+    SessionLabels,
+    impl FnOnce() -> Result<(), String> + Send + 'static,
+) {
+    let key = launcher::session_key(name);
+    let before = s.home.launcher.meta(&key).cloned();
+    let mut after = s.home.meta(&key);
+    after.set_env(env);
+    after.read_only = read_only;
+    let mut during = after.clone();
+    if let Some(before) = &before {
+        during.read_only |= before.read_only;
+        if let Some(tag) = before.env_tag() {
+            during.set_env(Some(tag));
+        }
+    }
+    set_meta(s, during.clone());
+    let number = s.home.labelling.entry(key.clone()).or_default();
+    *number += 1;
+    let labels = SessionLabels {
+        key,
+        number: *number,
+        before,
+        during,
+        after,
+    };
+    (labels, s.prefs.write())
+}
+
+/// The session was `written`, or could not be: its labels follow. A later
+/// save of the same name, or a change made meanwhile, wins.
+pub fn finish_session_labels(s: &mut App, labels: SessionLabels, written: bool) {
+    if s.home.labelling.get(&labels.key) != Some(&labels.number)
+        || s.home.meta(&labels.key) != labels.during
+    {
+        return;
+    }
+    let meta = if written {
+        labels.after
+    } else {
+        labels
+            .before
+            .unwrap_or_else(|| ConnectionMeta::new(&labels.key))
+    };
     set_meta(s, meta);
-    let launcher = s.home.launcher.clone().sanitized();
-    move || GuiState::update(|g| g.launcher = launcher).map_err(|e| e.to_string())
 }
 
 /// Keys on the page (list and search; the form handles its own).

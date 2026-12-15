@@ -106,6 +106,8 @@ struct Control {
     route: Mutex<Option<DockerRoute>>,
     /// The Docker daemon a container connection was made through (its pin).
     daemon_pin: Mutex<Option<String>>,
+    /// The Vault server that issued a `vault://` connection's login.
+    vault_server: Mutex<Option<String>>,
 }
 
 /// Guarded by one mutex so "is it running?" and "remember it for later"
@@ -126,6 +128,7 @@ impl Control {
             closing: AtomicBool::new(false),
             route: Mutex::new(None),
             daemon_pin: Mutex::new(None),
+            vault_server: Mutex::new(None),
         }
     }
 
@@ -354,6 +357,15 @@ impl ConnectionHandle {
     pub fn docker_daemon_pin(&self) -> Option<String> {
         self.control
             .daemon_pin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// For a `vault://` connection: the server that issued its login.
+    pub fn vault_server(&self) -> Option<String> {
+        self.control
+            .vault_server
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -615,6 +627,9 @@ fn run_worker(
         }
         if let Ok(mut pin) = control.daemon_pin.lock() {
             *pin = opened.database.docker_daemon_pin().map(str::to_string);
+        }
+        if let Ok(mut server) = control.vault_server.lock() {
+            *server = opened.vault_server.clone();
         }
         if ready
             .send(Ok((opened.summary.clone(), opened.route.clone())))

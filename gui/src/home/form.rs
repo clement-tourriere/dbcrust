@@ -8,6 +8,7 @@ use super::{Pane, attempts};
 use crate::app::App;
 use crate::icons;
 use crate::widgets;
+use crate::writes::Written;
 use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
 use dbcrust_gui_core::docker::DockerDaemon;
 use dbcrust_gui_core::launcher::{self, DockerListState, EnvColor, EnvTag, Source, TargetIdentity};
@@ -633,17 +634,21 @@ pub fn save(s: &mut App) {
     let generation = s.home.form.generation;
     let env = s.home.form.env.clone();
     let read_only = s.home.form.read_only;
-    let write_meta = super::session_meta_write(s, &sub.name, env, read_only);
+    let (labels, write_labels) = super::label_session(s, &sub.name, env, read_only);
+    let pending = s.writes.pending();
     s.home.form.saving = true;
     s.tasks.blocking(
         move || {
-            write_meta()?;
-            save_session(&store, &name, &url, renamed_from.clone()).map(|()| renamed_from)
+            pending.run("Couldn't save the session", || {
+                write_labels()?;
+                save_session(&store, &name, &url, renamed_from.clone()).map(|()| renamed_from)
+            })
         },
-        move |s, result, _| {
+        move |s, written, _| {
             s.home.form.saving = false;
-            match result {
-                Ok(renamed_from) => {
+            super::finish_session_labels(s, labels, matches!(written, Written::Done(_)));
+            match written {
+                Written::Done(renamed_from) => {
                     let key = launcher::session_key(&sub.name);
                     if let Some(old) = renamed_from {
                         s.home.launcher.forget(&launcher::session_key(&old));
@@ -659,7 +664,11 @@ pub fn save(s: &mut App) {
                     }
                     s.notices.success(format!("Saved “{}”", sub.name), None);
                 }
-                Err(e) => s.notices.error("Couldn't save", e),
+                Written::Failed { number, error } => {
+                    s.notices.error("Couldn't save", error);
+                    s.writes.told(number);
+                }
+                Written::Superseded => {}
             }
         },
     );

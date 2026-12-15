@@ -40,6 +40,21 @@ pub fn detect_environment(store: &ConfigStore) -> VaultEnvironment {
     }
 }
 
+/// The server a Vault connection made with the address `addr` (the field of
+/// the form or the wizard) and `credential_process` will ask. `None` when only
+/// running the credential process would tell.
+pub fn planned_server(addr: Option<&str>, credential_process: &str) -> Option<String> {
+    if let Some(addr) = addr.map(str::trim).filter(|addr| !addr.is_empty()) {
+        return Some(addr.to_string());
+    }
+    let token_in_environment =
+        std::env::var("VAULT_TOKEN").is_ok_and(|token| !token.trim().is_empty());
+    if !token_in_environment && !credential_process.trim().is_empty() {
+        return None;
+    }
+    vault::detect_vault_addr().map(|detected| detected.addr)
+}
+
 /// Database configs under `mount` that expose at least one role the token
 /// can read.
 pub fn list_databases(
@@ -180,5 +195,15 @@ mod tests {
         let message = format_vault_error("Vault failed", "Vault token not found anywhere");
         assert!(message.contains("VAULT_TOKEN"));
         assert_eq!(format_vault_error("x", "something else"), "something else");
+    }
+
+    #[test]
+    fn the_typed_address_is_the_server_that_is_asked() {
+        let planned = planned_server(Some(" https://a:8200 "), "print-a-token");
+        assert_eq!(planned.as_deref(), Some("https://a:8200"));
+        // With a token in the environment the process is not run
+        if std::env::var_os("VAULT_TOKEN").is_none() {
+            assert_eq!(planned_server(None, "print-a-token"), None, "only it knows");
+        }
     }
 }

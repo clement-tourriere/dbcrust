@@ -3,6 +3,7 @@
 //! (`ConnectionHandle`); this module keeps what the views show.
 
 use crate::app::App;
+use crate::writes::Written;
 use dbcrust_gui_core::launcher::{EnvTag, TargetIdentity};
 use dbcrust_gui_core::types::{TableDetails, TableEntry};
 use dbcrust_gui_core::{
@@ -74,12 +75,10 @@ pub fn register(
     let identity = identity
         .or_else(|| TargetIdentity::from_url(&summary.display_url))
         .map(|i| {
-            i.with_actual_docker_daemon(
-                handle
-                    .as_ref()
-                    .and_then(|h| h.docker_daemon_pin())
-                    .as_deref(),
-            )
+            let daemon = handle.as_ref().and_then(|h| h.docker_daemon_pin());
+            let server = handle.as_ref().and_then(|h| h.vault_server());
+            i.with_actual_docker_daemon(daemon.as_deref())
+                .with_actual_vault_server(server.as_deref())
         });
     let env = env.or_else(|| identity.as_ref().and_then(|i| s.home.env_for(i)));
     let accent = s.next_accent;
@@ -236,16 +235,28 @@ pub fn save_session(s: &mut App, id: ConnectionId, name: String) {
     };
     // The session keeps the connection's read-only mode and environment
     let (env, read_only) = (live.env.clone(), live.summary.read_only);
-    let write_meta = crate::home::session_meta_write(s, &name, env, read_only);
-    s.tasks.blocking(write_meta, move |s, labelled, _| {
-        if let Err(e) = labelled {
-            s.notices.error("Couldn't save the session", e);
-            return;
-        }
-        s.tasks.spawn(
-            handle.save_session(name.clone()),
-            move |s, result, _| match result {
-                Ok(()) => {
+    let (labels, write_labels) = crate::home::label_session(s, &name, env, read_only);
+    // A quit waits for the labels and the session alike
+    let pending = s.writes.pending();
+    let session = name.clone();
+    s.tasks.spawn(
+        async move {
+            let saved = async {
+                tokio::task::spawn_blocking(write_labels)
+                    .await
+                    .map_err(|e| e.to_string())??;
+                handle
+                    .save_session(session)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let saved = saved.await;
+            pending.finish("Couldn't save the session", saved)
+        },
+        move |s, written, _| {
+            crate::home::finish_session_labels(s, labels, matches!(written, Written::Done(())));
+            match written {
+                Written::Done(()) => {
                     if let Some(live) = s.conn_mut(id) {
                         live.summary.session_name = Some(name.clone());
                         live.summary.label = name.clone();
@@ -253,10 +264,14 @@ pub fn save_session(s: &mut App, id: ConnectionId, name: String) {
                     crate::home::reload_from_store(s);
                     s.notices.success(format!("Saved session “{name}”"), None);
                 }
-                Err(e) => s.notices.error("Couldn't save the session", e.to_string()),
-            },
-        );
-    });
+                Written::Failed { number, error } => {
+                    s.notices.error("Couldn't save the session", error);
+                    s.writes.told(number);
+                }
+                Written::Superseded => {}
+            }
+        },
+    );
 }
 
 /// Open another database of an open connection's server, as a new connection.
@@ -282,6 +297,9 @@ pub fn open_database(s: &mut App, from: ConnectionId, database: String) {
 
 /// A live connection already open on `identity` in the same read-only mode.
 pub fn find_open(s: &App, identity: &TargetIdentity, read_only: bool) -> Option<ConnectionId> {
+    if !identity.may_reuse() {
+        return None;
+    }
     s.conns
         .iter()
         .find(|c| c.identity.as_ref() == Some(identity) && c.summary.read_only == read_only)
