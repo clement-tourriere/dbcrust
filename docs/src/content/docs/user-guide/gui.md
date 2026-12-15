@@ -94,7 +94,7 @@ Starting DBCrust a second time shows the running window instead of opening anoth
 
 ### Quitting
 
-`⌘Q` / `Ctrl+Q`, **Quit DBCrust** in the tray menu and **Quit** in the Dock menu quit. If a query is still running, DBCrust shows its window and asks first; then it saves your settings and open queries (unless **Reopen unsaved queries** is off) and closes every connection. If that save fails, it says so and lets you keep working or quit anyway. With **Keep running** off, closing the window quits the same way.
+`⌘Q` / `Ctrl+Q`, **Quit DBCrust** in the tray menu and **Quit** in the Dock menu quit. If a query is still running, DBCrust shows its window and asks first; then it saves your settings and open queries (unless **Reopen unsaved queries** is off), lets files still being saved or exported finish, and closes every connection. If that save fails, it says so and lets you keep working or quit anyway. With **Keep running** off, closing the window quits the same way.
 
 On macOS the menu bar holds every command — File, View, Query and Window menus, each entry with its shortcut — and the Dock icon's menu offers **New Query** and **New Connection…**. On Linux and Windows there is no native menu bar: the command palette and the shortcuts are the same everywhere.
 
@@ -136,14 +136,14 @@ Each query tab is bound to a connection (pick it in the toolbar). The editor has
   ```
 
   A blank line never splits anything else: `UPDATE`, `DELETE`, DDL and anything DBCrust can't parse as a plain read query need a `;` between them, so a blank line inside a statement can never cut it in two. Prefer `;` only? **Settings → Queries → Statement separators**.
-- **The toolbar says what runs**: *Run* with the statement's position ("2 of 3"), *Run selection* with its lines, or *Run all*, which runs every statement of the selection, or of the editor. Selecting several queries and pressing `⌘↵` runs them one after another. The connection picker next to it decides where, and shows when the connection is read-only.
+- **The toolbar says what runs**: *Run* with the statement's position ("2 of 3"), *Run selection* with its lines, or *Run all*, which runs every statement of the selection, or of the editor. Selecting several queries and pressing `⌘↵` runs them one after another. The connection picker next to it decides where, and shows when the connection is read-only; it can't be switched while a statement runs.
 - **Cancel** really cancels on PostgreSQL, server-side; other engines stop waiting for the result, and the app says the server may still finish the statement.
 - **Run all** shows one result tab per statement, and stops at the first error.
 - **History** keeps every run of the session (time, duration, row count, outcome); click an entry to load it back.
 - **Saved queries** are the CLI's named queries (`named_queries.toml`), global or scoped to an engine or a session. The toolbar's saved queries menu opens one in an empty tab, bound to it, or inserts it at the caret; `⇧⌘S` saves the tab as a new one. A tab opened from a saved query or a `.sql` file saves back to it with `⌘S`; *Save to a .sql file…* is under the toolbar's **More** menu. A dot on the tab marks unsaved changes.
 - **Drafts are saved automatically** and restored on the next launch, still bound to their file or saved query (turn this off in **Settings → General**). A restored tab binds to its connection again as soon as you connect to it.
 - **Tabs name their connection** (accent dot and name), so two tabs on different databases never look alike; a tab without one says *No connection*. Hover a tab for its connection and whether it is modified.
-- **Rename a tab**: double-click its title, press `F2`, or right-click → *Rename tab*. `↵` keeps the name, `Esc` cancels. Renaming only changes the tab's label; `⌘S` still saves to the same file or saved query. The same menu has *Close other tabs* and *Close tabs to the right*.
+- **Rename a tab**: double-click its title, press `F2`, or right-click → *Rename tab*. `↵` keeps the name, `Esc` cancels. Renaming only changes the tab's label; `⌘S` still saves to the same file or saved query. The same menu has *Close other tabs* and *Close tabs to the right*, which ask before they cancel a running query.
 - **Jump to a tab**: `⌘1`…`⌘8`, `⌘9` for the last one, or `⌘P` to search tabs by title or connection.
 - **Closed a tab by mistake?** `⇧⌘T` reopens it, with its SQL and connection.
 - **A failed run keeps what you had:** the error — the engine's message and the statement — shows above the previous results, or above the statements that completed in a *Run all*. Statements blocked by read-only mode say so.
