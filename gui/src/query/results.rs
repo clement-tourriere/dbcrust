@@ -887,7 +887,7 @@ pub fn export(s: &mut App, tab: TabId, format: Option<ExportFormat>, tx: &mut Tx
             move || write.run(|| format.render(&rs, order.as_deref())),
             move |s, result, _| match result {
                 Written::Superseded => {}
-                Written::Done => {
+                Written::Done(()) => {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())

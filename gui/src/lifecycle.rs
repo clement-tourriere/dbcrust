@@ -287,15 +287,15 @@ fn save_state(s: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Write what is pending and wait for the files being written, within a
-/// deadline: the disk work runs on a thread of its own.
+/// Write what is pending and wait for the files and saved queries being
+/// written, within a deadline: the disk work runs on a thread of its own.
 fn final_save(s: &mut App) -> Result<(), String> {
     crate::tabs::snapshot(s);
     let deadline = Instant::now() + FINAL_SAVE;
     let store = (!s.demo).then(|| s.store.clone());
     let state = s.prefs.pending_write();
     let revision = state.as_ref().map(|(revision, _)| *revision);
-    let files = s.writes.clone();
+    let writes = s.writes.clone();
     bounded(FINAL_SAVE, move || {
         // All are tried: one failing does not cost the others.
         let settings = store.map_or(Ok(()), |store| {
@@ -304,8 +304,8 @@ fn final_save(s: &mut App) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         });
         let state = state.map_or(Ok(()), |(_, write)| write());
-        let files = files.wait(deadline);
-        settings.and(state).and(files)
+        let writes = writes.wait(deadline);
+        settings.and(state).and(writes)
     })?;
     if let Some(revision) = revision {
         s.prefs.wrote(revision);

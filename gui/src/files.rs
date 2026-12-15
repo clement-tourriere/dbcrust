@@ -10,9 +10,7 @@ use crate::writes::Written;
 use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
 use dbcrust_gui_core::{ConnectionId, TabId};
 use rune::{FileDialogOptions, Tx};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// Files bigger than this are refused (a dump is not a query).
 const MAX_SQL_FILE: u64 = 8 * 1024 * 1024;
@@ -179,40 +177,21 @@ pub fn save(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// Saved-query writes run on workers: only the newest text of a query may
-/// reach the file, whichever worker runs first.
-static QUERY_WRITES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
-
-fn query_writes() -> std::sync::MutexGuard<'static, BTreeMap<String, u64>> {
-    QUERY_WRITES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn save_query(s: &mut App, tab: TabId, key: String, name: String, text: String) {
-    let write = {
-        let mut latest = query_writes();
-        let write = latest.entry(key.clone()).or_default();
-        *write += 1;
-        *write
-    };
+    let write = s.writes.query(&key);
     let store = s.store.clone();
     let (stored_key, stored_text) = (key.clone(), text.clone());
+    let failed = format!("Couldn't save “{name}”");
     s.tasks.blocking(
         move || {
-            // Held across the write, so an older one can't finish last
-            let latest = query_writes();
-            if latest.get(&stored_key) != Some(&write) {
-                return None;
-            }
-            Some(
+            write.run(&failed, || {
                 store
                     .save_named_query_by_key(&stored_key, &stored_text)
-                    .map_err(|e| e.to_string()),
-            )
+                    .map_err(|e| e.to_string())
+            })
         },
         move |s, result, _| match result {
-            Some(Ok(new_key)) => {
+            Written::Done(new_key) => {
                 if let Some(q) = s.query_mut(tab)
                     && matches!(&q.target, Some(SaveTarget::Saved { key: k, .. }) if *k == key)
                 {
@@ -225,8 +204,11 @@ fn save_query(s: &mut App, tab: TabId, key: String, name: String, text: String) 
                 crate::settings::storage_changed(s);
                 s.notices.success(format!("Saved “{name}”"), None);
             }
-            Some(Err(e)) => s.notices.error("Couldn't save the query", e),
-            None => {}
+            Written::Failed { number, error } => {
+                s.writes.told(number);
+                s.notices.error("Couldn't save the query", error);
+            }
+            Written::Superseded => {}
         },
     );
 }
@@ -268,14 +250,18 @@ pub fn save_named(
     }
     let store = s.store.clone();
     let (stored_name, stored_text) = (name.clone(), text.clone());
+    let write = s.writes.single();
+    let failed = format!("Couldn't save “{name}”");
     s.tasks.blocking(
         move || {
-            store
-                .update_named_query(None, &stored_name, &stored_text, scope, None)
-                .map_err(|e| e.to_string())
+            write.run(&failed, || {
+                store
+                    .update_named_query(None, &stored_name, &stored_text, scope, None)
+                    .map_err(|e| e.to_string())
+            })
         },
         move |s, result, _| match result {
-            Ok(key) => {
+            Written::Done(key) => {
                 if whole && let Some(q) = s.query_mut(tab) {
                     q.title = name.clone();
                     q.target = Some(SaveTarget::Saved {
@@ -290,7 +276,11 @@ pub fn save_named(
                     Some("It is listed under Saved queries.".into()),
                 );
             }
-            Err(e) => s.notices.error(format!("Couldn't save “{name}”"), e),
+            Written::Failed { number, error } => {
+                s.writes.told(number);
+                s.notices.error(format!("Couldn't save “{name}”"), error);
+            }
+            Written::Superseded => {}
         },
     );
     Ok(())
@@ -328,7 +318,7 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
         move || write.run(|| written),
         move |s, result, _| match result {
             Written::Superseded => {}
-            Written::Done => {
+            Written::Done(()) => {
                 // Not a tab that saved again or was bound elsewhere since.
                 if let Some(q) = s
                     .query_mut(tab)

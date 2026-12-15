@@ -1,5 +1,5 @@
 //! Writes that neither a newer write nor a quit may overtake: the state
-//! file, `.sql` files and exports.
+//! file, `.sql` files, exports and saved queries.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -35,7 +35,7 @@ impl Revisions {
     }
 }
 
-/// The files being written for the user.
+/// What is being written for the user.
 #[derive(Clone, Default)]
 pub struct FileWrites(Arc<Shared>);
 
@@ -48,13 +48,15 @@ struct Shared {
 #[derive(Default)]
 struct State {
     paths: HashMap<PathBuf, Arc<Order>>,
+    /// By saved-query key.
+    queries: HashMap<String, Arc<Order>>,
     outstanding: usize,
     /// Failures nobody has been told about yet, by write number.
     failed: Vec<(u64, String)>,
     next: u64,
 }
 
-/// What orders the writes of one path.
+/// What orders the writes of one path or saved query.
 #[derive(Default)]
 struct Order {
     /// The newest write asked for.
@@ -66,14 +68,19 @@ struct Order {
 pub struct PendingWrite {
     writes: FileWrites,
     order: Arc<Order>,
-    path: PathBuf,
     number: u64,
 }
 
+/// A [`PendingWrite`] of a whole file.
+pub struct FileWrite {
+    pending: PendingWrite,
+    path: PathBuf,
+}
+
 /// What became of a [`PendingWrite`].
-pub enum Written {
-    Done,
-    /// A newer write of the same file was asked for; this one did nothing.
+pub enum Written<T = ()> {
+    Done(T),
+    /// A newer write of the same thing was asked for; this one did nothing.
     Superseded,
     /// Call [`FileWrites::told`] with `number` once the user knows.
     Failed {
@@ -84,18 +91,37 @@ pub enum Written {
 
 impl FileWrites {
     /// Ask for `path` to be written. Call on the UI thread, in the order the
-    /// writes should land; [`PendingWrite::run`] off it.
-    pub fn file(&self, path: &Path) -> PendingWrite {
+    /// writes should land; [`FileWrite::run`] off it.
+    pub fn file(&self, path: &Path) -> FileWrite {
+        let pending =
+            self.pending(|state| state.paths.entry(path.to_path_buf()).or_default().clone());
+        FileWrite {
+            pending,
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Ask for the text of the saved query `key` to be written, like
+    /// [`FileWrites::file`].
+    pub fn query(&self, key: &str) -> PendingWrite {
+        self.pending(|state| state.queries.entry(key.to_string()).or_default().clone())
+    }
+
+    /// A write no other supersedes: only a quit has to wait for it.
+    pub fn single(&self) -> PendingWrite {
+        self.pending(|_| Arc::default())
+    }
+
+    fn pending(&self, order: impl FnOnce(&mut State) -> Arc<Order>) -> PendingWrite {
         let mut state = lock(&self.0.state);
         state.next += 1;
         state.outstanding += 1;
         let number = state.next;
-        let order = state.paths.entry(path.to_path_buf()).or_default().clone();
+        let order = order(&mut state);
         order.newest.store(number, Ordering::SeqCst);
         PendingWrite {
             writes: self.clone(),
             order,
-            path: path.to_path_buf(),
             number,
         }
     }
@@ -112,7 +138,7 @@ impl FileWrites {
         while state.outstanding > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("A file is still being written.".into());
+                return Err("Something is still being written.".into());
             }
             state = self
                 .0
@@ -129,17 +155,17 @@ impl FileWrites {
 }
 
 impl PendingWrite {
-    /// Produce the contents and replace the file with them.
-    pub fn run(self, contents: impl FnOnce() -> String) -> Written {
+    /// Do `write` unless it was superseded. `failed` says what could not be
+    /// done, for a quit that finds nobody was told.
+    pub fn run<T>(self, failed: &str, write: impl FnOnce() -> Result<T, String>) -> Written<T> {
         let _running = lock(&self.order.running);
         if self.order.newest.load(Ordering::SeqCst) != self.number {
             return Written::Superseded;
         }
-        match replace(&self.path, contents().as_bytes()) {
-            Ok(()) => Written::Done,
-            Err(e) => {
-                let error = e.to_string();
-                let said = format!("Couldn't write {}: {error}.", self.path.display());
+        match write() {
+            Ok(done) => Written::Done(done),
+            Err(error) => {
+                let said = format!("{failed}: {error}.");
                 lock(&self.writes.0.state).failed.push((self.number, said));
                 Written::Failed {
                     number: self.number,
@@ -147,6 +173,16 @@ impl PendingWrite {
                 }
             }
         }
+    }
+}
+
+impl FileWrite {
+    /// Produce the contents and replace the file with them.
+    pub fn run(self, contents: impl FnOnce() -> String) -> Written {
+        let failed = format!("Couldn't write {}", self.path.display());
+        self.pending.run(&failed, || {
+            replace(&self.path, contents().as_bytes()).map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -246,7 +282,7 @@ mod tests {
         let older = writes.file(&path);
         let newer = writes.file(&path);
         // The newer one happens to run first.
-        assert!(matches!(newer.run(|| "new".into()), Written::Done));
+        assert!(matches!(newer.run(|| "new".into()), Written::Done(())));
         assert!(matches!(older.run(|| "old".into()), Written::Superseded));
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "new");
         assert_eq!(writes.wait(Instant::now()), Ok(()));

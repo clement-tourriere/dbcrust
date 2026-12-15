@@ -75,7 +75,7 @@ are `GuiError` (`Clone`, user-facing); `GuiError::Cancelled` is a notice, not a 
 | `commands.rs`, `menubar.rs`, `palette.rs` | The command catalogue (strum `EnumIter`: label, category, icon, chords) → key bindings, the macOS menu bar / Dock menu, and the ⌘K palette (commands, tabs, connections, tables, saved queries; fuzzy). |
 | `tray.rs`, `tray/model.rs` | The menu bar / tray icon (macOS, Windows, Linux StatusNotifierItem). `model.rs` is pure and tested: the menu, its ids and labels (names only), the wording per desktop, `close_decision` and the host grace period. `tray.rs` installs the icon, turns the model into Rune's `TrayItem`s and performs the picks; `poll` rebuilds the menu only when its snapshot changes. |
 | `dialogs.rs`, `notices.rs`, `menus.rs`, `lifecycle.rs`, `files.rs`, `prefs.rs` | Confirmations and small forms, toasts, dropdown / context menus (one open at a time, `App::menu`), the window's lifecycle (close, hide, reveal, quit, disconnect with running statements), `.sql` files and saved queries, the `gui_state.toml` writer. |
-| `writes.rs` | What a newer write or a quit must not overtake: state-file revisions, atomic per-path `.sql` and export writes, and the bounded wait for them. |
+| `writes.rs` | What a newer write or a quit must not overtake: state-file revisions, atomic per-path `.sql` and export writes, the order of saved-query writes, and the bounded wait for all of them. |
 | `theme.rs`, `icons.rs`, `widgets.rs` | The OpenCode kit plus DBCrust's hues (engines, connection accents, environments), Lucide icons, shared pieces (badges, chips, key hints, empty states). |
 | `scenes.rs`, `tests.rs` | Headless demo scenes (a seeded shop database, no user files) and end-to-end tests that drive the real state and view in Rune's `Runtime` against a real SQLite file. |
 
@@ -105,7 +105,7 @@ implements them.
 - **Drafts are never lost silently.** Hiding snapshots the drafts and flushes `gui_state.toml`.
   A quit whose final save fails asks before going on.
 - **Quitting waits, but not for ever.** The final save runs on its own thread for at most two
-  seconds and includes the `.sql` files and exports still being written.
+  seconds and includes the `.sql` files, exports and saved queries still being written.
 - **Quit questions cannot be replaced.** They live in `App::question`, above `App::dialog`,
   and commands, the tray and the palette wait while one is up: it can hold a quit the system
   is waiting for.

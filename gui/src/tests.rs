@@ -882,6 +882,102 @@ mod window {
         writer.join().expect("the writer");
     }
 
+    /// Run `action` while another writer holds the store for a moment, so
+    /// that its write is still pending, then quit at once. `action` must not
+    /// need the store on this thread, or nothing is pending. Look at what the
+    /// quit left behind before joining the holder: after that, a write it did
+    /// not wait for has had the time to land anyway.
+    fn quit_during(
+        rt: &mut Runtime<App>,
+        action: impl FnOnce(&mut App, &mut rune::Tx),
+    ) -> std::thread::JoinHandle<()> {
+        let store = rt.state.store.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            store.update(|_| {
+                locked.send(()).expect("the test waits");
+                std::thread::sleep(Duration::from_millis(500));
+            })
+        });
+        is_locked.recv().expect("the store is held");
+        rt.update(action);
+        rt.update(lifecycle::request_quit);
+        writer
+    }
+
+    /// A query tab bound to the saved query `key`, holding `sql`.
+    fn bound_tab(s: &mut App, key: &str, sql: &str) {
+        crate::tabs::open_query(s, None, None, sql.to_string());
+        let tab = s.active_tab;
+        s.query_mut(tab).expect("a query tab").target = Some(SaveTarget::Saved {
+            key: key.into(),
+            name: "alpha".into(),
+        });
+    }
+
+    fn save_command(s: &mut App, tx: &mut rune::Tx) {
+        crate::commands::run(s, crate::commands::Command::SaveQuery, tx);
+    }
+
+    #[rstest]
+    #[case::save_in_a_tab(
+        |s: &mut App| bound_tab(s, "global::alpha", "SELECT 9"),
+        save_command,
+        "global::alpha",
+        Some("SELECT 9")
+    )]
+    #[case::save_as(
+        |s: &mut App| {
+            crate::tabs::open_query(s, None, None, "SELECT 5".into());
+        },
+        |s: &mut App, _: &mut rune::Tx| {
+            let tab = s.active_tab;
+            crate::files::save_named(s, tab, "gamma".into(), NamedQueryScope::Global)
+                .expect("a free name");
+        },
+        "global::gamma",
+        Some("SELECT 5")
+    )]
+    #[case::save_in_the_manager(
+        |s: &mut App| {
+            let draft = s.settings.saved.editing.as_mut().expect("an editor");
+            draft.sql.replace_text("SELECT 7".to_string());
+        },
+        save_command,
+        "global::alpha",
+        Some("SELECT 7")
+    )]
+    #[case::delete(
+        |_: &mut App| {},
+        |s: &mut App, _: &mut rune::Tx| saved_queries::delete(s, "global::alpha".into()),
+        "global::alpha",
+        None
+    )]
+    fn quitting_waits_for_a_saved_query_write(
+        #[case] setup: fn(&mut App),
+        #[case] write: fn(&mut App, &mut rune::Tx),
+        #[case] key: &str,
+        #[case] stored: Option<&str>,
+    ) {
+        let mut rt = saved_queries_page();
+        rt.update(move |s, _| setup(s));
+        let writer = quit_during(&mut rt, write);
+        let now = rt.state.store.saved_query(key).map(|q| q.query);
+        assert!(rt.state.quitting);
+        assert_eq!(now.as_deref(), stored);
+        writer.join().expect("the writer");
+    }
+
+    #[test]
+    fn a_saved_query_that_could_not_be_written_is_said_before_quitting() {
+        let mut rt = saved_queries_page();
+        rt.update(|s, _| bound_tab(s, "global::gone", "SELECT 9"));
+        let writer = quit_during(&mut rt, save_command);
+        assert!(!rt.state.quitting);
+        assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
+        writer.join().expect("the writer");
+    }
+
     #[test]
     fn a_file_that_could_not_be_written_is_said_before_quitting() {
         let dir = tempfile::tempdir().expect("a directory");

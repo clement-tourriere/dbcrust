@@ -8,6 +8,7 @@
 use crate::app::App;
 use crate::icons;
 use crate::widgets;
+use crate::writes::Written;
 use dbcrust_gui_core::DatabaseType;
 use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
 use dbcrust_gui_core::store::{SavedQuery, scope_label};
@@ -315,16 +316,20 @@ pub fn save(s: &mut App) {
     s.settings.saved.error = None;
     let store = s.store.clone();
     let stored_name = name.clone();
+    let write = s.writes.single();
+    let failed = format!("Couldn't save “{name}”");
     s.tasks.blocking(
         move || {
-            store
-                .update_named_query(key.as_deref(), &stored_name, &sql, scope, desc)
-                .map_err(|e| e.to_string())
+            write.run(&failed, || {
+                store
+                    .update_named_query(key.as_deref(), &stored_name, &sql, scope, desc)
+                    .map_err(|e| e.to_string())
+            })
         },
         move |s, result, _| {
             s.settings.saved.saving = false;
             match result {
-                Ok(new_key) => {
+                Written::Done(new_key) => {
                     let m = &mut s.settings.saved;
                     if let Some(d) = m.editing.as_mut().filter(|d| d.id == id) {
                         d.key = Some(new_key.clone());
@@ -334,10 +339,14 @@ pub fn save(s: &mut App) {
                     crate::settings::storage_changed(s);
                     s.notices.success(format!("Saved “{name}”"), None);
                 }
-                Err(e) => match s.settings.saved.editing.as_ref() {
-                    Some(d) if d.id == id => s.settings.saved.error = Some(e),
-                    _ => s.notices.error(format!("Couldn't save “{name}”"), e),
-                },
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    match s.settings.saved.editing.as_ref() {
+                        Some(d) if d.id == id => s.settings.saved.error = Some(error),
+                        _ => s.notices.error(format!("Couldn't save “{name}”"), error),
+                    }
+                }
+                Written::Superseded => {}
             }
         },
     );
@@ -361,16 +370,19 @@ pub fn delete(s: &mut App, key: String) {
     s.settings.saved.saving = true;
     let store = s.store.clone();
     let deleted = key.clone();
+    let write = s.writes.single();
     s.tasks.blocking(
         move || {
-            store
-                .delete_named_query(&deleted)
-                .map_err(|e| e.to_string())
+            write.run("Couldn't delete the saved query", || {
+                store
+                    .delete_named_query(&deleted)
+                    .map_err(|e| e.to_string())
+            })
         },
         move |s, result, _| {
             s.settings.saved.saving = false;
             match result {
-                Ok(_) => {
+                Written::Done(_) => {
                     let m = &mut s.settings.saved;
                     // Its edits go with it
                     if m.editing.as_ref().is_some_and(|d| d.key == Some(key)) {
@@ -384,7 +396,11 @@ pub fn delete(s: &mut App, key: String) {
                         go(s, Pending::Select(next));
                     }
                 }
-                Err(e) => s.notices.error("Couldn't delete the saved query", e),
+                Written::Failed { number, error } => {
+                    s.writes.told(number);
+                    s.notices.error("Couldn't delete the saved query", error);
+                }
+                Written::Superseded => {}
             }
         },
     );
