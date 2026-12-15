@@ -2741,6 +2741,7 @@ dependencies = [
  "percent-encoding",
  "rstest",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 

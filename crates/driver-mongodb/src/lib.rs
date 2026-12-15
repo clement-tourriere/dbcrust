@@ -6,8 +6,8 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseTypeExt, MetadataProvider, ServerInfo,
-    StructuredQueryResult,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DatabaseTypeExt, MetadataProvider,
+    ServerInfo, StructuredQueryResult,
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
@@ -215,7 +215,8 @@ impl MetadataProvider for MongoDBMetadataProvider {
     }
 
     fn supports_explain(&self) -> bool {
-        true // MongoDB supports explain
+        // Not through DBCrust: it has no server-side plan to show
+        false
     }
 
     fn default_schema(&self) -> Option<String> {
@@ -1355,30 +1356,15 @@ impl DatabaseClient for MongoDBClient {
         }
     }
 
-    async fn explain_query(&self, query: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        debug!("[MongoDBClient::explain_query] Explaining query: {}", query);
-
-        let collection_name = query.trim();
-        let collection = self.database.collection::<Document>(collection_name);
-
-        // Use MongoDB's explain functionality
-        let _explain_result = collection
-            .find(Document::new())
-            .await
-            .map_err(|e| DatabaseError::QueryError(format!("Failed to explain query: {e}")))?;
-
-        // For now, return a simple explanation
-        let mut results = Vec::new();
-        results.push(vec!["MongoDB Query Plan".to_string()]);
-        results.push(vec!["".to_string()]);
-        results.push(vec!["Collection Scan".to_string()]);
-        results.push(vec![format!("Collection: {}", collection_name)]);
-
-        Ok(results)
+    /// There is no plan to show. This used to run an unrelated empty `find`
+    /// and print a made-up "Collection Scan" for every query; use `explain()`
+    /// in `mongosh` for a real plan.
+    async fn explain_query(&self, _query: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
+        Err(explain_unsupported())
     }
 
-    async fn explain_query_raw(&self, query: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        self.explain_query(query).await
+    async fn explain_query_raw(&self, _query: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
+        Err(explain_unsupported())
     }
 
     async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError> {
@@ -1547,6 +1533,14 @@ pub(crate) fn cell_from_bson(field: &str, value: Option<&Bson>) -> Option<String
     }
 
     Some(raw_value)
+}
+
+fn explain_unsupported() -> DatabaseError {
+    DatabaseError::FeatureNotSupported {
+        database_type: DatabaseType::MongoDB,
+        feature: "EXPLAIN (DBCrust does not read MongoDB query plans; use explain() in mongosh)"
+            .to_string(),
+    }
 }
 
 /// A bare collection name never contains a call or a document; text that
@@ -1760,6 +1754,49 @@ mod tests {
     #[case("plain_field", "plain_field")]
     fn field_paths_lose_identifier_quotes(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(MongoDBClient::unquote_field_path(input), expected);
+    }
+
+    /// A client that never connects: every call below must answer before any
+    /// I/O, so a made-up plan or a stray `find` would surface as a different
+    /// error (the server does not exist).
+    async fn offline_client() -> MongoDBClient {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=100")
+            .await
+            .unwrap();
+        let database = client.database("shop");
+        MongoDBClient {
+            metadata_provider: MongoDBMetadataProvider::new(database.clone()),
+            client,
+            database,
+            connection_info: canary_info(&[]),
+            current_database: "shop".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_is_unsupported_not_a_made_up_plan() {
+        let client = offline_client().await;
+        assert!(!client.get_metadata_provider().supports_explain());
+        for query in [
+            "db.orders.find({\"a\": 1})",
+            "SELECT * FROM orders",
+            "orders",
+        ] {
+            let plain = client.explain_query(query).await.unwrap_err();
+            let raw = client.explain_query_raw(query).await.unwrap_err();
+            for error in [plain, raw] {
+                assert!(
+                    matches!(
+                        error,
+                        DatabaseError::FeatureNotSupported {
+                            database_type: DatabaseType::MongoDB,
+                            ..
+                        }
+                    ),
+                    "{query}: {error}"
+                );
+            }
+        }
     }
 
     #[rstest]
