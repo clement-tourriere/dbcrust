@@ -169,6 +169,10 @@ fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         Ok(meta) if !meta.is_dir() => return std::fs::write(&target, contents),
         _ => None,
     };
+    // Renaming over a read-only file would get past its protection.
+    if permissions.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     let name = target.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
     let temp = target.with_file_name(format!(
         ".{}.{}-{}.tmp",
@@ -264,6 +268,19 @@ mod tests {
         assert!(link.symlink_metadata().expect("stat").is_symlink());
         let mode = real.metadata().expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[test]
+    fn a_read_only_file_stays_as_it_is() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("kept.sql");
+        std::fs::write(&path, "old").expect("write");
+        let mut permissions = path.metadata().expect("stat").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).expect("protect");
+        assert!(replace(&path, b"new").is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 1);
     }
 
     #[test]

@@ -710,7 +710,7 @@ mod window {
             std::thread::sleep(Duration::from_millis(200));
             write.run(|| "select 1;".into());
         });
-        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        rt.update(lifecycle::request_quit);
         assert!(rt.state.quitting);
         assert_eq!(
             std::fs::read_to_string(&path).expect("written"),
@@ -727,7 +727,7 @@ mod window {
             .writes
             .file(&dir.path().join("no/such/q.sql"))
             .run(String::new);
-        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        rt.update(lifecycle::request_quit);
         assert!(!rt.state.quitting);
         assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
     }
@@ -738,7 +738,7 @@ mod window {
     fn nothing_replaces_the_quit_question(#[case] command: bool) {
         let mut rt = explained();
         running(&mut rt);
-        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        rt.update(lifecycle::request_quit);
         assert!(asks(&rt.state, &ConfirmAction::Quit));
         rt.update(move |s, tx| {
             if command {
@@ -750,7 +750,7 @@ mod window {
             }
         });
         assert!(asks(&rt.state, &ConfirmAction::Quit));
-        rt.update(|s, tx| crate::dialogs::confirm(s, tx));
+        rt.update(crate::dialogs::confirm);
         assert!(rt.state.quitting);
     }
 
@@ -758,10 +758,10 @@ mod window {
     fn quit_anyway_asks_again_about_work_started_since() {
         let mut rt = explained();
         rt.update(|s, _| s.prefs.fail_with = Some("Disk full.".into()));
-        rt.update(|s, tx| lifecycle::request_quit(s, tx));
+        rt.update(lifecycle::request_quit);
         assert!(asks(&rt.state, &ConfirmAction::QuitAnyway { running: 0 }));
         running(&mut rt);
-        rt.update(|s, tx| crate::dialogs::confirm(s, tx));
+        rt.update(crate::dialogs::confirm);
         assert!(!rt.state.quitting);
         assert!(asks(&rt.state, &ConfirmAction::Quit));
     }
@@ -1163,17 +1163,17 @@ mod window {
     #[test]
     fn each_config_directory_is_its_own_instance() {
         use std::path::Path;
-        let default = tempfile::tempdir().unwrap();
-        let default = Some(default.path());
-        let plain = crate::instance_id(default.unwrap(), default, false);
+        let home = tempfile::tempdir().unwrap();
+        let default = Some(home.path());
+        let plain = crate::instance_id(home.path(), default, false);
         assert_eq!(plain, "dev.dbcrust.DBCrust");
-        let slashed = format!("{}/", default.unwrap().display());
+        let slashed = format!("{}/", home.path().display());
         assert_eq!(
             crate::instance_id(Path::new(&slashed), default, false),
             plain
         );
         assert_eq!(
-            crate::instance_id(default.unwrap(), default, true),
+            crate::instance_id(home.path(), default, true),
             "dev.dbcrust.DBCrust.dev"
         );
         let dir = tempfile::tempdir().unwrap();
