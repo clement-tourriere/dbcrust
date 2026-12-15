@@ -1311,6 +1311,18 @@ fn an_opened_file_lands_where_the_open_started() {
 fn saving_and_deleting_queries_do_not_wait_for_a_busy_store() {
     let mut rt = saved_queries_page();
     edit_name(&mut rt, "gamma");
+    while_the_store_is_busy(&mut rt, "⌘S", saved_queries::save);
+    assert!(rt.state.store.saved_query("global::gamma").is_some());
+
+    while_the_store_is_busy(&mut rt, "delete", |s| {
+        saved_queries::delete(s, "global::gamma".into())
+    });
+    assert!(rt.state.store.saved_query("global::gamma").is_none());
+}
+
+/// Run `action` while another writer holds the store: it must return at once
+/// and finish when the store is free.
+fn while_the_store_is_busy(rt: &mut Runtime<App>, what: &str, action: impl FnOnce(&mut App)) {
     let store = rt.state.store.clone();
     let (locked, is_locked) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -1322,11 +1334,10 @@ fn saving_and_deleting_queries_do_not_wait_for_a_busy_store() {
     });
     is_locked.recv().unwrap();
     let started = Instant::now();
-    rt.update(|s, _| saved_queries::save(s));
-    assert!(started.elapsed() < Duration::from_secs(5), "⌘S waited");
-    assert!(rt.state.settings.saved.saving);
+    rt.update(|s, _| action(s));
+    assert!(started.elapsed() < Duration::from_secs(5), "{what} waited");
+    assert!(rt.state.settings.saved.saving, "{what} is not pending");
     release.send(()).unwrap();
     writer.join().unwrap();
-    wait(&mut rt, "the save", |s| !s.settings.saved.saving);
-    assert!(rt.state.store.saved_query("global::gamma").is_some());
+    wait(rt, what, |s| !s.settings.saved.saving);
 }
