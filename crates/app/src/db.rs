@@ -1,7 +1,10 @@
 use crate::config::SSHTunnelConfig;
+use crate::metadata_timeout::{Bounded, TimedMetadata, effective_metadata_timeout};
 use crate::pgpass;
 use crate::terminal_ui::{self, TerminalUi};
-use dbcrust_core::database::{ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt};
+use dbcrust_core::database::{
+    ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt, MetadataProvider,
+};
 #[cfg(feature = "docker")]
 use dbcrust_docker::docker::DockerPhase;
 #[cfg(feature = "docker")]
@@ -122,6 +125,9 @@ pub struct Database {
     last_view_key: Option<String>,
     last_json_plan: Option<String>, // Store the last EXPLAIN JSON plan for copying
     frontend_mode: FrontendMode,
+    // Limit for each catalog request (`metadata_timeout_seconds`, read when the
+    // connection is created: a changed setting applies to the next connection)
+    metadata_timeout: std::time::Duration,
 }
 
 impl Database {
@@ -728,6 +734,7 @@ impl Database {
             last_view_key: None,
             last_json_plan: None,
             frontend_mode,
+            metadata_timeout: effective_metadata_timeout(config.metadata_timeout_seconds),
         };
 
         // Validate the connection before returning
@@ -1061,6 +1068,15 @@ impl Database {
         }
     }
 
+    /// The connection's metadata provider with `metadata_timeout_seconds`
+    /// applied to each request. Prefer it over
+    /// `get_database_client().get_metadata_provider()`, which waits forever.
+    pub fn metadata_provider(&self) -> Option<TimedMetadata<'_>> {
+        self.database_client
+            .as_ref()
+            .map(|client| TimedMetadata::new(client.get_metadata_provider(), self.metadata_timeout))
+    }
+
     /// Describe MongoDB collection
     pub async fn describe_collection(
         &mut self,
@@ -1077,11 +1093,13 @@ impl Database {
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
                     // Get collection metadata from MongoDB
-                    database_client
-                        .get_metadata_provider()
-                        .get_table_details(collection_name, None)
-                        .await
-                        .map_err(|e| format!("Error describing MongoDB collection: {e}").into())
+                    TimedMetadata::new(
+                        database_client.get_metadata_provider(),
+                        self.metadata_timeout,
+                    )
+                    .get_table_details(collection_name, None)
+                    .await
+                    .map_err(|e| format!("Error describing MongoDB collection: {e}").into())
                 }
                 _ => Err("This command is only available for MongoDB databases".into()),
             }
@@ -1451,10 +1469,11 @@ impl Database {
     ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
         // Use the new database abstraction layer
         if let Some(ref database_client) = self.database_client {
-            let tables = database_client
-                .get_metadata_provider()
-                .get_tables(None)
-                .await?;
+            let provider = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            );
+            let tables = provider.get_tables(None).await?;
 
             let mut results = Vec::new();
             // Add header row
@@ -1470,11 +1489,7 @@ impl Database {
             // Engines whose objects are not all tables (Redis key types)
             // name each one's kind; an engine that says nothing keeps the
             // "table"/"collection" labels below
-            let kinds = database_client
-                .get_metadata_provider()
-                .get_table_kinds(&tables)
-                .await
-                .unwrap_or_default();
+            let kinds = provider.get_table_kinds(&tables).await.unwrap_or_default();
 
             for table_reference in tables {
                 let conn_info = database_client.get_connection_info();
@@ -1502,8 +1517,7 @@ impl Database {
                         "".to_string() // MongoDB doesn't have schemas
                     } else {
                         explicit_schema.unwrap_or_else(|| {
-                            database_client
-                                .get_metadata_provider()
+                            provider
                                 .default_schema()
                                 .unwrap_or_else(|| "main".to_string())
                         })
@@ -2102,18 +2116,28 @@ impl Database {
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             let database_type = &database_client.get_connection_info().database_type;
-            let provider = database_client.get_metadata_provider();
+            let provider = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            );
             let (schema, table) = metadata_table_parts(table_name, database_type);
-            let mut result = provider.get_table_details(&table, schema.as_deref()).await;
+            let mut result = provider
+                .table_details_bounded(&table, schema.as_deref())
+                .await;
 
             // A dot inside a bare table name parses as `schema.table` above.
             // When that lookup fails (SQLite errors on the phantom schema) or
             // comes back empty (PostgreSQL returns zero columns), retry the
             // name verbatim in the default schema.
-            if schema.is_some() && !matches!(result, Ok(ref details) if !details.columns.is_empty())
+            //
+            // A request that timed out is not retried: the second try would
+            // wait just as long for the same stalled catalog.
+            if schema.is_some()
+                && !matches!(result, Ok(ref details) if !details.columns.is_empty())
+                && !matches!(result, Err(ref e) if e.timed_out())
             {
                 let verbatim = unquote_metadata_identifier(table_name);
-                if let Ok(details) = provider.get_table_details(&verbatim, None).await {
+                if let Ok(details) = provider.table_details_bounded(&verbatim, None).await {
                     if !details.columns.is_empty() {
                         result = Ok(details);
                     }
@@ -2123,6 +2147,7 @@ impl Database {
             match result {
                 Ok(table_details) => Ok(table_details),
                 Err(e) => {
+                    let e = e.into_error();
                     debug!("Error using database client for get_table_details: {e}");
                     Err(Box::new(e))
                 }
@@ -2141,11 +2166,13 @@ impl Database {
         schema: Option<&str>,
     ) -> std::result::Result<TableDetails, Box<dyn StdError>> {
         if let Some(ref database_client) = self.database_client {
-            database_client
-                .get_metadata_provider()
-                .get_table_details(table_name, schema)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn StdError>)
+            TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            )
+            .get_table_details(table_name, schema)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn StdError>)
         } else {
             Err("No database client available".into())
         }
@@ -2172,7 +2199,13 @@ impl Database {
                 .collect();
         };
 
-        let provider = database_client.get_metadata_provider();
+        // One wrapper shared by reference across the concurrent futures; the
+        // limit applies to each request, not to the whole fan-out.
+        let provider = TimedMetadata::new(
+            database_client.get_metadata_provider(),
+            self.metadata_timeout,
+        );
+        let provider = &provider;
         let database_type = &database_client.get_connection_info().database_type;
         // Bounded concurrency: stay within the pool's connection budget.
         const MAX_CONCURRENT: usize = 8;
@@ -2182,15 +2215,19 @@ impl Database {
                     // Accept schema-qualified and quoted names while preserving
                     // dots that are intrinsic to schemaless backend objects.
                     let (schema, table) = metadata_table_parts(name, database_type);
-                    let mut details = provider
-                        .get_table_details(&table, schema.as_deref())
-                        .await
-                        .ok();
+                    let first = provider
+                        .table_details_bounded(&table, schema.as_deref())
+                        .await;
+                    let timed_out = matches!(first, Err(Bounded::TimedOut(_)));
+                    let mut details = first.ok();
                     // Dotted bare names parse as schema.table; retry verbatim
-                    // when that lookup finds nothing.
-                    if schema.is_some() && details.as_ref().is_none_or(|d| d.columns.is_empty()) {
+                    // when that lookup finds nothing (never after a timeout).
+                    if schema.is_some()
+                        && !timed_out
+                        && details.as_ref().is_none_or(|d| d.columns.is_empty())
+                    {
                         if let Ok(fallback) = provider
-                            .get_table_details(&unquote_metadata_identifier(name), None)
+                            .table_details_bounded(&unquote_metadata_identifier(name), None)
                             .await
                         {
                             if !fallback.columns.is_empty() {
@@ -2241,6 +2278,7 @@ impl Database {
             last_view_key: None,
             last_json_plan: None,
             frontend_mode: FrontendMode::Cli,
+            metadata_timeout: effective_metadata_timeout(config.metadata_timeout_seconds),
         }
     }
 
@@ -2275,10 +2313,12 @@ impl Database {
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             debug!("[get_tables_and_views] Using new database abstraction layer");
-            match database_client
-                .get_metadata_provider()
-                .get_tables(schema_filter)
-                .await
+            match TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            )
+            .get_tables(schema_filter)
+            .await
             {
                 Ok(tables) => {
                     let duration = start_time.elapsed();
@@ -2309,7 +2349,13 @@ impl Database {
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             debug!("[get_schemas] Using new database abstraction layer");
-            match database_client.get_metadata_provider().get_schemas().await {
+            match TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            )
+            .get_schemas()
+            .await
+            {
                 Ok(schemas) => {
                     let duration = start_time.elapsed();
                     debug!(
@@ -2335,10 +2381,12 @@ impl Database {
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         // Use new database abstraction layer
         if let Some(ref database_client) = self.database_client {
-            let functions = database_client
-                .get_metadata_provider()
-                .get_functions(schema_filter)
-                .await?;
+            let functions = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            )
+            .get_functions(schema_filter)
+            .await?;
             Ok(functions)
         } else {
             Err("No database client available".into())
@@ -2352,13 +2400,32 @@ impl Database {
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         // Use new database abstraction layer
         if let Some(ref database_client) = self.database_client {
-            let columns = database_client
-                .get_metadata_provider()
-                .get_columns(table_name, schema)
-                .await?;
+            let columns = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.metadata_timeout,
+            )
+            .get_columns(table_name, schema)
+            .await?;
             Ok(columns)
         } else {
             Err("No database client available".into())
+        }
+    }
+
+    /// [`Database::get_columns_for_table`] that says whether the request ran
+    /// out of time.
+    async fn columns_bounded(
+        &self,
+        table_name: &str,
+        schema: Option<&str>,
+    ) -> Result<Vec<String>, Bounded> {
+        match self.metadata_provider() {
+            Some(provider) => provider.columns_bounded(table_name, schema).await,
+            None => Err(Bounded::Failed(
+                dbcrust_core::database::DatabaseError::ConnectionError(
+                    "No database client available".to_string(),
+                ),
+            )),
         }
     }
 
@@ -2369,20 +2436,24 @@ impl Database {
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let database_type = self.get_database_type();
         let (schema, table) = metadata_table_parts(table_name, &database_type);
-        let primary = self.get_columns_for_table(&table, schema.as_deref()).await;
-        match primary {
+        let primary = self.columns_bounded(&table, schema.as_deref()).await;
+        let result = match primary {
             Ok(columns) if !columns.is_empty() => Ok(columns),
-            primary_result if schema.is_some() => {
+            // A request that timed out is not retried under another spelling
+            primary_result
+                if schema.is_some() && !matches!(primary_result, Err(ref e) if e.timed_out()) =>
+            {
                 // A dot inside a bare table name parses as `schema.table`;
                 // retry the name verbatim in the default schema.
                 let verbatim = unquote_metadata_identifier(table_name);
-                match self.get_columns_for_table(&verbatim, None).await {
+                match self.columns_bounded(&verbatim, None).await {
                     Ok(columns) if !columns.is_empty() => Ok(columns),
                     _ => primary_result,
                 }
             }
             primary_result => primary_result,
-        }
+        };
+        result.map_err(|e| Box::new(e.into_error()) as Box<dyn StdError>)
     }
 
     pub fn is_column_select_mode(&self) -> bool {
@@ -3029,5 +3100,144 @@ mod tests {
         ] {
             assert_eq!(add_default_limit(q, 100), q, "must not rewrite: {q}");
         }
+    }
+
+    // -- metadata_timeout_seconds ------------------------------------------
+
+    use crate::metadata_timeout::testing::{FakeClient, FakeMeta};
+
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(60);
+
+    /// A database over a fake client whose catalog requests for the tables in
+    /// `stall` never answer, with a short injected limit.
+    fn database_over(meta: &FakeMeta) -> Database {
+        let mut db = Database::new_for_test();
+        db.database_client = Some(Box::new(FakeClient::new(meta.clone())));
+        db.metadata_timeout = SHORT;
+        db
+    }
+
+    async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .expect("a stalled catalog request was not stopped by the metadata limit")
+    }
+
+    #[test]
+    fn the_limit_comes_from_the_config_the_database_was_built_with() {
+        // Default config: 10 seconds
+        assert_eq!(
+            Database::new_for_test().metadata_timeout,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_catalog_reads_fail_instead_of_waiting_forever() {
+        let meta = FakeMeta::stalling(&["*"]);
+        let mut db = database_over(&meta);
+
+        for error in [
+            bounded(db.list_tables()).await.err().map(|e| e.to_string()),
+            bounded(db.get_schemas()).await.err().map(|e| e.to_string()),
+            bounded(db.get_tables_and_views(None))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_functions(None))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_columns_for_table("orders", None))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_table_details("orders"))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_table_details_in_schema("orders", Some("public")))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+        ] {
+            let text = error.expect("a stalled request must fail");
+            assert!(
+                text.contains("timed out") && text.contains("0.06 seconds"),
+                "{text}"
+            );
+        }
+    }
+
+    /// The dotted-name retry is for "that table does not exist under the
+    /// schema reading", not for a catalog that stopped answering.
+    #[tokio::test]
+    async fn a_timeout_is_not_retried_under_another_spelling() {
+        // Control: the retry still happens when the first reading just misses
+        let healthy = FakeMeta::default();
+        let mut db = database_over(&healthy);
+        let found = bounded(db.get_table_details("dotted.name")).await.unwrap();
+        assert!(!found.columns.is_empty());
+        assert_eq!(
+            healthy.calls(),
+            ["details:dotted.name", "details:-.dotted.name"]
+        );
+        let columns = bounded(db.get_columns("dotted.name")).await.unwrap();
+        assert_eq!(columns, ["id"]);
+
+        // The first reading stalls: one attempt, then the error
+        let stalled = FakeMeta::stalling(&["name"]);
+        let mut db = database_over(&stalled);
+        assert!(bounded(db.get_table_details("dotted.name")).await.is_err());
+        assert!(bounded(db.get_columns("dotted.name")).await.is_err());
+        assert_eq!(
+            stalled.calls(),
+            ["details:dotted.name", "columns:dotted.name"]
+        );
+    }
+
+    /// One stalled table costs one limit and comes back `None`; the others are
+    /// answered and the order of the input is kept.
+    #[tokio::test]
+    async fn bulk_details_degrade_per_table_and_keep_order() {
+        let meta = FakeMeta::stalling(&["stuck"]);
+        let db = database_over(&meta);
+        let names: Vec<String> = ["alpha", "stuck", "beta", "gamma"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let started = std::time::Instant::now();
+        let out = bounded(db.get_table_details_bulk(&names)).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let summary: Vec<(&str, bool)> =
+            out.iter().map(|(n, d)| (n.as_str(), d.is_some())).collect();
+        assert_eq!(
+            summary,
+            [
+                ("alpha", true),
+                ("stuck", false),
+                ("beta", true),
+                ("gamma", true)
+            ]
+        );
+        assert_eq!(meta.dropped.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Statements are not metadata requests: they run at the same time as a
+    /// catalog that never answers, and the limit never touches them.
+    #[tokio::test]
+    async fn the_metadata_limit_does_not_apply_to_queries() {
+        let meta = FakeMeta::stalling(&["*"]);
+        let mut db = database_over(&meta);
+        db.metadata_timeout = std::time::Duration::from_millis(1);
+        let rows = bounded(db.execute_query("SELECT 1 AS one")).await.unwrap();
+        assert_eq!(rows[0], ["one"]);
+        assert!(meta.calls().is_empty(), "a query never reads the catalog");
+    }
+
+    #[test]
+    fn the_accessor_is_none_without_a_connection() {
+        assert!(Database::new_for_test().metadata_provider().is_none());
     }
 }

@@ -489,7 +489,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "metadata_timeout_seconds",
         label: "Metadata timeout (seconds)",
-        help: "Timeout for metadata/autocomplete queries (default: 10)",
+        help: "Time limit for each schema request: completion, \\dt, \\d, schema browser (default: 10; applies to the next connection)",
         kind: FieldKind::UInt {
             min: 1,
             max: 86_400,

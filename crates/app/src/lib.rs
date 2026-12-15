@@ -22,6 +22,7 @@ pub mod config;
 pub mod config_editor; // Schema behind `\config get|set` and the GUI settings
 pub mod db;
 pub mod features; // Add-ons a build may leave out + their "not compiled in" error
+pub mod metadata_timeout; // `metadata_timeout_seconds` applied per catalog request
 pub mod myconf; // MySQL option-file passwords
 pub mod pgpass;
 pub mod ssh_tunnel;

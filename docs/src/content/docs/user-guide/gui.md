@@ -207,7 +207,7 @@ Press `⌘K` (`Ctrl+K`) to search, fuzzily, every command, open tab, connection 
 
 - **General:** reopen unsaved queries at launch (when off, query text is not saved to disk).
 - **Appearance:** System, Light or Dark (follows the OS by default), and the editor's font size.
-- **Queries:** default row limit, query timeout and schema timeout, shared with the CLI; statement separators (`;` and blank lines between `SELECT` queries, or `;` only).
+- **Queries:** default row limit, query timeout and schema timeout (`metadata_timeout_seconds`: the limit for each schema request, applied to connections opened afterwards), shared with the CLI; statement separators (`;` and blank lines between `SELECT` queries, or `;` only).
 - **Saved queries:** every saved query, in every scope (see below).
 - **Connections:** open new connections read-only, how many recent connections to keep, and **Clear recent connections…**. Saved connections are managed on the Connections page.
 - **SSH tunnels:** host patterns and their SSH servers (see below).

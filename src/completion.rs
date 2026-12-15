@@ -8,7 +8,7 @@ use crate::command_completion::CommandCompletionManager;
 use crate::commands::CommandShortcut;
 use crate::completion_provider::TableInfo;
 use crate::config::Config;
-use crate::database::DatabaseType;
+use crate::database::{DatabaseType, MetadataProvider};
 use crate::db::Database;
 use crate::sql_parser::{ExpectedElement, SqlClause, SqlContext};
 use crate::sql_parser_trait::{
@@ -193,22 +193,29 @@ impl SqlCompleter {
         }
 
         let db_clone = Arc::clone(&self.database);
+        // `None` = the lookup failed (error, timeout, no runtime): suggest
+        // nothing this time and do not remember an emptiness that never was
         let schemas = match tokio::runtime::Handle::try_current() {
             Ok(_) => tokio::task::block_in_place(|| {
                 let handle = tokio::runtime::Handle::current();
                 handle.block_on(async {
                     let mut db_guard = db_clone.lock().unwrap();
-                    db_guard.get_schemas().await.unwrap_or_default()
+                    db_guard.get_schemas().await.ok()
                 })
             }),
             Err(_) => {
                 error!("No tokio runtime for schema fetch");
-                vec![]
+                None
             }
         };
 
-        self.schema_cache = Some(schemas.clone());
-        schemas
+        match schemas {
+            Some(schemas) => {
+                self.schema_cache = Some(schemas.clone());
+                schemas
+            }
+            None => vec![],
+        }
     }
 
     /// Get tables for a schema (with caching)
@@ -229,40 +236,42 @@ impl SqlCompleter {
                     handle.block_on(async {
                         let mut db_guard = db_clone.lock().unwrap();
 
-                        // Get table names
-                        let table_names = if let Some(client) = db_guard.get_database_client() {
-                            client
-                                .get_metadata_provider()
-                                .get_tables(schema_owned.as_deref())
-                                .await
-                                .unwrap_or_default()
-                        } else {
-                            db_guard
-                                .get_tables_and_views(schema_owned.as_deref())
-                                .await
-                                .unwrap_or_default()
-                        };
+                        // Table names, bounded by `metadata_timeout_seconds`
+                        // (`None` when the lookup failed or timed out)
+                        let table_names = db_guard
+                            .get_tables_and_views(schema_owned.as_deref())
+                            .await
+                            .ok()?;
 
                         // Convert to TableInfo
-                        table_names
-                            .into_iter()
-                            .map(|name| TableInfo {
-                                schema: schema_owned.clone(),
-                                name,
-                                table_type: crate::completion_provider::TableType::Table,
-                            })
-                            .collect()
+                        Some(
+                            table_names
+                                .into_iter()
+                                .map(|name| TableInfo {
+                                    schema: schema_owned.clone(),
+                                    name,
+                                    table_type: crate::completion_provider::TableType::Table,
+                                })
+                                .collect::<Vec<_>>(),
+                        )
                     })
                 })
             }
             Err(_) => {
                 error!("No tokio runtime for table fetch");
-                vec![]
+                None
             }
         };
 
-        self.table_cache.insert(cache_key, tables.clone());
-        tables
+        // A failed lookup suggests nothing now and is retried by the next
+        // completion; only a real answer (even an empty one) is cached
+        match tables {
+            Some(tables) => {
+                self.table_cache.insert(cache_key, tables.clone());
+                tables
+            }
+            None => vec![],
+        }
     }
 
     /// Get the database type from the connection info
@@ -494,72 +503,56 @@ impl SqlCompleter {
             has_conn
         };
 
-        let columns = if !has_connection {
-            vec![]
+        // `None` = no answer (no connection, error, timeout, no runtime):
+        // suggest nothing now and cache nothing, so the next completion asks
+        // again instead of remembering an emptiness that never was.
+        let columns: Option<Vec<String>> = if !has_connection {
+            None
         } else {
             debug!(
                 "[SqlCompleter] ✅ Database connection available! Attempting to fetch columns for '{}'",
                 table
             );
             match tokio::runtime::Handle::try_current() {
-                Ok(_) => {
-                    debug!(
-                        "[SqlCompleter] Tokio runtime available, proceeding with async column fetch"
-                    );
-                    tokio::task::block_in_place(|| {
-                        let handle = tokio::runtime::Handle::current();
-                        handle.block_on(async {
-                            let mut db_guard = db_clone.lock().unwrap();
-                            debug!(
-                                "[SqlCompleter] Calling db_guard.get_columns('{}') ...",
-                                table_owned
-                            );
-                            match db_guard.get_columns(&table_owned).await {
-                                Ok(cols) => cols,
-                                Err(e) => {
-                                    error!(
-                                        "[SqlCompleter] ❌ Failed to fetch columns for '{}': {}",
-                                        table_owned, e
-                                    );
-                                    debug!("[SqlCompleter] Column fetch error details: {:?}", e);
-                                    // Return empty list on error, don't crash
-                                    vec![]
-                                }
+                Ok(_) => tokio::task::block_in_place(|| {
+                    let handle = tokio::runtime::Handle::current();
+                    handle.block_on(async {
+                        let mut db_guard = db_clone.lock().unwrap();
+                        match db_guard.get_columns(&table_owned).await {
+                            Ok(cols) => Some(cols),
+                            Err(e) => {
+                                error!(
+                                    "[SqlCompleter] ❌ Failed to fetch columns for '{}': {}",
+                                    table_owned, e
+                                );
+                                debug!("[SqlCompleter] Column fetch error details: {:?}", e);
+                                None
                             }
-                        })
+                        }
                     })
-                }
+                }),
                 Err(e) => {
                     error!(
                         "[SqlCompleter] ❌ No tokio runtime for column fetch: {:?}",
                         e
                     );
-                    debug!("[SqlCompleter] This might be why column fetching is failing");
-                    vec![]
+                    None
                 }
             }
         };
 
-        debug!(
-            "[SqlCompleter] Caching {} columns for table '{}'",
-            columns.len(),
-            table
-        );
-        if columns.is_empty() {
-            debug!(
-                "[SqlCompleter] ⚠️  WARNING: No columns found for table '{}' - this will cause empty completion!",
-                table
-            );
-        } else {
-            debug!(
-                "[SqlCompleter] ✅ Successfully cached {} columns for table '{}'",
-                columns.len(),
-                table
-            );
+        match columns {
+            Some(columns) => {
+                debug!(
+                    "[SqlCompleter] Caching {} columns for table '{}'",
+                    columns.len(),
+                    table
+                );
+                self.column_cache.insert(table.to_string(), columns.clone());
+                columns
+            }
+            None => vec![],
         }
-        self.column_cache.insert(table.to_string(), columns.clone());
-        debug!("[SqlCompleter] =================== get_columns END ===================");
-        columns
     }
 
     fn get_search_qualifiers(&self) -> Vec<String> {
@@ -568,12 +561,10 @@ impl SqlCompleter {
             Ok(_) => tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let database = database.lock().unwrap();
-                    match database.get_database_client() {
-                        Some(client) => client
-                            .get_metadata_provider()
-                            .get_search_qualifiers()
-                            .await
-                            .unwrap_or_default(),
+                    match database.metadata_provider() {
+                        Some(provider) => {
+                            provider.get_search_qualifiers().await.unwrap_or_default()
+                        }
                         None => Vec::new(),
                     }
                 })

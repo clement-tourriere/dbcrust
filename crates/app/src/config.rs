@@ -1734,7 +1734,7 @@ fn default_query_timeout() -> u64 {
 }
 
 fn default_metadata_timeout() -> u64 {
-    10 // 10 seconds default metadata timeout
+    crate::metadata_timeout::DEFAULT_METADATA_TIMEOUT_SECONDS
 }
 
 fn default_per_session_enabled() -> bool {
@@ -2593,7 +2593,8 @@ impl Config {
                 self.query_timeout_seconds
             ));
 
-            content.push_str("# Metadata query timeout in seconds (default: 10)\n");
+            content.push_str("# Time limit for each schema request (completion, \\dt, \\d, schema browser), in seconds\n");
+            content.push_str("# (default: 10; 1-86400; takes effect on the next connection)\n");
             content.push_str(&format!(
                 "metadata_timeout_seconds = {}\n\n",
                 self.metadata_timeout_seconds
