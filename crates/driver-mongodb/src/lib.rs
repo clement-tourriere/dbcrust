@@ -173,33 +173,15 @@ impl MetadataProvider for MongoDBMetadataProvider {
         let columns = Self::infer_columns(&sample_documents);
         let collection_handle = self.database.collection::<Document>(collection);
 
-        // Get indexes via listIndexes — the legacy system.indexes collection
-        // was removed in MongoDB 3.0, so querying it always returned nothing
-        let mut indexes = Vec::new();
-        match collection_handle.list_indexes().await {
-            Ok(mut index_cursor) => {
-                while let Ok(Some(index_model)) = index_cursor.try_next().await {
-                    let options = index_model.options.as_ref();
-                    let name = options
-                        .and_then(|o| o.name.clone())
-                        .unwrap_or_else(|| index_model.keys.to_string());
-                    let is_unique =
-                        options.and_then(|o| o.unique).unwrap_or(false) || name == "_id_";
-                    indexes.push(IndexInfo {
-                        name: name.clone(),
-                        index_type: "INDEX".to_string(),
-                        is_primary: name == "_id_",
-                        is_unique,
-                        predicate: None,
-                        definition: index_model.keys.to_string(),
-                        constraint_def: None,
-                    });
-                }
-            }
-            Err(e) => {
-                debug!("Failed to list indexes for {collection}: {e}");
-            }
-        }
+        // The legacy system.indexes collection was removed in MongoDB 3.0;
+        // listIndexes is the source. A failure is an error, not an empty list:
+        // "no indexes" and "could not read the indexes" must not look alike.
+        let indexes = read_indexes(&collection_handle).await.map_err(|e| {
+            DatabaseError::MetadataError(format!(
+                "Failed to list indexes of '{collection}': {}",
+                redact_error(&e)
+            ))
+        })?;
 
         Ok(TableDetails {
             name: collection.to_string(),
@@ -1535,6 +1517,35 @@ pub(crate) fn cell_from_bson(field: &str, value: Option<&Bson>) -> Option<String
     Some(raw_value)
 }
 
+/// One `IndexInfo` per index of the collection, `_id_` included.
+async fn read_indexes(
+    collection: &mongodb::Collection<Document>,
+) -> Result<Vec<IndexInfo>, mongodb::error::Error> {
+    let mut cursor = collection.list_indexes().await?;
+    let mut indexes = Vec::new();
+    while let Some(model) = cursor.try_next().await? {
+        indexes.push(index_info(&model));
+    }
+    Ok(indexes)
+}
+
+fn index_info(model: &mongodb::IndexModel) -> IndexInfo {
+    let options = model.options.as_ref();
+    let name = options
+        .and_then(|o| o.name.clone())
+        .unwrap_or_else(|| model.keys.to_string());
+    let is_unique = options.and_then(|o| o.unique).unwrap_or(false) || name == "_id_";
+    IndexInfo {
+        name: name.clone(),
+        index_type: "INDEX".to_string(),
+        is_primary: name == "_id_",
+        is_unique,
+        predicate: None,
+        definition: model.keys.to_string(),
+        constraint_def: None,
+    }
+}
+
 fn explain_unsupported() -> DatabaseError {
     DatabaseError::FeatureNotSupported {
         database_type: DatabaseType::MongoDB,
@@ -1771,6 +1782,37 @@ mod tests {
             connection_info: canary_info(&[]),
             current_database: "shop".to_string(),
         }
+    }
+
+    #[test]
+    fn index_info_marks_the_id_index_primary_and_reads_options() {
+        let id = mongodb::IndexModel::builder()
+            .keys(doc! { "_id": 1 })
+            .options(
+                mongodb::options::IndexOptions::builder()
+                    .name("_id_".to_string())
+                    .build(),
+            )
+            .build();
+        let info = index_info(&id);
+        assert!(info.is_primary && info.is_unique);
+        assert_eq!(info.name, "_id_");
+
+        let email = mongodb::IndexModel::builder()
+            .keys(doc! { "email": 1 })
+            .options(
+                mongodb::options::IndexOptions::builder()
+                    .name("email_1".to_string())
+                    .unique(true)
+                    .build(),
+            )
+            .build();
+        let info = index_info(&email);
+        assert!(!info.is_primary && info.is_unique);
+        assert_eq!(info.definition, doc! { "email": 1 }.to_string());
+
+        let unnamed = mongodb::IndexModel::builder().keys(doc! { "a": 1 }).build();
+        assert_eq!(index_info(&unnamed).name, doc! { "a": 1 }.to_string());
     }
 
     #[tokio::test]

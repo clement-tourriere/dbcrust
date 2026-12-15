@@ -1025,24 +1025,7 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Use MongoDB-specific query to list collections
-                    let query = r#"
-                        SELECT
-                            name as "Collection Name",
-                            type as "Type",
-                            options as "Options"
-                        FROM (
-                            SELECT
-                                name,
-                                'collection' as type,
-                                '{}' as options
-                            FROM system.namespaces
-                            WHERE name NOT LIKE 'system.%'
-                        ) collections
-                        ORDER BY name
-                    "#;
-
-                    self.execute_query(query)
+                    mongo_collection_rows(database_client.get_metadata_provider())
                         .await
                         .map_err(|e| format!("Error listing MongoDB collections: {e}").into())
                 }
@@ -1096,18 +1079,7 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Query MongoDB system.indexes collection
-                    let query = r#"
-                        SELECT
-                            name as "Index Name",
-                            ns as "Namespace",
-                            key as "Keys"
-                        FROM system.indexes
-                        WHERE name NOT LIKE '_id_'
-                        ORDER BY ns, name
-                    "#;
-
-                    self.execute_query(query)
+                    mongo_index_rows(database_client.get_metadata_provider())
                         .await
                         .map_err(|e| format!("Error listing MongoDB indexes: {e}").into())
                 }
@@ -2709,6 +2681,48 @@ impl Drop for Database {
     }
 }
 
+/// `\collections`: the collection names from the metadata provider, without
+/// the `system.*` ones, sorted.
+async fn mongo_collection_rows(
+    provider: &dyn dbcrust_core::database::MetadataProvider,
+) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    let mut names = provider.get_tables(None).await?;
+    names.retain(|name| !name.starts_with("system."));
+    names.sort();
+    let mut rows = vec![vec!["Collection Name".to_string()]];
+    rows.extend(names.into_iter().map(|name| vec![name]));
+    Ok(rows)
+}
+
+/// `\dmi`: every index except the default `_id_` one, per collection. A
+/// collection whose indexes cannot be read fails the whole listing: leaving
+/// it out would read as "it has no indexes".
+async fn mongo_index_rows(
+    provider: &dyn dbcrust_core::database::MetadataProvider,
+) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    let mut names = provider.get_tables(None).await?;
+    names.sort();
+    let mut rows = vec![vec![
+        "Collection".to_string(),
+        "Index Name".to_string(),
+        "Keys".to_string(),
+    ]];
+    for name in names {
+        if name.starts_with("system.") {
+            continue;
+        }
+        let details = provider.get_table_details(&name, None).await?;
+        for index in details.indexes.iter().filter(|index| index.name != "_id_") {
+            rows.push(vec![
+                name.clone(),
+                index.name.clone(),
+                index.definition.clone(),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
 /// The shell text for a `\find`: `db.<collection>.find(filter, projection)`
 /// with `.limit(n)`. The text is checked with the shared MongoDB grammar
 /// before it is sent, so a bad collection, JSON or limit is an error here and
@@ -2744,10 +2758,154 @@ fn mongo_find_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbcrust_core::database::DatabaseError;
     use rstest::rstest;
 
     // -- docker:// pinning (the connect flow lives here, the daemon code in
     // `dbcrust-docker`) ---------------------------------------------------
+
+    // -- MongoDB metadata commands ----------------------------------------
+
+    type FakeIndexes = std::result::Result<Vec<&'static str>, &'static str>;
+
+    struct FakeCatalog {
+        /// collection -> its indexes, or the failure listIndexes gives
+        collections: Vec<(&'static str, FakeIndexes)>,
+    }
+
+    #[async_trait::async_trait]
+    impl dbcrust_core::database::MetadataProvider for FakeCatalog {
+        async fn get_schemas(&self) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_tables(
+            &self,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(self
+                .collections
+                .iter()
+                .map(|(n, _)| n.to_string())
+                .collect())
+        }
+        async fn get_columns(
+            &self,
+            _table: &str,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_functions(
+            &self,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_table_details(
+            &self,
+            table: &str,
+            _schema: Option<&str>,
+        ) -> std::result::Result<TableDetails, DatabaseError> {
+            let (_, indexes) = self
+                .collections
+                .iter()
+                .find(|(name, _)| *name == table)
+                .unwrap();
+            let indexes = indexes.clone().map_err(|message| {
+                DatabaseError::MetadataError(format!(
+                    "Failed to list indexes of '{table}': {message}"
+                ))
+            })?;
+            Ok(TableDetails {
+                name: table.to_string(),
+                schema: String::new(),
+                columns: Vec::new(),
+                indexes: indexes
+                    .into_iter()
+                    .map(|name| dbcrust_core::model::IndexInfo {
+                        name: name.to_string(),
+                        index_type: "INDEX".to_string(),
+                        is_primary: name == "_id_",
+                        is_unique: name == "_id_",
+                        predicate: None,
+                        definition: format!("{{ \"{name}\": 1 }}"),
+                        constraint_def: None,
+                    })
+                    .collect(),
+                full_name: table.to_string(),
+                check_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+                referenced_by: Vec::new(),
+                nested_field_details: std::collections::HashMap::new(),
+            })
+        }
+        fn supports_explain(&self) -> bool {
+            false
+        }
+        fn default_schema(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn mongo_collections_come_from_the_provider_sorted_without_system_ones() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_"])),
+                ("system.views", Ok(vec![])),
+                ("accounts", Ok(vec![])),
+            ],
+        };
+        let rows = mongo_collection_rows(&catalog).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["Collection Name".to_string()],
+                vec!["accounts".to_string()],
+                vec!["orders".to_string()],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mongo_indexes_span_collections_and_skip_the_id_index() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_", "status_1", "user_1"])),
+                ("accounts", Ok(vec!["_id_", "email_1"])),
+                ("empty", Ok(vec!["_id_"])),
+            ],
+        };
+        let rows = mongo_index_rows(&catalog).await.unwrap();
+        let names: Vec<(&str, &str)> = rows
+            .iter()
+            .skip(1)
+            .map(|row| (row[0].as_str(), row[1].as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("accounts", "email_1"),
+                ("orders", "status_1"),
+                ("orders", "user_1")
+            ]
+        );
+        assert_eq!(rows[0], ["Collection", "Index Name", "Keys"]);
+        assert_eq!(rows[1][2], r#"{ "email_1": 1 }"#);
+    }
+
+    #[tokio::test]
+    async fn a_failing_index_lookup_fails_the_listing_instead_of_hiding_the_collection() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_", "status_1"])),
+                ("locked", Err("not authorized")),
+            ],
+        };
+        let error = mongo_index_rows(&catalog).await.unwrap_err().to_string();
+        assert!(error.contains("locked"), "{error}");
+        assert!(error.contains("not authorized"), "{error}");
+    }
 
     // -- MongoDB command text --------------------------------------------
 

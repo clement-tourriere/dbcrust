@@ -1106,7 +1106,7 @@ MongoDB creates databases implicitly when you first create a collection. The `CR
 
 #### `\collections` - List Collections
 
-Lists all collections in the current MongoDB database.
+Lists the collections of the current MongoDB database, sorted, without the `system.*` ones.
 
 ```sql
 \collections
@@ -1114,14 +1114,14 @@ Lists all collections in the current MongoDB database.
 
 **Output:**
 ```
-╭─────────────────┬──────────────╮
-│ Collection      │ Type         │
-├─────────────────┼──────────────┤
-│ users           │ collection   │
-│ orders          │ collection   │
-│ products        │ collection   │
-│ sessions        │ collection   │
-╰─────────────────┴──────────────╯
+╭─────────────────╮
+│ Collection Name │
+├─────────────────┤
+│ orders          │
+│ products        │
+│ sessions        │
+│ users           │
+╰─────────────────╯
 ```
 
 #### `\dc <collection>` - Describe Collection
@@ -1157,7 +1157,7 @@ Field Structure:
 \dmi
 ```
 
-Shows all indexes across collections in the current database.
+Shows the indexes of every collection in the current database (collection, index name, keys), except the default `_id_` index. If the indexes of any collection cannot be read (for example a missing `listIndexes` privilege) the command fails with that collection's name instead of leaving it out of the list.
 
 **`\cmi` / `\ddmi` - Create / Drop Index:** not supported. Both fail with an
 `Unsupported MongoDB command` error; create indexes with `mongosh`.
