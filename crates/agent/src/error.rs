@@ -32,7 +32,7 @@ impl Code {
     /// | status | meaning |
     /// |---|---|
     /// | 0 | success |
-    /// | 1 | `query_error` (also `unsupported_engine`, `internal`) |
+    /// | 1 | `query_error` (also `unsupported_engine`, `internal`, and a code from a newer broker this build does not know) |
     /// | 2 | usage, protocol, version or platform problem |
     /// | 3 | connection / socket / `broker_locked` |
     /// | 4 | `read_only_violation`, `ddl_refused`, `multi_statement_refused` |
@@ -42,7 +42,10 @@ impl Code {
         match self {
             Code::Usage | Code::UnsupportedPlatform => 2,
             Code::Remote(code) => match code {
-                ErrorCode::QueryError | ErrorCode::UnsupportedEngine | ErrorCode::Internal => 1,
+                ErrorCode::QueryError
+                | ErrorCode::UnsupportedEngine
+                | ErrorCode::Internal
+                | ErrorCode::Unknown => 1,
                 ErrorCode::ProtocolError | ErrorCode::UnsupportedVersion => 2,
                 ErrorCode::ConnectionError | ErrorCode::BrokerLocked => 3,
                 ErrorCode::ReadOnlyViolation
@@ -115,6 +118,7 @@ mod tests {
     #[case(ErrorCode::QueryError, 1)]
     #[case(ErrorCode::UnsupportedEngine, 1)]
     #[case(ErrorCode::Internal, 1)]
+    #[case(ErrorCode::Unknown, 1)]
     #[case(ErrorCode::ProtocolError, 2)]
     #[case(ErrorCode::UnsupportedVersion, 2)]
     #[case(ErrorCode::ConnectionError, 3)]
