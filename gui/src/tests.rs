@@ -446,6 +446,23 @@ fn renaming_a_tab_keeps_focus_until_return_and_a_blank_title_is_refused() {
 
 /// The window's life: close, hide, come back, quit — through the hooks
 /// `main` registers.
+#[rstest::rstest]
+#[case::selection_ends_in_a_multibyte_character("select 'x' é")]
+#[case::multibyte_lines("select 1,\n'日本' as café")]
+fn the_run_button_survives_multibyte_selections(#[case] sql: &str) {
+    let mut rt = runtime();
+    let sql = sql.to_string();
+    rt.update(move |s, _| {
+        crate::tabs::open_query(s, None, None, sql.clone());
+        let tab = s.active_tab;
+        let q = s.query_mut(tab).expect("a query tab");
+        q.editor.set_selection(0, sql.len());
+        let q = s.query(tab).expect("a query tab");
+        let target = crate::query::run::target(s, q);
+        assert_eq!(target.label, "Run selection");
+    });
+}
+
 mod window {
     use super::*;
     use crate::dialogs::{Confirm, ConfirmAction, Dialog};

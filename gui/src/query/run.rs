@@ -358,7 +358,15 @@ pub fn target(s: &App, q: &QueryTab) -> RunTarget {
             enabled: false,
         };
     };
-    let line_of = |b: usize| q.text()[..b.min(q.text().len())].matches('\n').count() + 1;
+    // Counted on bytes: an offset here can sit inside a multibyte character.
+    let line_of = |b: usize| {
+        let text = q.text().as_bytes();
+        text[..b.min(text.len())]
+            .iter()
+            .filter(|c| **c == b'\n')
+            .count()
+            + 1
+    };
     let (label, detail) = match kind {
         TargetKind::Selection => {
             let (a, b) = (

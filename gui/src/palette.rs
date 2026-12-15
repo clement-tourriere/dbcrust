@@ -261,6 +261,21 @@ const LIMITS: [(&str, usize); 5] = [
     ("Saved queries", 10),
 ];
 
+/// The first case-insensitive occurrence of `q` (already lowercased) in
+/// `label`, as byte offsets into `label` itself. Lowercasing can change a
+/// character's width, so offsets into the lowercased text are not usable.
+fn match_range(label: &str, q: &str) -> Option<std::ops::Range<usize>> {
+    let mut lower = String::with_capacity(label.len());
+    // For each lowercased byte, the original character it came from.
+    let mut origin = Vec::with_capacity(label.len());
+    for (at, ch) in label.char_indices() {
+        lower.extend(ch.to_lowercase());
+        origin.resize(lower.len(), (at, at + ch.len_utf8()));
+    }
+    let at = lower.find(q).filter(|_| !q.is_empty())?;
+    Some(origin[at].0..origin[at + q.len() - 1].1)
+}
+
 fn ranked(s: &App, p: &Palette) -> Vec<Item> {
     let q = p.query.text.trim().to_lowercase();
     let words: Vec<&str> = q.split_whitespace().collect();
@@ -413,10 +428,8 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let label_spans = if q.is_empty() {
             Vec::new()
         } else {
-            let lower = it.label.to_lowercase();
-            lower
-                .find(&q)
-                .map(|at| vec![Span::new(at, at + q.len()).color(c.text_base).weight(600.0)])
+            match_range(&it.label, &q)
+                .map(|at| vec![Span::new(at.start, at.end).color(c.text_base).weight(600.0)])
                 .unwrap_or_default()
         };
         let action = it.action.clone();
@@ -568,7 +581,7 @@ fn palette_edit(s: &mut App) -> &mut TextEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy;
+    use super::{fuzzy, match_range};
 
     #[test]
     fn contiguous_and_early_matches_score_higher() {
@@ -576,5 +589,15 @@ mod tests {
         let b = fuzzy("return all", "run").unwrap();
         assert!(a > b);
         assert!(fuzzy("settings", "xyz").is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::widening("İİİ stan", "stan")]
+    #[case::accented("Straße Ünits", "ünits")]
+    #[case::inside_one_character("İ", "i")]
+    fn highlights_land_on_characters_of_the_label(#[case] label: &str, #[case] q: &str) {
+        let range = match_range(label, q).expect("a match");
+        let shown = &label[range];
+        assert!(shown.to_lowercase().starts_with(q), "{shown:?}");
     }
 }

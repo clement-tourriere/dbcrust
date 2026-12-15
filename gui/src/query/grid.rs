@@ -137,6 +137,30 @@ impl GridState {
             .unwrap_or(i)
     }
 
+    /// Show the rows in another order; the selected cell and row stay on
+    /// the same rows of the result.
+    fn reorder(&mut self, sort: Option<(usize, Dir)>, order: Option<Vec<usize>>) {
+        let cursor = self.cursor.map(|(r, c)| (self.source_row(r), c));
+        let whole = match self.whole {
+            Some(Whole::Row(r)) => Some(self.source_row(r)),
+            _ => None,
+        };
+        self.sort = sort;
+        self.order = order.map(Arc::new);
+        self.version += 1;
+        self.cursor = cursor.map(|(src, c)| (self.shown_row(src), c));
+        if let Some(src) = whole {
+            self.whole = Some(Whole::Row(self.shown_row(src)));
+        }
+    }
+
+    fn shown_row(&self, source: usize) -> usize {
+        self.order
+            .as_ref()
+            .and_then(|o| o.iter().position(|r| *r == source))
+            .unwrap_or(source)
+    }
+
     /// Rows in shown order, for copies and exports.
     pub fn shown_order(&self) -> Option<&[usize]> {
         self.order.as_deref().map(Vec::as_slice)
@@ -181,25 +205,48 @@ fn display(v: &str) -> String {
     out
 }
 
+/// What a cell sorts by. Built once per row, not once per comparison.
+enum SortKey {
+    Number(f64),
+    Text(String),
+}
+
+impl SortKey {
+    fn of(v: &str) -> Self {
+        match v.trim().parse::<f64>() {
+            Ok(n) => SortKey::Number(n),
+            Err(_) => SortKey::Text(v.to_lowercase()),
+        }
+    }
+
+    /// A total order (`NaN` included): numbers first, then text.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (SortKey::Number(a), SortKey::Number(b)) => a.total_cmp(b),
+            (SortKey::Number(_), SortKey::Text(_)) => Ordering::Less,
+            (SortKey::Text(_), SortKey::Number(_)) => Ordering::Greater,
+            (SortKey::Text(a), SortKey::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
 /// Sort the loaded rows of `rs` by column `j`: numbers numerically and
 /// first, text without case, NULLs last; stable.
 pub fn sorted_order(rs: &ResultSet, j: usize, dir: Dir) -> Vec<usize> {
+    use std::cmp::Ordering;
+    let keys: Vec<Option<SortKey>> = rs
+        .rows
+        .iter()
+        .map(|row| row.get(j).and_then(|v| v.as_deref()).map(SortKey::of))
+        .collect();
     let mut order: Vec<usize> = (0..rs.rows.len()).collect();
-    let key = |i: &usize| rs.rows[*i].get(j).cloned().flatten();
-    order.sort_by(|a, b| {
-        let (x, y) = (key(a), key(b));
-        let ord = match (&x, &y) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Greater,
-            (Some(_), None) => return std::cmp::Ordering::Less,
-            (Some(x), Some(y)) => match (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
-                (Ok(p), Ok(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
-                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                _ => x.to_lowercase().cmp(&y.to_lowercase()),
-            },
-        };
-        if dir == Dir::Desc { ord.reverse() } else { ord }
+    order.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) if dir == Dir::Desc => x.cmp(y).reverse(),
+        (Some(x), Some(y)) => x.cmp(y),
     });
     order
 }
@@ -364,28 +411,12 @@ fn cycle_sort(s: &mut App, tab: Host, j: usize) {
         Some((c, Dir::Desc)) if c == j => None,
         _ => Some(Dir::Asc),
     };
-    // Keep the selected row selected.
-    let selected = g.cursor.map(|(r, c)| (g.source_row(r), c));
-    g.sort = next.map(|d| (j, d));
-    g.order = next.map(|d| Arc::new(sorted_order(&rs, j, d)));
-    g.version += 1;
-    if let Some((src, c)) = selected {
-        let shown = g
-            .order
-            .as_ref()
-            .and_then(|o| o.iter().position(|r| *r == src))
-            .unwrap_or(src);
-        g.cursor = Some((shown, c));
-    }
+    g.reorder(next.map(|d| (j, d)), next.map(|d| sorted_order(&rs, j, d)));
 }
 
 pub fn clear_sort(s: &mut App, tab: Host) {
     if let Some(g) = grid_mut(s, tab) {
-        let selected = g.cursor.map(|(r, c)| (g.source_row(r), c));
-        g.sort = None;
-        g.order = None;
-        g.version += 1;
-        g.cursor = selected;
+        g.reorder(None, None);
     }
 }
 
@@ -779,6 +810,41 @@ mod tests {
         assert_eq!(order, vec![3, 2, 4, 0, 1]);
         let desc = sorted_order(&r, 0, Dir::Desc);
         assert_eq!(desc.last(), Some(&1), "NULL stays last descending too");
+    }
+
+    #[rstest::rstest]
+    #[case(Dir::Asc)]
+    #[case(Dir::Desc)]
+    fn nan_keeps_the_order_total(#[case] dir: Dir) {
+        let values: Vec<String> = (0..200)
+            .map(|i| match i % 3 {
+                0 => "NaN".to_string(),
+                _ => ((i * 37) % 101).to_string(),
+            })
+            .collect();
+        let r = rs(values.iter().map(|v| vec![Some(v.as_str())]).collect());
+        let sorted: Vec<f64> = sorted_order(&r, 0, dir)
+            .into_iter()
+            .map(|i| values[i].parse().expect("a number"))
+            .collect();
+        assert!(sorted.windows(2).all(|w| match dir {
+            Dir::Asc => w[0].total_cmp(&w[1]).is_le(),
+            Dir::Desc => w[0].total_cmp(&w[1]).is_ge(),
+        }));
+    }
+
+    #[test]
+    fn a_selected_row_follows_the_sort() {
+        let r = rs(vec![vec![Some("c")], vec![Some("a")], vec![Some("b")]]);
+        let mut g = GridState {
+            cursor: Some((0, 0)),
+            whole: Some(Whole::Row(0)),
+            ..GridState::default()
+        };
+        g.reorder(Some((0, Dir::Asc)), Some(sorted_order(&r, 0, Dir::Asc)));
+        assert_eq!((g.cursor, g.whole), (Some((2, 0)), Some(Whole::Row(2))));
+        g.reorder(None, None);
+        assert_eq!((g.cursor, g.whole), (Some((0, 0)), Some(Whole::Row(0))));
     }
 
     #[test]
