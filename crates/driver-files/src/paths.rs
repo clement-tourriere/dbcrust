@@ -495,9 +495,12 @@ mod tests {
     #[test]
     fn matching_is_case_sensitive_but_eligibility_is_not() {
         let dir = tempfile::tempdir().unwrap();
-        touch(dir.path(), "A.csv");
-        touch(dir.path(), "a.csv");
-        assert_eq!(glob(dir.path(), "a*"), vec!["a.csv"]);
+        // Names that differ by more than case: macOS and Windows disks would
+        // make `A.csv` and `a.csv` one file
+        touch(dir.path(), "Aone.csv");
+        touch(dir.path(), "atwo.csv");
+        touch(dir.path(), "athree.CSV");
+        assert_eq!(glob(dir.path(), "a*"), vec!["athree.CSV", "atwo.csv"]);
     }
 
     #[cfg(unix)]
