@@ -3256,6 +3256,30 @@ pub trait DatabaseClient: Send + Sync {
         })
     }
 
+    /// Create an index on one field of a collection and return its name
+    /// (MongoDB `\cmi`). `kind` is `None` (ascending), `"desc"`, `"text"` or
+    /// `"hash"`. Unsupported by default.
+    async fn create_field_index(
+        &self,
+        _collection: &str,
+        _field: &str,
+        _kind: Option<&str>,
+    ) -> Result<String, DatabaseError> {
+        Err(DatabaseError::FeatureNotSupported {
+            database_type: self.get_connection_info().database_type.clone(),
+            feature: "creating indexes".to_string(),
+        })
+    }
+
+    /// Drop one index of a collection by name (MongoDB `\ddmi`). Unsupported
+    /// by default.
+    async fn drop_index(&self, _collection: &str, _index: &str) -> Result<(), DatabaseError> {
+        Err(DatabaseError::FeatureNotSupported {
+            database_type: self.get_connection_info().database_type.clone(),
+            feature: "dropping indexes".to_string(),
+        })
+    }
+
     /// List available databases (where applicable)
     async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError>;
 

@@ -174,13 +174,15 @@ impl ColumnPlan {
             if name == "_id" {
                 id_named = true;
             }
+            // `{"items.$": 1}` returns the matched array element in `items`
+            let column = name.strip_suffix(".$").unwrap_or(name).to_string();
             match flag {
                 Some(true) => {
                     plain_inclusion = true;
-                    fields.push(name.clone());
+                    fields.push(column);
                 }
                 Some(false) => {}
-                None => fields.push(name.clone()),
+                None => fields.push(column),
             }
         }
         if !plain_inclusion {
@@ -296,6 +298,14 @@ mod tests {
     #[case(Some(-3))]
     fn a_non_positive_limit_is_rejected_not_unlimited(#[case] limit: Option<i64>) {
         assert!(FindPlan::from_json(None, None, limit).is_err());
+    }
+
+    #[test]
+    fn a_positional_projection_is_the_array_column() {
+        let plan = plan(r#"db.orders.find({"items": 2}, {"items.$": 1})"#);
+        let table = plan.table(&[doc! { "_id": 1, "items": [2] }]);
+        assert_eq!(table.columns, vec!["_id", "items"]);
+        assert_eq!(table.rows[0][1].as_deref(), Some("[2] (1)"));
     }
 
     fn sql_plan(sql: &str) -> (FindPlan, MongoSelect) {

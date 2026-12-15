@@ -103,8 +103,8 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\collections` | List collections in current database | `\collections` |
 | `\dc <collection>` | Describe collection structure | `\dc users` |
 | `\dmi` | List MongoDB indexes | `\dmi` |
-| `\cmi <collection> <field> [type]` | Not supported: fails with an error (create indexes with `mongosh`) | `\cmi users email` |
-| `\ddmi <collection> <index>` | Not supported: fails with an error | `\ddmi users email_1` |
+| `\cmi <collection> <field> [type]` | Create a single-field index (`type`: `desc`, `text` or `hash`; default ascending); disabled with `--read-only` | `\cmi users email` |
+| `\ddmi <collection> <index>` | Drop an index by name (`_id_` cannot be dropped); disabled with `--read-only` | `\ddmi users email_1` |
 | `\mstats` | Show MongoDB database statistics | `\mstats` |
 | `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query: up to two JSON objects, then a positive limit (default 100) | `\find users {"active": true}` |
 | `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation (the pipeline is one JSON array) | `\aggregate users [{"$match": {"active": true}}]` |
@@ -1159,8 +1159,11 @@ Field Structure:
 
 Shows the indexes of every collection in the current database (collection, index name, keys), except the default `_id_` index. If the indexes of any collection cannot be read (for example a missing `listIndexes` privilege) the command fails with that collection's name instead of leaving it out of the list.
 
-**`\cmi` / `\ddmi` - Create / Drop Index:** not supported. Both fail with an
-`Unsupported MongoDB command` error; create indexes with `mongosh`.
+**`\cmi` / `\ddmi` - Create / Drop Index:** `\cmi <collection> <field> [desc|text|hash]`
+creates a single-field index and prints its name (`email_1`, `email_-1`, `bio_text`,
+`email_hashed`); `\ddmi <collection> <index>` drops one by name. Both use the driver's
+index API, refuse a missing collection or index, and are disabled with `--read-only`.
+Other index kinds (compound, unique, TTL) need `mongosh`.
 
 **`\find <collection> [filter] [projection] [limit]` - Find:**
 

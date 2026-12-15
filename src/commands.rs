@@ -2788,8 +2788,8 @@ impl CommandExecutor for Command {
                     .create_mongo_index(collection, field, index_type.as_deref())
                     .await
                 {
-                    Ok(_) => Ok(CommandResult::Output(format!(
-                        "Index created successfully on collection '{collection}' field '{field}'"
+                    Ok(name) => Ok(CommandResult::Output(format!(
+                        "Index '{name}' created on collection '{collection}' field '{field}'"
                     ))),
                     Err(e) => Ok(CommandResult::Error(format!("Failed to create index: {e}"))),
                 }

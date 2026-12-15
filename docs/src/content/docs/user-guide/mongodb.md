@@ -113,11 +113,24 @@ FROM collection                 -- a dotted name is one collection: events.archi
 - **`LIMIT n`** caps the rows; without it a query returns at most **100** documents.
   `LIMIT 0` returns no rows. A malformed limit (`LIMIT abc`, `LIMIT -1`, `LIMIT ALL`)
   is an error, not the default. `OFFSET m` skips documents.
+- **Column qualifiers:** a field written with the collection name in front
+  (`SELECT users.name FROM users WHERE users.age > 30`) is that collection's column
+  (`name`, `age`). A field that is itself called like the collection is
+  `users.users.name`. Any other prefix is a nested path (`profile.city`).
+  `user` and `current_user` are ordinary field names here.
+- **Names** with `-`, a leading digit or other punctuation need double quotes:
+  `FROM "my-coll"`, `FROM "2024_logs"`, `"my-field"`. Unquoted they are a syntax error
+  that says so.
+- **Numbers:** an integer literal must fit 64 bits (`9223372036854775808` is an
+  error, not a rounded double); write a decimal point for a decimal.
+- **`SELECT count(*) FROM collection [WHERE …]`** is the one aggregate: it returns a
+  single `count` row (it is not capped by the 100-document default, and takes no
+  `ORDER BY`/`LIMIT`/`OFFSET`).
 - **Not supported** (each is an error): `JOIN`, several collections in `FROM`,
-  subqueries, `UNION`, `WITH`, `GROUP BY`/`HAVING`, aggregate functions such as
-  `COUNT(*)`, `DISTINCT`, column aliases, expressions and function calls, comparing
+  subqueries, `UNION`, `WITH`, `GROUP BY`/`HAVING`, aggregate functions other than
+  `count(*)`, `DISTINCT`, column aliases, expressions and function calls, comparing
   two fields, `REGEXP`, `LIMIT a, b`. Use `db.<collection>.aggregate([...])` for
-  grouping and counting.
+  grouping and other aggregates.
 
 ### Basic SELECT Queries
 
@@ -142,9 +155,13 @@ SELECT * FROM users WHERE age = 25;
 SELECT * FROM products WHERE price > 100;
 -- → {"price": {"$gt": 100}}
 
-SELECT * FROM orders WHERE created_at >= '2024-01-01';
--- → {"created_at": {"$gte": "2024-01-01"}}
+SELECT * FROM orders WHERE total >= 250;
+-- → {"total": {"$gte": 250}}
 ```
+
+A quoted string is always a string, so `'2024-01-01'` never matches a BSON date. To
+filter on dates use the shell form with extended JSON:
+`db.orders.find({"created_at": {"$gte": {"$date": "2024-01-01T00:00:00Z"}}})`.
 
 #### LIKE Pattern Matching
 
@@ -210,12 +227,12 @@ SELECT * FROM products WHERE price < 10 OR category = 'clearance';
 #### BETWEEN Range Queries
 
 ```sql
--- Range queries for numeric and date values
+-- Range queries for numbers (and text)
 SELECT * FROM products WHERE price BETWEEN 100 AND 500;
 -- → {"price": {"$gte": 100, "$lte": 500}}
 
-SELECT * FROM events WHERE event_date BETWEEN '2024-01-01' AND '2024-12-31';
--- → {"event_date": {"$gte": "2024-01-01", "$lte": "2024-12-31"}}
+SELECT * FROM people WHERE surname BETWEEN 'A' AND 'M';
+-- → {"surname": {"$gte": "A", "$lte": "M"}}
 ```
 
 #### NULL Handling
@@ -281,7 +298,10 @@ CREATE COLLECTION user_profiles;
 
 -- Drop an existing collection
 DROP COLLECTION temp_data;
--- Permanently removes the collection and all its documents
+-- Permanently removes the collection and all its documents; a missing
+-- collection is an error unless you write DROP COLLECTION IF EXISTS temp_data;
+-- (CREATE COLLECTION IF NOT EXISTS and DROP/CREATE DATABASE IF [NOT] EXISTS work
+-- the same way; IF EXISTS is never read as a name)
 
 -- List all collections
 \collections
@@ -334,12 +354,21 @@ Beyond SQL translation, DBCrust provides native MongoDB commands for advanced op
 ```sql
 -- List the non-default indexes (use \dc <collection> to see one collection's indexes)
 \dmi
+
+-- Create an index on one field: ascending (default), desc, text or hash
+\cmi users email
+\cmi users created desc
+\cmi articles body text
+
+-- Drop an index by name (the name \dmi shows, e.g. email_1)
+\ddmi users email_1
 ```
 
-Creating and dropping indexes (`\cmi`, `\ddmi`) is **not supported**: the
-MongoDB engine reads data and manages databases and collections only, so
-both commands fail with an `Unsupported MongoDB command` error. Create indexes with
-`mongosh` or your application's migrations.
+`\cmi` and `\ddmi` use the driver's index API and print the index name. They accept
+only these forms (one field, one of the four types); compound, unique, partial or TTL
+indexes need `mongosh`. They refuse a collection that does not exist (a typo never
+creates one), refuse to drop `_id_`, and are disabled with `--read-only`. A view has no
+indexes of its own, so `\dmi`, `\d view` and `\dc view` show none for it.
 
 ### Text Search
 

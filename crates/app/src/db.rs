@@ -1093,49 +1093,36 @@ impl Database {
         }
     }
 
-    /// Create MongoDB index
+    /// Create a MongoDB index on one field (`\cmi <collection> <field>
+    /// [desc|text|hash]`) and return its name. Refused in read-only mode.
     pub async fn create_mongo_index(
         &mut self,
         collection: &str,
         field: &str,
         index_type: Option<&str>,
-    ) -> std::result::Result<(), Box<dyn StdError>> {
+    ) -> std::result::Result<String, Box<dyn StdError>> {
         debug!(
             "[Database::create_mongo_index] Creating MongoDB index on {}.{}",
             collection, field
         );
-
-        if let Some(ref database_client) = self.database_client {
-            let connection_info = database_client.get_connection_info();
-
-            match connection_info.database_type {
-                dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Create index using MongoDB command
-                    let index_spec = match index_type {
-                        Some("text") => format!("{{ \"{field}\": \"text\" }}"),
-                        Some("hash") => format!("{{ \"{field}\": \"hashed\" }}"),
-                        Some("desc") => format!("{{ \"{field}\": -1 }}"),
-                        _ => format!("{{ \"{field}\": 1 }}"), // default ascending
-                    };
-
-                    let query = format!(
-                        "db.runCommand({{ createIndexes: \"{collection}\", indexes: [{{ key: {index_spec}, name: \"{collection}_{field}_idx\" }}] }})"
-                    );
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error creating MongoDB index: {e}"))?;
-
-                    Ok(())
-                }
-                _ => Err("This command is only available for MongoDB databases".into()),
-            }
-        } else {
-            Err("No database client available".into())
+        if self.is_read_only() {
+            return Err("read-only mode: index creation is disabled".into());
         }
+        let Some(ref database_client) = self.database_client else {
+            return Err("No database client available".into());
+        };
+        if database_client.get_connection_info().database_type
+            != dbcrust_core::database::DatabaseType::MongoDB
+        {
+            return Err("This command is only available for MongoDB databases".into());
+        }
+        Ok(database_client
+            .create_field_index(collection, field, index_type)
+            .await?)
     }
 
-    /// Drop MongoDB index
+    /// Drop a MongoDB index by name (`\ddmi <collection> <index>`). Refused
+    /// in read-only mode.
     pub async fn drop_mongo_index(
         &mut self,
         collection: &str,
@@ -1145,28 +1132,18 @@ impl Database {
             "[Database::drop_mongo_index] Dropping MongoDB index {} from {}",
             index_name, collection
         );
-
-        if let Some(ref database_client) = self.database_client {
-            let connection_info = database_client.get_connection_info();
-
-            match connection_info.database_type {
-                dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Drop index using MongoDB command
-                    let query = format!(
-                        "db.runCommand({{ dropIndexes: \"{collection}\", index: \"{index_name}\" }})"
-                    );
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error dropping MongoDB index: {e}"))?;
-
-                    Ok(())
-                }
-                _ => Err("This command is only available for MongoDB databases".into()),
-            }
-        } else {
-            Err("No database client available".into())
+        if self.is_read_only() {
+            return Err("read-only mode: index removal is disabled".into());
         }
+        let Some(ref database_client) = self.database_client else {
+            return Err("No database client available".into());
+        };
+        if database_client.get_connection_info().database_type
+            != dbcrust_core::database::DatabaseType::MongoDB
+        {
+            return Err("This command is only available for MongoDB databases".into());
+        }
+        Ok(database_client.drop_index(collection, index_name).await?)
     }
 
     /// Get MongoDB database statistics
