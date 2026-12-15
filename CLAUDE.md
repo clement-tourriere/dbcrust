@@ -176,6 +176,7 @@ User data lives in dedicated files, not mixed into `config.toml`:
 - All Rust tests are inline `#[cfg(test)]` modules — there is no `tests/` directory.
 - Tests auto-isolate config to `/tmp/dbcrust_test_{pid}/` (heuristic: thread name contains "test" or `RUST_TEST_MODE` is set — `cargo test -- --test-threads=1` runs on the main thread and escapes it; export `RUST_TEST_MODE=1` in that case).
 - PostgreSQL integration tests gate on `DATABASE_URL` env var and skip gracefully; other backends have no DB-gated tests yet.
+- Docs: `python3 .github/scripts/check_docs_drift.py` fails when a docs page, a README or the skill names a backslash command, a `dbcrust` flag or a config key the code does not have. CI and `hk` run it; run it after you rename or remove one.
 - Python: `mise run py:test` runs `python/dbcrust/django/tests` (pure Python — the repo-root `conftest.py` stubs the native module when it isn't built).
 
 ### 6. Error handling
@@ -215,7 +216,7 @@ Root `default = ["bundled"]` ships every engine and add-on (owner decision D3); 
 
 ## Python CLI
 
-Python CLI calls Rust directly via PyO3 — zero separate implementations. `run_cli_loop(args: Vec<String>)` in `src/lib.rs` is the entry point. All connection URL types and commands work identically. Compile with `--features python`.
+Python CLI calls Rust directly via PyO3 — zero separate implementations. `run_cli_loop(connection_url: Option<String>)` in `src/lib.rs` is the entry point. All connection URL types and commands work identically. Compile with `--features python`.
 
 ## Logging
 
@@ -226,7 +227,7 @@ Configure in `~/.config/dbcrust/config.toml`:
 level = "debug"          # trace | debug | info | warn | error
 console_output = true
 file_output = false
-file_path = "~/.config/dbcrust/dbcrust.log"
+file_path = "~/.config/dbcrust/logs/dbcrust.log"
 ```
 
 ## SSH Tunnels

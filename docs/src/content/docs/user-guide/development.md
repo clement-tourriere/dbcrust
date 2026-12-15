@@ -406,7 +406,7 @@ needed:
   Linux accessibility layer, `accesskit` → `atspi`); `paste` (a proc-macro) also
   reaches the CLI through the ClickHouse and DataFusion drivers.
 
-### Review snapshot — 2026-09-08
+### Review snapshot — 2026-09-08 (before the Rune rewrite, historical)
 
 - Selected updates include PyO3 **0.29.2** (with binding migration), Ratatui
   **0.30.2**, usage-rs **6.8.0**, MongoDB **3.9.0**, DataFusion **53.1.0**, and

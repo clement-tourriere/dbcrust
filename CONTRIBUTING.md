@@ -31,7 +31,7 @@ mise run check             # fmt, clippy, tests, Python lint and tests
 | Cargo features or a driver | `mise run check:features` |
 | The desktop app, or a crate it shares (`crates/app`, `crates/core`, `crates/drivers`, `crates/docker`, `crates/secrets`) | `mise run gui:test` and `mise run gui:lint` |
 | Python code | `mise run py:lint` and `mise run py:test` |
-| Documentation | `mise run docs` to preview it at http://localhost:4321 |
+| Documentation | `mise run docs` to preview it at http://localhost:4321, and `python3 .github/scripts/check_docs_drift.py`, which fails when the docs name a command, flag or config key the code does not have |
 
 Tests need no database. Those that use a real server are skipped unless its variable is set, for example `DATABASE_URL` for PostgreSQL.
 
