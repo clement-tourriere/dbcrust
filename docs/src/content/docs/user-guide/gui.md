@@ -114,7 +114,7 @@ The inspector shows **Columns** (*Fields* for MongoDB and Elasticsearch), **Inde
 
 ## Write and run SQL
 
-Each query tab is bound to a connection (pick it in the toolbar). The editor has SQL syntax colours, line numbers, and **schema-aware completion**: tables after `FROM`/`JOIN`, columns of the tables in the statement (aliases and CTEs resolved — type `o.` after `FROM orders o`), keywords and functions of the engine's dialect. Identifiers are quoted correctly for each engine. Completion opens as you type, or with `⌃Space`; `Tab` or `↵` accepts. `Tab` indents and `⇧Tab` outdents the selected lines, `↵` keeps the indentation, and long lines scroll sideways instead of wrapping.
+Each query tab is bound to a connection (pick it in the toolbar). The editor has SQL syntax colours, line numbers, and **schema-aware completion**: tables after `FROM`/`JOIN`, columns of the tables in the statement (aliases and CTEs resolved — type `o.` after `FROM orders o`), keywords and functions of the engine's dialect. Identifiers are quoted correctly for each engine. Completion opens as you type, or with `⌃Space`; `Tab` or `↵` accepts. `Tab` indents and `⇧Tab` outdents the selected lines, `↵` keeps the indentation, and long lines scroll sideways instead of wrapping. The whole editor box is the text field: a click on empty space under the text, to the right of a short line or on the line numbers puts the caret at the nearest position, and dragging from there selects.
 
 | Action | macOS | Linux |
 |---|---|---|
@@ -206,7 +206,7 @@ Press `⌘K` (`Ctrl+K`) to search, fuzzily, every command, open tab, connection 
 **Settings** (`⌘,`) covers every setting of `config.toml`, plus the data saved next to it:
 
 - **General:** reopen unsaved queries at launch (when off, query text is not saved to disk).
-- **Appearance:** System, Light or Dark (follows the OS by default), and the editor's font size.
+- **Appearance:** System, Light or Dark (follows the OS by default), and the editor's font size. The app barely animates: switching tabs, pages and results, opening and closing menus and changing the theme happen at once, the command palette and dialogs fade in over a tenth of a second and close at once, and the sidebar slides once. With Reduce Motion on in the system settings, even that fade and slide are replaced by an immediate change.
 - **Queries:** default row limit, query timeout and schema timeout, shared with the CLI; statement separators (`;` and blank lines between `SELECT` queries, or `;` only).
 - **Saved queries:** every saved query, in every scope (see below).
 - **Connections:** open new connections read-only, how many recent connections to keep, and **Clear recent connections…**. Saved connections are managed on the Connections page.

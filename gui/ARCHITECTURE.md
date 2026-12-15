@@ -76,6 +76,7 @@ are `GuiError` (`Clone`, user-facing); `GuiError::Cancelled` is a notice, not a 
 | `tray.rs`, `tray/model.rs` | The menu bar / tray icon (macOS, Windows, Linux StatusNotifierItem). `model.rs` is pure and tested: the menu, its ids and labels (names only), the wording per desktop, `close_decision` and the host grace period. `tray.rs` installs the icon, turns the model into Rune's `TrayItem`s and performs the picks; `poll` rebuilds the menu only when its snapshot changes. |
 | `dialogs.rs`, `notices.rs`, `menus.rs`, `lifecycle.rs`, `files.rs`, `prefs.rs` | Confirmations and small forms, toasts, dropdown / context menus (one open at a time, `App::menu`), the window's lifecycle (close, hide, reveal, quit, disconnect with running statements), `.sql` files and saved queries, the `gui_state.toml` writer. |
 | `writes.rs` | What a newer write or a quit must not overtake: state-file revisions, atomic per-file `.sql` and export writes, the order of saved-query writes, and the bounded wait for these and other pending writes. |
+| `motion.rs` | The one rule for movement (see "Motion" below): `instant`, the modal `entrance`, and `layers`, which normalises the overlay layer before `rune_kit::root`. |
 | `theme.rs`, `icons.rs`, `widgets.rs` | The OpenCode kit plus DBCrust's hues (engines, connection accents, environments), Lucide icons, shared pieces (badges, chips, key hints, empty states). |
 | `scenes.rs`, `tests.rs` | Headless demo scenes (a seeded shop database, no user files) and end-to-end tests that drive the real state and view in Rune's `Runtime` against a real SQLite file. |
 
@@ -92,6 +93,23 @@ Rules:
 - **Headless runs read nothing of the user's.** `main` points `DBCRUST_CONFIG_DIR` at an empty
   temp directory for `--snap` / `--tree` / `--script`, and `App::demo()` starts from an empty
   in-memory config.
+
+## Motion
+
+Switching tabs, pages and results must never show the old and the new content at once, so
+`shell::view` wraps the main panel, the tab strip, the toolbar actions and the sidebar content in
+`motion::instant` (`instant_changes` + no spring + no presence): what they gain, lose or move
+lands in the frame that changes it. Only the sidebar pane moves, as a unit (`PaneMotion`). Every
+layer root goes through `motion::layers` before `rune_kit::root`: menus, completion, toasts and
+scrims are instant; the frontmost modal layer (the palette and the dialogs of `dialogs.rs`, an
+allow-list) fades in over 100 ms and leaves at once. `theme::kit` is the OpenCode kit with its
+control, overlay and disclosure springs set to none and hover/press instant, and theme changes
+use `tx.color_motion(Spring::NONE)`. Reduce Motion (`cx.is_reduced_motion()`, read each view)
+also makes the split and the modal entrance instant. New content that appears in a keyed
+container needs no animation code; a new overlay root needs an entry in `MODAL_LAYERS` only if it
+is a modal that should fade in. `motion_tests.rs` renders real tab switches, palette
+dispatch, menus, dialogs, the sidebar and Reduce Motion and checks `Runtime::elements()` (which
+lists leaving elements too) frame by frame.
 
 ## Window lifecycle
 

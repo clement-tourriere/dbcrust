@@ -6,8 +6,9 @@
 use dbcrust_gui_core::DatabaseType;
 use dbcrust_gui_core::gui_state::ThemeModeSetting;
 use dbcrust_gui_core::launcher::EnvColor;
-use rune::{Color, TextStyle, oklch};
+use rune::{Anim, Color, Spring, TextStyle, oklch};
 use rune_kit::Kit;
+use std::sync::OnceLock;
 
 /// Light or dark for this frame: the saved mode, or the system's.
 pub fn is_dark(mode: ThemeModeSetting, system_dark: bool) -> bool {
@@ -18,9 +19,23 @@ pub fn is_dark(mode: ThemeModeSetting, system_dark: bool) -> bool {
     }
 }
 
-/// The kit for one appearance (cached by the theme crate).
+/// The kit for one appearance: OpenCode's, with its motion tokens set to
+/// none, so controls, overlays and hover/press feedback land at once (see
+/// `motion`).
 pub fn kit(dark: bool) -> &'static Kit {
-    rune_theme_opencode::kit(dark)
+    static KITS: OnceLock<[Kit; 2]> = OnceLock::new();
+    let kits = KITS.get_or_init(|| {
+        [false, true].map(|dark| {
+            let mut kit = rune_theme_opencode::kit(dark).clone();
+            kit.motion.control = Spring::NONE;
+            kit.motion.overlay = Spring::NONE;
+            kit.motion.disclosure = Spring::NONE;
+            kit.motion.hover = Some((Anim::INSTANT, Anim::INSTANT));
+            kit.motion.press = Some((Anim::INSTANT, Anim::INSTANT));
+            kit
+        })
+    });
+    &kits[usize::from(dark)]
 }
 
 /// The fonts every window loads: Inter and IBM Plex Mono.

@@ -639,7 +639,7 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
                                     ThemeModeSetting::Light,
                                     ThemeModeSetting::Dark,
                                 ][i.min(2)];
-                                tx.color_motion(rune::tok::motion::CALM);
+                                tx.color_motion(rune::Spring::NONE);
                                 prefs_change(s, |g| g.theme_mode = mode);
                             })
                             .build(k),

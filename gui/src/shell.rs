@@ -10,7 +10,7 @@ use crate::theme;
 use crate::widgets;
 use dbcrust_gui_core::TabId;
 use rune::{
-    Color, Cursor, Cx, El, Key, KeyEvent, PointerPress, Spring, Tx, col, el, icon, row, text,
+    Anim, Color, Cursor, Cx, El, Key, KeyEvent, PointerPress, Spring, Tx, col, el, icon, row, text,
     text_input,
 };
 use rune_kit::shell::{PaneMotion, SidebarRow, SidebarToggle, SplitView, Toolbar};
@@ -22,18 +22,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = theme::kit(dark);
     let mut layer: Vec<El> = Vec::new();
 
-    let main = main_panel(s, k, cx, &mut layer);
+    let reduced = cx.is_reduced_motion();
+    // Content and chrome change at once (`motion`): only the pane as a whole
+    // moves when the sidebar opens or closes.
+    let main = crate::motion::instant(main_panel(s, k, cx, &mut layer));
+    let tabs = crate::motion::instant(tab_strip(s, k, cx, &mut layer));
+    let actions = crate::motion::instant(toolbar_actions(s, k));
+    let side = crate::motion::instant(sidebar(s, k, cx, &mut layer));
     let split = SplitView::new(main)
-        .sidebar(
-            &s.sidebar,
-            |s: &mut App| &mut s.sidebar,
-            sidebar(s, k, cx, &mut layer),
-        )
-        .toolbar(
-            Toolbar::new()
-                .leading(tab_strip(s, k, cx, &mut layer))
-                .trailing(toolbar_actions(s, k)),
-        )
+        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, side)
+        .toolbar(Toolbar::new().leading(tabs).trailing(actions))
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .toolbar_in_panel()
@@ -46,16 +44,28 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         )
         .pane_motion(
             PaneMotion::new()
-                .spring(Spring::new(0.28, 0.0))
-                .fade_tail(0.15),
+                .spring(Spring::new(0.16, 0.0))
+                .fade_tail(0.15)
+                .reduced_motion_fade(0.0),
         )
-        .reduced_motion(cx.is_reduced_motion())
+        .reduced_motion(reduced)
         .build(k);
+    let split = if reduced {
+        crate::motion::instant(split)
+    } else {
+        split
+    };
 
     crate::dialogs::view(s, k, cx, &mut layer);
     crate::palette::view(s, k, &mut layer);
     layer.push(crate::notices::view(s, k));
-    rune_kit::root(split.fill(theme::surfaces(k).page), layer)
+    let layer = crate::motion::layers(layer, reduced);
+    rune_kit::root(
+        split
+            .fill(theme::surfaces(k).page)
+            .hover_motion_within(Anim::INSTANT, Anim::INSTANT),
+        layer,
+    )
 }
 
 fn sidebar_shortcut() -> &'static str {
@@ -243,7 +253,10 @@ fn tab_face(s: &App, tab: &Tab, k: &Kit) -> (El, String, Option<String>) {
             )
         }
         TabKind::Query(q) => {
-            let lead = if q.is_running() {
+            let lead = if q.is_running() && s.active_tab == tab.id {
+                // The results show the one moving indicator of what is running.
+                icon(&icons::PLAY, 12.0).color(c.text_accent)
+            } else if q.is_running() {
                 rune_kit::Spinner::new().size(12.0).build(k)
             } else {
                 icon(&icons::TERMINAL, 14.0).color(c.icon_muted)
