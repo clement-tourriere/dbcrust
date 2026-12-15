@@ -118,7 +118,7 @@ ignored = ["dbcrust-secrets"]
 workspace = true
 
 [workspace.lints.clippy]
-# Structural lints acknowledged in AUDIT.md — allowed so CI's `-D warnings`
+# Structural lints the maintainers have accepted — allowed so CI's `-D warnings`
 # gates real regressions. Remove entries as the corresponding code is
 # refactored.
 only_used_in_recursion = "allow"

@@ -3,7 +3,7 @@ name = "dbcrust"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Fast Rust database workbench for PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB, Elasticsearch, and SQL over Parquet/CSV/JSON — agent-ready one-shot mode (JSON output, stable exit codes, read-only guard), optional AI, SSH/Vault, and Django analysis"
+description = "Database client for the terminal: PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB, Redis, SQL Server and more, and SQL over Parquet, CSV and JSON. JSON output, stable exit codes and a read-only mode for scripts and AI agents, with a credential broker."
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -387,7 +387,7 @@ datafusion = { version = "53.0", default-features = false, features = [
 ] }
 
 [workspace.lints.clippy]
-# Structural lints acknowledged in AUDIT.md — allowed so CI's `-D warnings`
+# Structural lints the maintainers have accepted — allowed so CI's `-D warnings`
 # gates real regressions. Remove entries as the corresponding code is
 # refactored.
 only_used_in_recursion = "allow"

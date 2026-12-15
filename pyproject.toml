@@ -5,25 +5,21 @@ build-backend = "maturin"
 [project]
 name = "dbcrust"
 version = "0.40.0"
-description = "Fast Rust database workbench for the terminal: PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB, Elasticsearch, SQL over Parquet/CSV/JSON — agent-ready one-shot mode (JSON output, stable exit codes, read-only guard), optional AI, SSH/Vault, Python API, and Django ORM analysis."
+description = "Database client for the terminal with a Python API: PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB, Redis, SQL Server and more, and SQL over Parquet, CSV and JSON. JSON output and a read-only mode for scripts and AI agents."
 authors = [{ name = "Clément Tourrière", email = "clement.tourriere@gmail.com" }]
 requires-python = ">=3.10"
 license = { text = "MIT" }
 keywords = [
-    "dbcrust", "database", "database-cli", "sql", "cli", "interactive", "repl",
-    "postgres", "postgresql", "mysql", "sqlite", "clickhouse", "mongodb",
-    "elasticsearch", "parquet", "csv", "json", "datafusion", "ssh-tunnel",
-    "vault", "docker", "ai", "llm", "ai-agents", "coding-agents", "claude-code",
-    "gui", "django", "orm", "python-library",
-    "performance-analysis", "n-plus-one"
+    "dbcrust", "database", "database-cli", "sql", "cli", "repl",
+    "postgres", "postgresql", "mysql", "mariadb", "sqlite", "clickhouse",
+    "mongodb", "elasticsearch", "redis", "valkey", "sql-server", "redshift",
+    "influxdb", "libsql", "turso", "parquet", "csv", "json", "datafusion",
+    "ssh-tunnel", "vault", "docker", "ai-agents", "coding-agents",
+    "read-only", "django", "orm", "n-plus-one"
 ]
 readme = "README.md"
-homepage = "https://clement-tourriere.github.io/dbcrust/"
-repository = "https://github.com/clement-tourriere/dbcrust"
-documentation = "https://clement-tourriere.github.io/dbcrust/"
-changelog = "https://github.com/clement-tourriere/dbcrust/blob/main/CHANGELOG.md"
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: MIT License",
