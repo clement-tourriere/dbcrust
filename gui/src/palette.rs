@@ -174,20 +174,6 @@ fn items(s: &App, mode: Mode, typed: bool) -> Vec<Item> {
         });
     }
     if let Some(l) = s.active() {
-        if let Some(tables) = l.tables() {
-            for t in tables.iter() {
-                out.push(Item {
-                    group: "Tables",
-                    label: t.qualified_name(),
-                    detail: t.kind.label().to_string(),
-                    keywords: String::new(),
-                    icon: &icons::TABLE,
-                    shortcut: None,
-                    enabled: true,
-                    action: Action::Table(l.id, t.clone()),
-                });
-            }
-        }
         for nq in s.store.named_queries(Some(&l.summary.db_type)) {
             out.push(Item {
                 group: "Saved queries",
@@ -276,65 +262,105 @@ fn match_range(label: &str, q: &str) -> Option<std::ops::Range<usize>> {
     Some(origin[at].0..origin[at + q.len() - 1].1)
 }
 
+/// How well every word of the query matches, `None` when one does not.
+fn score(words: &[&str], label: &str, detail: &str, keywords: &str) -> Option<i32> {
+    let label = label.to_lowercase();
+    let keys = format!("{} {}", keywords.to_lowercase(), detail.to_lowercase());
+    let mut total = 0;
+    for w in words {
+        let n = w.chars().count() as i32;
+        // A match that is mostly gaps is noise.
+        let strong = |v: i32| (v >= n * 14).then_some(v);
+        let a = fuzzy(&label, w).and_then(strong).map(|v| v * 2);
+        let b = fuzzy(&keys, w).and_then(strong);
+        total += a.or(b)?;
+    }
+    Some(total)
+}
+
+fn limit(group: &str) -> usize {
+    LIMITS
+        .iter()
+        .find(|(g, _)| *g == group)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// The best matching tables of the active connection. A schema can hold many
+/// thousands, so they are ranked by position and only those shown are copied.
+fn best_tables(s: &App, words: &[&str]) -> Vec<(i32, Item)> {
+    let Some(l) = s.active() else {
+        return Vec::new();
+    };
+    let Some(tables) = l.tables() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(i32, usize)> = tables
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let score = score(words, &t.qualified_name(), t.kind.label(), "")?;
+            Some((score, i))
+        })
+        .collect();
+    if !words.is_empty() {
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    }
+    found
+        .into_iter()
+        .take(limit("Tables"))
+        .map(|(score, i)| {
+            let t = &tables[i];
+            let item = Item {
+                group: "Tables",
+                label: t.qualified_name(),
+                detail: t.kind.label().to_string(),
+                keywords: String::new(),
+                icon: &icons::TABLE,
+                shortcut: None,
+                enabled: true,
+                action: Action::Table(l.id, t.clone()),
+            };
+            (score, item)
+        })
+        .collect()
+}
+
 fn ranked(s: &App, p: &Palette) -> Vec<Item> {
     let q = p.query.text.trim().to_lowercase();
     let words: Vec<&str> = q.split_whitespace().collect();
     let mut scored: Vec<(i32, Item)> = items(s, p.mode, !q.is_empty())
         .into_iter()
         .filter_map(|it| {
-            let label = it.label.to_lowercase();
-            let keys = format!(
-                "{} {}",
-                it.keywords.to_lowercase(),
-                it.detail.to_lowercase()
-            );
-            let mut total = 0;
-            for w in &words {
-                let n = w.chars().count() as i32;
-                // A match that is mostly gaps is noise.
-                let strong = |v: i32| (v >= n * 14).then_some(v);
-                let a = fuzzy(&label, w).and_then(strong).map(|v| v * 2);
-                let b = fuzzy(&keys, w).and_then(strong);
-                total += a.or(b)?;
-            }
-            Some((total, it))
+            let score = score(&words, &it.label, &it.detail, &it.keywords)?;
+            Some((score, it))
         })
         .collect();
+    if p.mode != Mode::Tabs {
+        scored.extend(best_tables(s, &words));
+    }
     if !q.is_empty() {
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     }
-    let mut out: Vec<Item> = Vec::new();
-    for (group, limit) in LIMITS {
-        out.extend(
-            scored
-                .iter()
-                .filter(|(_, it)| it.group == group)
-                .take(limit)
-                .map(|(_, it)| Item {
-                    group: it.group,
-                    label: it.label.clone(),
-                    detail: it.detail.clone(),
-                    keywords: String::new(),
-                    icon: it.icon,
-                    shortcut: it.shortcut.clone(),
-                    enabled: it.enabled,
-                    action: it.action.clone(),
-                }),
-        );
+    // Each group's best score: the first one seen, when they are sorted.
+    let mut best = [i32::MIN; LIMITS.len()];
+    let mut groups: [Vec<Item>; LIMITS.len()] = Default::default();
+    for (score, it) in scored {
+        if let Some(g) = LIMITS.iter().position(|(g, _)| *g == it.group) {
+            best[g] = best[g].max(score);
+            if groups[g].len() < LIMITS[g].1 {
+                groups[g].push(it);
+            }
+        }
     }
+    let mut order: Vec<usize> = (0..LIMITS.len()).collect();
     if !q.is_empty() {
-        // Best group first: keep the group order of the best matches.
-        let best = |g: &str| {
-            scored
-                .iter()
-                .filter(|(_, it)| it.group == g)
-                .map(|(sc, _)| *sc)
-                .max()
-                .unwrap_or(i32::MIN)
-        };
-        out.sort_by_key(|it| std::cmp::Reverse(best(it.group)));
+        // Best group first.
+        order.sort_by_key(|g| std::cmp::Reverse(best[*g]));
     }
-    out
+    order
+        .into_iter()
+        .flat_map(|g| std::mem::take(&mut groups[g]))
+        .collect()
 }
 
 fn run(s: &mut App, action: Action, tx: &mut Tx) {
@@ -599,5 +625,49 @@ mod tests {
         let range = match_range(label, q).expect("a match");
         let shown = &label[range];
         assert!(shown.to_lowercase().starts_with(q), "{shown:?}");
+    }
+
+    /// A schema can hold many thousands of tables: only those shown are built.
+    #[test]
+    fn only_the_shown_tables_are_built() {
+        use super::*;
+        let mut s = App::demo();
+        let summary = dbcrust_gui_core::types::ConnectionSummary {
+            id: dbcrust_gui_core::ConnectionId::next(),
+            db_type: dbcrust_gui_core::DatabaseType::PostgreSQL,
+            database: "shop".into(),
+            host: "localhost".into(),
+            port: 5432,
+            user: "analyst".into(),
+            display_url: "postgres://localhost/shop".into(),
+            label: "shop".into(),
+            session_name: None,
+            read_only: false,
+        };
+        let id = crate::conns::register(&mut s, None, summary, None, None);
+        let tables = (0..5_000)
+            .map(|n| dbcrust_gui_core::types::TableEntry {
+                schema: None,
+                name: format!("orders_{n:04}"),
+                kind: dbcrust_gui_core::types::TableKind::Table,
+                owner: None,
+            })
+            .collect();
+        s.conn_mut(id).expect("connected").schema =
+            crate::conns::SchemaState::Ready(std::sync::Arc::new(tables));
+        assert!(
+            items(&s, Mode::All, true)
+                .iter()
+                .all(|i| i.group != "Tables")
+        );
+        let mut palette = Palette {
+            mode: Mode::All,
+            query: TextEdit::new("orders_4999"),
+            active: 0,
+        };
+        assert_eq!(ranked(&s, &palette)[0].label, "orders_4999");
+        palette.query = TextEdit::new("orders");
+        let shown = ranked(&s, &palette);
+        assert_eq!(shown.iter().filter(|i| i.group == "Tables").count(), 25);
     }
 }
