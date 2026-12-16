@@ -98,7 +98,7 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "45d57f
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 serde_json = { workspace = true, features = ["std"] }
 strum = { workspace = true, features = ["derive", "std"] }
-tracing = { workspace = true, features = ["std", "attributes"] }
+tracing = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = ["std", "fmt", "env-filter"] }
 chrono = { workspace = true }
 

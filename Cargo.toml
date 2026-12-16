@@ -65,7 +65,7 @@ tracing-appender = { version = "0.2.4", default-features = false }
 url = { workspace = true }
 percent-encoding = { workspace = true }
 # Use ring as the crypto backend for rustls (more portable than aws-lc-rs for cross-compilation)
-reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 inquire = { workspace = true, features = ["crossterm"] }
 # Clipboard for `\copyexplain` (feature `clipboard`)
 arboard = { version = "3.4", default-features = false, optional = true }

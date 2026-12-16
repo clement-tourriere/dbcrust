@@ -26,7 +26,7 @@ dirs = { workspace = true }
 futures-util = { workspace = true }
 rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 regex = { version = "1.12", default-features = false, features = ["unicode-perl", "std"] }
-reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 strum = { workspace = true, features = ["derive", "std"] }
