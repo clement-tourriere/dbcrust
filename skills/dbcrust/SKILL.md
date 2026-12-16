@@ -68,6 +68,8 @@ save a session instead.
   never marked truncated, so a row count equal to your limit may still be
   incomplete.
 - In `-o json` a SQL NULL is `null`; the strings `"NULL"` and `""` are values.
+  A SELECT with no row still prints its columns and `"rows":[]`; DDL/INSERT
+  print nothing; a failing statement stops the run.
 - Exit 124 / error code `timeout`: the statement ran past `--timeout`; narrow it.
   `command_error` (exit 1): a backslash command failed or does not exist for this
   engine (e.g. `\collections` on SQLite). Both arrive as the JSON error object on

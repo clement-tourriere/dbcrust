@@ -78,10 +78,20 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
     {"columns":["id","name"],"rows":[["1","Alice"]],"row_count":1,"truncated":false}
 
 - All values arrive as strings, and a SQL NULL is the JSON `null` on every
-  engine, in `json` and in `jsonl`. An empty string and the text `"NULL"` are
+  engine, in `json` and in `jsonl` (a field a MongoDB document does not have is
+  `null` too). An empty string and the text `"NULL"` are
   strings, never NULL. (`table` and `csv` still show the engine's own NULL text:
   empty on PostgreSQL, MySQL, SQLite and libSQL, `NULL` elsewhere, `\N` on
   ClickHouse. Use `json` or `jsonl` when it matters.)
+- A value the table view decorates (JSON, arrays, vectors, GeoJSON,
+  MongoDB documents) arrives whole and undecorated in `json`, `jsonl`, `csv`
+  and Python: JSON as compact JSON text, a MongoDB date as RFC 3339
+  (`2024-05-06T07:08:09.123Z`), an ObjectId as `{"$oid":"…"}`, an array or
+  document as JSON text, a pgvector as a JSON array. A table never changes.
+- A SELECT that finds no row still prints its columns:
+  `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}` (`csv`: the
+  header line, `jsonl`: nothing). A statement with no result set (DDL, INSERT,
+  ClickHouse included) prints nothing.
 - `truncated:true` means rows were left out: the automatic `--max-rows` limit
   was reached **and the engine had at least one more row** (the statement runs
   with one row of headroom to know), or the output guards dropped rows (10k
@@ -109,6 +119,13 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   toggles, `\s`, `\h`, "No saved sessions…") go to stderr, and a listing with
   nothing in it is an empty result, not a sentence. `\ddl` is plain SQL text.
 - Statements with no result set (DDL/DML) print nothing — rely on the exit code.
+- Diagnostics (logs) go to stderr, never stdout. `\er` and `\config show|get`
+  are rows under `-o json|jsonl|csv`.
+- Several `-c`/`-f` are one session on one connection: `-c BEGIN -c "INSERT …"
+  -c ROLLBACK` really rolls back (SQLite, MySQL, PostgreSQL, Redshift, SQL
+  Server). The run stops at the first failing source (exit 1/3/4/124); a
+  timeout or Ctrl-C that costs the connection while a transaction is open
+  refuses the next statement instead of letting it autocommit.
 
 ## Exit codes
 
@@ -139,11 +156,16 @@ trustworthy output — treat it as failed.
 - `--timeout SECS` — per-run query timeout (0 disables): a statement still
   running after it fails with `timeout` / exit 124 on every engine. SQLite is
   interrupted mid-statement (CPU-bound queries included); PostgreSQL, Redshift,
-  ClickHouse and most others stop server-side; for MySQL, MongoDB and
-  Elasticsearch dbcrust gives up after the limit (plus a few seconds) and the
-  server may keep running the statement.
-- `--max-rows N` — auto-LIMIT appended to top-level SELECTs (0 disables;
-  default 100). `truncated:true` in `-o json|jsonl` says rows were cut.
+  ClickHouse, MongoDB (`maxTimeMS`) and MySQL SELECTs (`max_execution_time`,
+  MariaDB `max_statement_time`) stop server-side; for other MySQL statements
+  and Elasticsearch dbcrust gives up exactly at the limit (MySQL then sends
+  `KILL QUERY`; Elasticsearch may keep running it) and a write may still commit.
+- `--max-rows N` — auto-LIMIT appended to top-level SELECTs and applied to
+  MongoDB `find`/`aggregate` (0 disables; default 100); a statement whose tail
+  takes no LIMIT (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `FORMAT`/`SETTINGS`)
+  is cut on the rows instead. `truncated:true` in `-o json|jsonl` says rows were
+  cut. The one extra row it fetches to know can have side effects
+  (`nextval()`).
 - `--no-input` — never open an interactive prompt; fail fast with a hint
   instead (implied when stdin is not a terminal).
 
