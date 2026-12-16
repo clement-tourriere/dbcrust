@@ -33,7 +33,7 @@ dbc ./shop.db -o json -c "SELECT id, total FROM orders"
 |---|---|
 | `--read-only` | Refuse statements that could write. `--read-only=false` allows them again when `read_only_default` is on. The `=` is required. |
 | `--timeout SECS` | Stop a statement after this many seconds. `0` means no limit. Default: `query_timeout_seconds`, 30. |
-| `--max-rows N` | Print at most N rows of each result. `0` means no limit. A `LIMIT` in the statement wins over it. Without this flag, [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) receives `LIMIT 100` (`default_limit`). |
+| `--max-rows N` | Print at most N rows of each result. `0` means no limit. A `LIMIT` at the end of the statement wins over it. Without this flag, [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) receives `LIMIT 100` (`default_limit`). |
 
 `--read-only` is a check in DBCrust. On some engines the database enforces it too: see [read-only limits](/dbcrust/ai-agents/quickstart/#read-only-limits).
 
@@ -78,7 +78,7 @@ A file with one of these names needs its scheme: `dbc sqlite://./config`.
 | `dbcrust secrets status` | Show where secrets are kept and what is saved. `-o json` for a program. |
 | `dbcrust secrets audit` | Look for passwords left in files. Exits 1 when it finds a serious one. `-o json` for a program. |
 | `dbcrust secrets migrate` | Move the passwords of DBCrust 0.x to the secret store. `--dry-run` shows the plan, `--yes` does not ask. |
-| `dbcrust secrets unlock` | Ask for the passphrase of the encrypted file and remember it until you log out. Needs a terminal. Exits 2 when nothing can be remembered |
+| `dbcrust secrets unlock` | Ask for the passphrase of the encrypted file and remember it until you log out. Needs a terminal. Exits 2 when nothing can be remembered, as on macOS and Windows |
 | `dbcrust secrets lock` | Forget that passphrase |
 | `dbcrust secrets delete ID` | Delete one secret, for example `ai:openai` or `conn:postgresql:alice@db:5432/shop`. `--yes` does not ask. |
 

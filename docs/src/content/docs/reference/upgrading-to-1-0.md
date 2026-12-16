@@ -5,7 +5,7 @@ description: What changes when you move from 0.x to DBCrust 1.0, who has to act,
 
 1.0 fixes places where 0.x printed something that looked right and was not. Most of the changes make a result more exact, and a few of them break a script that relied on the old output. This page lists them all. From 1.0 on, what [Stability](/dbcrust/reference/stability/) lists does not change in a 1.x release.
 
-Your config, saved sessions, saved queries and saved passwords are read as they are. You do not have to migrate anything. One exception: a SQLite session saved from a relative path written with three slashes ([SQLite](#sqlite)).
+Your config, saved sessions, saved queries and saved passwords are read as they are. You do not have to migrate anything.
 
 ## Who has to act first
 
@@ -16,7 +16,6 @@ Your config, saved sessions, saved queries and saved passwords are read as they 
 | check exit codes, or run several `-c` or `-f` in one call | [Exit codes and runs](#exit-codes-and-runs) |
 | use the Python package | [Python](#python) |
 | query MongoDB, ClickHouse or MySQL | [Engines](#engines) |
-| open a SQLite file as `sqlite:///shop.db` from its directory | [SQLite](#sqlite) |
 | call saved queries with arguments | [Saved queries](#saved-queries) |
 | use `\encryptpass` or `dbcrust.django.transaction()` | [Removed](#removed) |
 | use Django's `dbcrust_analyze` | [Django](#django) |
@@ -108,7 +107,7 @@ dbcrust ./app.db -o json --max-rows 100 -c "select n from big"      # 250 rows e
 
 With `-o jsonl` the last line is then `{"_truncated":true,"_row_count":100}`. A `LIMIT` you wrote is never truncation, and a result with exactly `--max-rows` rows and nothing behind them is `false`. If you used `row_count == max_rows` as "maybe more", read `truncated` instead.
 
-`--max-rows N` now bounds every result, a grouped query, a `WITH` and a DynamoDB `SELECT` included. A `LIMIT` in the statement still wins over it. The automatic limit also reaches MongoDB (`find`, `aggregate`, a bare collection name) and Elasticsearch (which follows its cursor, so `--max-rows 5000` returns 5000 rows). `--max-rows 0`, or larger than 9223372036854775807, means no limit: every row the engine returns is printed, and `row_count` is the number of rows printed.
+`--max-rows N` now bounds every result, a grouped query, a `WITH` and a DynamoDB `SELECT` included. A `LIMIT` at the end of the statement still wins over it; one inside a subquery or a `WITH` does not. The automatic limit also reaches MongoDB (`find`, `aggregate`, a bare collection name) and Elasticsearch (which follows its cursor, so `--max-rows 5000` returns 5000 rows). `--max-rows 0`, or larger than 9223372036854775807, means no limit: every row the engine returns is printed, and `row_count` is the number of rows printed.
 
 Some engines have a ceiling of their own that `--max-rows 0` does not lift, and a result cut there has `truncated` set: SQL Server and DuckDB stop at 100,000 rows, Redis and InfluxDB at 10,000, S3, DynamoDB and CloudWatch Logs at 1,000 (`max_rows`). Every result stops at 32 MiB of output, a result over files at 16 MiB (`datafusion_max_output_bytes`). For files, `--max-rows 0` also lifts the 10,000 rows of `datafusion_max_result_rows`, and cells are complete in machine formats: 0.x cut them at 2,048 characters. `-o csv` has no `truncated` field and prints a warning on standard error when rows were left out.
 
@@ -168,7 +167,7 @@ In every format, a backslash command that fails exits 1 (`\collections` on SQLit
 
 ### A mistyped path is not a PostgreSQL server
 
-`dbc data/shop` or `dbc ./notes.txt` is now an error about the file (exit 3). 0.x tried to connect to PostgreSQL. `localhost/shop` and `db.example.com/shop` are still PostgreSQL addresses.
+`dbc ./notes.txt` is now an error about the file (exit 3). 0.x tried to connect to PostgreSQL. `host/database`, as in `localhost/shop`, is still a PostgreSQL address.
 
 ## One connection per run
 
@@ -253,7 +252,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 ### SQLite
 
 - `sqlite://:memory:` and `sqlite:///:memory:` open an in-memory database. They named a file called `:memory:` or failed. The database lives as long as the run.
-- **Three slashes mean an absolute path.** `sqlite:///shop.db` is `/shop.db`, and a missing file is an error. 0.x then looked for `shop.db` in the current directory. Write `./shop.db` or `sqlite://./shop.db`, and save the session again if you made one from such a URL.
+- Four slashes, as in `sqlite:////srv/shop.db`, always mean an absolute path. With three, `sqlite:///shop.db` opens `/shop.db` if it exists and else `shop.db` in the current directory, as in 0.x.
 - Opening a file no longer switches it to the WAL journal mode. A file that 0.x opened stays in WAL until you run `PRAGMA journal_mode=DELETE`.
 - `--read-only` accepts only pragmas that read, and opens the file read-only. A refused pragma is exit 4. The same list applies to libSQL.
 - A statement you repeat after `ALTER TABLE` works. 0.x could fail on it.
@@ -261,7 +260,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 
 ### PostgreSQL
 
-- An unknown `sslmode` is an error; it was read as `prefer`. `sslrootcert` in the URL is used; it was ignored.
+- An unknown `sslmode` is an error; it was read as `prefer`. `sslrootcert` in the URL is used; it was ignored. `sslrootcert=system` means the CAs built into DBCrust.
 - `timetz` shows its offset (`12:34:56+02`). `inet` and `cidr` values with a prefix decode (they printed `?error?`). Arrays of any dimension decode, and so do arrays of enums, domains, composites, `citext` and network types. An array of another extension type, such as `ltree[]`, is an error that asks for `col::text`.
 - A statement you repeat after its table changed works. It failed with `cached plan must not change result type`.
 
@@ -286,7 +285,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 
 - **`\s <name>`** connects to that saved session (it only printed that the session existed). A failed switch keeps the old connection; a one-shot run stops with exit 3. Display toggles carry over, and the saved SSH tunnel travels with the session.
 - **Passwords:** a password lookup or prompt happens only when the server rejected the credentials. `connection refused` and `permission denied` no longer ask for a password.
-- **Saved passwords on Linux:** `dbcrust secrets unlock` now really unlocks the store for the login session. If the system has no kernel keyring, it says that nothing could be cached and exits 2.
+- **Saved passwords on Linux:** `dbcrust secrets unlock` now really unlocks the store for the login session. Where nothing can be cached (no kernel keyring, or the encrypted file on macOS and Windows), it says so and exits 2.
 - **SSH tunnels:** without a port in the tunnel, the `Port` of `~/.ssh/config` applies; 0.x always used 22. When several patterns match a host, the longest wins; the choice was random. A password in a tunnel is still ignored, now with a warning.
 - **Recent connections** keep the right path and options. 0.x could save a SQLite path twice, and a `;` CSV delimiter as `&`. Such entries do not repair themselves: clear them with `\rc`.
 - **Docker:** `percona` and `postgis` images are recognized, as MySQL and PostgreSQL.
@@ -309,8 +308,8 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 - `dbcrust_analyze --model-query` works with your models in scope; `--query` analyzes raw SQL; `--all-issues` lifts the cap of 10 for `--code-file` too. Both `--query` and `--model-query` **run** what you give them.
 - `dbcrust_analyze` exits non-zero when the query fails, the file is missing or does not parse, or a model name is ambiguous (use `get_model("app.Name")`). It used to print the error and exit 0.
 - The "add an index on sort columns:" advice names columns, or none for an expression sort. It used to suggest an index on nothing.
-- An N+1 report names a field only when the SQL does. 0.x printed `related_field`, and chose between `select_related` and `prefetch_related` by the number of queries.
-- The reported location is in your code, not in Django. A request with a critical problem never gets a grade better than C, and a plain loop is no longer reported as `inefficient_count`.
+- An N+1 report chooses between `select_related` and `prefetch_related` from the SQL, and describes both when it is not sure. 0.x chose by the number of queries, and printed the invented name `related_field`.
+- The reported location is the line of your code, whatever the name of its file, and not a line of Django. A request with a critical problem never gets a grade better than C, and a plain loop is no longer reported as `inefficient_count`.
 
 ## Known limits
 
@@ -341,5 +340,4 @@ These are not fixed in 1.0, and fixing one later is not a break.
 4. Split `-c` lists whose later statements must run after an earlier failure.
 5. In Python: drop `PostgresClient`, `transaction()` and `auto_commit=False`; catch `KeyError` from `row.get`; expect every row from a query (up to the engine's ceiling).
 6. Read your MongoDB and ClickHouse queries once: anything DBCrust could not run exactly is now an error, or returns different rows (`LIKE`, quoted numbers).
-7. Replace `sqlite:///shop.db` with `./shop.db` where you meant the current directory.
-8. Regenerate your shell completion script.
+7. Regenerate your shell completion script.

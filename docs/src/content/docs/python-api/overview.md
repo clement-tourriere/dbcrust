@@ -34,7 +34,7 @@ You get every row: the `LIMIT 100` of the command line does not apply. Some engi
 
 `quick_script(url, sql)` runs several statements separated by `;`. It returns the number of rows they returned, `0` for an insert or DDL.
 
-Three slashes make a path absolute: `sqlite:///srv/data/shop.db`.
+For an absolute path, write four slashes: `sqlite:////srv/data/shop.db`.
 
 ## Keep a connection open
 

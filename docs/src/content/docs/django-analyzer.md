@@ -37,7 +37,7 @@ To watch every request of your site, use [the middleware](/dbcrust/django/middle
 
 ## Choose the fix yourself
 
-The analyzer finds the repeated query reliably, and shows a line of your code that led to it. It is less sure of the remedy: when it cannot tell which field the loop reads, it describes both cases and leaves the name to you.
+The analyzer finds the repeated query reliably, and shows the line of your code that sent it. It is less sure of the remedy: it suggests `select_related` or `prefetch_related` from the SQL, describes both when it cannot tell, and leaves the name of the field to you.
 
 | The loop reads | Use |
 |---|---|

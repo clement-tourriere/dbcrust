@@ -22,7 +22,7 @@ Use a direct target only with permission. This example creates a temporary datab
 A direct command runs with the caller's access. Use a restricted database role. The read-only guard can refuse additional statements in later releases.
 
 - `\dt` lists tables, `\d orders` describes one, and `\ddl` prints the schema as compact text. Give them to `-c` in single quotes.
-- A plain `SELECT` without `LIMIT` is cut at 100 rows. `--max-rows N` bounds every result to N rows, unless the statement has its own `LIMIT`, and `--max-rows 0` removes the limit.
+- A plain `SELECT` without `LIMIT` is cut at 100 rows. `--max-rows N` bounds every result to N rows, unless the statement ends with its own `LIMIT`, and `--max-rows 0` removes the limit.
 - A run stops at the first `-c` or `-f` that fails. All of them share one connection.
 
 ## Parsing

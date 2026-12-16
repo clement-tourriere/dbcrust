@@ -43,7 +43,7 @@ The URL takes `sslmode` and `sslrootcert`, the path of a certificate authority (
 
 Use `verify-full` across a network you do not control. Any other value is an error.
 
-DBCrust trusts the public CAs built into it. It does not read the CAs installed on your system. For a private CA, name its file:
+DBCrust trusts the public CAs built into it, and `sslrootcert=system` means these too. It does not read the CAs installed on your system. For a private CA, name its file:
 
 ```bash
 dbc "postgres://alice@db.example.com/shop?sslmode=verify-full&sslrootcert=/etc/ssl/company-ca.pem"

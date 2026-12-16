@@ -48,7 +48,7 @@ In the file, every secret is encrypted with AES-256-GCM. The key comes from your
 
 DBCrust asks for the passphrase the first time it saves a secret. Afterwards it asks once for each login session, and keeps the key in the kernel's session keyring until you log out.
 
-Some containers and services have no kernel keyring. Nothing can be remembered there: `dbcrust secrets unlock` says that nothing could be cached (exit code 2), and DBCrust asks each time. For a script, use `.pgpass`, `.my.cnf` or [a password command](/dbcrust/guides/sessions/#get-the-password-from-a-command).
+Some containers and services have no kernel keyring. Nothing can be remembered there: `dbcrust secrets unlock` says that nothing could be cached (exit code 2), and DBCrust asks each time. For a script, use `.pgpass`, `.my.cnf` or [a password command](/dbcrust/guides/sessions/#get-the-password-from-a-command). It is the same if you choose the encrypted file on macOS or Windows.
 
 Scripts, `--no-input` and the desktop app never ask. They fail with `secret storage is locked`. Run this in a terminal first:
 

@@ -19,18 +19,18 @@ In your shell:
 
 ```bash
 dbc ./shop.db                    # a path
-dbc sqlite:///srv/data/shop.db   # an absolute path has three slashes
-dbc sqlite://./shop.db           # a relative path starts with a dot
+dbc sqlite:////srv/data/shop.db  # four slashes: an absolute path
+dbc sqlite://./shop.db           # a dot: a relative path
 dbc sqlite://:memory:            # an empty database that ends with the run
 ```
 
-The file must exist: a wrong path is an error (exit code 3), not a new database. To start a new database, create the file first:
+The file must exist: a wrong path is an error (exit code 3), not a new database. With three slashes, `sqlite:///shop.db` opens `/shop.db` if it exists, and else `shop.db` in the current directory. To start a new database, create the file first:
 
 ```bash
 touch shop.db && dbc ./shop.db
 ```
 
-Opening a file does not change it: its journal mode stays what it was. Without `--read-only`, DBCrust turns foreign keys on and sets `synchronous=NORMAL`, for its own session only.
+Opening a file does not change it: its journal mode stays what it was. Without `--read-only`, DBCrust turns foreign keys on, and sets `synchronous=NORMAL` if the file is in WAL mode, for its own session only.
 
 ## Run queries
 
