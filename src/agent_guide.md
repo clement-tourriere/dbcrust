@@ -85,9 +85,16 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   ClickHouse. Use `json` or `jsonl` when it matters.)
 - A value the table view decorates (JSON, arrays, vectors, GeoJSON,
   MongoDB documents) arrives whole and undecorated in `json`, `jsonl`, `csv`
-  and Python: JSON as compact JSON text, a MongoDB date as RFC 3339
-  (`2024-05-06T07:08:09.123Z`), an ObjectId as `{"$oid":"…"}`, an array or
-  document as JSON text, a pgvector as a JSON array. A table never changes.
+  and Python. An engine with its own array syntax keeps the server's own text
+  form, complete, so the server can read it back: PostgreSQL `{a,"b,c"}`,
+  ClickHouse `['a','b,c']` (a tuple `('a',1)`, a map `{'k':'v'}`), a pgvector
+  `[1,2,3]`. JSON documents and engines without an array syntax give JSON
+  text: MySQL JSON as compact JSON; a MongoDB array or document as MongoDB
+  Extended JSON (`{"$date":"…"}`, `{"$oid":"…"}` and
+  `{"$binary":{"base64":"…","subType":"00"}}` inside a document). A MongoDB
+  value on its own in a cell is plain: a date is RFC 3339
+  (`2024-05-06T07:08:09.123Z`), an ObjectId its hex (`65a1b2c3d4e5f60718293a4b`),
+  a binary Extended JSON. A table never changes.
 - A SELECT that finds no row still prints its columns:
   `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}` (`csv`: the
   header line, `jsonl`: nothing). A statement with no result set (DDL, INSERT,
@@ -123,9 +130,12 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   are rows under `-o json|jsonl|csv`.
 - Several `-c`/`-f` are one session on one connection: `-c BEGIN -c "INSERT …"
   -c ROLLBACK` really rolls back (SQLite, MySQL, PostgreSQL, Redshift, SQL
-  Server). The run stops at the first failing source (exit 1/3/4/124); a
-  timeout or Ctrl-C that costs the connection while a transaction is open
-  refuses the next statement instead of letting it autocommit.
+  Server). The run stops at the first failing source (exit 1/3/4/124). If
+  the connection is lost while a transaction is open (a timeout or Ctrl-C that
+  costs it, the server dropping it, `SET autocommit=0` counts as open) the next
+  statement is refused instead of being run in autocommit; `COMMIT` on a lost
+  connection is an error, never a success. MySQL gives up connecting or
+  reconnecting after 10 s (exit 3).
 
 ## Exit codes
 
@@ -161,9 +171,12 @@ trustworthy output — treat it as failed.
   and Elasticsearch dbcrust gives up exactly at the limit (MySQL then sends
   `KILL QUERY`; Elasticsearch may keep running it) and a write may still commit.
 - `--max-rows N` — auto-LIMIT appended to top-level SELECTs and applied to
-  MongoDB `find`/`aggregate` (0 disables; default 100); a statement whose tail
-  takes no LIMIT (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `FORMAT`/`SETTINGS`)
-  is cut on the rows instead. `truncated:true` in `-o json|jsonl` says rows were
+  MongoDB `find`, `aggregate` (a final `$limit` stage, not on a `$out`/`$merge`
+  pipeline) and a bare collection name (0 disables, as does any value past
+  9223372036854775807; default 100); a statement whose tail takes no LIMIT
+  (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `SETTINGS`) is cut on the rows
+  instead. A ClickHouse statement with its own `FORMAT` is refused: remove it
+  and pick the output with `-o`. `truncated:true` in `-o json|jsonl` says rows were
   cut. The one extra row it fetches to know can have side effects
   (`nextval()`).
 - `--no-input` — never open an interactive prompt; fail fast with a hint
