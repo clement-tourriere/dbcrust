@@ -249,6 +249,10 @@ jobs:
       # Fails on a backslash command, a flag or a config key in the docs that the code does not have
       - name: docs drift check
         run: python3 .github/scripts/check_docs_drift.py
+      # The checker's own tests: a hole in it would let drift through silently
+      - name: docs drift check tests
+        working-directory: .github/scripts
+        run: python3 -m unittest test_check_docs_drift
       - uses: oven-sh/setup-bun@v2
       - name: Install dependencies
         working-directory: docs

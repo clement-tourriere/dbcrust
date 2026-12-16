@@ -19,6 +19,14 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\d [table]` | Describe table or list all tables | `\d users` |
 | `\ddl [table ...]` | Dump compact schema DDL (all tables by default, capped at 100) | `\ddl users orders` |
 | `\c <database>` | Connect to database | `\c production` |
+| `\du` | List database users and roles (PostgreSQL, MySQL; SQLite has no user accounts and answers with an error) | `\du` |
+| `\di` | List indexes of the current database | `\di` |
+| `\dp` | List SQLite pragmas and their values | `\dp` |
+| `\sv` | Interactive schema viewer (full-screen TUI; needs a terminal, not available in one-shot runs) | `\sv` |
+| `\ps` | Show the connection status (detailed pool statistics no longer exist) | `\ps` |
+| `\pgpass` | Show where the `.pgpass` file is and whether it exists | `\pgpass` |
+| `\myconf` | Show the `.my.cnf` file in use, if any | `\myconf` |
+| `\docker` | List running Docker containers that hold a database (builds with the `docker` feature) | `\docker` |
 | `\config` | Interactive configuration menu (TTY) | `\config` |
 | `\config show` | Read-only configuration summary | `\config show` |
 | `\config get [key]` | Print one value, or all keys | `\config get logging.level` |
@@ -39,6 +47,18 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\clrcs` | Clear saved column selections | `\clrcs` |
 | `\resetview` | Reset all view settings | `\resetview` |
 | `\serverinfo` | Toggle server info display | `\serverinfo` |
+| `\er <query>` | Run `EXPLAIN` on a query and print the raw plan | `\er select * from users` |
+| `\ef <query>` | Run `EXPLAIN` on a query and print the formatted, analysed plan | `\ef select * from users` |
+| `\ex <query> <file>` | Run `EXPLAIN` on a query and write the formatted plan to a file (the last word is the file name) | `\ex select * from users plan.txt` |
+| `\cd [mode]` | Show or set how complex values are displayed: `full`, `truncated`, `summary` or `viz` | `\cd summary` |
+| `\cdj` | Toggle pretty printing of JSON values | `\cdj` |
+| `\vd [mode]` | Show or set how vectors are displayed: `full`, `truncated`, `summary` or `viz` | `\vd viz` |
+| `\vdc` | Show the vector display settings | `\vdc` |
+| `\vs` | Toggle vector statistics | `\vs` |
+| `\pager` | Toggle the pager for long output | `\pager` |
+| `\banner` | Toggle the startup banner | `\banner` |
+| `\a` | Toggle autocomplete | `\a` |
+| `\setmulti <text>` | Set the prompt indicator for continuation lines (takes effect at the next start) | `\setmulti ->` |
 
 
 **File Operations**
@@ -71,6 +91,7 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\sd <name>` | Delete saved session | `\sd oldprod` |
 | `\r` | List recent connections | `\r` |
 | `\rc` | Clear recent connections | `\rc` |
+| `\hc [session_hash]` | Clear the command history of the current session, or of the session with that hash | `\hc` |
 
 
 **Vault Management**
