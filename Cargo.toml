@@ -182,7 +182,7 @@ python = ["pyo3", "pyo3/macros"]
 
 [profile.release]
 opt-level = "z"      # Optimize for size instead of speed
-lto = "thin"         # Thin LTO: good balance of compile time and optimization
+lto = "fat"          # Fat LTO: smaller release binaries (~20% smaller than thin; use fast-release locally)
 codegen-units = 1    # Single codegen unit for better optimization
 strip = "symbols"    # Strip all symbols from binary
 panic = "abort"      # Abort on panic for smaller binary size

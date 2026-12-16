@@ -137,7 +137,7 @@ should_implement_trait = "allow"
 # the root workspace's, so the app is built the way it was before the split.
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"

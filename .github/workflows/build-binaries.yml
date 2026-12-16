@@ -159,6 +159,13 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: "Use thin LTO in the 32-bit container"
+        # `i686-unknown-linux-gnu` runs inside `manylinux2014_i686` where
+        # rustc is a 32-bit process and fat LTO can exhaust address space.
+        # PyO3/maturin-action forwards all `CARGO_*` env vars into Docker.
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
+
       - name: "Build wheels"
         uses: PyO3/maturin-action@v1
         with:
