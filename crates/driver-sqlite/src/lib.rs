@@ -638,17 +638,11 @@ impl SqliteClient {
         } else {
             // Resolve the path properly
 
-            if file_path.starts_with('/') && std::path::Path::new(file_path).exists() {
-                // Absolute Unix path that exists
+            if file_path.starts_with('/') {
+                // An absolute path is absolute: a missing file is an error
+                // that names it, never a file of the same name below the
+                // current directory
                 format!("sqlite://{file_path}")
-            } else if file_path.starts_with('/') {
-                // Path from URL like /test_data/test_sample.db - treat as relative
-                let relative_path = file_path.trim_start_matches('/');
-                let current_dir = std::env::current_dir().map_err(|e| {
-                    DatabaseError::ConnectionError(format!("Could not get current directory: {e}"))
-                })?;
-                let full_path = current_dir.join(relative_path);
-                format!("sqlite://{}", full_path.to_string_lossy())
             } else {
                 // Relative path or Windows path
                 let current_dir = std::env::current_dir().map_err(|e| {
@@ -814,12 +808,9 @@ impl SqliteClient {
     async fn apply_sqlite_optimizations(pool: &SqlitePool) -> Result<(), DatabaseError> {
         debug!("[SqliteClient] Applying SQLite optimizations");
 
-        // Enable WAL mode for better concurrency
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(pool)
-            .await
-            .map_err(db_err)?;
-
+        // The journal mode is the file's own: opening a database must not
+        // convert it (WAL adds -wal/-shm files and cannot be undone on a
+        // read-only medium), so it is never set here.
         // Set synchronous mode for better performance while maintaining safety
         sqlx::query("PRAGMA synchronous = NORMAL")
             .execute(pool)
@@ -1579,6 +1570,39 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// Opening a file does not convert it: a rollback-journal database stays
+    /// one (no `-wal`/`-shm` files, `journal_mode` unchanged).
+    #[tokio::test]
+    async fn opening_a_file_keeps_its_journal_mode() {
+        let (dir, file) = temp_database("journal");
+        // an empty file is a valid empty database in rollback-journal mode
+        let client = client_for(&file).await;
+        let rows = client.execute_query("PRAGMA journal_mode").await.unwrap();
+        assert_eq!(rows[1][0], "delete");
+        drop(client);
+        assert!(!dir.join("journal.db-wal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absolute path is absolute: a missing file is an error, even when a
+    /// file of the same name exists below the current directory.
+    #[tokio::test]
+    async fn a_missing_absolute_path_is_not_retried_relative_to_the_current_directory() {
+        let (dir, file) = temp_database("absolute");
+        let name = format!("dbcrust_missing_abs_{}.db", std::process::id());
+        let cwd_copy = std::env::current_dir().unwrap().join(&name);
+        std::fs::copy(&file, &cwd_copy).unwrap();
+        let result = SqliteClient::new(ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(format!("/{name}")),
+            ..Default::default()
+        })
+        .await;
+        let _ = std::fs::remove_file(&cwd_copy);
+        assert!(result.is_err(), "opened a file it should not have found");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Round 4, item 1: the same statement text must mean what it says now,

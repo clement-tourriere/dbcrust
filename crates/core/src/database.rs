@@ -1332,6 +1332,20 @@ fn parse_s3_url(url: &Url, mut info: ConnectionInfo) -> Result<ConnectionInfo, D
     Ok(info)
 }
 
+/// `scheme://./x.db`, `scheme://../x.db`, `scheme:///./x.db` and
+/// `scheme:///../x.db`: the relative path exactly as typed (query and fragment
+/// cut off, still percent-encoded). The `url` crate removes the dot segments,
+/// which turns a relative path into an absolute one.
+fn relative_path_as_typed(url_str: &str) -> Option<String> {
+    let rest = &url_str[url_str.find("://")? + 3..];
+    let rest = rest.strip_prefix('/').filter(|r| r.starts_with('.')).unwrap_or(rest);
+    if !(rest.starts_with("./") || rest.starts_with("../")) {
+        return None;
+    }
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
 /// The in-memory DuckDB database spelled as a path.
 pub const DUCKDB_MEMORY_PATH: &str = ":memory:";
 
@@ -2626,7 +2640,13 @@ impl ConnectionInfo {
             // sqlite:///./relative/path -> ./relative/path (relative)
             // sqlite:///relative/path -> relative/path (relative if starts with single slash)
 
-            let file_path = if path.starts_with("/./") {
+            // The `url` crate resolves `.` and `..` segments, so `./shop.db`
+            // and `../shop.db` would arrive as `/shop.db`: a relative path is
+            // read from the text as typed
+            let raw_relative = relative_path_as_typed(url_str);
+            let file_path = if let Some(raw) = raw_relative {
+                raw
+            } else if path.starts_with("/./") {
                 // sqlite:///./relative/path -> ./relative/path
                 path[1..].to_string()
             } else if path.starts_with("./") {
@@ -5544,6 +5564,22 @@ mod tests {
     #[case("sqlite:///var/memory.db", "/var/memory.db")]
     #[case("sqlite:///tmp/:memory:", "/tmp/:memory:")]
     fn test_sqlite_file_urls_are_not_memory(#[case] url: &str, #[case] path: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some(path));
+    }
+
+    /// `./x.db` and `../x.db` stay relative (the `url` crate would drop the dot
+    /// segments and leave `/x.db`); a single or quadruple slash stays absolute.
+    #[rstest]
+    #[case("sqlite://./shop.db", "./shop.db")]
+    #[case("sqlite:///./shop.db", "./shop.db")]
+    #[case("sqlite://../up/shop.db", "../up/shop.db")]
+    #[case("sqlite:///../shop.db", "../shop.db")]
+    #[case("sqlite://./a%20b.db?mode=ro", "./a b.db")]
+    #[case("sqlite:////abs/shop.db", "/abs/shop.db")]
+    #[case("sqlite:///abs/shop.db", "/abs/shop.db")]
+    #[case("sqlite:///.hidden/shop.db", "/.hidden/shop.db")]
+    fn test_sqlite_relative_paths_stay_relative(#[case] url: &str, #[case] path: &str) {
         let info = ConnectionInfo::parse_url(url).unwrap();
         assert_eq!(info.file_path.as_deref(), Some(path));
     }

@@ -3639,13 +3639,40 @@ impl Config {
 
         // Make the relative path absolute based on current directory
         let current_dir = std::env::current_dir()?;
-        let absolute_path = current_dir.join(path);
+        // (`components` drops the `.` segments: `/cwd/./x.db` is `/cwd/x.db`)
+        let absolute_path: std::path::PathBuf = current_dir.join(path).components().collect();
 
         // Try to canonicalize, fall back to the absolute path if that fails (e.g., file doesn't exist)
         match absolute_path.canonicalize() {
             Ok(canonical) => Ok(canonical.to_string_lossy().to_string()),
             Err(_) => Ok(absolute_path.to_string_lossy().to_string()),
         }
+    }
+
+    /// A SQLite URL as stored in the recent list: always the absolute path
+    /// (`sqlite:////abs/x.db`). `sqlite:///abs/x.db` is already absolute (it
+    /// used to be joined to the current directory a second time), `./x.db` and
+    /// `../x.db` are resolved against it, anything else (`:memory:`, other
+    /// schemes) is kept as typed.
+    fn normalize_sqlite_recent_url(connection_url: String) -> Result<String, Box<dyn Error>> {
+        let Some(rest) = connection_url.strip_prefix("sqlite://") else {
+            return Ok(connection_url);
+        };
+        let relative = if rest.starts_with("./") || rest.starts_with("../") {
+            Some(rest)
+        } else {
+            rest.strip_prefix('/')
+                .filter(|r| r.starts_with("./") || r.starts_with("../"))
+        };
+        if let Some(relative) = relative {
+            let path = relative.split(['?', '#']).next().unwrap_or(relative);
+            return Ok(format!("sqlite:///{}", Self::normalize_sqlite_path(path)?));
+        }
+        if rest.starts_with('/') && !rest.starts_with("//") && rest != "/:memory:" {
+            // sqlite:///abs/x.db -> sqlite:////abs/x.db
+            return Ok(format!("sqlite:///{rest}"));
+        }
+        Ok(connection_url)
     }
 
     // Helper function to generate display name from connection URL
@@ -3729,17 +3756,9 @@ impl Config {
         success: bool,
     ) -> Result<(), Box<dyn Error>> {
         // Normalize SQLite URLs to use absolute paths
-        let normalized_url = if database_type.is_file_based()
-            && connection_url.starts_with("sqlite:///")
-            && !connection_url.starts_with("sqlite:////")
-        {
-            // sqlite:///path (3 slashes) = relative path that needs normalization
-            let relative_path = connection_url.strip_prefix("sqlite:///").unwrap_or("");
-            let normalized_path = Self::normalize_sqlite_path(relative_path)?;
-            format!("sqlite:///{normalized_path}")
+        let normalized_url = if database_type.is_file_based() {
+            Self::normalize_sqlite_recent_url(connection_url)?
         } else {
-            // sqlite:////path (4 slashes) = absolute path, keep as is
-            // or non-SQLite URLs, keep as is
             connection_url
         };
 
@@ -3785,17 +3804,9 @@ impl Config {
         success: bool,
     ) -> Result<(), Box<dyn Error>> {
         // Normalize SQLite URLs to use absolute paths
-        let normalized_url = if database_type.is_file_based()
-            && connection_url.starts_with("sqlite:///")
-            && !connection_url.starts_with("sqlite:////")
-        {
-            // sqlite:///path (3 slashes) = relative path that needs normalization
-            let relative_path = connection_url.strip_prefix("sqlite:///").unwrap_or("");
-            let normalized_path = Self::normalize_sqlite_path(relative_path)?;
-            format!("sqlite:///{normalized_path}")
+        let normalized_url = if database_type.is_file_based() {
+            Self::normalize_sqlite_recent_url(connection_url)?
         } else {
-            // sqlite:////path (4 slashes) = absolute path, keep as is
-            // or non-SQLite URLs, keep as is
             connection_url
         };
 
@@ -6405,7 +6416,8 @@ mod tests {
         );
         assert!(result.is_ok());
 
-        // Test the problematic case from the user's report: sqlite:///test_data/test_sample.db (3 slashes = relative)
+        // sqlite:///test_data/test_sample.db is the absolute path /test_data/...
+        // (it used to be joined to the current directory a second time)
         let result = config.add_recent_connection_auto_display(
             "sqlite:///test_data/test_sample.db".to_string(),
             DatabaseType::SQLite,
@@ -6413,7 +6425,20 @@ mod tests {
         );
         assert!(result.is_ok());
 
-        // Test absolute path case: sqlite:////absolute/path (4 slashes = absolute, should be kept as is)
+        // `./x.db` and `../x.db` are stored as the absolute path they name
+        for relative in ["sqlite://./here_test.db", "sqlite:///../dotdot_test.db"] {
+            assert!(
+                config
+                    .add_recent_connection_auto_display(
+                        relative.to_string(),
+                        DatabaseType::SQLite,
+                        true
+                    )
+                    .is_ok()
+            );
+        }
+
+        // Absolute path case: sqlite:////absolute/path (4 slashes, kept as is)
         let result = config.add_recent_connection_auto_display(
             "sqlite:////tmp/absolute_test.db".to_string(),
             DatabaseType::SQLite,
@@ -6422,36 +6447,29 @@ mod tests {
         assert!(result.is_ok());
 
         let recent = config.get_recent_connections();
+        let url_of = |needle: &str| {
+            recent
+                .iter()
+                .find(|r| r.database_type == DatabaseType::SQLite && r.connection_url.contains(needle))
+                .unwrap()
+                .connection_url
+                .clone()
+        };
 
-        // Find the sqlite:///test_data/test_sample.db connection (3 slashes = relative, should be normalized to 4 slashes)
-        let sqlite_relative = recent
-            .iter()
-            .find(|r| {
-                r.database_type == DatabaseType::SQLite
-                    && r.connection_url.contains("test_sample.db")
-            })
-            .unwrap();
-        assert!(sqlite_relative.connection_url.starts_with("sqlite:///"));
-        // Should be normalized to absolute path with 4 slashes total: sqlite:////absolute/path
-        let path_part = sqlite_relative
-            .connection_url
-            .strip_prefix("sqlite://")
-            .unwrap();
-        assert!(path_part.starts_with("//")); // This indicates 4 slashes total
-        assert!(path_part.ends_with("test_data/test_sample.db"));
-
-        // Find the sqlite:////tmp/absolute_test.db connection (4 slashes = absolute, should be unchanged)
-        let sqlite_absolute = recent
-            .iter()
-            .find(|r| {
-                r.database_type == DatabaseType::SQLite
-                    && r.connection_url.contains("absolute_test.db")
-            })
-            .unwrap();
         assert_eq!(
-            sqlite_absolute.connection_url,
-            "sqlite:////tmp/absolute_test.db"
-        ); // Should be unchanged
+            url_of("test_sample.db"),
+            "sqlite:////test_data/test_sample.db"
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            url_of("here_test.db"),
+            format!("sqlite:///{}/here_test.db", cwd.display())
+        );
+        assert_eq!(
+            url_of("dotdot_test.db"),
+            format!("sqlite:///{}/../dotdot_test.db", cwd.display())
+        );
+        assert_eq!(url_of("absolute_test.db"), "sqlite:////tmp/absolute_test.db");
 
         // Test that non-SQLite databases are not affected
         let postgres_connection_info = ConnectionInfo {
