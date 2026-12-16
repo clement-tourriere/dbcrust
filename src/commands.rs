@@ -1537,6 +1537,12 @@ impl CommandExecutor for Command {
 
             Command::ToggleExplainMode => {
                 let mut db = database.lock().unwrap();
+                if !db.is_explain_mode() && !db.supports_explain() {
+                    return Ok(CommandResult::Error(format!(
+                        "{} has no query plans: explain mode stays off",
+                        db.get_database_type()
+                    )));
+                }
                 db.toggle_explain_mode();
                 let status = if db.is_explain_mode() { "on" } else { "off" };
                 Ok(CommandResult::Output(format!("Explain mode is {status}.")))

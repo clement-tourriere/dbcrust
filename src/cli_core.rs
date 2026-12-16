@@ -3817,6 +3817,29 @@ mod tests {
         assert_eq!(rows.data[1][0], "1");
     }
 
+    /// `\e` is refused where the engine has no plans (MongoDB), and a saved
+    /// `explain_mode_default` does not break that engine's queries. Needs a
+    /// MongoDB server: `MONGODB_URL` (skipped without it).
+    #[tokio::test]
+    async fn test_explain_mode_is_refused_where_there_are_no_plans() {
+        let Ok(url) = std::env::var("MONGODB_URL") else {
+            return;
+        };
+        let mut core = CliCore::new();
+        let args = one_shot_args(&url, vec!["\\e".into()]);
+        core.handle_database_connection(&args).await.unwrap();
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 1);
+        let out = core.captured.lock().unwrap().take().unwrap();
+        let text = out.stderr.join("\n");
+        assert!(text.contains("has no query plans"), "{text}");
+        let db = core.database.as_mut().unwrap();
+        assert!(!db.is_explain_mode());
+        // even with the mode forced on, a query is run, not explained
+        db.toggle_explain_mode();
+        assert!(db.execute_query_with_info("db.stats()").await.is_ok());
+    }
+
     /// Run `commands` against a fresh SQLite file holding `t` (NULL, an empty
     /// string, the text `NULL` and the text `\N`) in the given output format;
     /// returns what the run wrote.

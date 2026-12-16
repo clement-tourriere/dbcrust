@@ -1468,7 +1468,7 @@ impl Database {
     /// be explained and is not a read is refused; reads (`SHOW`, `PRAGMA`,
     /// engine commands) run as they are.
     fn refuse_unexplainable_write(&self, query: &str) -> std::result::Result<(), Box<dyn StdError>> {
-        if self.explain_mode
+        if self.explain_active()
             && !is_query_explainable(query)
             && self.check_read_only_query(query).is_err()
         {
@@ -1623,7 +1623,7 @@ impl Database {
         }
 
         self.refuse_unexplainable_write(query)?;
-        if self.explain_mode && is_query_explainable(query) {
+        if self.explain_active() && is_query_explainable(query) {
             let results = self.execute_explain_query(query).await?;
             return Ok(dbcrust_core::database::StructuredQueryResult::from_display_rows(results));
         }
@@ -1745,7 +1745,7 @@ impl Database {
 
         // Check if we should EXPLAIN this query (applies to all database types)
         self.refuse_unexplainable_write(query)?;
-        if self.explain_mode && is_query_explainable(query) {
+        if self.explain_active() && is_query_explainable(query) {
             debug!("EXPLAIN mode is enabled, executing EXPLAIN query");
 
             // Check if TUI mode is enabled (PostgreSQL only for now) and the
@@ -2203,6 +2203,20 @@ impl Database {
 
     pub fn is_explain_mode(&self) -> bool {
         self.explain_mode
+    }
+
+    /// Whether the engine has a plan to show (`\e` is refused where it has
+    /// none: every query would fail in explain mode).
+    pub fn supports_explain(&self) -> bool {
+        self.database_client
+            .as_ref()
+            .is_none_or(|client| client.get_metadata_provider().supports_explain())
+    }
+
+    /// Explain mode as it acts: on, and the engine can explain (the saved
+    /// `explain_mode_default` may be on for an engine that cannot).
+    fn explain_active(&self) -> bool {
+        self.explain_mode && self.supports_explain()
     }
 
     pub fn toggle_explain_mode(&mut self) -> bool {
