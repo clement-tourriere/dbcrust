@@ -1287,7 +1287,6 @@ impl Database {
                         &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     )
                     .await
-                    .map_err(|e| format!("Error executing MongoDB find: {e}").into())
                 }
                 _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
@@ -1320,7 +1319,6 @@ impl Database {
                         &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     )
                     .await
-                    .map_err(|e| format!("Error executing MongoDB aggregation: {e}").into())
                 }
                 _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }

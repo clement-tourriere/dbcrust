@@ -1811,73 +1811,83 @@ impl CliCore {
     async fn handle_command_mode(&mut self, args: &Args) -> Result<i32, CliError> {
         let mut exit_code = 0;
         'sources: for source in args.one_shot_sources() {
-            match source {
+            // The run stops at the first failure (with exactly one error
+            // object, whichever source failed): a later -c/-f must not run
+            // after an earlier one failed, on a session that may be in doubt
+            let code = match source {
                 crate::cli::OneShotSource::Command(command) => {
                     let command_trimmed = command.trim();
 
                     if command_trimmed.starts_with('\\') {
                         // Handle backslash commands
                         match self.execute_backslash_command(command_trimmed).await? {
-                            CommandModeOutcome::Success => {}
-                            CommandModeOutcome::Failed => exit_code = exit_code.max(1),
+                            CommandModeOutcome::Success => 0,
+                            CommandModeOutcome::Failed => 1,
+                            CommandModeOutcome::Timeout => EXIT_TIMEOUT,
+                            CommandModeOutcome::ReadOnlyViolation => 4,
                             // \q is a clean stop, not an error
                             CommandModeOutcome::Exit => break 'sources,
                             // A failed `\s <name>`: exit code 3 (connection),
                             // nothing may run on the wrong database
-                            CommandModeOutcome::Stop => {
-                                exit_code = exit_code.max(3);
-                                break 'sources;
-                            }
+                            CommandModeOutcome::Stop => 3,
                         }
                     } else if let Some((name, query_args)) =
                         self.resolve_named_query_for_command_mode(command_trimmed)
                     {
                         // Execute named query
-                        if self
+                        match self
                             .execute_named_query_command_mode(name, query_args)
                             .await?
-                            == CommandModeOutcome::Failed
                         {
-                            exit_code = exit_code.max(1);
+                            CommandModeOutcome::Success => 0,
+                            CommandModeOutcome::Failed => 1,
+                            CommandModeOutcome::Timeout => EXIT_TIMEOUT,
+                            CommandModeOutcome::ReadOnlyViolation => 4,
+                            CommandModeOutcome::Exit => break 'sources,
+                            CommandModeOutcome::Stop => 3,
                         }
                     } else {
-                        match self.execute_sql_batch(command_trimmed).await? {
-                            SqlBatchOutcome::Completed => {}
-                            SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
-                            SqlBatchOutcome::Timeout => exit_code = exit_code.max(EXIT_TIMEOUT),
-                            SqlBatchOutcome::ReadOnlyViolation => {
-                                exit_code = 4;
-                                break 'sources;
-                            }
-                            // User-initiated abort: stop without an error
-                            SqlBatchOutcome::Aborted => break 'sources,
+                        match self.sql_source_code(command_trimmed).await? {
+                            Some(code) => code,
+                            None => break 'sources,
                         }
                     }
                 }
                 crate::cli::OneShotSource::File(path) => match std::fs::read_to_string(&path) {
-                    Ok(script) => match self.execute_sql_batch(&script).await? {
-                        SqlBatchOutcome::Completed => {}
-                        SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
-                        SqlBatchOutcome::Timeout => exit_code = exit_code.max(EXIT_TIMEOUT),
-                        SqlBatchOutcome::ReadOnlyViolation => {
-                            exit_code = 4;
-                            break 'sources;
-                        }
-                        SqlBatchOutcome::Aborted => break 'sources,
+                    Ok(script) => match self.sql_source_code(&script).await? {
+                        Some(code) => code,
+                        None => break 'sources,
                     },
                     Err(e) => {
                         self.emit_one_shot_error(
                             "file_error",
                             &format!("Error reading SQL file '{path}': {e}"),
                         );
-                        exit_code = exit_code.max(1);
-                        break 'sources;
+                        1
                     }
                 },
+            };
+            if code != 0 {
+                exit_code = code;
+                break 'sources;
             }
         }
 
         Ok(exit_code)
+    }
+
+    /// Run a SQL source (`-c` text or a `-f` file) and say how it ended as an
+    /// exit code; `None` is a user-initiated abort (`Column selection aborted`),
+    /// which stops the run without an error.
+    async fn sql_source_code(&mut self, sql: &str) -> Result<Option<i32>, CliError> {
+        Ok(Some(match self.execute_sql_batch(sql).await? {
+            SqlBatchOutcome::Completed => 0,
+            SqlBatchOutcome::Failed => 1,
+            SqlBatchOutcome::Timeout => EXIT_TIMEOUT,
+            SqlBatchOutcome::ReadOnlyViolation => 4,
+            // user-initiated: stop the run, without an error
+            SqlBatchOutcome::Aborted => return Ok(None),
+        }))
     }
 
     /// Execute a piped-stdin script (psql-style `dbcrust <url> < file.sql`).
@@ -2049,6 +2059,14 @@ impl CliCore {
             Ok(CommandResult::Error(error)) => {
                 self.emit_one_shot_error("command_error", &format!("Named query error: {error}"));
                 CommandModeOutcome::Failed
+            }
+            Ok(CommandResult::Timeout(error)) => {
+                self.emit_one_shot_error("timeout", &error);
+                CommandModeOutcome::Timeout
+            }
+            Ok(CommandResult::ReadOnlyViolation(error)) => {
+                self.emit_one_shot_error("read_only_violation", &error);
+                CommandModeOutcome::ReadOnlyViolation
             }
             Err(e) => {
                 self.emit_one_shot_error(
@@ -2237,6 +2255,14 @@ impl CliCore {
             Ok(CommandResult::Output(output)) => {
                 self.emit_command_output(&output, prints_data);
                 CommandModeOutcome::Success
+            }
+            Ok(CommandResult::Timeout(error)) => {
+                self.emit_one_shot_error("timeout", &error);
+                CommandModeOutcome::Timeout
+            }
+            Ok(CommandResult::ReadOnlyViolation(error)) => {
+                self.emit_one_shot_error("read_only_violation", &error);
+                CommandModeOutcome::ReadOnlyViolation
             }
             Ok(CommandResult::Error(error)) => {
                 // A switch that did not happen (unknown session) must stop the
@@ -2655,7 +2681,11 @@ impl CliCore {
                                 Ok(CommandResult::Output(output)) => {
                                     println!("{output}");
                                 }
-                                Ok(CommandResult::Error(error)) => {
+                                Ok(
+                                    CommandResult::Error(error)
+                                    | CommandResult::Timeout(error)
+                                    | CommandResult::ReadOnlyViolation(error),
+                                ) => {
                                     eprintln!("Named query error: {error}");
                                 }
                                 Err(e) => {
@@ -2830,7 +2860,11 @@ impl CliCore {
                 println!("{output}");
                 Ok(InteractiveOutcome::Continue)
             }
-            Ok(CommandResult::Error(error)) => {
+            Ok(
+                CommandResult::Error(error)
+                | CommandResult::Timeout(error)
+                | CommandResult::ReadOnlyViolation(error),
+            ) => {
                 eprintln!("Command error: {error}");
                 Ok(InteractiveOutcome::Continue)
             }
@@ -3650,6 +3684,78 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("timed out after 1s"),
+            "{out:?}"
+        );
+    }
+
+    /// A saved query that runs past `--timeout` or is refused by `--read-only`
+    /// keeps its class through the named-query path: exit 124 / 4 with the
+    /// `timeout` / `read_only_violation` error code, not a plain exit 1.
+    #[rstest::rstest]
+    #[case::timeout(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+         SELECT count(*) FROM r WHERE n < 0",
+        false,
+        124,
+        "timeout"
+    )]
+    #[case::read_only("DELETE FROM t", true, 4, "read_only_violation")]
+    #[tokio::test]
+    async fn test_a_named_query_keeps_its_failure_class(
+        #[case] query: &str,
+        #[case] read_only: bool,
+        #[case] expected_exit: i32,
+        #[case] expected_code: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("named.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        core.run_overrides.format = crate::cli::OutputFormat::Json;
+        let setup = one_shot_args(&url, vec!["CREATE TABLE t(a int);".into()]);
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        core.config
+            .add_named_query_with_scope("v1_slow_or_write", query, NamedQueryScope::Global)
+            .unwrap();
+        if read_only {
+            core.database.as_mut().unwrap().set_read_only(true);
+        }
+        crate::database::set_query_timeout_seconds(1);
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, vec!["v1_slow_or_write".into()]);
+        let code = core.handle_command_mode(&args).await.unwrap();
+        crate::database::set_query_timeout_seconds(30);
+        let out = core.captured.lock().unwrap().take().unwrap();
+        assert_eq!(code, expected_exit, "{out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], expected_code, "{out:?}");
+    }
+
+    /// The run stops at the first failing `-c`: the second source never
+    /// runs and exactly one error object is printed.
+    #[tokio::test]
+    async fn test_the_run_stops_at_the_first_failing_source() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &["SELEC nonsense", "SELECT 1 AS later"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "the second -c must not run: {out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &["\\ddl nosuch_table", "SELECT 1 AS later"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(
+            !out.stdout.iter().any(|line| line.contains("later")),
             "{out:?}"
         );
     }
@@ -4813,8 +4919,12 @@ mod tests {
 enum CommandModeOutcome {
     /// Command succeeded — keep processing remaining commands.
     Success,
-    /// Command failed — keep processing, but exit non-zero at the end.
+    /// Command failed — the run stops at the first failure (exit 1).
     Failed,
+    /// A statement the command ran went past `--timeout` (exit 124, stop).
+    Timeout,
+    /// `--read-only` refused a statement the command ran (exit 4, stop).
+    ReadOnlyViolation,
     /// \q or equivalent — stop processing and exit cleanly.
     Exit,
     /// A failure after which later sources must not run (a failed `\s <name>`

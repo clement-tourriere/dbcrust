@@ -19,6 +19,39 @@ pub fn set_query_timeout_seconds(seconds: u64) {
     QUERY_TIMEOUT_SECONDS.store(seconds, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How a failed statement or command ended, for the exit code and the JSON
+/// error code of a one-shot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The statement ran past the query timeout (exit 124, code `timeout`).
+    Timeout,
+    /// `--read-only` refused it (exit 4, code `read_only_violation`).
+    ReadOnlyViolation,
+    /// Any other failure.
+    Other,
+}
+
+/// Classify an error from what it *is*: a [`DatabaseError::Timeout`] anywhere
+/// in its source chain, or a read-only refusal (which carries its own marker).
+/// Wrapping an error in a message must not change its class.
+pub fn classify_failure(error: &(dyn std::error::Error + 'static)) -> FailureKind {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if matches!(
+            err.downcast_ref::<DatabaseError>(),
+            Some(DatabaseError::Timeout(_))
+        ) {
+            return FailureKind::Timeout;
+        }
+        current = err.source();
+    }
+    if crate::safety::is_read_only_violation_message(&error.to_string()) {
+        FailureKind::ReadOnlyViolation
+    } else {
+        FailureKind::Other
+    }
+}
+
 /// How long past the query timeout a caller waits for an engine that stops
 /// statements itself (see [`DatabaseClient::timeout_grace`]).
 pub const DEFAULT_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -5307,5 +5340,35 @@ mod tests {
 
         let url = conn_info.to_url();
         assert_eq!(url, "clickhouse://user@host:8443/mydb?ssl=true");
+    }
+
+    #[test]
+    fn a_failure_keeps_its_class_through_wrapping() {
+        let timeout: Box<dyn std::error::Error> = Box::new(DatabaseError::Timeout(
+            "query timed out after 2s".to_string(),
+        ));
+        assert_eq!(classify_failure(&*timeout), FailureKind::Timeout);
+
+        #[derive(Debug)]
+        struct Wrapper(Box<dyn std::error::Error>);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "Error executing named query 'q': {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+        assert_eq!(classify_failure(&Wrapper(timeout)), FailureKind::Timeout);
+
+        let query: Box<dyn std::error::Error> =
+            Box::new(DatabaseError::QueryError("syntax error".to_string()));
+        assert_eq!(classify_failure(&*query), FailureKind::Other);
+
+        let violation =
+            crate::safety::check_read_only("DELETE FROM t", &DatabaseType::SQLite).unwrap_err();
+        assert_eq!(classify_failure(&violation), FailureKind::ReadOnlyViolation);
     }
 }

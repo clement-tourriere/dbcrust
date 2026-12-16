@@ -270,9 +270,28 @@ pub enum CommandResult {
     Continue,
     Output(String),
     Error(String),
+    /// A statement the command ran went past the query timeout (JSON error
+    /// code `timeout`, exit 124). An error to the interactive loop.
+    Timeout(String),
+    /// `--read-only` refused the statement (JSON error code
+    /// `read_only_violation`, exit 4). An error to the interactive loop.
+    ReadOnlyViolation(String),
     /// `\s <name>`: the CLI must open the saved session and switch to it. Carries
     /// only the session name; the CLI resolves credentials and tunnels itself.
     ConnectSession(String),
+}
+
+impl CommandResult {
+    /// The failure of a statement a command ran, keeping its class (timeout,
+    /// read-only refusal) so a one-shot run reports the same code and exit
+    /// status as for a plain statement.
+    pub fn failed(message: String, error: &(dyn std::error::Error + 'static)) -> Self {
+        match crate::database::classify_failure(error) {
+            crate::database::FailureKind::Timeout => Self::Timeout(message),
+            crate::database::FailureKind::ReadOnlyViolation => Self::ReadOnlyViolation(message),
+            crate::database::FailureKind::Other => Self::Error(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EnumIter, Display)]
@@ -1751,6 +1770,21 @@ impl CommandExecutor for Command {
                 // Parallel fetch (bounded concurrency) + the same compact DDL
                 // serialization the AI agent uses
                 let details = db.get_table_details_bulk(&names).await;
+                // A table asked for by name that does not exist is an error,
+                // not a comment line in a successful dump
+                if !tables.is_empty() {
+                    let missing: Vec<&str> = details
+                        .iter()
+                        .filter(|(_, detail)| detail.is_none())
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Ok(CommandResult::Error(format!(
+                            "Table not found: {}",
+                            missing.join(", ")
+                        )));
+                    }
+                }
                 let mut out = String::new();
                 for (name, detail) in details {
                     match detail {
@@ -2123,9 +2157,10 @@ impl CommandExecutor for Command {
                                     ))
                                 }
                             }
-                            Err(e) => Ok(CommandResult::Error(format!(
-                                "Error executing named query '{name}': {e}"
-                            ))),
+                            Err(e) => Ok(CommandResult::failed(
+                                format!("Error executing named query '{name}': {e}"),
+                                &*e,
+                            )),
                         }
                     }
                     None => Ok(CommandResult::Error(format!(
@@ -3005,7 +3040,10 @@ impl CommandExecutor for Command {
                         let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
-                    Err(e) => Ok(CommandResult::Error(format!("Failed to execute find: {e}"))),
+                    Err(e) => Ok(CommandResult::failed(
+                        format!("Failed to execute find: {e}"),
+                        &*e,
+                    )),
                 }
             }
 
@@ -3019,9 +3057,10 @@ impl CommandExecutor for Command {
                         let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
-                    Err(e) => Ok(CommandResult::Error(format!(
-                        "Failed to execute aggregation: {e}"
-                    ))),
+                    Err(e) => Ok(CommandResult::failed(
+                        format!("Failed to execute aggregation: {e}"),
+                        &*e,
+                    )),
                 }
             }
             Command::MongoTextSearch {
@@ -3034,9 +3073,10 @@ impl CommandExecutor for Command {
                         let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
-                    Err(e) => Ok(CommandResult::Error(format!(
-                        "Failed to execute text search: {e}"
-                    ))),
+                    Err(e) => Ok(CommandResult::failed(
+                        format!("Failed to execute text search: {e}"),
+                        &*e,
+                    )),
                 }
             }
 
