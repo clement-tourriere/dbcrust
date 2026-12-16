@@ -294,6 +294,7 @@ pub fn is_system_object(db_type: &DatabaseType, entry: &crate::model::TableEntry
         ),
         DatabaseType::SQLite | DatabaseType::LibSql => name.starts_with("sqlite_"),
         DatabaseType::ClickHouse => schema == "system" || schema == "information_schema",
+        DatabaseType::SqlServer => schema == "sys" || schema == "information_schema",
         DatabaseType::MongoDB => name.starts_with("system."),
         DatabaseType::Elasticsearch => name.starts_with('.'),
         DatabaseType::DuckDB => name.starts_with("duckdb_") || name.starts_with("sqlite_"),

@@ -112,6 +112,10 @@ fn is_word_char(c: char) -> bool {
 /// Scan `src` into tokens. Whitespace is skipped; unterminated strings,
 /// comments and quoted identifiers run to the end of the text.
 pub fn tokenize(src: &str, backslash_escapes: bool) -> Vec<Token> {
+    tokenize_with_options(src, backslash_escapes, false)
+}
+
+fn tokenize_with_options(src: &str, backslash_escapes: bool, bracket_quotes: bool) -> Vec<Token> {
     let bytes = src.as_bytes();
     let len = src.len();
     let mut tokens = Vec::new();
@@ -136,11 +140,15 @@ pub fn tokenize(src: &str, backslash_escapes: bool) -> Vec<Token> {
                 None => (TokenKind::Comment, len, false),
             },
             '\'' => {
-                let (end, closed) = scan_quoted(src, i, '\'', backslash_escapes);
+                let (end, closed) = scan_quoted(src, i, '\'', '\'', backslash_escapes);
                 (TokenKind::String, end, closed)
             }
             '"' | '`' => {
-                let (end, closed) = scan_quoted(src, i, c, false);
+                let (end, closed) = scan_quoted(src, i, c, c, false);
+                (TokenKind::Quoted, end, closed)
+            }
+            '[' if bracket_quotes => {
+                let (end, closed) = scan_quoted(src, i, '[', ']', false);
                 (TokenKind::Quoted, end, closed)
             }
             '$' => scan_dollar(src, i),
@@ -182,18 +190,19 @@ pub fn tokenize(src: &str, backslash_escapes: bool) -> Vec<Token> {
     tokens
 }
 
-/// End of the `quote`-delimited run starting at `start` (the opening quote),
-/// with doubled quotes (and optionally backslashes) as escapes.
-fn scan_quoted(src: &str, start: usize, quote: char, backslash: bool) -> (usize, bool) {
-    let mut chars = src[start + quote.len_utf8()..].char_indices().peekable();
-    let base = start + quote.len_utf8();
+/// End of the `open`..`close`-delimited run starting at `start` (the opening
+/// delimiter), with doubled closing delimiters (and optionally backslashes)
+/// as escapes.
+fn scan_quoted(src: &str, start: usize, open: char, close: char, backslash: bool) -> (usize, bool) {
+    let mut chars = src[start + open.len_utf8()..].char_indices().peekable();
+    let base = start + open.len_utf8();
     while let Some((offset, c)) = chars.next() {
         if backslash && c == '\\' {
             chars.next();
             continue;
         }
-        if c == quote {
-            if matches!(chars.peek(), Some((_, next)) if *next == quote) {
+        if c == close {
+            if matches!(chars.peek(), Some((_, next)) if *next == close) {
                 chars.next();
                 continue;
             }
@@ -419,6 +428,8 @@ impl TableRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub context: Context,
+    /// SQL clause active at the caret.
+    pub clause: Clause,
     /// Byte range of the editor text a chosen candidate replaces.
     pub replace: Range<usize>,
     /// The text of `replace` as it is now.
@@ -477,7 +488,8 @@ pub fn analyze_spans(
     }
     let src = &text[scope.clone()];
     let rel = caret.saturating_sub(scope.start).min(src.len());
-    let tokens = tokenize(src, dialect == Dialect::MySql);
+    let bracket_quotes = matches!(db_type, Some(DatabaseType::SqlServer));
+    let tokens = tokenize_with_options(src, dialect == Dialect::MySql, bracket_quotes);
 
     // The token under the caret decides the word being completed
     let mut word: Option<Token> = None;
@@ -569,10 +581,12 @@ pub fn analyze_spans(
         Context::Columns
     };
 
+    let clause = frame.clause;
     let all = Machine::run(src, &significant);
     let existing = src[replace.clone()].to_string();
     Some(Plan {
         context,
+        clause,
         replace: (replace.start + scope.start)..(replace.end + scope.start),
         existing,
         prefix,
@@ -587,21 +601,23 @@ fn ident_text(src: &str, token: &Token) -> String {
     if token.kind == TokenKind::Quoted {
         let mut chars = text.chars();
         let open = chars.next().unwrap_or('"');
+        let close = if open == '[' { ']' } else { open };
         let inner = &text[open.len_utf8()..];
         let inner = if token.closed {
-            inner.strip_suffix(open).unwrap_or(inner)
+            inner.strip_suffix(close).unwrap_or(inner)
         } else {
             inner
         };
-        let doubled = format!("{open}{open}");
-        inner.replace(&doubled, &open.to_string())
+        let doubled = format!("{close}{close}");
+        inner.replace(&doubled, &close.to_string())
     } else {
         text.to_string()
     }
 }
 
+/// SQL clause active at the caret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Clause {
+pub enum Clause {
     None,
     With,
     Select,
@@ -1036,13 +1052,16 @@ impl Plan {
             }
         };
         match &self.context {
-            Context::Qualified(path) => {
-                if let QualifiedTarget::Columns(entry) =
-                    resolve_qualified(self, tables, db_type, path)
-                {
-                    add(Some(entry));
+            Context::Qualified(path) => match resolve_qualified(self, tables, db_type, path) {
+                QualifiedTarget::Columns(entry) => add(Some(entry)),
+                QualifiedTarget::Schema(_) => {}
+                QualifiedTarget::Unknown => {
+                    // Could be a nested struct-field path (`data.inner.`) on a referenced table
+                    for reference in &self.tables {
+                        add(resolve_table(tables, db_type, &reference.path));
+                    }
                 }
-            }
+            },
             Context::Columns => {
                 for reference in &self.tables {
                     add(resolve_table(tables, db_type, &reference.path));
@@ -1393,8 +1412,9 @@ fn keyword_case(word: &str, prefix: &str) -> String {
 }
 
 fn quote_always(quote: char, ident: &str) -> String {
-    let doubled = format!("{quote}{quote}");
-    format!("{quote}{}{quote}", ident.replace(quote, &doubled))
+    let close = if quote == '[' { ']' } else { quote };
+    let doubled = format!("{close}{close}");
+    format!("{quote}{}{close}", ident.replace(close, &doubled))
 }
 
 /// Build the ranked candidates for `plan`.
@@ -1521,7 +1541,9 @@ pub fn suggest_with_calls(
                     }
                 }
                 QualifiedTarget::Schema(name) => add_tables(&mut out, schema, plan, Some(&name)),
-                QualifiedTarget::Unknown => {}
+                QualifiedTarget::Unknown => {
+                    add_nested_field_candidates(&mut out, schema, plan, path, &ident);
+                }
             }
         }
         Context::InsertColumns => {
@@ -1547,6 +1569,79 @@ pub fn suggest_with_calls(
         }
     }
     out.finish()
+}
+
+fn add_nested_field_candidates(
+    out: &mut Collector<'_>,
+    schema: &SchemaView<'_>,
+    plan: &Plan,
+    path: &[String],
+    ident: &dyn Fn(&str) -> String,
+) {
+    let parent = path.join(".");
+    let parent_dot = format!("{parent}.");
+    for reference in &plan.tables {
+        let Some(entry) = resolve_table(schema.tables, schema.db_type, &reference.path) else {
+            continue;
+        };
+        let Some(columns) = schema.columns.get(&entry.qualified_name()) else {
+            continue;
+        };
+        for column in columns {
+            let Some(remaining) = column.name.strip_prefix(&parent_dot) else {
+                continue;
+            };
+            let field_name = remaining.split('.').next().unwrap_or(remaining);
+            if field_name.is_empty() {
+                continue;
+            }
+            let detail = if column.data_type.is_empty() {
+                format!("field · {parent}")
+            } else {
+                format!("{} · {parent}", column.data_type)
+            };
+            out.push(
+                field_name.to_string(),
+                ident(field_name),
+                CandidateKind::Column,
+                detail,
+                false,
+            );
+        }
+    }
+}
+
+/// Format an unqualified column name for insertion: for engines where dotted
+/// column names represent path traversal (MongoDB/Elasticsearch always;
+/// DataFusion files when the head segment is itself a column), quote each
+/// path segment individually instead of quoting the whole dotted name.
+fn format_column_insert(
+    name: &str,
+    columns: &[ColumnCandidate],
+    plan: &Plan,
+    db_type: Option<&DatabaseType>,
+    ident: &dyn Fn(&str) -> String,
+) -> String {
+    if plan.quote.is_none()
+        && name.contains('.')
+        && let Some(db_type) = db_type
+    {
+        let split_dotted = match db_type {
+            DatabaseType::MongoDB | DatabaseType::Elasticsearch => true,
+            DatabaseType::Parquet | DatabaseType::CSV | DatabaseType::JSON => name
+                .split_once('.')
+                .is_some_and(|(head, _)| columns.iter().any(|c| c.name == head)),
+            _ => false,
+        };
+        if split_dotted {
+            return name
+                .split('.')
+                .map(|part| quote_identifier(db_type, part))
+                .collect::<Vec<_>>()
+                .join(".");
+        }
+    }
+    ident(name)
 }
 
 fn add_expression_candidates(
@@ -1587,16 +1682,23 @@ fn add_expression_candidates(
                 .copied()
                 .unwrap_or(0)
                 > 1;
+            let col_insert =
+                format_column_insert(&column.name, columns, plan, schema.db_type, ident);
             let insert = if ambiguous {
-                format!("{}.{}", ident(handle), ident(&column.name))
+                format!("{}.{col_insert}", ident(handle))
             } else {
-                ident(&column.name)
+                col_insert
+            };
+            let detail = if column.data_type.is_empty() {
+                format!("column · {handle}")
+            } else {
+                format!("{} · {}", column.data_type, handle)
             };
             out.push(
                 column.name.clone(),
                 insert,
                 CandidateKind::Column,
-                format!("{} · {}", column.data_type, handle),
+                detail,
                 false,
             );
         }
@@ -1630,6 +1732,18 @@ fn add_expression_candidates(
             (*detail).to_string(),
             false,
         );
+    }
+    if matches!(schema.db_type, Some(DatabaseType::WhiteDragon)) {
+        for (name, detail) in WHITE_DRAGON_FUNCTIONS {
+            out.push(
+                (*name).to_string(),
+                keyword_case(name, &plan.prefix),
+                CandidateKind::Function,
+                (*detail).to_string(),
+                false,
+            );
+        }
+        add_keywords(out, WHITE_DRAGON_OPERATORS, &plan.prefix);
     }
     add_keywords(out, general_keywords(dialect), &plan.prefix);
 }
@@ -2280,6 +2394,14 @@ const SQLITE_FUNCTIONS: &[(&str, &str)] = &[
     ("JSON_EXTRACT", "json"),
     ("JSON_GROUP_ARRAY", "aggregate"),
     ("LAST_INSERT_ROWID", "session"),
+];
+
+const WHITE_DRAGON_OPERATORS: &[&str] = &["MATCH", "REGEXP", "ILIKE"];
+
+const WHITE_DRAGON_FUNCTIONS: &[(&str, &str)] = &[
+    ("YEAR", "date/time"),
+    ("MONTH", "date/time"),
+    ("DAY", "date/time"),
 ];
 
 fn functions(dialect: Dialect) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
@@ -3776,7 +3898,7 @@ mod tests {
             // - I44: GUI offers clause keywords after `DELETE |`; CLI repeats tables + `FROM`.
             // - J47/J50: GUI offers CTEs + tables in `WITH ... SELECT * FROM |`; CLI fails to offer CTEs/tables.
             // - L54/L55/L57/L58: GUI completes double-quoted / backtick-quoted tables, aliases, schemas; CLI returns 0.
-            // - L56: GUI does not tokenize SQL Server `[...]` as Quoted (replaces only `Ord` after `[`, leaving broken `[orders` / `[[Order Items]`); CLI returns 0.
+            // - L56: SQL Server `[Ord|` now tokenizes `[...]` as Quoted and replaces `[Ord` with `[orders]`/`[Order Items]` (fixed from the baseline where GUI replaced only `Ord` and CLI returned 0).
             // - M59/M60/M62/M63/M64: GUI lists bare tables in schema (`events`, `orders`, `metrics`); CLI returns 0 for `dbo.|` and mis-quotes Redshift/ClickHouse `analytics.metrics` as a single ident.
             // - N65/N66/N67: GUI scopes to the statement under the caret; CLI leaks tables/clauses across `;`.
             // - P73: GUI matches typed case (`select` for `sel|`); CLI uppercases (`SELECT`).
@@ -4432,7 +4554,7 @@ mod tests {
                     "L56_quoted_mssql_bracket",
                     "Tables",
                     3,
-                    &["orders", "order_items", "[Order Items]"],
+                    &["[orders]", "[order_items]", "[Order Items]"],
                 ),
                 (
                     "L57_quoted_pg_alias_dot",
@@ -4679,5 +4801,115 @@ mod tests {
                 buf.len()
             );
         }
+    }
+
+    #[test]
+    fn sql_server_bracket_quoted_identifiers_complete_and_escape() {
+        let mssql = DatabaseType::SqlServer;
+        let tables = vec![
+            entry(Some("dbo"), "Order Items", TableKind::Table),
+            entry(Some("dbo"), "a]b", TableKind::Table),
+        ];
+        let columns = HashMap::from([(
+            "dbo.Order Items".to_string(),
+            vec![ColumnCandidate::new("item_id", "INT")],
+        )]);
+        let schema = SchemaView {
+            db_type: Some(&mssql),
+            tables: &tables,
+            columns: &columns,
+        };
+
+        let (sql, caret) = at_caret("SELECT * FROM [Ord|");
+        let plan = analyze(&sql, caret, Some(&mssql)).expect("plan");
+        assert_eq!(&sql[plan.replace.clone()], "[Ord");
+        assert_eq!(plan.quote, Some('['));
+        let cands = suggest(&plan, &schema);
+        assert_eq!(cands[0].insert, "[Order Items]");
+
+        let (sql, caret) = at_caret("SELECT * FROM [a|");
+        let plan = analyze(&sql, caret, Some(&mssql)).expect("plan");
+        let cands = suggest(&plan, &schema);
+        assert!(cands.iter().any(|c| c.insert == "[a]]b]"));
+
+        // Bracket-quoted table reference resolves its columns via alias or name
+        let (sql, caret) = at_caret("SELECT [Order Items].| FROM [Order Items]");
+        let plan = analyze(&sql, caret, Some(&mssql)).expect("plan");
+        let cands = suggest(&plan, &schema);
+        assert_eq!(labels(&cands), vec!["*", "item_id"]);
+    }
+
+    #[test]
+    fn nested_struct_fields_complete_at_any_depth_without_breaking_unknown_alias() {
+        let parquet = DatabaseType::Parquet;
+        let tables = vec![entry(None, "events", TableKind::Table)];
+        let columns = HashMap::from([(
+            "events".to_string(),
+            vec![
+                ColumnCandidate::new("data", "STRUCT"),
+                ColumnCandidate::new("data.city", "VARCHAR"),
+                ColumnCandidate::new("data.meta.tag", "VARCHAR"),
+                ColumnCandidate::new("price.usd", "DOUBLE"),
+            ],
+        )]);
+        let schema = SchemaView {
+            db_type: Some(&parquet),
+            tables: &tables,
+            columns: &columns,
+        };
+
+        let (sql, caret) = at_caret("SELECT data.| FROM events");
+        let plan = analyze(&sql, caret, Some(&parquet)).expect("plan");
+        assert_eq!(
+            plan.needed_tables(&tables, Some(&parquet))
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["events"]
+        );
+        let cands = suggest(&plan, &schema);
+        assert_eq!(labels(&cands), vec!["city", "meta"]);
+
+        let (sql, caret) = at_caret("SELECT data.meta.| FROM events");
+        let plan = analyze(&sql, caret, Some(&parquet)).expect("plan");
+        let cands = suggest(&plan, &schema);
+        assert_eq!(labels(&cands), vec!["tag"]);
+
+        // Flat dotted column `price.usd` quotes whole; nested `data.city` splits
+        let (sql, caret) = at_caret("SELECT | FROM events");
+        let plan = analyze(&sql, caret, Some(&parquet)).expect("plan");
+        let cands = suggest(&plan, &schema);
+        let by_label: HashMap<&str, &str> = cands
+            .iter()
+            .map(|c| (c.label.as_str(), c.insert.as_str()))
+            .collect();
+        assert_eq!(by_label.get("price.usd"), Some(&"\"price.usd\""));
+        assert_eq!(by_label.get("data.city"), Some(&"data.city"));
+
+        // Unknown alias still offers nothing
+        let (sql, caret) = at_caret("SELECT nope.| FROM events");
+        let plan = analyze(&sql, caret, Some(&parquet)).expect("plan");
+        assert!(suggest(&plan, &schema).is_empty());
+    }
+
+    #[test]
+    fn white_dragon_sql_offers_search_operators_and_date_functions() {
+        let wd = DatabaseType::WhiteDragon;
+        let tables = vec![entry(None, "docs", TableKind::Table)];
+        let columns = HashMap::new();
+        let schema = SchemaView {
+            db_type: Some(&wd),
+            tables: &tables,
+            columns: &columns,
+        };
+        let (sql, caret) = at_caret("SELECT * FROM docs WHERE title MAT|");
+        let plan = analyze(&sql, caret, Some(&wd)).expect("plan");
+        let cands = suggest(&plan, &schema);
+        assert_eq!(cands[0].label, "MATCH");
+
+        let (sql, caret) = at_caret("SELECT YEA| FROM docs");
+        let plan = analyze(&sql, caret, Some(&wd)).expect("plan");
+        let cands = suggest(&plan, &schema);
+        assert_eq!(cands[0].label, "YEAR");
     }
 }
