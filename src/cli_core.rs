@@ -3899,6 +3899,38 @@ mod tests {
         assert_eq!(rows.data[1][0], "1");
     }
 
+    /// `\di` is a catalogue query of ours: `--max-rows` and EXPLAIN mode do not
+    /// touch it.
+    #[tokio::test]
+    async fn test_di_is_not_cut_by_max_rows_or_explain_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("idx.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        core.run_overrides.max_rows = Some(1);
+        let setup = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE t(a int, b int, c int); CREATE INDEX i_a ON t(a); CREATE INDEX i_b ON t(b); CREATE INDEX i_c ON t(c);".into(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        for explain in [false, true] {
+            if explain {
+                core.database.as_mut().unwrap().toggle_explain_mode();
+            }
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec!["\\di".into()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap().stdout.join("\n");
+            for name in ["i_a", "i_b", "i_c"] {
+                assert!(out.contains(name), "explain={explain}: {out}");
+            }
+        }
+    }
+
     /// `\e` is refused where the engine has no plans (MongoDB), and a saved
     /// `explain_mode_default` does not break that engine's queries. Needs a
     /// MongoDB server: `MONGODB_URL` (skipped without it).
@@ -4180,6 +4212,21 @@ mod tests {
         let v = run("SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i", 5).await;
         assert_eq!(v["row_count"], 5);
         assert_eq!(v["truncated"], false);
+        // a LIMIT inside a CTE body or IN (…) is not the statement's own
+        let v = run(
+            "WITH w AS (SELECT i FROM n LIMIT 4) SELECT i FROM w ORDER BY i",
+            2,
+        )
+        .await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
+        let v = run(
+            "SELECT i FROM n WHERE i IN (SELECT i FROM n LIMIT 5) ORDER BY i",
+            2,
+        )
+        .await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
         // the limit disabled
         let v = run("SELECT i FROM n ORDER BY i", 0).await;
         assert_eq!(v["row_count"], 5);

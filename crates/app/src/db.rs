@@ -948,7 +948,7 @@ impl Database {
                     ORDER BY table_name, index_name
                 "#;
                 return self
-                    .execute_query(query)
+                    .catalogue_rows(query)
                     .await
                     .map_err(|e| format!("Error listing DuckDB indexes: {e}").into());
             } else if connection_info.database_type.is_file_based() {
@@ -965,7 +965,7 @@ impl Database {
                       AND name NOT LIKE 'sqlite_%'
                     ORDER BY tbl_name, name
                 "#;
-                match self.execute_query(query).await {
+                match self.catalogue_rows(query).await {
                     Ok(results) => return Ok(results),
                     Err(e) => return Err(format!("Error listing SQLite indexes: {e}").into()),
                 }
@@ -973,7 +973,7 @@ impl Database {
                 match connection_info.database_type {
                     dbcrust_core::database::DatabaseType::MySQL => {
                         return self
-                            .execute_query(
+                            .catalogue_rows(
                                 "SELECT table_name AS `Table`, index_name AS `Index`, \
                                  GROUP_CONCAT(column_name ORDER BY seq_in_index) AS `Columns`, \
                                  CASE WHEN index_name = 'PRIMARY' THEN 'PRIMARY KEY' \
@@ -996,7 +996,7 @@ impl Database {
                     }
                     dbcrust_core::database::DatabaseType::SqlServer => {
                         return self
-                            .execute_query(
+                            .catalogue_rows(
                                 "SELECT s.name AS [Schema], t.name AS [Table], i.name AS [Index], \
                                  i.type_desc AS [Type], \
                                  CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY KEY' \
@@ -1022,6 +1022,19 @@ impl Database {
             vec!["Note".to_string()],
             vec!["Index listing not available for this database type".to_string()],
         ])
+    }
+
+    /// A catalogue query (`\di`, `\pragmas`): run on the client as it is. It
+    /// is not a statement of the user's, so the automatic LIMIT, `--max-rows`
+    /// and EXPLAIN mode never touch it.
+    async fn catalogue_rows(
+        &self,
+        sql: &str,
+    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+        match self.database_client {
+            Some(ref client) => Ok(client.execute_query(sql).await?),
+            None => Err("No database client available".into()),
+        }
     }
 
     /// List pragmas (SQLite-specific)
@@ -1056,7 +1069,7 @@ impl Database {
                     ];
 
                     for pragma in pragmas {
-                        match self.execute_query(pragma).await {
+                        match self.catalogue_rows(pragma).await {
                             Ok(pragma_results) => {
                                 if pragma_results.len() > 1 && !pragma_results[1].is_empty() {
                                     let pragma_name = pragma.replace("PRAGMA ", "");
@@ -1271,7 +1284,7 @@ impl Database {
                     // Get database statistics using MongoDB command
                     let query = "db.runCommand({ dbStats: 1 })";
 
-                    self.execute_query(query)
+                    self.catalogue_rows(query)
                         .await
                         .map_err(|e| format!("Error getting MongoDB stats: {e}").into())
                 }
@@ -1473,6 +1486,7 @@ impl Database {
     ) -> std::result::Result<(), Box<dyn StdError>> {
         if self.explain_active()
             && !is_query_explainable(query)
+            && !is_harmless_unexplainable(query)
             && self.check_read_only_query(query).is_err()
         {
             return Err(
@@ -2859,11 +2873,50 @@ impl Database {
 
 // Helper function to determine if a query can be explained
 fn is_query_explainable(query: &str) -> bool {
-    let query = query.trim().to_lowercase();
+    // Only SELECT and WITH queries make sense to EXPLAIN; comments and opening
+    // parentheses in front do not change what the statement is
+    matches!(
+        leading_statement_keyword(query).as_deref(),
+        Some("select" | "with")
+    )
+}
 
-    // Only try to EXPLAIN statements that make sense
-    // Only SELECT and WITH queries should be explainable
-    query.starts_with("select") || query.starts_with("with")
+/// What EXPLAIN mode lets through although it cannot explain it, on top of the
+/// reads the safety check accepts: describing a table, `TABLE t`, `USE db` and
+/// transaction control. None of them changes data on its own.
+fn is_harmless_unexplainable(query: &str) -> bool {
+    let words = dbcrust_core::sql_buffer::words_outside_quotes_and_comments(query);
+    match words.first().map(String::as_str) {
+        Some("desc" | "describe" | "table" | "use" | "begin" | "commit" | "rollback" | "values") => {
+            true
+        }
+        Some("start") => words.get(1).map(String::as_str) == Some("transaction"),
+        _ => false,
+    }
+}
+
+/// First keyword of a statement, lowercased, after whitespace, comments and
+/// opening parentheses: `/* x */ select 1`, `-- x\nselect 1` and `(select 1)`
+/// all start with `select`.
+fn leading_statement_keyword(query: &str) -> Option<String> {
+    let mut rest = query;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('(') {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map(|(_, tail)| tail)?;
+        } else {
+            break;
+        }
+    }
+    let keyword: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    (!keyword.is_empty()).then(|| keyword.to_lowercase())
 }
 
 /// First SQL keyword of a statement, lowercased, skipping leading whitespace
@@ -2942,10 +2995,12 @@ fn add_engine_default_limit(
     }
 }
 
-/// A statement with a `LIMIT` of its own (outside quotes and comments): that
-/// limit, not `--max-rows`, says how many rows it wants.
+/// A statement with a `LIMIT` of its own at the top level (parenthesis depth
+/// 0, outside quotes and comments): that limit, not `--max-rows`, says how
+/// many rows it wants. A `LIMIT` inside a CTE body, a subquery or `IN (…)`
+/// bounds only that part.
 fn has_own_limit(query: &str) -> bool {
-    words_outside_quotes_and_comments(query)
+    dbcrust_core::sql_buffer::top_level_words(query)
         .iter()
         .any(|t| t == "limit")
 }
@@ -3776,6 +3831,62 @@ mod tests {
         assert!(!is_query_explainable("COMMIT"));
         assert!(!is_query_explainable("ROLLBACK"));
         assert!(!is_query_explainable("-- comment only"));
+    }
+
+    #[test]
+    fn only_a_top_level_limit_is_the_statements_own() {
+        for query in [
+            "select * from t limit 5",
+            "SELECT * FROM t ORDER BY a LIMIT 5 OFFSET 2",
+            "with w as (select 1) select * from w limit 3",
+            "select * from t -- limit\n limit 1",
+        ] {
+            assert!(has_own_limit(query), "{query}");
+        }
+        for query in [
+            "with w as (select * from t limit 10) select * from w",
+            "select * from t where a in (select a from u limit 3)",
+            "select 'limit' as x from t",
+            "select * from (select * from t limit 4) s",
+            "select * from t /* limit 1 */",
+        ] {
+            assert!(!has_own_limit(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn explain_mode_sees_through_comments_and_parentheses() {
+        for query in [
+            "/* x */ select 1",
+            "-- x\nselect 1",
+            "(select 1)",
+            "  ( /* c */ select 1) union (select 2)",
+            "/* a */ -- b\n WITH t AS (SELECT 1) SELECT * FROM t",
+        ] {
+            assert!(is_query_explainable(query), "{query}");
+        }
+        for query in [
+            "/* select */ delete from t",
+            "-- select\ninsert into t values (1)",
+        ] {
+            assert!(!is_query_explainable(query), "{query}");
+        }
+        // what runs although it cannot be explained
+        for query in [
+            "desc t",
+            "DESCRIBE t",
+            "table t",
+            "use shop",
+            "begin",
+            "commit",
+            "/* x */ rollback",
+            "start transaction",
+        ] {
+            assert!(is_harmless_unexplainable(query), "{query}");
+        }
+        for query in ["delete from t", "start slave", "insert into t values (1)"] {
+            assert!(!is_harmless_unexplainable(query), "{query}");
+        }
     }
 
     #[rstest]
