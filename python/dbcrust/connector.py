@@ -138,7 +138,7 @@ def connect(
             raise DbcrustArgumentError(str(e))
 
     # Wrap in Python Connection class
-    return Connection(rust_connection, url)
+    return Connection(rust_connection)
 
 
 class Connection:
@@ -148,9 +148,11 @@ class Connection:
     Provides a mysql.connector-like interface for database operations.
     """
 
-    def __init__(self, rust_connection: _PyConnection, connection_url: str):
+    def __init__(self, rust_connection: _PyConnection, connection_url: Optional[str] = None):
+        # `connection_url` is accepted for old callers and not kept: it may
+        # carry a password or token, and the native connection already holds
+        # the redacted one that `connection_url` returns
         self._connection = rust_connection
-        self._connection_url = connection_url
         self._closed = False
 
     def __enter__(self) -> 'Connection':
@@ -237,8 +239,12 @@ class Connection:
 
     @property
     def connection_url(self) -> str:
-        """Get the connection URL"""
-        return self._connection_url
+        """The connection URL with any password or token replaced by ``[REDACTED]``"""
+        return self._connection.connection_url
+
+    def __repr__(self) -> str:
+        state = "closed" if self._closed else "open"
+        return f"<dbcrust.Connection {self.connection_url} ({state})>"
 
     @property
     def database_type(self) -> str:
@@ -383,6 +389,16 @@ class Cursor:
             return -1
 
         return self._cursor.rowcount
+
+    @property
+    def truncated(self) -> bool:
+        """True when a limit (the engine's own row limit) cut the current
+        result set: the rows held are not all the query returned. A
+        ``UserWarning`` is also issued when it happens."""
+        if self._closed:
+            return False
+
+        return self._cursor.truncated
 
     @property
     def is_closed(self) -> bool:

@@ -62,6 +62,20 @@ except ImportError:
     _stub.run_command = _native_unavailable
     _stub.run_cli_loop = _native_unavailable
     _stub.py_connect = _native_unavailable
+
+    def _redact_url(url):
+        # Stand-in for the native `redact_url` (the real one is tested in
+        # Rust): masks the userinfo password and secret-looking query values
+        import re
+
+        url = re.sub(r"(://[^:/@?#]*):[^@/?#]*@", r"\1:[REDACTED]@", url)
+        return re.sub(
+            r"(?i)([?&](?:password|passwd|pwd|token|authToken|secret|api_?key)=)[^&#]*",
+            r"\1[REDACTED]",
+            url,
+        )
+
+    _stub.redact_url = _redact_url
     _stub.run_ai_investigation = _native_unavailable
 
     sys.modules["dbcrust._internal"] = _stub

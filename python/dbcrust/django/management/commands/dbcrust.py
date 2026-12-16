@@ -213,10 +213,10 @@ class Command(BaseCommand):
             self.stdout.write(f"   Connection URL: {display_url}")
 
     def _sanitize_url_for_display(self, url: str) -> str:
-        """Sanitize URL for safe display by hiding password."""
-        import re
+        """Sanitize URL for safe display: no password, no token."""
+        from dbcrust._internal import redact_url  # ty: ignore[unresolved-import]
 
-        return re.sub(r'://([^:]+):([^@]+)@', r'://\1:***@', url)
+        return redact_url(url)
 
     def _build_command_args(self, dbcrust_binary: str, connection_url: str, options: dict) -> list[str]:
         """Build the command arguments for launching DBCrust."""

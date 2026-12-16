@@ -8,6 +8,7 @@ connection management based on Django's DATABASES setting.
 
 import threading
 from typing import Optional, Dict, Any, Union
+from .._internal import redact_url  # ty: ignore[unresolved-import]
 from ..connector import Connection
 from .utils import (
     get_dbcrust_url,
@@ -232,9 +233,7 @@ def get_database_info(database: Optional[str] = None) -> Dict[str, Any]:
                     'port': config_info.get('port', 'N/A'),
                     'database_name': config_info.get('name', 'N/A'),
                     'user': config_info.get('user', 'N/A'),
-                    'connection_url': get_dbcrust_url(db_alias).replace(
-                        f":{config_info.get('password', '')}", ":***"
-                    ) if config_info.get('has_password') else get_dbcrust_url(db_alias)
+                    'connection_url': redact_url(get_dbcrust_url(db_alias)),
                 }
 
         except Exception as e:
@@ -283,15 +282,8 @@ def list_django_databases() -> Dict[str, Dict[str, Any]]:
             if is_supported:
                 try:
                     # Try to get the DBCrust URL
-                    url = get_dbcrust_url(alias)
-                    # Sanitize password in URL
-                    from urllib.parse import urlparse
-                    parsed = urlparse(url)
-                    if parsed.password:
-                        sanitized_url = url.replace(f":{parsed.password}", ":***")
-                    else:
-                        sanitized_url = url
-                    info['dbcrust_url'] = sanitized_url
+                    # never the password or a token: the native redaction
+                    info['dbcrust_url'] = redact_url(get_dbcrust_url(alias))
                 except Exception as e:
                     info['url_error'] = str(e)
 

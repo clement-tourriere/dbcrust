@@ -342,6 +342,7 @@ pub fn _internal(_py: Python<'_>, m: Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_command, &m)?)?;
     m.add_function(wrap_pyfunction!(run_cli_loop, &m)?)?;
     m.add_function(wrap_pyfunction!(py_connect, &m)?)?;
+    m.add_function(wrap_pyfunction!(redact_url, &m)?)?;
     m.add_function(wrap_pyfunction!(ai_config_status, &m)?)?;
     m.add_function(wrap_pyfunction!(run_ai_investigation, &m)?)?;
 
@@ -1032,6 +1033,15 @@ pub fn py_connect(
     PyConnection::new(connection_url, timeout, auto_commit)
 }
 
+/// A connection URL with every secret masked (`user:[REDACTED]@host`, a
+/// token or password in the query as `[REDACTED]`): the one redaction the
+/// native side and the Python wrappers share.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn redact_url(connection_url: &str) -> String {
+    crate::password_sanitizer::redact_url(connection_url)
+}
+
 /// Return non-secret AI configuration diagnostics for Python/Django callers.
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -1609,6 +1619,20 @@ mod cursor_tests {
         let url = format!("sqlite://{}", path.display());
         let connection = PyConnection::new(&url, timeout, None).expect("connect");
         (dir, connection)
+    }
+
+    /// `dbcrust.redact_url` is the native redaction: no password, no token.
+    #[test]
+    fn redact_url_masks_the_password_and_the_token() {
+        let shown = redact_url(
+            "postgres://app:hunter2hunter2@db.example.com/shop?authToken=tok-0987654321&sslmode=require",
+        );
+        assert!(!shown.contains("hunter2hunter2"), "{shown}");
+        assert!(!shown.contains("tok-0987654321"), "{shown}");
+        assert!(
+            shown.contains("db.example.com") && shown.contains("sslmode=require"),
+            "{shown}"
+        );
     }
 
     /// A connection has no row limit of its own (limit 0): every row comes
