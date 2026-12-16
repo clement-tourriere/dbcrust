@@ -233,7 +233,7 @@ impl CliCore {
         };
 
         if should_execute {
-            self.execute_sql_interactive(&sql, db_arc, interrupt_flag)
+            self.execute_sql_interactive(&sql, db_arc, config_arc, interrupt_flag)
                 .await?;
         }
 

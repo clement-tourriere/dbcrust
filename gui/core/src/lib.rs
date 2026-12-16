@@ -9,6 +9,7 @@
 //!   [`completion`], [`explain`], [`history`], [`gui_state`].
 //! - Discovery: [`docker`], [`vault`].
 
+pub mod calls;
 pub mod completion;
 mod connect;
 pub mod docker;

@@ -29,6 +29,7 @@ shots=(
     "gui-explain explain dark"
     "gui-inspector inspector dark"
     "gui-palette palette dark"
+    "gui-saved-call saved-call dark"
     "gui-settings settings dark"
 )
 

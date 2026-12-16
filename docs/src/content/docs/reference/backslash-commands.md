@@ -734,8 +734,11 @@ active_users
 user_by_id 123
 user_orders 123 completed
 search_users John Doe
+is_django_migration_applied "accounts_core" "001"   -- quotes keep an argument with spaces together
 pg_table_sizes
 ```
+
+Arguments are split on spaces; `"…"` and `'…'` group words, and a trailing `;` is ignored. A parameter inside quotes in the saved SQL (`'$2'`) receives the argument as a value (quotes removed, escaped for the quote around it); a bare parameter (`$1`) receives it as typed. A parameter in a comment or a dollar-quoted body is text. Giving too few or too many arguments is an error and nothing runs, for example `is_applied needs 2 arguments, got 1. Usage: is_applied <$1> <$2>`. The desktop app runs the same calls (see [the desktop app](/dbcrust/user-guide/gui/#saved-queries)).
 
 **Save Confirmation:**
 ```

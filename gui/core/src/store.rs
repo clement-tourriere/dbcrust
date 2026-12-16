@@ -52,6 +52,9 @@ pub struct ConfigStore {
     /// Every saved query, republished after each change, so readers (menus,
     /// the palette, Settings) never wait for the store lock.
     catalogue: Arc<Mutex<Arc<Vec<SavedQuery>>>>,
+    /// The last few [`ConfigStore::callable_queries`] answers, so a render
+    /// path gets the same `Arc` until the catalogue is republished.
+    callable_memo: Arc<Mutex<Vec<CallableMemo>>>,
     /// Serializes changes to sessions, recents and the Vault cache, each
     /// file on its own ([`ConfigStore::update_storage`]).
     file_locks: Arc<FileLocks>,
@@ -80,6 +83,14 @@ impl FileLocks {
         }
     }
 }
+/// One remembered [`ConfigStore::callable_queries`] answer.
+struct CallableMemo {
+    catalogue: Arc<Vec<SavedQuery>>,
+    db_type: Option<DatabaseType>,
+    session: Option<String>,
+    queries: Arc<Vec<SavedQuery>>,
+}
+
 type QueriesWriter = dyn Fn(&NamedQueriesStorage) -> Result<(), String> + Send + Sync;
 
 impl ConfigStore {
@@ -110,6 +121,7 @@ impl ConfigStore {
             queries_save_lock: Arc::new(Mutex::new(())),
             unsaved_queries: Arc::new(AtomicU64::new(0)),
             catalogue: Arc::new(Mutex::new(catalogue)),
+            callable_memo: Arc::default(),
             file_locks: Arc::default(),
             settings_writer: Arc::new(|config: &Config| config.save_with_documentation()),
             queries_writer: Arc::new(|storage: &NamedQueriesStorage| {
@@ -438,27 +450,74 @@ impl ConfigStore {
             .cloned()
     }
 
-    /// Named queries visible for `db_type` (global + that engine's scope),
-    /// plus legacy unscoped entries not shadowed by a scoped one.
-    pub fn named_queries(&self, db_type: Option<&DatabaseType>) -> Vec<NamedQueryEntry> {
+    /// The saved queries a connection can call, one per name: its session's,
+    /// then its engine's, then global, then a legacy unscoped entry (the
+    /// order [`Config::get_available_named_query`] resolves a call in).
+    /// Sorted by name. Reads the published catalogue only (safe from render
+    /// paths); the same `Arc` comes back until the catalogue changes.
+    pub fn callable_queries(
+        &self,
+        db_type: Option<&DatabaseType>,
+        session: Option<&str>,
+    ) -> Arc<Vec<SavedQuery>> {
         let catalogue = self.all_named_queries();
-        let mut entries: Vec<NamedQueryEntry> = catalogue
-            .iter()
-            .filter(|entry| !entry.is_legacy())
-            .filter(|entry| match &entry.scope {
-                NamedQueryScope::Global => true,
-                NamedQueryScope::DatabaseType(engine) => Some(engine) == db_type,
-                NamedQueryScope::Session(_) => false,
-            })
-            .map(SavedQuery::entry)
-            .collect();
-        for legacy in catalogue.iter().filter(|entry| entry.is_legacy()) {
-            if !entries.iter().any(|entry| entry.name == legacy.name) {
-                entries.push(legacy.entry());
+        let mut memo = self
+            .callable_memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = memo.iter().find(|m| {
+            Arc::ptr_eq(&m.catalogue, &catalogue)
+                && m.db_type.as_ref() == db_type
+                && m.session.as_deref() == session
+        }) {
+            return hit.queries.clone();
+        }
+        let rank = |entry: &SavedQuery| match &entry.scope {
+            _ if entry.is_legacy() => Some(3),
+            NamedQueryScope::Session(id) => (Some(id.as_str()) == session).then_some(0),
+            NamedQueryScope::DatabaseType(engine) => (Some(engine) == db_type).then_some(1),
+            NamedQueryScope::Global => Some(2),
+        };
+        let mut winners: Vec<(u8, &SavedQuery)> = Vec::new();
+        for entry in catalogue.iter() {
+            let Some(rank) = rank(entry) else { continue };
+            match winners.iter_mut().find(|(_, w)| w.name == entry.name) {
+                Some(held) if rank < held.0 => *held = (rank, entry),
+                Some(_) => {}
+                None => winners.push((rank, entry)),
             }
         }
-        entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.scope_label.cmp(&b.scope_label)));
-        entries
+        let queries = Arc::new(
+            winners
+                .into_iter()
+                .map(|(_, entry)| entry.clone())
+                .collect::<Vec<_>>(),
+        );
+        // The catalogue is kept alive by the memo, so its address cannot be
+        // reused by a newer one while it is remembered.
+        memo.push(CallableMemo {
+            catalogue,
+            db_type: db_type.cloned(),
+            session: session.map(String::from),
+            queries: queries.clone(),
+        });
+        if memo.len() > 8 {
+            memo.remove(0);
+        }
+        queries
+    }
+
+    /// The one [`ConfigStore::callable_queries`] holds under `name`.
+    pub fn callable_query(
+        &self,
+        name: &str,
+        db_type: Option<&DatabaseType>,
+        session: Option<&str>,
+    ) -> Option<SavedQuery> {
+        self.callable_queries(db_type, session)
+            .iter()
+            .find(|entry| entry.name == name)
+            .cloned()
     }
 
     /// The text of the saved query `name` saved for `engine` (`None`: the
@@ -617,7 +676,7 @@ impl ConfigStore {
         .map_err(|e| GuiError::Storage(e.to_string()))
     }
 
-    /// Delete by the `key` of a [`SavedQuery`] / [`NamedQueryEntry`].
+    /// Delete by the `key` of a [`SavedQuery`].
     /// Blocking: call it on a worker.
     pub fn delete_named_query(&self, key: &str) -> GuiResult<bool> {
         self.change_queries(|config| {
@@ -894,15 +953,6 @@ impl SavedQuery {
     pub fn is_legacy(&self) -> bool {
         self.key.starts_with(LEGACY_PREFIX)
     }
-
-    fn entry(&self) -> NamedQueryEntry {
-        NamedQueryEntry {
-            key: self.key.clone(),
-            name: self.name.clone(),
-            query: self.query.clone(),
-            scope_label: scope_label(&self.scope),
-        }
-    }
 }
 
 /// The Vault credential cache as Settings shows it.
@@ -941,17 +991,6 @@ impl VaultCacheEntry {
             format!("Expires {}", self.expires_at.format("%Y-%m-%d"))
         }
     }
-}
-
-/// A named query visible to the current connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NamedQueryEntry {
-    /// Stable storage key (pass back to [`ConfigStore::delete_named_query`]).
-    pub key: String,
-    pub name: String,
-    pub query: String,
-    /// "global", an engine name, or "session …".
-    pub scope_label: String,
 }
 
 impl ConfigStore {
@@ -1344,9 +1383,15 @@ mod tests {
         assert_eq!(after.created_at, before.created_at);
         assert_eq!(after.description, before.description);
         assert_eq!(after.query, "SELECT $2");
-        assert!(store.named_queries(Some(&DatabaseType::MySQL)).is_empty());
+        assert!(
+            store
+                .callable_queries(Some(&DatabaseType::MySQL), None)
+                .is_empty()
+        );
         assert_eq!(
-            store.named_queries(Some(&DatabaseType::PostgreSQL)).len(),
+            store
+                .callable_queries(Some(&DatabaseType::PostgreSQL), None)
+                .len(),
             1
         );
         store
@@ -1442,7 +1487,12 @@ mod tests {
         assert!(legacy.is_legacy());
         assert_eq!(legacy.created_at, None);
         // Visible to every connection, like a global query
-        assert_eq!(store.named_queries(Some(&DatabaseType::MySQL)).len(), 2);
+        assert_eq!(
+            store
+                .callable_queries(Some(&DatabaseType::MySQL), None)
+                .len(),
+            2
+        );
         let key = store
             .update_named_query(
                 Some("legacy::legacy-manager"),
@@ -1472,6 +1522,110 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_calls_session_then_engine_then_global_then_legacy() {
+        crate::test_support::isolate();
+        let mut config = Config::default_settings();
+        config
+            .named_queries
+            .insert("only_legacy".into(), "SELECT 'legacy'".into());
+        config
+            .named_queries
+            .insert("shared".into(), "SELECT 'legacy shared'".into());
+        let store = ConfigStore::from_config(config);
+        let pg = DatabaseType::PostgreSQL;
+        let here = "PostgreSQL:db:5432:ann:shop";
+        let save = |name: &str, sql: &str, scope: NamedQueryScope| {
+            store
+                .update_named_query(None, name, sql, scope, None)
+                .unwrap();
+        };
+        save("shared", "SELECT 'global'", NamedQueryScope::Global);
+        save(
+            "shared",
+            "SELECT 'engine'",
+            NamedQueryScope::DatabaseType(pg.clone()),
+        );
+        save(
+            "shared",
+            "SELECT 'session'",
+            NamedQueryScope::Session(here.into()),
+        );
+        save(
+            "elsewhere",
+            "SELECT 1",
+            NamedQueryScope::Session("MySQL:x:3306:u:d".into()),
+        );
+        save(
+            "engine_only",
+            "SELECT 2",
+            NamedQueryScope::DatabaseType(DatabaseType::MySQL),
+        );
+        save("global_only", "SELECT 3", NamedQueryScope::Global);
+
+        let queries = store.callable_queries(Some(&pg), Some(here));
+        let names: Vec<&str> = queries.iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["global_only", "only_legacy", "shared"],
+            "sorted, one per name"
+        );
+        assert_eq!(
+            store
+                .callable_query("shared", Some(&pg), Some(here))
+                .unwrap()
+                .query,
+            "SELECT 'session'"
+        );
+        assert_eq!(
+            store
+                .callable_query("shared", Some(&pg), None)
+                .unwrap()
+                .query,
+            "SELECT 'engine'"
+        );
+        assert_eq!(
+            store.callable_query("shared", None, None).unwrap().query,
+            "SELECT 'global'"
+        );
+        assert!(
+            store
+                .callable_query("elsewhere", Some(&pg), Some(here))
+                .is_none()
+        );
+        assert!(
+            store
+                .callable_query("engine_only", Some(&pg), Some(here))
+                .is_none()
+        );
+
+        // The command line resolves a call the same way.
+        store.read(|config| {
+            for name in ["shared", "elsewhere", "engine_only", "global_only"] {
+                for (db, session) in [(Some(&pg), Some(here)), (Some(&pg), None), (None, None)] {
+                    assert_eq!(
+                        store.callable_query(name, db, session).map(|q| q.query),
+                        config
+                            .get_available_named_query(name, db, session)
+                            .map(|q| q.query.clone()),
+                        "{name} {db:?} {session:?}"
+                    );
+                }
+            }
+        });
+
+        // The same answer until a save republishes the catalogue.
+        let first = store.callable_queries(Some(&pg), Some(here));
+        assert!(Arc::ptr_eq(
+            &first,
+            &store.callable_queries(Some(&pg), Some(here))
+        ));
+        save("brand_new", "SELECT 4", NamedQueryScope::Global);
+        let second = store.callable_queries(Some(&pg), Some(here));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.iter().any(|q| q.name == "brand_new"));
+    }
+
+    #[test]
     fn catalogue_reads_never_wait_for_the_store_lock() {
         crate::test_support::isolate();
         let store = ConfigStore::from_config(Config::default_settings());
@@ -1482,7 +1636,7 @@ mod tests {
         // block menus, the palette or Settings
         let _held = store.lock();
         assert_eq!(store.all_named_queries().len(), 1);
-        assert_eq!(store.named_queries(None).len(), 1);
+        assert_eq!(store.callable_queries(None, None).len(), 1);
         assert_eq!(
             store.named_query("catalogue", None).as_deref(),
             Some("SELECT 1")

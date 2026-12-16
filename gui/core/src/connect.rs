@@ -376,6 +376,9 @@ pub(crate) async fn open(
         label,
         session_name,
         read_only,
+        query_scope: database
+            .get_connection_info()
+            .map(ConnectionInfo::session_identifier),
     };
     Ok(Opened {
         database,

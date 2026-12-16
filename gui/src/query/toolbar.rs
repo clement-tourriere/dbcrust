@@ -8,6 +8,7 @@ use crate::icons;
 use crate::menus::{self, Entry};
 use crate::widgets;
 use dbcrust_gui_core::TabId;
+use dbcrust_gui_core::dbcrust_core::named_query::Signature;
 use dbcrust_gui_core::history::preview_sql;
 use rune::{Cx, El, Tx, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
@@ -37,6 +38,9 @@ pub fn view(
         if live.summary.read_only {
             bar = bar.child(widgets::read_only_chip(k));
         }
+    }
+    if let Some(super::SaveTarget::Saved { name, .. }) = &q.target {
+        bar = bar.child(widgets::editing_chip(k, name));
     }
     bar = bar.child(el().grow(1.0));
 
@@ -300,12 +304,11 @@ fn saved_menu(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec<El>) -
         move |s: &mut App, _| s.toggle_menu(&id)
     })
     .key("saved-button");
-    let db = super::db_type(s, q);
     let open = s.menu_open(&id);
     let queries = if open {
-        s.store.named_queries(db.as_ref())
+        super::callable(s, q)
     } else {
-        Vec::new()
+        Default::default()
     };
     menus::dropdown(
         s,
@@ -319,21 +322,19 @@ fn saved_menu(s: &App, tab: TabId, q: &QueryTab, k: &Kit, layer: &mut Vec<El>) -
                     "No saved queries yet — Save keeps the current query here".into(),
                 ));
             } else {
-                entries.push(Entry::Label(
-                    "Saved queries · click to insert or open".into(),
-                ));
+                entries.push(Entry::Label("Saved queries · click to insert".into()));
             }
-            for nq in queries.into_iter().take(40) {
-                let sql = nq.query.clone();
-                let name = nq.name.clone();
+            for nq in queries.iter().take(40) {
                 let key = nq.key.clone();
-                entries.push(
-                    menus::item(nq.name.clone(), move |s, _| {
-                        crate::files::apply_named_query(s, tab, &key, &name, &sql)
-                    })
-                    .badge(preview_sql(&nq.query, 48))
-                    .into(),
-                );
+                let hint = Signature::of(&nq.query).hint();
+                let mut item = menus::item(nq.name.clone(), move |s, _| {
+                    crate::files::use_saved_query(s, tab, &key)
+                })
+                .description(preview_sql(&nq.query, 60));
+                if !hint.is_empty() {
+                    item = item.badge(hint);
+                }
+                entries.push(item.into());
             }
             entries.push(Entry::Separator);
             entries.push(menus::command(Command::ManageSavedQueries, true).into());

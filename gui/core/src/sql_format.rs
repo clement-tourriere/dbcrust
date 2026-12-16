@@ -14,7 +14,9 @@
 
 use crate::completion::{Token, TokenKind, tokenize};
 use crate::statements::{Boundary, SplitConfig, StatementIndex};
+use crate::store::SavedQuery;
 use dbcrust_core::sql_buffer;
+use std::sync::Arc;
 
 const INDENT: &str = "  ";
 
@@ -668,8 +670,14 @@ pub fn format_sql(sql: &str, backslash_escapes: bool) -> Option<String> {
 /// where only whitespace and `;` stood between two statements they end up
 /// separated by `;` and a blank line (by a blank line alone when a blank
 /// line was the boundary). `None` when nothing could be formatted.
-pub fn format_script(script: &str, backslash_escapes: bool, config: SplitConfig) -> Option<String> {
-    let index = StatementIndex::new(script, config);
+pub fn format_script(
+    script: &str,
+    backslash_escapes: bool,
+    config: SplitConfig,
+    callable: &[SavedQuery],
+) -> Option<String> {
+    let index = StatementIndex::with_calls(Arc::from(script), config, callable);
+    let known = |name: &str| callable.iter().any(|q| q.name == name);
     let spans = index.statements();
     let first = spans.first()?;
     let mut any = false;
@@ -677,7 +685,17 @@ pub fn format_script(script: &str, backslash_escapes: bool, config: SplitConfig)
     out.push_str(&script[..first.range.start]);
     for (n, span) in spans.iter().enumerate() {
         let original = &script[span.range.clone()];
-        let text = match format_sql(original, backslash_escapes) {
+        // A call of a saved query is not SQL: it stays as written.
+        let is_call = (!callable.is_empty())
+            .then(|| {
+                dbcrust_core::named_query::parse_call_block(
+                    crate::statements::strip_leading_comments(original).trim(),
+                    &known,
+                )
+            })
+            .flatten()
+            .is_some();
+        let text = match format_sql(original, backslash_escapes).filter(|_| !is_call) {
             Some(text) => {
                 any = true;
                 text
@@ -722,26 +740,50 @@ mod tests {
             format_script(
                 "select 1;select a,b from t; create table x (a int);",
                 false,
-                SEMICOLONS
+                SEMICOLONS,
+                &[]
             )
             .unwrap(),
             "SELECT 1;\n\nSELECT\n  a,\n  b\nFROM t;\n\ncreate table x (a int);"
         );
         assert_eq!(
-            format_script("select 1", false, SEMICOLONS).as_deref(),
+            format_script("select 1", false, SEMICOLONS, &[]).as_deref(),
             Some("SELECT 1")
         );
         assert_eq!(
-            format_script("create table x (a int);", false, SEMICOLONS),
+            format_script("create table x (a int);", false, SEMICOLONS, &[]),
             None
         );
-        assert_eq!(format_script("  ", false, SEMICOLONS), None);
+        assert_eq!(format_script("  ", false, SEMICOLONS, &[]), None);
+    }
+
+    #[test]
+    fn a_call_of_a_saved_query_stays_as_written() {
+        use dbcrust_app::config::NamedQueryScope;
+        let saved = SavedQuery {
+            key: "global::table_size".into(),
+            name: "table_size".into(),
+            query: "select 1".into(),
+            scope: NamedQueryScope::Global,
+            description: None,
+            created_at: None,
+        };
+        assert_eq!(
+            format_script(
+                "select a,b from t\n\ntable_size   users",
+                false,
+                SMART,
+                &[saved]
+            )
+            .unwrap(),
+            "SELECT\n  a,\n  b\nFROM t\n\ntable_size   users"
+        );
     }
 
     #[test]
     fn blank_line_boundaries_stay_blank_line_boundaries() {
         assert_eq!(
-            format_script("select 1\n\n\nselect a,b from t", false, SMART).unwrap(),
+            format_script("select 1\n\n\nselect a,b from t", false, SMART, &[]).unwrap(),
             "SELECT 1\n\nSELECT\n  a,\n  b\nFROM t"
         );
     }
@@ -750,7 +792,7 @@ mod tests {
     fn comments_between_statements_are_kept_in_place() {
         let script = "select 1; -- first\n\n-- second\nselect 2;\n-- the end";
         assert_eq!(
-            format_script(script, false, SEMICOLONS).unwrap(),
+            format_script(script, false, SEMICOLONS, &[]).unwrap(),
             "SELECT 1; -- first\n\n-- second\nSELECT 2;\n-- the end"
         );
     }
@@ -758,10 +800,10 @@ mod tests {
     #[test]
     fn a_separator_never_lands_inside_a_trailing_comment() {
         let script = "select 1 -- one\n;select 2";
-        let formatted = format_script(script, false, SEMICOLONS).unwrap();
+        let formatted = format_script(script, false, SEMICOLONS, &[]).unwrap();
         assert_eq!(formatted, "SELECT 1 -- one\n;SELECT 2");
         let script = "select 1 -- one\n\nselect 2";
-        let formatted = format_script(script, false, SMART).unwrap();
+        let formatted = format_script(script, false, SMART, &[]).unwrap();
         assert!(formatted.starts_with("SELECT 1 -- one\n"), "{formatted:?}");
         assert!(formatted.ends_with("SELECT 2"), "{formatted:?}");
         assert!(!formatted.contains("-- one;"), "{formatted:?}");

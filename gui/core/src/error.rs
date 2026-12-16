@@ -35,6 +35,10 @@ pub enum GuiError {
     /// Vault discovery or credential issuance failed.
     #[error("{}", dbcrust_core::password_sanitizer::redact_text(.0))]
     Vault(String),
+    /// A call of a saved query that cannot run (wrong number of arguments,
+    /// shares its statement with other text). Nothing was sent.
+    #[error("{0}")]
+    SavedQuery(String),
     /// The operation is not available for this database engine.
     #[error("{0}")]
     Unsupported(String),
