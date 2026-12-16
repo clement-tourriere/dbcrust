@@ -234,14 +234,18 @@ jobs:
             --features python
 
       - name: "Test wheel"
-        uses: addnab/docker-run-action@v3
-        with:
-          image: alpine:latest
-          options: -v ${{ github.workspace }}:/io -w /io
-          run: |
+        # Plain docker, retried: an action would first build its own image from
+        # Docker Hub, one more pull that can fail a release
+        run: |
+          for attempt in 1 2 3; do
+            docker pull --quiet alpine:latest && break
+            sleep $((attempt * 15))
+          done
+          docker run --rm -v "$PWD:/io" -w /io alpine:latest sh -ec '
             apk add python3 py3-pip
             pip install dist/dbcrust-*.whl --force-reinstall --break-system-packages
             dbcrust --help
+          '
 
       - name: "Upload wheels"
         uses: actions/upload-artifact@v4
