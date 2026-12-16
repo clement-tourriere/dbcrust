@@ -145,6 +145,10 @@ pub struct CliCore {
     /// instead of printed, so tests can check the exact bytes a script emits.
     #[cfg(test)]
     captured: std::sync::Mutex<Option<CapturedOutput>>,
+    /// Set once a connection failure was written to standard error for a
+    /// person ([`CliCore::report_connection_failure`]): the one-shot exit path
+    /// must not print the same error again.
+    connection_failure_reported: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -278,6 +282,7 @@ impl Default for CliCore {
             ai_schema_cache: None,
             #[cfg(test)]
             captured: std::sync::Mutex::new(None),
+            connection_failure_reported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -441,6 +446,8 @@ impl CliCore {
         ) {
             return;
         }
+        self.connection_failure_reported
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.emit_stderr(headline);
         self.emit_stderr(&format!(
             "Connection URL: {}",
@@ -614,7 +621,13 @@ impl CliCore {
                         2 => ("usage_error", 2),
                         _ => ("error", 1),
                     };
-                    cli_core.emit_one_shot_error(kind, &e.to_string());
+                    // already said, with the URL, in words for a person
+                    if !cli_core
+                        .connection_failure_reported
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        cli_core.emit_one_shot_error(kind, &e.to_string());
+                    }
                     return Ok(code);
                 }
                 return Err(e);
@@ -3692,6 +3705,12 @@ mod tests {
         if !plain_lines {
             assert!(stderr.is_empty(), "{stderr}");
         }
+        // what the one-shot exit path checks before printing the error again
+        assert_eq!(
+            core.connection_failure_reported
+                .load(std::sync::atomic::Ordering::Relaxed),
+            plain_lines
+        );
     }
 
     fn one_shot_args(url: &str, commands: Vec<String>) -> Args {
@@ -4708,6 +4727,23 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Deleting a session that does not exist is an error, not a success.
+    #[tokio::test]
+    async fn test_deleting_an_unknown_session_fails() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Table,
+            &["\\sd no-such-session-v1last"],
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(
+            out.stderr.join("\n").contains("not found"),
+            "{:?}",
+            out.stderr
+        );
+        assert!(!out.stdout.join("\n").contains("deleted successfully"));
     }
 
     /// A bare target that is a path is never taken for a PostgreSQL host.

@@ -1960,8 +1960,11 @@ impl CommandExecutor for Command {
             }
 
             Command::DeleteSession { name } => match config.delete_session(name) {
-                Ok(_) => Ok(CommandResult::Output(format!(
+                Ok(true) => Ok(CommandResult::Output(format!(
                     "Session '{name}' deleted successfully."
+                ))),
+                Ok(false) => Ok(CommandResult::Error(format!(
+                    "Session '{name}' not found. Use \\s to list available sessions."
                 ))),
                 Err(e) => Ok(CommandResult::Error(format!(
                     "Failed to delete session '{name}': {e}"
