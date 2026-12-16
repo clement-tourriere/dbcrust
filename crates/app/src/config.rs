@@ -863,6 +863,12 @@ pub struct SavedSession {
     // Additional connection options (query parameters plus DBCrust-only password_command)
     #[serde(default)]
     pub options: HashMap<String, String>,
+    /// `file_path` was saved by a version that keeps it exact: the session
+    /// reopens that file and nothing else. An entry written by 0.40.0 (the
+    /// absolute path `/shop.db` of a `sqlite:///shop.db`) lacks it and may
+    /// still fall back to the file in the current directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_path: bool,
 }
 
 impl std::fmt::Debug for SavedSession {
@@ -1056,7 +1062,16 @@ impl SavedSession {
                     self.database_type.display_name()
                 )
             })?;
-            let url = format!("{}://{file_path}", self.database_type.url_scheme());
+            // `sqlite:///x` may fall back to the current directory; an exact
+            // absolute path is spelled with four slashes, which never does
+            let exact = self.exact_path
+                && self.database_type == DatabaseType::SQLite
+                && file_path.starts_with('/');
+            let url = format!(
+                "{}://{}{file_path}",
+                self.database_type.url_scheme(),
+                if exact { "/" } else { "" }
+            );
             return Ok(append_connection_options(&url, &self.options));
         }
 
@@ -3437,6 +3452,7 @@ impl Config {
             database_type: connection_info.database_type.clone(),
             file_path: normalized_file_path,
             options,
+            exact_path: connection_info.database_type.is_file_based(),
         };
         session.ssh_tunnel = ssh_tunnel
             .filter(|tunnel| tunnel.enabled && !tunnel.ssh_host.trim().is_empty())
@@ -3650,6 +3666,13 @@ impl Config {
     /// `../x.db` are resolved against it, anything else (`:memory:`, other
     /// schemes) is kept as typed.
     fn normalize_sqlite_recent_url(connection_url: String) -> Result<String, Box<dyn Error>> {
+        // the scheme is case-insensitive: `SQLITE:///x.db` is stored as `sqlite:`
+        let connection_url = match connection_url.get(.."sqlite://".len()) {
+            Some(head) if head.eq_ignore_ascii_case("sqlite://") && head != "sqlite://" => {
+                format!("sqlite://{}", &connection_url["sqlite://".len()..])
+            }
+            _ => connection_url,
+        };
         let Some(rest) = connection_url.strip_prefix("sqlite://") else {
             return Ok(connection_url);
         };
@@ -6163,6 +6186,7 @@ mod tests {
     #[rstest]
     #[case("sqlite:///tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
     #[case("sqlite:////tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
+    #[case("SQLITE:///tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
     #[case("sqlite:///tmp/dbc_recent/my%20shop.db", DatabaseType::SQLite)]
     #[case("sqlite:///tmp/dbc_recent/a%23b%25c.db", DatabaseType::SQLite)]
     #[case(
@@ -6859,6 +6883,7 @@ mod tests {
             database_type: DatabaseType::PostgreSQL,
             file_path: None,
             options,
+            exact_path: false,
         };
 
         assert_eq!(
@@ -6900,6 +6925,48 @@ mod tests {
         );
     }
 
+    /// A session saved by 0.40.0 (no `exact_path`) holds the absolute path
+    /// `/shop.db` of a `sqlite:///shop.db` and reopens as that URL (which may
+    /// fall back to the current directory's file); one saved now is exact:
+    /// four slashes, and it round-trips through `sessions.toml`.
+    #[test]
+    fn test_sqlite_sessions_old_and_exact_reconstruct_differently() {
+        let legacy: SavedSession = toml::from_str(
+            "host = \"\"\nport = 0\nuser = \"\"\ndbname = \"\"\ndatabase_type = \"SQLite\"\nfile_path = \"/shop.db\"\n",
+        )
+        .unwrap();
+        assert!(!legacy.exact_path);
+        assert_eq!(
+            legacy.reconstruct_connection_url().unwrap(),
+            "sqlite:///shop.db"
+        );
+
+        let mut config = get_test_config();
+        let info =
+            dbcrust_core::database::ConnectionInfo::parse_url("sqlite:////tmp/dbc_exact/shop.db")
+                .unwrap();
+        config
+            .save_session_from_connection_info("exact", &info)
+            .unwrap();
+        let saved = config.get_session("exact").unwrap();
+        assert!(saved.exact_path);
+        assert_eq!(
+            saved.reconstruct_connection_url().unwrap(),
+            "sqlite:////tmp/dbc_exact/shop.db"
+        );
+        let toml = config.saved_sessions_toml().unwrap();
+        assert!(toml.contains("exact_path = true"), "{toml}");
+        let storage: SavedSessionsStorage = toml::from_str(&toml).unwrap();
+        assert!(storage.sessions["exact"].exact_path);
+        // a session of another engine is unaffected
+        let mut duck = saved.clone();
+        duck.database_type = DatabaseType::DuckDB;
+        assert_eq!(
+            duck.reconstruct_connection_url().unwrap(),
+            "duckdb:///tmp/dbc_exact/shop.db"
+        );
+    }
+
     fn mysql_session() -> SavedSession {
         SavedSession {
             host: "mysql.example.com".to_string(),
@@ -6910,6 +6977,7 @@ mod tests {
             database_type: DatabaseType::MySQL,
             file_path: None,
             options: HashMap::new(),
+            exact_path: false,
         }
     }
 
@@ -7054,6 +7122,7 @@ mod tests {
             database_type: DatabaseType::ClickHouse,
             file_path: None,
             options,
+            exact_path: false,
         };
 
         let reconstructed = session.reconstruct_connection_url().unwrap();
@@ -7086,6 +7155,7 @@ mod tests {
             database_type: DatabaseType::PostgreSQL,
             file_path: None,
             options: HashMap::new(),
+            exact_path: false,
         };
         assert_eq!(
             docker_session.reconstruct_connection_url().unwrap(),
@@ -7119,6 +7189,7 @@ mod tests {
             database_type: DatabaseType::PostgreSQL,
             file_path: None,
             options: vault_options,
+            exact_path: false,
         };
         assert_eq!(
             vault_session.reconstruct_connection_url().unwrap(),
@@ -7141,6 +7212,7 @@ mod tests {
             database_type: DatabaseType::DuckDB,
             file_path: Some("/tmp/warehouse.duckdb".to_string()),
             options: file_options,
+            exact_path: false,
         };
         assert_eq!(
             file_session.reconstruct_connection_url().unwrap(),
@@ -8155,6 +8227,7 @@ role_name = "reader"
             database_type: DatabaseType::PostgreSQL,
             file_path: None,
             options: options.clone(),
+            exact_path: false,
         };
         let recent = RecentConnection {
             connection_url: format!("postgres://u:{CANARY}@h/db?token={CANARY}"),
@@ -8297,6 +8370,7 @@ role_name = "reader"
                 database_type: DatabaseType::PostgreSQL,
                 file_path: None,
                 options: HashMap::new(),
+                exact_path: false,
             },
         );
 

@@ -149,6 +149,9 @@ pub struct CliCore {
     /// person ([`CliCore::report_connection_failure`]): the one-shot exit path
     /// must not print the same error again.
     connection_failure_reported: std::sync::atomic::AtomicBool,
+    /// The bare `a/b` target being tried as a PostgreSQL `host/database`
+    /// (see [`CliCore::bare_target_hint`])
+    bare_target: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -283,6 +286,7 @@ impl Default for CliCore {
             #[cfg(test)]
             captured: std::sync::Mutex::new(None),
             connection_failure_reported: std::sync::atomic::AtomicBool::new(false),
+            bare_target: std::sync::Mutex::new(None),
         }
     }
 }
@@ -448,7 +452,7 @@ impl CliCore {
         }
         self.connection_failure_reported
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.emit_stderr(headline);
+        self.emit_stderr(&self.bare_target_hint(headline));
         self.emit_stderr(&format!(
             "Connection URL: {}",
             crate::password_sanitizer::sanitize_connection_url(url)
@@ -1369,22 +1373,66 @@ impl CliCore {
         }
     }
 
-    /// `./x`, `../x`, `/x`, `~/x`, `a\b` and `dir/file` are paths; a first
-    /// segment that is a host (`localhost`, `db.example.com`, `host:5432`,
-    /// `user@host`) is a PostgreSQL `host/database` shorthand.
+    /// A bare target is a path when it starts with `./`, `../`, `/`, `~` or a
+    /// drive letter, has more than one separator, ends in a file type we open,
+    /// or its first part is an existing directory. Anything else with one
+    /// separator (`myserver/mydb`, `postgres/app?sslmode=disable`) is the
+    /// PostgreSQL `host/database` shorthand, as it always was.
     fn looks_like_path(target: &str) -> bool {
-        if target.starts_with(['/', '~']) || target.starts_with("./") || target.starts_with("../") {
+        let target = Self::split_path_and_query(target).0;
+        if target.starts_with(['/', '~'])
+            || target.starts_with("./")
+            || target.starts_with("../")
+            || target.starts_with(".\\")
+            || target.starts_with("..\\")
+        {
             return true;
         }
-        if target.starts_with(".\\") || target.starts_with("..\\") {
+        let bytes = target.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+        {
+            return true;
+        }
+        if target.matches(['/', '\\']).count() > 1 {
+            return true;
+        }
+        if Self::detect_file_database_type(target).is_some() {
             return true;
         }
         match target.find(['/', '\\']) {
-            Some(at) => {
-                let first = &target[..at];
-                !(first == "localhost" || first.contains(['.', ':', '@']))
-            }
+            Some(at) => Path::new(&target[..at]).is_dir(),
             None => false,
+        }
+    }
+
+    /// The ambiguous bare target (`myserver/mydb`: a host and database, or a
+    /// path that is not there) a failed PostgreSQL connection is explained
+    /// with, when the host did not resolve.
+    fn bare_target_hint(&self, message: &str) -> String {
+        let guard = self.bare_target.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = guard.as_deref() else {
+            return message.to_string();
+        };
+        let lower = message.to_lowercase();
+        let unresolved = [
+            "failed to lookup address",
+            "name or service not known",
+            "nodename nor servname",
+            "no such host",
+            "temporary failure in name resolution",
+            "failed to resolve",
+            "dns error",
+            "no address associated",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+        if unresolved && !message.contains("exists either") {
+            format!("{message}\n(No file or directory named '{target}' exists either.)")
+        } else {
+            message.to_string()
         }
     }
 
@@ -1551,7 +1599,14 @@ impl CliCore {
         // `scheme:////path`, which `Url::parse` treats as a network path.
         let trimmed = resolved.trim_start_matches('/');
         let encoded_path = utf8_percent_encode(trimmed, FILE_PATH_ENCODE_SET).to_string();
-        let url = format!("{}:///{}", database_type.url_scheme(), encoded_path);
+        // `sqlite:///x` may fall back to the current directory; a path typed
+        // as a path is exactly that file, so SQLite gets the four-slash form
+        let slashes = if database_type == DatabaseType::SQLite {
+            "////"
+        } else {
+            "///"
+        };
+        let url = format!("{}:{slashes}{}", database_type.url_scheme(), encoded_path);
 
         Self::append_file_query_parameters(url, query, default_params)
     }
@@ -1726,11 +1781,30 @@ impl CliCore {
         if let Some(message) = Self::mistyped_file_target(connection_url, &full_url_str) {
             return Err(CliError::ConnectionError(message));
         }
+        // `a/b` is tried as a PostgreSQL host/database: if the host does not
+        // resolve, the error says there is no such file either
+        *self.bare_target.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!connection_url.contains("://") && full_url_str.starts_with("postgres://"))
+                .then(|| connection_url.trim().to_string());
 
         // Handle different URL schemes
         let (full_url_str, saved_ssh_tunnel) =
             self.handle_special_url_schemes(full_url_str).await?;
         let ssh_tunnel_config = explicit_ssh_tunnel_config.or(saved_ssh_tunnel.as_ref());
+        if let Some(message) = crate::database::sqlite_three_slash_not_found(&full_url_str) {
+            return Err(CliError::ConnectionError(message));
+        }
+        // An absolute path that is not there, opened as the file of the same
+        // name in the current directory (an entry saved by 0.40.0): say which
+        if let Some((absolute, relative)) =
+            crate::database::sqlite_three_slash_fallback(&full_url_str)
+        {
+            self.emit_stderr(&format!(
+                "note: {} does not exist; opened {} (the current directory) instead",
+                absolute.display(),
+                relative.display()
+            ));
+        }
 
         // Handle vault URLs
         if full_url_str.starts_with("vault://") {
@@ -1810,7 +1884,13 @@ impl CliCore {
         } else {
             // Try connection with password management and retry logic
             self.connect_with_password_management(&full_url_str, ssh_tunnel_config)
-                .await?
+                .await
+                .map_err(|e| match e {
+                    CliError::ConnectionError(message) => {
+                        CliError::ConnectionError(self.bare_target_hint(&message))
+                    }
+                    other => other,
+                })?
         };
 
         // Track connection in history
@@ -1830,7 +1910,9 @@ impl CliCore {
                 crate::database::DatabaseType::PostgreSQL
             };
 
-            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(&full_url_str);
+            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(
+                &Self::resolved_sqlite_history_url(&full_url_str),
+            );
             (database_type, sanitized_url)
         };
 
@@ -1848,6 +1930,17 @@ impl CliCore {
         self.apply_run_overrides(&mut database);
 
         Ok((database, connection_info))
+    }
+
+    /// `sqlite:///shop.db` may have opened `./shop.db`: the recent connection
+    /// must name the file that was opened, not the typed text.
+    fn resolved_sqlite_history_url(url: &str) -> String {
+        if crate::database::sqlite_three_slash_paths(url).is_none() {
+            return url.to_string();
+        }
+        ConnectionInfo::parse_url(url)
+            .map(|info| info.to_url())
+            .unwrap_or_else(|_| url.to_string())
     }
 
     /// Apply the per-run settings (`--read-only`, `-o`, expanded display) to a
@@ -3840,6 +3933,81 @@ mod tests {
         assert_eq!(rows.data[1][0], "1");
     }
 
+    /// After a typed `USE`, `\dt` names the database the server says is
+    /// current. Needs a MySQL server: `MYSQL_URL` (skipped without it); creates
+    /// and drops its own database.
+    #[tokio::test]
+    async fn test_dt_names_the_current_mysql_database_after_use() {
+        let Ok(url) = std::env::var("MYSQL_URL") else {
+            return;
+        };
+        let name = format!("dbc_use_{}", std::process::id());
+        let mut core = CliCore::new();
+        let setup = one_shot_args(
+            &url,
+            vec![
+                format!("CREATE DATABASE {name}"),
+                format!("CREATE TABLE {name}.pets (id int)"),
+                format!("USE {name}"),
+                "\\dt".to_string(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let code = core.handle_command_mode(&setup).await.unwrap();
+        let out = core
+            .captured
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .stdout
+            .join("\n");
+        let cleanup = one_shot_args(&url, vec![format!("DROP DATABASE IF EXISTS {name}")]);
+        let _ = core.handle_command_mode(&cleanup).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(&name) && out.contains("pets"), "{out}");
+    }
+
+    /// `\di` is a catalogue query of ours: `--max-rows` and EXPLAIN mode do not
+    /// touch it.
+    #[tokio::test]
+    async fn test_di_is_not_cut_by_max_rows_or_explain_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("idx.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        core.run_overrides.max_rows = Some(1);
+        let setup = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE t(a int, b int, c int); CREATE INDEX i_a ON t(a); CREATE INDEX i_b ON t(b); CREATE INDEX i_c ON t(c);".into(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        for explain in [false, true] {
+            if explain {
+                core.database.as_mut().unwrap().toggle_explain_mode();
+            }
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec!["\\di".into()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core
+                .captured
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .stdout
+                .join("\n");
+            for name in ["i_a", "i_b", "i_c"] {
+                assert!(out.contains(name), "explain={explain}: {out}");
+            }
+        }
+    }
+
     /// `\e` is refused where the engine has no plans (MongoDB), and a saved
     /// `explain_mode_default` does not break that engine's queries. Needs a
     /// MongoDB server: `MONGODB_URL` (skipped without it).
@@ -4121,6 +4289,21 @@ mod tests {
         let v = run("SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i", 5).await;
         assert_eq!(v["row_count"], 5);
         assert_eq!(v["truncated"], false);
+        // a LIMIT inside a CTE body or IN (…) is not the statement's own
+        let v = run(
+            "WITH w AS (SELECT i FROM n LIMIT 4) SELECT i FROM w ORDER BY i",
+            2,
+        )
+        .await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
+        let v = run(
+            "SELECT i FROM n WHERE i IN (SELECT i FROM n LIMIT 5) ORDER BY i",
+            2,
+        )
+        .await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
         // the limit disabled
         let v = run("SELECT i FROM n ORDER BY i", 0).await;
         assert_eq!(v["row_count"], 5);
@@ -4604,6 +4787,130 @@ mod tests {
         assert_eq!(marker_of(&mut check).await, "a");
     }
 
+    /// `sqlite:///shop.db` (v0.40.0, SQLAlchemy): the file in the current
+    /// directory when it is not at `/shop.db`; an error naming both when
+    /// neither exists; `sqlite:////shop.db` and a bare `/shop.db` stay strictly
+    /// absolute. A session or recent entry written by 0.40.0 (`/shop.db`)
+    /// reopens the same way, and what is recorded now is the resolved path.
+    #[tokio::test]
+    async fn test_sqlite_three_slash_url_falls_back_to_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("dbc_three_slash_cli_{}", std::process::id());
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _remove = Remove(cwd.join(format!("{name}.db")));
+        let mut core = CliCore::new();
+        sqlite_marker_db(&mut core, &cwd, &name, None).await;
+
+        async fn marker_through(url: &str) -> Result<String, CliError> {
+            let mut core = CliCore::new();
+            core.handle_database_connection(&one_shot_args(url, vec![]))
+                .await?;
+            Ok(marker_of(&mut core).await)
+        }
+
+        // the relative form opens the file in the current directory
+        let relative = format!("sqlite:///{name}.db");
+        let mut opened = CliCore::new();
+        opened
+            .handle_database_connection(&one_shot_args(&relative, vec![]))
+            .await
+            .unwrap();
+        assert_eq!(marker_of(&mut opened).await, name);
+        // ... and what open_connection records is the file that was opened:
+        // the absolute path, four slashes once stored
+        let resolved = format!("sqlite:///{}", cwd.join(format!("{name}.db")).display());
+        let history = CliCore::resolved_sqlite_history_url(&relative);
+        core.config
+            .add_recent_connection_auto_display(history, DatabaseType::SQLite, true)
+            .unwrap();
+        assert_eq!(
+            core.config.get_recent_connections()[0].connection_url,
+            resolved
+        );
+        assert_eq!(
+            CliCore::resolved_sqlite_history_url("sqlite:////abs/x.db"),
+            "sqlite:////abs/x.db"
+        );
+
+        // neither file exists: the error names both candidates
+        let missing = format!("sqlite:///{name}_missing.db");
+        let error = marker_through(&missing).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("'/{name}_missing.db'")), "{error}");
+        assert!(
+            error.contains(&cwd.join(format!("{name}_missing.db")).display().to_string()),
+            "{error}"
+        );
+
+        // four slashes and a bare absolute path are exact
+        assert!(
+            marker_through(&format!("sqlite:////{name}.db"))
+                .await
+                .is_err()
+        );
+        assert!(marker_through(&format!("/{name}.db")).await.is_err());
+
+        // an entry written by 0.40.0 for sqlite:///shop.db holds `/shop.db` and
+        // reopens as that URL does (see the app crate's tests for the stored
+        // form): the fallback opens the current directory's file and says so
+        let mut legacy = CliCore::new();
+        *legacy.captured.lock().unwrap() = Some(CapturedOutput::default());
+        legacy
+            .handle_database_connection(&one_shot_args(&relative, vec![]))
+            .await
+            .unwrap();
+        let stderr = legacy
+            .captured
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .stderr
+            .join("\n");
+        assert!(
+            stderr.contains(&format!("/{name}.db does not exist"))
+                && stderr.contains(&cwd.join(format!("{name}.db")).display().to_string()),
+            "{stderr}"
+        );
+        // ... while a session saved by this version is exact: that file or an error
+        let session = format!("three-slash-{name}");
+        let exact_entry = ConnectionInfo::parse_url(&format!("sqlite:////{name}.db")).unwrap();
+        core.config
+            .save_session_from_connection_info(&session, &exact_entry)
+            .unwrap();
+        assert_eq!(
+            core.config
+                .get_session(&session)
+                .unwrap()
+                .reconstruct_connection_url()
+                .unwrap(),
+            format!("sqlite:////{name}.db")
+        );
+        assert!(
+            marker_through(&format!("session://{session}"))
+                .await
+                .is_err()
+        );
+        // a session saved now keeps the absolute path of the resolved file
+        let now = ConnectionInfo::parse_url(&relative).unwrap();
+        core.config
+            .save_session_from_connection_info(&session, &now)
+            .unwrap();
+        assert_eq!(
+            core.config
+                .get_session(&session)
+                .unwrap()
+                .file_path
+                .as_deref(),
+            Some(cwd.join(format!("{name}.db")).to_string_lossy().as_ref())
+        );
+        core.config.delete_session(&session).unwrap();
+    }
+
     /// A failed switch (unknown session, unreachable target) keeps the old
     /// connection usable and stops the remaining sources with exit code 3.
     #[rstest::rstest]
@@ -4791,7 +5098,8 @@ mod tests {
         );
         assert_eq!(
             CliCore::normalize_connection_target("app.sqlite"),
-            format!("sqlite://{}/app.sqlite", cwd.to_string_lossy())
+            // four slashes: a path typed as a path is exactly that file
+            format!("sqlite:///{}/app.sqlite", cwd.to_string_lossy())
         );
         // Inferred in every build, so one without DuckDB says so rather than
         // sending the path to PostgreSQL
@@ -4937,7 +5245,9 @@ mod tests {
             "../up/x",
             "/no/such/file",
             "~/nothere",
-            "sub/dir",
+            "sub/dir/file",
+            "C:\\data\\x",
+            "C:/data/x",
             ".\\x",
         ] {
             let message = check(missing).unwrap_or_default();
@@ -4957,9 +5267,38 @@ mod tests {
             "myhost",
             "postgres://h/db",
             "ordrs.csv",
+            // one separator, no file type, no such directory: host/database
+            "myserver/mydb",
+            "postgres/app?sslmode=disable",
+            "sub/dir",
         ] {
             assert_eq!(check(target), None, "{target}");
         }
+        // an existing directory as the first part makes it a path
+        let first = dir.path().join("exists");
+        std::fs::create_dir(&first).unwrap();
+        let target = format!("{}/db", first.display());
+        assert!(CliCore::looks_like_path(&target));
+        assert!(CliCore::looks_like_path("a/b/c"));
+        assert!(!CliCore::looks_like_path("myserver/mydb"));
+    }
+
+    /// `myserver/mydb` is a host and a database; when the host does not
+    /// resolve, the error also says no such file exists.
+    #[test]
+    fn test_an_unresolved_bare_host_also_says_no_such_file() {
+        let core = CliCore::new();
+        let message = "Failed to create database client: failed to lookup address information: Name or service not known";
+        assert_eq!(core.bare_target_hint(message), message);
+        *core.bare_target.lock().unwrap() = Some("myserver/mydb".to_string());
+        let hinted = core.bare_target_hint(message);
+        assert!(
+            hinted.contains("No file or directory named 'myserver/mydb' exists either"),
+            "{hinted}"
+        );
+        // a refused connection is not a resolution failure: no hint
+        let refused = "Connection refused (os error 111)";
+        assert_eq!(core.bare_target_hint(refused), refused);
     }
 
     #[test]

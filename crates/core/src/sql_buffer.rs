@@ -1032,6 +1032,17 @@ pub fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// The lower-case words at the statement's own level (parenthesis depth 0),
+/// outside quotes and comments: what a CTE body or a subquery says is not
+/// part of it.
+pub fn top_level_words(query: &str) -> Vec<String> {
+    words_with_depth(query)
+        .into_iter()
+        .filter(|(_, depth)| *depth == 0)
+        .map(|(word, _)| word)
+        .collect()
+}
+
 /// [`words_outside_quotes_and_comments`] with each word's parenthesis depth
 /// (0 = the statement's own level).
 fn words_with_depth(query: &str) -> Vec<(String, usize)> {

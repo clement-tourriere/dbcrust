@@ -628,8 +628,26 @@ impl SqliteClient {
     }
 
     /// [`Self::new`] with the read-only decision made by the caller.
-    async fn open(connection_info: ConnectionInfo, read_only: bool) -> Result<Self, DatabaseError> {
+    async fn open(
+        connection_info: ConnectionInfo,
+        mut read_only: bool,
+    ) -> Result<Self, DatabaseError> {
         debug!("[SqliteClient::new] Creating SQLite client");
+
+        // SQLite's own `?mode=`: `ro` opens the file read-only, `rw` is what
+        // we do anyway; `rwc`, `memory` and anything else would silently do
+        // something else than asked, so they are refused
+        if let Some(mode) = connection_info.options.get("mode") {
+            match mode.to_ascii_lowercase().as_str() {
+                "ro" => read_only = true,
+                "rw" => {}
+                other => {
+                    return Err(DatabaseError::ConnectionError(format!(
+                        "unsupported SQLite mode '{other}': use mode=ro (open read-only) or mode=rw"
+                    )));
+                }
+            }
+        }
 
         // Get the database file path
         let file_path = connection_info.file_path.as_ref().ok_or_else(|| {
@@ -838,11 +856,20 @@ impl SqliteClient {
         // The journal mode is the file's own: opening a database must not
         // convert it (WAL adds -wal/-shm files and cannot be undone on a
         // read-only medium), so it is never set here.
-        // Set synchronous mode for better performance while maintaining safety
-        sqlx::query("PRAGMA synchronous = NORMAL")
-            .execute(pool)
+        // `synchronous = NORMAL` is safe against corruption only with a WAL
+        // journal (a power cut may lose the last commits, never the file); in
+        // a rollback-journal database it weakens durability, so it is set
+        // only when the file already is in WAL mode
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(pool)
             .await
             .map_err(db_err)?;
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            sqlx::query("PRAGMA synchronous = NORMAL")
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+        }
 
         // Enable foreign key constraints
         sqlx::query("PRAGMA foreign_keys = ON")
@@ -1644,6 +1671,94 @@ mod tests {
         assert_eq!(rows[1][0], "delete");
         drop(client);
         assert!(!dir.join("journal.db-wal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `synchronous = NORMAL` only for a file that already is in WAL mode: a
+    /// rollback-journal database keeps SQLite's default (FULL).
+    #[tokio::test]
+    async fn synchronous_normal_only_for_a_wal_file() {
+        let (dir, file) = temp_database("sync");
+        let client = client_for(&file).await;
+        let rows = client.execute_query("PRAGMA synchronous").await.unwrap();
+        assert_eq!(rows[1][0], "2", "rollback journal: FULL");
+        drop(client);
+
+        {
+            // make the file a WAL database, as another tool would have
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", file.display()))
+                .await
+                .unwrap();
+            sqlx::query("PRAGMA journal_mode = WAL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let client = client_for(&file).await;
+        let rows = client.execute_query("PRAGMA synchronous").await.unwrap();
+        assert_eq!(rows[1][0], "1", "WAL: NORMAL");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `?mode=ro` opens the file read-only (a write is refused by the engine,
+    /// also after `PRAGMA query_only(0)`), `rw` is the default, anything else
+    /// is a clear error instead of being ignored.
+    #[tokio::test]
+    async fn the_sqlite_mode_option_is_honoured() {
+        let (dir, file) = temp_database("mode");
+        let writer = client_for(&file).await;
+        writer
+            .execute_query("CREATE TABLE t(x INTEGER)")
+            .await
+            .unwrap();
+        writer
+            .execute_query("INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+        drop(writer);
+
+        let with_mode = |mode: &str| {
+            let mut info = ConnectionInfo {
+                database_type: DatabaseType::SQLite,
+                file_path: Some(file.to_string_lossy().to_string()),
+                ..Default::default()
+            };
+            info.options.insert("mode".to_string(), mode.to_string());
+            SqliteClient::new(info)
+        };
+
+        let read_only = with_mode("ro").await.unwrap();
+        let rows = read_only.execute_query("SELECT x FROM t").await.unwrap();
+        assert_eq!(rows[1][0], "1");
+        assert!(
+            read_only
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .is_err()
+        );
+        let _ = read_only.execute_query("PRAGMA query_only = 0").await;
+        assert!(
+            read_only
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .is_err()
+        );
+        assert!(read_only.execute_query("DROP TABLE t").await.is_err());
+        drop(read_only);
+
+        let writable = with_mode("RW").await.unwrap();
+        writable
+            .execute_query("INSERT INTO t VALUES (3)")
+            .await
+            .unwrap();
+        drop(writable);
+
+        for mode in ["rwc", "memory", "wal"] {
+            let error = with_mode(mode).await.err().unwrap().to_string();
+            assert!(error.contains(&format!("'{mode}'")), "{error}");
+            assert!(error.contains("mode=ro"), "{error}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -839,6 +839,7 @@ mod tests {
                 ("sslmode".to_string(), "require".to_string()),
                 ("password_command".to_string(), "pass show db".to_string()),
             ]),
+            exact_path: false,
         };
         // What `resolve_url` opens for this session: user, database and
         // options survive, the password command does not leak

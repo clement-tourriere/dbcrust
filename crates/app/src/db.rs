@@ -948,7 +948,7 @@ impl Database {
                     ORDER BY table_name, index_name
                 "#;
                 return self
-                    .execute_query(query)
+                    .catalogue_rows(query)
                     .await
                     .map_err(|e| format!("Error listing DuckDB indexes: {e}").into());
             } else if connection_info.database_type.is_file_based() {
@@ -965,7 +965,7 @@ impl Database {
                       AND name NOT LIKE 'sqlite_%'
                     ORDER BY tbl_name, name
                 "#;
-                match self.execute_query(query).await {
+                match self.catalogue_rows(query).await {
                     Ok(results) => return Ok(results),
                     Err(e) => return Err(format!("Error listing SQLite indexes: {e}").into()),
                 }
@@ -973,7 +973,7 @@ impl Database {
                 match connection_info.database_type {
                     dbcrust_core::database::DatabaseType::MySQL => {
                         return self
-                            .execute_query(
+                            .catalogue_rows(
                                 "SELECT table_name AS `Table`, index_name AS `Index`, \
                                  GROUP_CONCAT(column_name ORDER BY seq_in_index) AS `Columns`, \
                                  CASE WHEN index_name = 'PRIMARY' THEN 'PRIMARY KEY' \
@@ -996,7 +996,7 @@ impl Database {
                     }
                     dbcrust_core::database::DatabaseType::SqlServer => {
                         return self
-                            .execute_query(
+                            .catalogue_rows(
                                 "SELECT s.name AS [Schema], t.name AS [Table], i.name AS [Index], \
                                  i.type_desc AS [Type], \
                                  CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY KEY' \
@@ -1022,6 +1022,19 @@ impl Database {
             vec!["Note".to_string()],
             vec!["Index listing not available for this database type".to_string()],
         ])
+    }
+
+    /// A catalogue query (`\di`, `\pragmas`): run on the client as it is. It
+    /// is not a statement of the user's, so the automatic LIMIT, `--max-rows`
+    /// and EXPLAIN mode never touch it.
+    async fn catalogue_rows(
+        &self,
+        sql: &str,
+    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+        match self.database_client {
+            Some(ref client) => Ok(client.execute_query(sql).await?),
+            None => Err("No database client available".into()),
+        }
     }
 
     /// List pragmas (SQLite-specific)
@@ -1056,7 +1069,7 @@ impl Database {
                     ];
 
                     for pragma in pragmas {
-                        match self.execute_query(pragma).await {
+                        match self.catalogue_rows(pragma).await {
                             Ok(pragma_results) => {
                                 if pragma_results.len() > 1 && !pragma_results[1].is_empty() {
                                     let pragma_name = pragma.replace("PRAGMA ", "");
@@ -1271,7 +1284,7 @@ impl Database {
                     // Get database statistics using MongoDB command
                     let query = "db.runCommand({ dbStats: 1 })";
 
-                    self.execute_query(query)
+                    self.catalogue_rows(query)
                         .await
                         .map_err(|e| format!("Error getting MongoDB stats: {e}").into())
                 }
@@ -1473,6 +1486,7 @@ impl Database {
     ) -> std::result::Result<(), Box<dyn StdError>> {
         if self.explain_active()
             && !is_query_explainable(query)
+            && !is_harmless_unexplainable(query, &self.get_database_type())
             && self.check_read_only_query(query).is_err()
         {
             return Err(
@@ -1538,6 +1552,20 @@ impl Database {
             // "table"/"collection" labels below
             let kinds = provider.get_table_kinds(&tables).await.unwrap_or_default();
 
+            // MySQL and ClickHouse: a typed `USE name` moves the session
+            // without telling the client, so the server is asked which database
+            // is current (the same answer `\d` gives), falling back to the
+            // client's own idea of it
+            let live_database = match database_client.get_connection_info().database_type {
+                dbcrust_core::database::DatabaseType::MySQL => {
+                    current_database_from(&**database_client, "SELECT DATABASE()").await
+                }
+                dbcrust_core::database::DatabaseType::ClickHouse => {
+                    current_database_from(&**database_client, "SELECT currentDatabase()").await
+                }
+                _ => None,
+            };
+
             for table_reference in tables {
                 let conn_info = database_client.get_connection_info();
                 let (explicit_schema, table) = if matches!(
@@ -1571,7 +1599,9 @@ impl Database {
                                 dbcrust_core::database::DatabaseType::MySQL
                                     | dbcrust_core::database::DatabaseType::ClickHouse
                             ) {
-                                return database_client.get_current_database();
+                                return live_database
+                                    .clone()
+                                    .unwrap_or_else(|| database_client.get_current_database());
                             }
                             provider
                                 .default_schema()
@@ -2859,11 +2889,192 @@ impl Database {
 
 // Helper function to determine if a query can be explained
 fn is_query_explainable(query: &str) -> bool {
-    let query = query.trim().to_lowercase();
+    // Only SELECT and WITH queries make sense to EXPLAIN; comments and opening
+    // parentheses in front do not change what the statement is
+    matches!(
+        leading_statement_keyword(query).as_deref(),
+        Some("select" | "with")
+    )
+}
 
-    // Only try to EXPLAIN statements that make sense
-    // Only SELECT and WITH queries should be explainable
-    query.starts_with("select") || query.starts_with("with")
+/// The database the server says is current (`SELECT DATABASE()`), when it
+/// answers with a name.
+async fn current_database_from(client: &dyn DatabaseClient, sql: &str) -> Option<String> {
+    let rows = client.execute_query(sql).await.ok()?;
+    rows.get(1)?
+        .first()
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("null"))
+        .cloned()
+}
+
+/// One token of a statement, quoted text collapsed to a single token.
+#[derive(Debug, PartialEq)]
+enum StatementToken {
+    Word(String),
+    Quoted,
+    Other(char),
+}
+
+/// A statement as words, quoted names/strings and single other characters;
+/// comments are dropped (`--` only when MySQL would read it as one: followed
+/// by a space). `None` for text it cannot tell apart safely: an unterminated
+/// quote, or a `/*! … */` comment that MySQL executes.
+fn statement_tokens(query: &str) -> Option<Vec<StatementToken>> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '-'
+            && next == Some('-')
+            && chars.get(i + 2).is_none_or(|c| c.is_whitespace())
+        {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            // `/*!` (MySQL) and `/*M!` (MariaDB) are executed, not comments.
+            if matches!(chars.get(i + 2..), Some(['!', ..] | ['M' | 'm', '!', ..])) {
+                return None;
+            }
+            i += 2;
+            while !(chars.get(i) == Some(&'*') && chars.get(i + 1) == Some(&'/')) {
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            i += 2;
+        } else if matches!(c, '\'' | '"' | '`') {
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return None,
+                    Some('\\') if c != '`' => i += 2,
+                    Some(&q) if q == c => {
+                        if chars.get(i + 1) == Some(&c) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Some(_) => i += 1,
+                }
+            }
+            tokens.push(StatementToken::Quoted);
+        } else if c.is_alphanumeric() || matches!(c, '_' | '$' | '@') {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '@'))
+            {
+                i += 1;
+            }
+            tokens.push(StatementToken::Word(
+                chars[start..i].iter().collect::<String>().to_lowercase(),
+            ));
+        } else {
+            tokens.push(StatementToken::Other(c));
+            i += 1;
+        }
+    }
+    Some(tokens)
+}
+
+/// What EXPLAIN mode lets through although it cannot explain it, on top of the
+/// reads the safety check accepts. The WHOLE statement is judged, not its first
+/// word: transaction control (`begin|commit|rollback [work|transaction|tran]`,
+/// `start transaction`) on any engine; on MySQL/MariaDB also `use <name>`,
+/// `desc|describe <table> [column]` and `table t …`/`values …` without any
+/// `INTO` (`INTO OUTFILE`/`@var` write or assign). Anything else is refused as
+/// before.
+fn is_harmless_unexplainable(query: &str, database_type: &DatabaseType) -> bool {
+    use StatementToken::{Other, Quoted, Word};
+    let Some(mut tokens) = statement_tokens(query) else {
+        return false;
+    };
+    if tokens.last() == Some(&Other(';')) {
+        tokens.pop();
+    }
+    if tokens.contains(&Other(';')) {
+        return false;
+    }
+    let words: Vec<Option<&str>> = tokens
+        .iter()
+        .map(|token| match token {
+            Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    let transaction_word =
+        |word: Option<&str>| matches!(word, Some("work" | "transaction" | "tran"));
+    match words.first().copied().flatten() {
+        Some("begin" | "commit" | "rollback") => {
+            tokens.len() == 1 || (tokens.len() == 2 && transaction_word(words[1]))
+        }
+        Some("start") => tokens.len() == 2 && words[1] == Some("transaction"),
+        _ if *database_type != DatabaseType::MySQL => false,
+        Some("use") => tokens.len() == 2 && matches!(tokens[1], Word(_) | Quoted),
+        Some("desc" | "describe") => {
+            let name = |token: &StatementToken| match token {
+                Word(word) => !matches!(
+                    word.as_str(),
+                    "analyze"
+                        | "format"
+                        | "select"
+                        | "insert"
+                        | "update"
+                        | "delete"
+                        | "replace"
+                        | "with"
+                        | "table"
+                        | "values"
+                        | "for"
+                        | "into"
+                        | "explain"
+                ),
+                Quoted => true,
+                Other(_) => false,
+            };
+            let any = |token: &StatementToken| matches!(token, Word(_) | Quoted);
+            match tokens.as_slice() {
+                [_, table] => name(table),
+                [_, table, column] => name(table) && any(column),
+                [_, schema, Other('.'), table] => name(schema) && any(table),
+                [_, schema, Other('.'), table, column] => name(schema) && any(table) && any(column),
+                _ => false,
+            }
+        }
+        Some("table" | "values") => !words.contains(&Some("into")),
+        _ => false,
+    }
+}
+
+/// First keyword of a statement, lowercased, after whitespace, comments and
+/// opening parentheses: `/* x */ select 1`, `-- x\nselect 1` and `(select 1)`
+/// all start with `select`.
+fn leading_statement_keyword(query: &str) -> Option<String> {
+    let mut rest = query;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('(') {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map(|(_, tail)| tail)?;
+        } else {
+            break;
+        }
+    }
+    let keyword: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    (!keyword.is_empty()).then(|| keyword.to_lowercase())
 }
 
 /// First SQL keyword of a statement, lowercased, skipping leading whitespace
@@ -2942,10 +3153,12 @@ fn add_engine_default_limit(
     }
 }
 
-/// A statement with a `LIMIT` of its own (outside quotes and comments): that
-/// limit, not `--max-rows`, says how many rows it wants.
+/// A statement with a `LIMIT` of its own at the top level (parenthesis depth
+/// 0, outside quotes and comments): that limit, not `--max-rows`, says how
+/// many rows it wants. A `LIMIT` inside a CTE body, a subquery or `IN (…)`
+/// bounds only that part.
 fn has_own_limit(query: &str) -> bool {
-    words_outside_quotes_and_comments(query)
+    dbcrust_core::sql_buffer::top_level_words(query)
         .iter()
         .any(|t| t == "limit")
 }
@@ -3776,6 +3989,114 @@ mod tests {
         assert!(!is_query_explainable("COMMIT"));
         assert!(!is_query_explainable("ROLLBACK"));
         assert!(!is_query_explainable("-- comment only"));
+    }
+
+    #[test]
+    fn only_a_top_level_limit_is_the_statements_own() {
+        for query in [
+            "select * from t limit 5",
+            "SELECT * FROM t ORDER BY a LIMIT 5 OFFSET 2",
+            "with w as (select 1) select * from w limit 3",
+            "select * from t -- limit\n limit 1",
+        ] {
+            assert!(has_own_limit(query), "{query}");
+        }
+        for query in [
+            "with w as (select * from t limit 10) select * from w",
+            "select * from t where a in (select a from u limit 3)",
+            "select 'limit' as x from t",
+            "select * from (select * from t limit 4) s",
+            "select * from t /* limit 1 */",
+        ] {
+            assert!(!has_own_limit(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn explain_mode_sees_through_comments_and_parentheses() {
+        for query in [
+            "/* x */ select 1",
+            "-- x\nselect 1",
+            "(select 1)",
+            "  ( /* c */ select 1) union (select 2)",
+            "/* a */ -- b\n WITH t AS (SELECT 1) SELECT * FROM t",
+        ] {
+            assert!(is_query_explainable(query), "{query}");
+        }
+        for query in [
+            "/* select */ delete from t",
+            "-- select\ninsert into t values (1)",
+        ] {
+            assert!(!is_query_explainable(query), "{query}");
+        }
+        // what runs although it cannot be explained
+        let mysql = DatabaseType::MySQL;
+        for query in [
+            "desc t",
+            "DESCRIBE t",
+            "desc shop.t",
+            "desc t name",
+            "desc `my t`",
+            "table t",
+            "table t order by a limit 2",
+            "values row(1, 'into')",
+            "use shop",
+            "use `my db`;",
+            "begin",
+            "commit work",
+            "/* x */ rollback",
+            "start transaction",
+        ] {
+            assert!(is_harmless_unexplainable(query, &mysql), "{query}");
+        }
+        for query in [
+            "delete from t",
+            "start slave",
+            "insert into t values (1)",
+            // only the first word is harmless: the rest is not
+            "table t into outfile '/tmp/x'",
+            "table t INTO @a",
+            "values row(1) into outfile '/tmp/x'",
+            "table t /*!50000 into outfile '/tmp/x' */",
+            "values (1) /*M! into outfile '/tmp/x' */",
+            "table t --into outfile '/tmp/x'",
+            "table t; delete from t",
+            "use db delete from t",
+            "use a b",
+            "commit delete from t",
+            "begin delete from t end",
+            "rollback to savepoint x",
+            "desc analyze select 1",
+            "desc analyze t",
+            "desc select * from t",
+            "desc t into outfile 'x'",
+            "describe t; drop table t",
+            "table t 'unterminated",
+        ] {
+            assert!(!is_harmless_unexplainable(query, &mysql), "{query}");
+        }
+        // other engines: transaction words only, and nothing after them
+        for engine in [DatabaseType::SqlServer, DatabaseType::PostgreSQL] {
+            for query in [
+                "begin",
+                "commit tran",
+                "rollback transaction",
+                "begin work;",
+            ] {
+                assert!(is_harmless_unexplainable(query, &engine), "{query}");
+            }
+            for query in [
+                "begin delete from t end",
+                "use db",
+                "use db delete from t",
+                "commit delete from t",
+                "desc t",
+                "table t",
+                "values (1)",
+            ] {
+                assert!(!is_harmless_unexplainable(query, &engine), "{query}");
+            }
+        }
     }
 
     #[rstest]
