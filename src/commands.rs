@@ -3020,7 +3020,7 @@ impl CommandExecutor for Command {
             } => {
                 let mut db = database.lock().unwrap();
                 if db.is_read_only() {
-                    return Ok(CommandResult::Error(
+                    return Ok(CommandResult::ReadOnlyViolation(
                         "read-only mode: index creation is disabled".to_string(),
                     ));
                 }
@@ -3041,7 +3041,7 @@ impl CommandExecutor for Command {
             } => {
                 let mut db = database.lock().unwrap();
                 if db.is_read_only() {
-                    return Ok(CommandResult::Error(
+                    return Ok(CommandResult::ReadOnlyViolation(
                         "read-only mode: index removal is disabled".to_string(),
                     ));
                 }

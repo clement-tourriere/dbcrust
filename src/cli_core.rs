@@ -3703,6 +3703,49 @@ mod tests {
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4);
         let args = one_shot_args(&url, vec!["SELECT count(*) FROM t".into()]);
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        // A command that --read-only refuses exits 4 as well, not 1
+        for command in ["\\cmi t a", "\\ddmi t a_1"] {
+            let args = one_shot_args(&url, vec![command.into()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4, "{command}");
+        }
+    }
+
+    /// EXPLAIN mode explains a `SELECT`; a write is refused instead of running
+    /// as if it had only been explained, and nothing changes.
+    #[tokio::test]
+    async fn test_explain_mode_never_runs_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("explain.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        let args = one_shot_args(&url, vec!["CREATE TABLE t(a int); INSERT INTO t VALUES (1)".into()]);
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        core.database.as_mut().unwrap().toggle_explain_mode();
+        for write in ["INSERT INTO t VALUES (2)", "DELETE FROM t", "DROP TABLE t"] {
+            let args = one_shot_args(&url, vec![write.into()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 1, "{write}");
+        }
+        let err = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query_with_info("DELETE FROM t")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EXPLAIN mode is on") && err.contains("\\e"), "{err}");
+        // a SELECT is explained, a read-only PRAGMA still runs
+        let db = core.database.as_mut().unwrap();
+        assert!(db.execute_query_with_info("SELECT * FROM t").await.is_ok());
+        assert!(db.execute_query_with_info("PRAGMA table_info(t)").await.is_ok());
+        db.toggle_explain_mode();
+        let rows = db.execute_query_with_info("SELECT count(*) FROM t").await.unwrap();
+        assert_eq!(rows.data[1][0], "1");
     }
 
     /// Run `commands` against a fresh SQLite file holding `t` (NULL, an empty
