@@ -458,30 +458,86 @@ fn jsonl_rendered(data: &[Vec<String>], nulls: &NullMask, more_rows: bool) -> Re
     }
 }
 
+/// Disambiguate duplicate column names using `format_suffix(name, n)` (with
+/// `n` starting at 2). A generated name never collides with an existing column
+/// or an earlier generated name.
+pub fn disambiguate_column_names(
+    columns: &[String],
+    format_suffix: impl Fn(&str, usize) -> String,
+) -> Vec<String> {
+    let originals: std::collections::HashSet<&str> = columns.iter().map(String::as_str).collect();
+    let mut used: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(columns.len());
+    let mut names = Vec::with_capacity(columns.len());
+    for name in columns {
+        let unique = if used.contains(name.as_str()) {
+            (2..)
+                .map(|n| format_suffix(name, n))
+                .find(|candidate| {
+                    !used.contains(candidate) && !originals.contains(candidate.as_str())
+                })
+                .unwrap_or_else(|| name.clone())
+        } else {
+            name.clone()
+        };
+        used.insert(unique.clone());
+        names.push(unique);
+    }
+    names
+}
+
+/// Append `value` enclosed in double quotes with embedded quotes doubled.
+fn push_quoted_field(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+}
+
+/// Append one RFC 4180 CSV field for plain text (`""` stays unquoted; CLI
+/// contract).
+pub fn push_csv_field(out: &mut String, value: &str) {
+    if value.contains(['"', ',', '\n', '\r']) {
+        push_quoted_field(out, value);
+    } else {
+        out.push_str(value);
+    }
+}
+
+/// Append one RFC 4180 CSV cell where `None` (SQL `NULL`) is an empty unquoted
+/// field and `Some("")` is `""`, keeping `NULL` and empty text distinguishable.
+pub fn push_csv_cell(out: &mut String, value: Option<&str>) {
+    match value {
+        None => {}
+        Some("") => out.push_str("\"\""),
+        Some(value) => push_csv_field(out, value),
+    }
+}
+
+/// Append one spreadsheet-clipboard TSV cell: `None` is empty, and values
+/// containing a tab, quote, CR or LF are quoted with doubled quotes.
+pub fn push_tsv_cell(out: &mut String, value: Option<&str>) {
+    match value {
+        None => {}
+        Some(value) if value.contains(['\t', '"', '\r', '\n']) => push_quoted_field(out, value),
+        Some(value) => out.push_str(value),
+    }
+}
+
 /// Suffix duplicate column names (`a, b, a` → `a, b, a_2`) so JSONL objects
-/// keep one key per column.
+/// keep one key per column without colliding with existing names.
 fn dedup_column_names(header: &[String]) -> Vec<String> {
-    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    header
-        .iter()
-        .map(|name| {
-            let count = seen.entry(name.as_str()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                name.clone()
-            } else {
-                format!("{name}_{count}")
-            }
-        })
-        .collect()
+    disambiguate_column_names(header, |name, n| format!("{name}_{n}"))
 }
 
 fn csv_field(value: &str) -> String {
-    if value.contains(['"', ',', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
+    let mut out = String::with_capacity(value.len());
+    push_csv_field(&mut out, value);
+    out
 }
 
 /// RFC 4180 CSV with a header row. Every row is printed up to the output byte
@@ -2256,5 +2312,48 @@ mod tests {
         let expanded =
             render_query_results(data, None, OutputFormat::Expanded, false, &result.nulls);
         assert!(expanded.contains("Record 1") && expanded.contains("Record 2"));
+    }
+
+    #[test]
+    fn shared_csv_tsv_and_column_disambiguation_primitives() {
+        // CSV cell distinguishes NULL from empty string; plain CSV field keeps CLI contract.
+        let mut null_cell = String::new();
+        push_csv_cell(&mut null_cell, None);
+        assert_eq!(null_cell, "");
+
+        let mut empty_cell = String::new();
+        push_csv_cell(&mut empty_cell, Some(""));
+        assert_eq!(empty_cell, "\"\"");
+
+        let mut plain_empty = String::new();
+        push_csv_field(&mut plain_empty, "");
+        assert_eq!(plain_empty, "");
+
+        let mut quoted = String::new();
+        push_csv_cell(&mut quoted, Some("a,\"b\"\nc"));
+        assert_eq!(quoted, "\"a,\"\"b\"\"\nc\"");
+
+        let mut tsv_comma = String::new();
+        push_tsv_cell(&mut tsv_comma, Some("a,b"));
+        assert_eq!(tsv_comma, "a,b");
+
+        let mut tsv_tab = String::new();
+        push_tsv_cell(&mut tsv_tab, Some("a\t\"b\""));
+        assert_eq!(tsv_tab, "\"a\t\"\"b\"\"\"");
+
+        // Column disambiguation avoids colliding with existing columns in both styles.
+        let cols: Vec<String> = ["a", "a_2", "a", "a"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(dedup_column_names(&cols), vec!["a", "a_2", "a_3", "a_4"]);
+        let gui_cols: Vec<String> = ["id", "id (2)", "id"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            disambiguate_column_names(&gui_cols, |name, n| format!("{name} ({n})")),
+            vec!["id", "id (2)", "id (3)"]
+        );
     }
 }

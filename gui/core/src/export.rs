@@ -21,7 +21,9 @@
 //!   become `<br>`, and `NULL` is spelled out.
 
 use crate::types::ResultSet;
-use std::collections::HashSet;
+use dbcrust_core::format::{
+    disambiguate_column_names, push_csv_cell as push_csv_field, push_tsv_cell as push_tsv_field,
+};
 use std::fmt::Write as _;
 
 /// How SQL `NULL` is spelled when a single value is copied, and in Markdown.
@@ -142,24 +144,7 @@ pub fn value_to_text(value: Option<&str>) -> &str {
 /// `id, id (2), id (3)`. A generated name never collides with a column that
 /// really has that name.
 pub fn unique_column_names(columns: &[String]) -> Vec<String> {
-    let originals: HashSet<&str> = columns.iter().map(String::as_str).collect();
-    let mut used: HashSet<String> = HashSet::with_capacity(columns.len());
-    let mut names = Vec::with_capacity(columns.len());
-    for name in columns {
-        let unique = if used.contains(name.as_str()) {
-            (2..)
-                .map(|n| format!("{name} ({n})"))
-                .find(|candidate| {
-                    !used.contains(candidate) && !originals.contains(candidate.as_str())
-                })
-                .unwrap_or_else(|| name.clone())
-        } else {
-            name.clone()
-        };
-        used.insert(unique.clone());
-        names.push(unique);
-    }
-    names
+    disambiguate_column_names(columns, |name, n| format!("{name} ({n})"))
 }
 
 // ---------------------------------------------------------------------------
@@ -270,36 +255,6 @@ impl<'a> Table<'a> {
         }
         out
     }
-}
-
-/// RFC 4180 field. `None` (NULL) is empty; `Some("")` is `""`.
-fn push_csv_field(out: &mut String, value: Option<&str>) {
-    match value {
-        None => {}
-        Some("") => out.push_str("\"\""),
-        Some(value) if value.contains([',', '"', '\r', '\n']) => push_quoted(out, value),
-        Some(value) => out.push_str(value),
-    }
-}
-
-/// Spreadsheet-clipboard field: quoted only when it would break the grid.
-fn push_tsv_field(out: &mut String, value: Option<&str>) {
-    match value {
-        None => {}
-        Some(value) if value.contains(['\t', '"', '\r', '\n']) => push_quoted(out, value),
-        Some(value) => out.push_str(value),
-    }
-}
-
-fn push_quoted(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
 }
 
 fn push_markdown_cell(out: &mut String, value: &str) {
