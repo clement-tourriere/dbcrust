@@ -826,7 +826,9 @@ mod integration {
     use super::*;
     use crate::docker::DockerClient;
     use bollard::models::ContainerCreateBody;
-    use bollard::query_parameters::{CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder};
+    use bollard::query_parameters::{
+        CreateContainerOptionsBuilder, InspectImageOptions, RemoveContainerOptionsBuilder,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -929,7 +931,11 @@ mod integration {
                 return;
             }
         };
-        if docker.inspect_image(image).await.is_err() {
+        if docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .is_err()
+        {
             eprintln!("skipping: image {image} is not present locally (never pulled)");
             return;
         }

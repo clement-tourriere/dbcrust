@@ -292,13 +292,13 @@ tempfile = { version = "3.27", default-features = false }
 futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
 strum = { version = "0.28", default-features = false }
 usage = { package = "usage-rs", version = "6.8" }
-rstest = { version = "0.27", default-features = false }
+rstest = { version = "0.28", default-features = false }
 dbcrust-agent-protocol = { path = "crates/agent-protocol" }
 dbcrust-secrets = { path = "crates/secrets" }
 dirs = { version = "6.0", default-features = false }
 hex = { version = "0.4", default-features = false }
 rand = { version = "0.10.4", default-features = false }
-inquire = { version = "0.9.4", default-features = false }
+inquire = { version = "0.9.5", default-features = false }
 percent-encoding = { version = "2.3", default-features = false }
 url = { version = "2.5.8", default-features = false }
 # Local file globs and gzip inputs of the file-format driver (both already in the
@@ -314,7 +314,7 @@ dbcrust-ai = { path = "crates/ai" }
 dbcrust-broker = { path = "crates/broker", default-features = false }
 # Application layer shared by the CLI and the desktop app (`crates/app`)
 dbcrust-app = { path = "crates/app", default-features = false }
-bollard = { version = "0.21", default-features = false, features = ["http", "pipe"] }
+bollard = { version = "0.22", default-features = false, features = ["http", "pipe"] }
 
 # Engine registry and one crate per connector (`crates/drivers`,
 # `crates/driver-*`): the registry depends on all of them, each driver only on
@@ -359,8 +359,8 @@ elasticsearch = { version = "9.1.0-alpha.1", default-features = false, features 
 # Keep this exact pin until an upstream fix passes our 32-bit Python check.
 # Redis: rustls with no bundled provider (DBCrust installs ring at startup, so
 # neither aws-lc-rs nor OpenSSL is pulled in); tokio runtime; `ConnectionManager`
-# for reconnects. Exact pin: reviewed 1.8.4 (see the dependency policy).
-redis = { version = "=1.8.4", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+# for reconnects. Exact pin: reviewed 1.8.5 (see the dependency policy).
+redis = { version = "=1.8.5", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
 # SQL Server: the vendored tiberius 0.13.0 (third_party/tiberius/DBCRUST_PATCH.md) —
 # rustls on ring only (no aws-lc-rs, OpenSSL or native-tls); `tds80` implies the
 # modern date/time types, `sql-browser-tokio` resolves named instances. No
