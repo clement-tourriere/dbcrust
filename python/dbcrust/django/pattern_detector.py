@@ -94,9 +94,13 @@ class PatternDetector:
 
                 # Extract enhanced context. Only a field the SQL really names
                 # counts: the 'related_field' placeholder is not a field
-                specific_fields = [
-                    f for f in self._extract_foreign_key_fields(queries) if f != UNKNOWN_FIELD
-                ]
+                # The direction of the relation comes from the SQL: a lookup on
+                # the table's own `id` is a forward ForeignKey/OneToOne, one on
+                # `<fk>_id` of the table itself is a reverse relation, one on a
+                # joined table's `<fk>_id` a many-to-many. No field name is
+                # ever made up from a table name.
+                relation = self._classify_relation(queries)
+                specific_fields = []
                 code_locations = self._extract_code_locations(queries)
                 table_context = self._build_table_context(queries)
                 query_examples = [q.sql for q in queries[:2]]  # Show first 2 examples
@@ -110,12 +114,13 @@ class PatternDetector:
 
                 # Generate appropriate recommendations
                 recommendation, code_suggestion = self._generate_categorized_recommendation(
-                    "n_plus_one", is_user_responsibility, framework_type, specific_fields, len(queries), table_context, code_locations
+                    "n_plus_one", is_user_responsibility, framework_type, specific_fields, len(queries), table_context, code_locations,
+                    relation=relation
                 )
 
                 # How many queries there are says nothing about which method
                 # fits (a ForeignKey is a select_related whatever the count)
-                fix_text = self._n_plus_one_fix_text(specific_fields)
+                fix_text = self._n_plus_one_fix_text(relation)
 
                 self.detected_patterns.append(DetectedPattern(
                     pattern_type="n_plus_one",
@@ -728,44 +733,102 @@ class PatternDetector:
     def _generate_categorized_recommendation(self, pattern_type: str, is_user_code: bool,
                                           framework_type: Optional[str], specific_fields: List[str],
                                           query_count: int = 1, table_context: Optional[Dict[str, str]] = None,
-                                          code_locations: Optional[List[str]] = None) -> tuple:
+                                          code_locations: Optional[List[str]] = None,
+                                          relation: Optional[Dict[str, str]] = None) -> tuple:
         """Generate appropriate recommendations based on responsibility, not location."""
         # For Django admin issues, the RESPONSIBILITY is always with the user
         # even if the query executes in framework code
         if framework_type == 'django_admin':
             # Django admin issues are USER RESPONSIBILITY - provide admin-specific configuration advice
-            return self._generate_admin_recommendation(pattern_type, specific_fields, query_count, table_context, code_locations)
+            return self._generate_admin_recommendation(pattern_type, specific_fields, query_count, table_context, code_locations, relation)
         elif is_user_code:
             # Direct user code - provide standard ORM optimization advice
-            return self._generate_user_code_recommendation(pattern_type, specific_fields, query_count)
+            return self._generate_user_code_recommendation(pattern_type, specific_fields, query_count, relation)
         else:
             # Other framework - provide general framework advice
             return self._generate_framework_recommendation(pattern_type, framework_type)
 
+    _SQL_VALUE = r"(?:%s|\?|\$\d+|\d+|'[^']*')"
+
+    def _classify_relation(self, queries: List[CapturedQuery]) -> Optional[Dict[str, str]]:
+        """The kind of relation an N+1 walks, read from the SQL of its lookups.
+
+        ``{'kind': 'forward', 'table': t}``: ``FROM t WHERE t.id = N`` — a
+        ForeignKey/OneToOne followed from the child (``select_related``).
+        ``{'kind': 'reverse', 'table': t, 'fk': x}``: ``FROM t WHERE t.x_id = N``
+        — the related rows of a parent (``prefetch_related`` of the reverse
+        relation). ``{'kind': 'm2m', 'table': t, 'through': j}``: ``FROM t JOIN j
+        … WHERE j.x_id = N``. ``None`` when the SQL does not say.
+        """
+        import re
+        if not queries:
+            return None
+        sql = queries[0].sql
+        from_match = re.search(r'\bFROM\s+["`]?(\w+)["`]?', sql, re.IGNORECASE)
+        where_match = re.search(r'\bWHERE\b(.*)', sql, re.IGNORECASE | re.DOTALL)
+        if not from_match or not where_match:
+            return None
+        table = from_match.group(1)
+        condition = re.search(
+            r'(?:["`]?(\w+)["`]?\.)?["`]?(\w+)["`]?\s*=\s*' + self._SQL_VALUE,
+            where_match.group(1),
+        )
+        if not condition:
+            return None
+        qualifier = condition.group(1) or table
+        column = condition.group(2)
+        joined = [m.lower() for m in re.findall(r'\bJOIN\s+["`]?(\w+)["`]?', sql, re.IGNORECASE)]
+        if qualifier.lower() != table.lower():
+            if qualifier.lower() in joined and column.lower().endswith('_id'):
+                return {'kind': 'm2m', 'table': table, 'through': qualifier}
+            return None
+        if column.lower() == 'id':
+            return {'kind': 'forward', 'table': table}
+        if column.lower().endswith('_id'):
+            return {'kind': 'reverse', 'table': table, 'fk': column[:-3]}
+        return None
+
     @staticmethod
-    def _n_plus_one_fix_text(known_fields: List[str]) -> str:
+    def _n_plus_one_fix_text(relation: Optional[Dict[str, str]]) -> str:
         """The fix for an N+1, named only as far as the SQL says."""
-        if known_fields:
-            return f"use select_related({', '.join(repr(f) for f in known_fields)})"
+        kind = relation['kind'] if relation else None
+        if kind == 'forward':
+            return "use select_related(<foreign key field>) (a ForeignKey/OneToOne followed from the child)"
+        if kind == 'reverse':
+            return (
+                f"use prefetch_related(<relation to {relation['table']}>) "
+                f"(a reverse ForeignKey: {relation['table']} rows are fetched by their '{relation['fk']}' key)"
+            )
+        if kind == 'm2m':
+            return (
+                f"use prefetch_related(<many-to-many field to {relation['table']}>) "
+                f"(through {relation['through']})"
+            )
         return (
             "use select_related(<foreign key field>) for a ForeignKey/OneToOne, "
             "or prefetch_related(<relation>) for a reverse or many-to-many relation"
         )
 
     def _generate_user_code_recommendation(self, pattern_type: str, specific_fields: List[str],
-                                         query_count: int) -> tuple:
+                                         query_count: int, relation: Optional[Dict[str, str]] = None) -> tuple:
         """Generate recommendations for user code issues."""
         if pattern_type == "n_plus_one":
-            known = [f for f in specific_fields if f != UNKNOWN_FIELD]
-            if known:
-                fields_str = ', '.join(f"'{f}'" for f in known)
+            kind = relation['kind'] if relation else None
+            if kind == 'forward':
                 return (
-                    f"Use select_related({fields_str}) to fetch related objects in a single query",
-                    f"queryset.select_related({fields_str})",
+                    f"Fetch the related objects together: {self._n_plus_one_fix_text(relation)}",
+                    "queryset.select_related('<foreign key field>')",
                 )
-            # The field is not in the SQL: describe both fixes, name nothing
+            if kind in ('reverse', 'm2m'):
+                return (
+                    f"Fetch the related objects together: {self._n_plus_one_fix_text(relation)}",
+                    f"queryset.prefetch_related('<relation to {relation['table']}>')"
+                    if kind == 'reverse'
+                    else f"queryset.prefetch_related('<many-to-many field to {relation['table']}>')",
+                )
+            # The direction is not in the SQL: describe both fixes, name nothing
             return (
-                f"Fetch the related objects together: {self._n_plus_one_fix_text(known)}",
+                f"Fetch the related objects together: {self._n_plus_one_fix_text(None)}",
                 "# queryset.select_related('<foreign key field>')   # ForeignKey / OneToOne\n"
                 "# queryset.prefetch_related('<relation>')          # reverse FK / ManyToMany",
             )
@@ -775,12 +838,22 @@ class PatternDetector:
 
     def _generate_admin_recommendation(self, pattern_type: str, specific_fields: List[str],
                                      query_count: int, table_context: Optional[Dict[str, str]] = None,
-                                     code_locations: Optional[List[str]] = None) -> tuple:
+                                     code_locations: Optional[List[str]] = None,
+                                     relation: Optional[Dict[str, str]] = None) -> tuple:
         """Generate Django admin-specific recommendations with file path guidance."""
         # Try to infer the admin file path from table name
         admin_file_hint = self._infer_admin_file_path(table_context, code_locations)
 
         if pattern_type == "n_plus_one":
+            if relation and relation['kind'] in ('reverse', 'm2m'):
+                # list_select_related only follows forward ForeignKeys
+                return (
+                    f"Django admin N+1 detected. {admin_file_hint}"
+                    f"{self._n_plus_one_fix_text(relation)} in the ModelAdmin's get_queryset",
+                    "class MyModelAdmin(admin.ModelAdmin):\n"
+                    "    def get_queryset(self, request):\n"
+                    "        return super().get_queryset(request).prefetch_related('<relation>')",
+                )
             recommendation = f"Django admin N+1 detected. {admin_file_hint}Add list_select_related or raw_id_fields to your ModelAdmin"
 
             if specific_fields:

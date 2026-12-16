@@ -259,12 +259,12 @@ class TestPatternDetector(unittest.TestCase):
             queries.append(q)
         return queries
 
-    def test_n_plus_one_without_a_known_field_names_no_field(self):
-        """No field in the SQL: both fixes are described, nothing is invented,
-        at any query count."""
+    def test_n_plus_one_without_a_known_direction_names_nothing(self):
+        """The SQL does not say forward or reverse: both fixes are described,
+        nothing is invented, at any query count."""
         for count in (4, 15):
             queries = self._lookups(
-                count, 'SELECT * FROM shop_customer WHERE "shop_customer"."id" = %d LIMIT 21')
+                count, 'SELECT * FROM shop_customer WHERE "shop_customer"."id" IN (%d, 99)')
             n1 = [p for p in PatternDetector(queries).analyze() if p.pattern_type == "n_plus_one"]
             self.assertEqual(len(n1), 1)
             text = " ".join([n1[0].description, n1[0].recommendation, n1[0].code_suggestion])
@@ -273,17 +273,18 @@ class TestPatternDetector(unittest.TestCase):
             self.assertIn("prefetch_related", text)
             self.assertEqual(n1[0].specific_fields, [])
 
-    def test_n_plus_one_with_a_known_field_suggests_select_related_at_any_count(self):
+    def test_n_plus_one_direction_does_not_depend_on_the_count(self):
         for count in (4, 15):
-            queries = self._lookups(
+            forward = self._lookups(
                 count, 'SELECT * FROM shop_customer WHERE "shop_customer"."id" = %d LIMIT 21')
-            for q in queries[1:]:
-                q.sql = q.sql.replace('"shop_customer"."id"', '"shop_customer"."customer_id"')
-            n1 = [p for p in PatternDetector(queries).analyze() if p.pattern_type == "n_plus_one"]
-            for p in n1:
-                if p.specific_fields:
-                    self.assertNotIn("prefetch_related", p.description)
-                    self.assertIn("select_related", p.description)
+            n1 = [p for p in PatternDetector(forward).analyze() if p.pattern_type == "n_plus_one"]
+            self.assertIn("select_related(<foreign key field>)", n1[0].description)
+            self.assertNotIn("prefetch_related", n1[0].description)
+            reverse = self._lookups(
+                count, 'SELECT * FROM shop_customer WHERE "shop_customer"."owner_id" = %d')
+            n1 = [p for p in PatternDetector(reverse).analyze() if p.pattern_type == "n_plus_one"]
+            self.assertIn("prefetch_related", n1[0].description)
+            self.assertNotIn("select_related", n1[0].description)
 
     def test_a_plain_loop_is_not_an_inefficient_count(self):
         queries = [self.create_query('SELECT "shop_order"."id", "shop_order"."total" FROM "shop_order"',
@@ -317,6 +318,33 @@ class TestReportedLocation(unittest.TestCase):
         ]
         frames = QueryCollector()._extract_meaningful_stack_trace(stack)
         self.assertTrue(frames[0].startswith("/app/shop/views.py:12"), frames)
+
+    def test_the_first_frame_of_the_project_wins_whatever_its_file_is_called(self):
+        import sysconfig
+        stdlib = sysconfig.get_path("stdlib")
+        # lazy access in services.py, called from views.py
+        stack = [
+            self.frame("/app/shop/views.py", 12, "order_list", "summary(order)"),
+            self.frame("/app/shop/services.py", 30, "summary", "return order.customer.name"),
+            self.frame("/venv/lib/python3.12/site-packages/django/db/models/fields/related_descriptors.py",
+                       200, "__get__", "rel_obj = self.get_object(instance)"),
+            self.frame(stdlib + "/contextlib.py", 5, "inner", ""),
+        ]
+        frames = QueryCollector()._extract_meaningful_stack_trace(stack)
+        self.assertTrue(frames[0].startswith("/app/shop/services.py:30"), frames)
+        # a DRF view in api.py
+        stack = [
+            self.frame("/app/shop/api.py", 8, "list", "return Response(serialize(qs))"),
+            self.frame("/venv/lib/python3.12/site-packages/rest_framework/serializers.py", 1, "to_representation", ""),
+            self.frame("/venv/lib/python3.12/site-packages/django/db/models/query.py", 1, "get", "self.get()"),
+        ]
+        frames = QueryCollector()._extract_meaningful_stack_trace(stack)
+        self.assertTrue(frames[0].startswith("/app/shop/api.py:8"), frames)
+        # the standard library is never the location
+        stack = [self.frame("/app/shop/helpers.py", 3, "go", ""),
+                 self.frame(stdlib + "/json/__init__.py", 9, "dumps", "")]
+        frames = QueryCollector()._extract_meaningful_stack_trace(stack)
+        self.assertTrue(frames[0].startswith("/app/shop/helpers.py:3"), frames)
 
     def test_dbcrust_and_site_packages_are_never_primary(self):
         stack = [

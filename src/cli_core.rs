@@ -149,6 +149,9 @@ pub struct CliCore {
     /// person ([`CliCore::report_connection_failure`]): the one-shot exit path
     /// must not print the same error again.
     connection_failure_reported: std::sync::atomic::AtomicBool,
+    /// The bare `a/b` target being tried as a PostgreSQL `host/database`
+    /// (see [`CliCore::bare_target_hint`])
+    bare_target: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -283,6 +286,7 @@ impl Default for CliCore {
             #[cfg(test)]
             captured: std::sync::Mutex::new(None),
             connection_failure_reported: std::sync::atomic::AtomicBool::new(false),
+            bare_target: std::sync::Mutex::new(None),
         }
     }
 }
@@ -448,7 +452,7 @@ impl CliCore {
         }
         self.connection_failure_reported
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.emit_stderr(headline);
+        self.emit_stderr(&self.bare_target_hint(headline));
         self.emit_stderr(&format!(
             "Connection URL: {}",
             crate::password_sanitizer::sanitize_connection_url(url)
@@ -1369,22 +1373,66 @@ impl CliCore {
         }
     }
 
-    /// `./x`, `../x`, `/x`, `~/x`, `a\b` and `dir/file` are paths; a first
-    /// segment that is a host (`localhost`, `db.example.com`, `host:5432`,
-    /// `user@host`) is a PostgreSQL `host/database` shorthand.
+    /// A bare target is a path when it starts with `./`, `../`, `/`, `~` or a
+    /// drive letter, has more than one separator, ends in a file type we open,
+    /// or its first part is an existing directory. Anything else with one
+    /// separator (`myserver/mydb`, `postgres/app?sslmode=disable`) is the
+    /// PostgreSQL `host/database` shorthand, as it always was.
     fn looks_like_path(target: &str) -> bool {
-        if target.starts_with(['/', '~']) || target.starts_with("./") || target.starts_with("../") {
+        let target = Self::split_path_and_query(target).0;
+        if target.starts_with(['/', '~'])
+            || target.starts_with("./")
+            || target.starts_with("../")
+            || target.starts_with(".\\")
+            || target.starts_with("..\\")
+        {
             return true;
         }
-        if target.starts_with(".\\") || target.starts_with("..\\") {
+        let bytes = target.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+        {
+            return true;
+        }
+        if target.matches(['/', '\\']).count() > 1 {
+            return true;
+        }
+        if Self::detect_file_database_type(target).is_some() {
             return true;
         }
         match target.find(['/', '\\']) {
-            Some(at) => {
-                let first = &target[..at];
-                !(first == "localhost" || first.contains(['.', ':', '@']))
-            }
+            Some(at) => Path::new(&target[..at]).is_dir(),
             None => false,
+        }
+    }
+
+    /// The ambiguous bare target (`myserver/mydb`: a host and database, or a
+    /// path that is not there) a failed PostgreSQL connection is explained
+    /// with, when the host did not resolve.
+    fn bare_target_hint(&self, message: &str) -> String {
+        let guard = self.bare_target.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = guard.as_deref() else {
+            return message.to_string();
+        };
+        let lower = message.to_lowercase();
+        let unresolved = [
+            "failed to lookup address",
+            "name or service not known",
+            "nodename nor servname",
+            "no such host",
+            "temporary failure in name resolution",
+            "failed to resolve",
+            "dns error",
+            "no address associated",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+        if unresolved && !message.contains("exists either") {
+            format!("{message}\n(No file or directory named '{target}' exists either.)")
+        } else {
+            message.to_string()
         }
     }
 
@@ -1726,6 +1774,11 @@ impl CliCore {
         if let Some(message) = Self::mistyped_file_target(connection_url, &full_url_str) {
             return Err(CliError::ConnectionError(message));
         }
+        // `a/b` is tried as a PostgreSQL host/database: if the host does not
+        // resolve, the error says there is no such file either
+        *self.bare_target.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!connection_url.contains("://") && full_url_str.starts_with("postgres://"))
+                .then(|| connection_url.trim().to_string());
 
         // Handle different URL schemes
         let (full_url_str, saved_ssh_tunnel) =
@@ -1810,7 +1863,13 @@ impl CliCore {
         } else {
             // Try connection with password management and retry logic
             self.connect_with_password_management(&full_url_str, ssh_tunnel_config)
-                .await?
+                .await
+                .map_err(|e| match e {
+                    CliError::ConnectionError(message) => {
+                        CliError::ConnectionError(self.bare_target_hint(&message))
+                    }
+                    other => other,
+                })?
         };
 
         // Track connection in history
@@ -4937,7 +4996,9 @@ mod tests {
             "../up/x",
             "/no/such/file",
             "~/nothere",
-            "sub/dir",
+            "sub/dir/file",
+            "C:\\data\\x",
+            "C:/data/x",
             ".\\x",
         ] {
             let message = check(missing).unwrap_or_default();
@@ -4957,9 +5018,38 @@ mod tests {
             "myhost",
             "postgres://h/db",
             "ordrs.csv",
+            // one separator, no file type, no such directory: host/database
+            "myserver/mydb",
+            "postgres/app?sslmode=disable",
+            "sub/dir",
         ] {
             assert_eq!(check(target), None, "{target}");
         }
+        // an existing directory as the first part makes it a path
+        let first = dir.path().join("exists");
+        std::fs::create_dir(&first).unwrap();
+        let target = format!("{}/db", first.display());
+        assert!(CliCore::looks_like_path(&target));
+        assert!(CliCore::looks_like_path("a/b/c"));
+        assert!(!CliCore::looks_like_path("myserver/mydb"));
+    }
+
+    /// `myserver/mydb` is a host and a database; when the host does not
+    /// resolve, the error also says no such file exists.
+    #[test]
+    fn test_an_unresolved_bare_host_also_says_no_such_file() {
+        let core = CliCore::new();
+        let message = "Failed to create database client: failed to lookup address information: Name or service not known";
+        assert_eq!(core.bare_target_hint(message), message);
+        *core.bare_target.lock().unwrap() = Some("myserver/mydb".to_string());
+        let hinted = core.bare_target_hint(message);
+        assert!(
+            hinted.contains("No file or directory named 'myserver/mydb' exists either"),
+            "{hinted}"
+        );
+        // a refused connection is not a resolution failure: no hint
+        let refused = "Connection refused (os error 111)";
+        assert_eq!(core.bare_target_hint(refused), refused);
     }
 
     #[test]

@@ -31,9 +31,28 @@ _DJANGO_PACKAGES = (
 )
 
 
+def _stdlib_roots() -> tuple:
+    import sysconfig
+    roots = []
+    for key in ('stdlib', 'platstdlib'):
+        try:
+            path = sysconfig.get_path(key)
+        except KeyError:
+            path = None
+        if path:
+            roots.append(path.replace('\\', '/').rstrip('/') + '/')
+    return tuple(dict.fromkeys(roots))
+
+
+_STDLIB_ROOTS = _stdlib_roots()
+
+
 def _is_internal_frame(filename: str) -> bool:
-    """True for a frame in Django, an installed package or dbcrust itself."""
+    """True for a frame in Django, an installed package, the standard library
+    or dbcrust itself."""
     path = filename.replace('\\', '/')
+    if path.startswith('<frozen ') or path.startswith(_STDLIB_ROOTS):
+        return True
     if '/site-packages/' in path or '/dist-packages/' in path:
         return True
     if '/dbcrust/django/' in path:
@@ -346,6 +365,8 @@ class QueryCollector:
             'query_collector.py'
         ]
 
+        user_frames = []         # the project's own code, innermost first
+
         for frame in reversed(stack):
             filename = frame.filename
             code_line = getattr(frame, 'line', '') or ''
@@ -361,44 +382,27 @@ class QueryCollector:
             if any(pattern in code_line for pattern in orm_patterns):
                 frame_info += f" ({code_line.strip()})"
 
-            # Categorize by relevance
-            is_high_relevance = any(pattern in filename for pattern in high_relevance_patterns)
-            is_medium_relevance = any(pattern in filename for pattern in medium_relevance_patterns)
-
             if _is_internal_frame(filename):
-                # Django, site-packages and dbcrust itself are context only:
-                # the reported location is the first frame outside them (an
-                # ORM call made by Django, such as a related-object descriptor
-                # calling .get(), is not where the user's code is)
-                if (is_high_relevance or is_medium_relevance) and len(secondary_frames) < 2:
+                # Django, installed packages, the standard library and dbcrust
+                # itself are context only (an ORM call made by a related-object
+                # descriptor is not where the user's code is)
+                is_context = any(p in filename for p in high_relevance_patterns + medium_relevance_patterns)
+                if is_context and len(secondary_frames) < 2:
                     if frame_info not in [f.split(' (')[0] for f in secondary_frames]:
                         secondary_frames.append(frame_info)
+            elif frame_info.split(' (')[0] not in [f.split(' (')[0] for f in user_frames]:
+                user_frames.append(frame_info)
 
-            elif is_high_relevance or any(pattern in code_line for pattern in orm_patterns):
-                # High relevance: user code or ORM calls
-                if frame_info not in [f.split(' (')[0] for f in primary_frames]:  # Avoid duplicates
-                    primary_frames.append(frame_info)
-
-            elif is_medium_relevance and len(secondary_frames) < 2:
-                # Medium relevance: Django framework context
-                if frame_info not in [f.split(' (')[0] for f in secondary_frames]:  # Avoid duplicates
-                    secondary_frames.append(frame_info)
-
-        # If no primary frames found, promote the best secondary frames
-        if not primary_frames and secondary_frames:
+        # The location is the first frame that is not Django, an installed
+        # package, the standard library or dbcrust, whatever the file is
+        # called (services.py called from views.py reports services.py)
+        if user_frames:
+            primary_frames = user_frames[:1]
+            secondary_frames = user_frames[1:2] + secondary_frames
+        elif secondary_frames:
+            # Nothing of the project's own: the framework frame is the best there is
             primary_frames = secondary_frames[:1]
             secondary_frames = secondary_frames[1:]
-
-        # If still no meaningful frames, do a broader search
-        if not primary_frames:
-            for frame in reversed(stack):
-                filename = frame.filename
-
-                # Look for any non-system code
-                if not any(skip in filename for skip in skip_patterns + ['site-packages/']):
-                    frame_info = f"{filename}:{frame.lineno} in {frame.name}"
-                    primary_frames = [frame_info]
-                    break
 
         # Combine primary and secondary, with primary first
         meaningful_frames = primary_frames + secondary_frames
