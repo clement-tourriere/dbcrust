@@ -106,26 +106,9 @@ fn execute_result(results: Vec<StreamResult>) -> Result<StmtResult, DatabaseErro
 
 /// The first keyword of `sql`, upper-cased, after comments and whitespace.
 fn first_keyword(sql: &str) -> String {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after
-                .split_once('\n')
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after
-                .split_once("*/")
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
-        } else {
-            break;
-        }
-    }
-    rest.split(|c: char| !c.is_ascii_alphabetic())
-        .next()
+    dbcrust_core::sql_buffer::leading_keyword(sql)
+        .map(str::to_ascii_uppercase)
         .unwrap_or_default()
-        .to_ascii_uppercase()
 }
 
 /// `BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION]`

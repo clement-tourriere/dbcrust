@@ -788,6 +788,52 @@ pub fn ends_in_code(text: &str) -> bool {
     scan(text, |_| {}) == LexState::Normal
 }
 
+/// First ASCII SQL keyword of `sql`, skipping leading whitespace and `--` /
+/// `/* */` comments.
+///
+/// Fails closed (`None`) on anything that engines could read differently:
+/// unterminated block comments, nested `/*` inside a block comment,
+/// MySQL/MariaDB executable comments (`/*!...*/`, `/*M!...*/`), or a leading
+/// UTF-8 BOM.
+pub fn leading_keyword(sql: &str) -> Option<&str> {
+    leading_keyword_inner(sql, false)
+}
+
+/// Like [`leading_keyword`], but also skips leading `(` so parenthesized
+/// queries such as `(SELECT 1)` or `(/* c */ SELECT 1)` report `SELECT`.
+pub fn leading_statement_keyword(sql: &str) -> Option<&str> {
+    leading_keyword_inner(sql, true)
+}
+
+fn leading_keyword_inner(sql: &str, skip_open_parens: bool) -> Option<&str> {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if skip_open_parens && let Some(after) = rest.strip_prefix('(') {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if rest.starts_with("/*") {
+            if rest.starts_with("/*!") || rest.starts_with("/*M!") {
+                return None;
+            }
+            let len = simple_block_comment_len(rest)?;
+            rest = &rest[len..];
+        } else {
+            break;
+        }
+    }
+    let first = rest.as_bytes().first()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+        .count();
+    Some(&rest[..len])
+}
+
 /// Whether `text` has a blank line outside strings, comments and parentheses
 /// between two pieces of SQL.
 pub fn has_blank_line_separator(text: &str) -> bool {
@@ -1887,5 +1933,48 @@ mod tests {
             "SELECT 1 LIMIT 1 END",
             SqlDialect::Generic
         ));
+    }
+
+    #[rstest::rstest]
+    #[case("SELECT 1", Some("SELECT"), Some("SELECT"))]
+    #[case("  -- comment\n  select 1", Some("select"), Some("select"))]
+    #[case("/* block */ INSERT INTO t VALUES (1)", Some("INSERT"), Some("INSERT"))]
+    #[case(
+        "/* a */ -- b\n WITH c AS (SELECT 1) SELECT * FROM c",
+        Some("WITH"),
+        Some("WITH")
+    )]
+    #[case(
+        "WITH del AS (DELETE FROM t RETURNING *) SELECT * FROM del",
+        Some("WITH"),
+        Some("WITH")
+    )]
+    #[case("(SELECT 1)", None, Some("SELECT"))]
+    #[case("  ( /* c */ select 1) union (select 2)", None, Some("select"))]
+    #[case("((WITH t AS (SELECT 1) SELECT * FROM t))", None, Some("WITH"))]
+    // Fail closed on nested comments, executable comments, unterminated comments, and BOM.
+    #[case("/* a /* b */ SELECT */ DELETE FROM t", None, None)]
+    #[case("/* a /* b */ DELETE FROM t -- */ SELECT 1", None, None)]
+    #[case("/*/*/ SELECT 1", None, None)]
+    #[case("/*!50000 SELECT */ DELETE FROM t", None, None)]
+    #[case("/*M! EXPLAIN */ DELETE FROM t", None, None)]
+    #[case("/* unterminated SELECT 1", None, None)]
+    #[case("\u{feff}SELECT 1", None, None)]
+    #[case("\u{feff}(SELECT 1)", None, None)]
+    #[case("-- only a comment", None, None)]
+    #[case("", None, None)]
+    // Word boundary: `select_all` is one identifier, not `select`.
+    #[case("select_all FROM t", Some("select_all"), Some("select_all"))]
+    fn leading_keyword_and_statement_keyword(
+        #[case] sql: &str,
+        #[case] expected_plain: Option<&str>,
+        #[case] expected_statement: Option<&str>,
+    ) {
+        assert_eq!(leading_keyword(sql), expected_plain, "plain: {sql:?}");
+        assert_eq!(
+            leading_statement_keyword(sql),
+            expected_statement,
+            "statement: {sql:?}"
+        );
     }
 }

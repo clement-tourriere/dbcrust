@@ -249,13 +249,10 @@ fn caret_in_literal_of(text: &str, caret: usize, backslash_escapes: bool) -> boo
 }
 
 /// First SQL keyword of `sql`, upper-cased, skipping comments (`EXPLAIN`,
-/// `SELECT`, …). `None` when the statement starts with something else.
+/// `SELECT`, …). `None` when the statement starts with something else or
+/// ambiguous comments (nested or executable).
 pub fn leading_keyword(sql: &str) -> Option<String> {
-    tokenize(sql, false)
-        .into_iter()
-        .find(|t| t.kind != TokenKind::Comment)
-        .filter(|t| t.kind == TokenKind::Word)
-        .map(|t| t.text(sql).to_ascii_uppercase())
+    dbcrust_core::sql_buffer::leading_keyword(sql).map(str::to_ascii_uppercase)
 }
 
 /// Is typing `new_text` a reason to open the completion menu? A single
@@ -2751,6 +2748,16 @@ mod tests {
             Some("SELECT")
         );
         assert_eq!(leading_keyword("(select 1)"), None);
+        assert_eq!(
+            leading_keyword("/* a /* b */ explain */ delete from t"),
+            None
+        );
+        assert_eq!(leading_keyword("/*!50000 explain */ delete from t"), None);
+        assert_eq!(leading_keyword("\u{feff}EXPLAIN SELECT 1"), None);
+        assert_eq!(
+            leading_keyword("WITH c AS (SELECT 1) SELECT * FROM c").as_deref(),
+            Some("WITH")
+        );
         assert_eq!(leading_keyword(""), None);
     }
 
