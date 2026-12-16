@@ -611,6 +611,10 @@ DBCrust maintains a persistent history of your commands:
 -- History is saved between sessions
 ```
 
+Each history file (one per connection, plus the shared default) keeps the most
+recent 1,000 lines. Earlier versions kept only 50; lines they already discarded
+are not recovered.
+
 ### Session Management
 
 DBCrust provides two distinct features for managing connections:

@@ -1,6 +1,7 @@
 //! Application state and event handling for the schema TUI viewer
 
 use super::schema_data::{Relationship, SchemaData, TableListEntry};
+use crate::database::MetadataProvider;
 use crate::db::{Database, TableDetails};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::collections::HashMap;
@@ -590,8 +591,7 @@ fn load_table_details(
         let handle = tokio::runtime::Handle::current();
         handle.block_on(async {
             let db_guard = db.lock().unwrap();
-            let client = db_guard.get_database_client()?;
-            let metadata = client.get_metadata_provider();
+            let metadata = db_guard.metadata_provider()?;
             metadata
                 .get_table_details(&table_owned, Some(&schema_owned))
                 .await

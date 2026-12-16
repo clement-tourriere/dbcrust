@@ -89,7 +89,7 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `\savepass` | Save password to .dbcrust file (interactive) | `\savepass` |
+| `\savepass` | Save the password in the [secret store](/dbcrust/user-guide/secret-storage/) (interactive) | `\savepass` |
 | `\listpass` | List stored passwords (without showing passwords) | `\listpass` |
 | `\deletepass` | Delete stored password (interactive selection) | `\deletepass` |
 | `\encryptpass` | Deprecated — explains `dbcrust secrets migrate` | `\encryptpass` |
@@ -857,9 +857,25 @@ Use 'session://<name>' to connect via command line
 
 **Output:**
 ```
-Connecting to saved session 'production'...
-✓ Successfully connected to database
+🔗 Connecting to saved session 'production'...
+Connected to session 'production'.
 ```
+
+`\s <name>` opens the saved session as a new connection, so it can switch to a
+different database engine (a PostgreSQL session to a SQLite file, for example).
+The session's saved SSH tunnel, password command and Vault role are honoured, and
+`--read-only`, the output format and the row limit keep applying, and so do the display toggles you set during the run (`\x`, `\e`, `\ev`, `\cs`, column views). The prompt,
+completion and per-connection history follow the new connection, and any pending
+`\ed`/`\i` script and AI conversation are dropped.
+
+If the session does not exist, is cancelled, needs a feature this build lacks or
+cannot connect, the **current connection stays active and unchanged** and the
+error is printed (without credentials). With `-c '\s name' -c '…'` the status goes
+to stderr, the following commands run on the new database, and a failed switch
+stops the remaining commands with a non-zero exit code (3) so nothing runs on the
+wrong database. Under `-o json`/`-o jsonl` an unknown session or a failed switch prints the same `{"error": {"code": "connection_error", …}}` object (on stderr) as a failed connect.
+
+Switching to the embedded DuckDB file that is already open does nothing (one file cannot be opened twice in a process), and says so; two read-only openings are not affected.
 
 #### `\ss <name> [--password-command <command>]` - Save Session
 
@@ -985,27 +1001,33 @@ Cleared all cached vault credentials (2 entries removed)
 This forces all subsequent Vault connections to fetch fresh credentials from Vault, which may impact performance and increase Vault API usage.
 :::
 
-#### `\vcr [role]` - Force Refresh Vault Credentials
+#### `\vcr [role]` - Refresh Vault Credentials
 
-Forces refresh of Vault credentials, either for all cached entries or a specific role.
+With a role, forces **one** fresh issuance for that cached role, even if its cached credentials are still valid. Without an argument, reloads the cache from `vault_credentials.enc` (useful after another DBCrust process updated it); nothing is requested from Vault.
 
 ```sql
--- Refresh all cached credentials
+-- Reload the cache from disk (no Vault request)
 \vcr
 
--- Refresh specific role
-\vcr readonly
+-- Force fresh credentials for one cached role
+\vcr reader
+
+-- The full cache key, when the role name is ambiguous
+\vcr database/orders/reader
 ```
+
+The role must already be in the cache (see `\vc`); the argument is the role name or the full key `mount/database/role` shown by `\vc`. If a role name matches several entries, DBCrust lists the candidates and changes nothing. Only the selected entry is replaced, other entries are left untouched. The command needs Vault authentication like a normal connection and is refused when `vault_credential_cache_enabled` is off. The old entry stays if the request, the lease or the write fails.
 
 **Output:**
 ```
-Refreshed vault credentials for role 'readonly'
-New credentials valid for 1h0m
+Refreshed Vault credentials for database/orders/reader (valid for 1h00m).
 ```
 
+The credentials themselves are never printed. Connections that are already open keep the credentials they were opened with; the refreshed entry is used by the next connection.
+
 **Use cases:**
-- Force credential renewal before long-running operations
-- Refresh credentials that are near expiration
+- Get a fresh lease before a long-running operation
+- Replace credentials that are near expiration without clearing the whole cache
 - Update credentials after Vault policy changes
 
 #### `\vce` - Show Expired Vault Credentials

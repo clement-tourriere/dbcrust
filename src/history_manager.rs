@@ -10,6 +10,9 @@ use crate::config::Config;
 use crate::database::{ConnectionInfo, DatabaseTypeExt};
 use crate::db::Database;
 
+/// Lines each history file keeps (the newest ones; older lines are dropped on save).
+pub(crate) const HISTORY_CAPACITY: usize = 1_000;
+
 /// Session identifier for generating unique history files
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionId {
@@ -124,15 +127,18 @@ pub struct SessionHistoryManager {
 impl SessionHistoryManager {
     /// Create a new session history manager
     pub fn new(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
-        let config_dir = Config::get_config_dir()?;
+        Ok(Self::with_config_dir(config, Config::get_config_dir()?))
+    }
 
-        Ok(Self {
+    /// Create a manager keeping its history files in `config_dir`.
+    pub(crate) fn with_config_dir(config: &Config, config_dir: PathBuf) -> Self {
+        Self {
             config_dir,
             per_session_enabled: config.history.per_session_enabled,
             max_history_files: config.history.max_history_files,
             cleanup_after_days: config.history.cleanup_after_days,
             history_cache: HashMap::new(),
-        })
+        }
     }
 
     /// Get or create history for a specific session
@@ -160,7 +166,7 @@ impl SessionHistoryManager {
         );
 
         Box::new(
-            FileBackedHistory::with_file(50, history_path).unwrap_or_else(|e| {
+            FileBackedHistory::with_file(HISTORY_CAPACITY, history_path).unwrap_or_else(|e| {
                 warn!(
                     "Failed to create session history file: {}, using default",
                     e
@@ -176,7 +182,7 @@ impl SessionHistoryManager {
         debug!("Using default history at path: {:?}", history_path);
 
         Box::new(
-            FileBackedHistory::with_file(50, history_path).unwrap_or_else(|e| {
+            FileBackedHistory::with_file(HISTORY_CAPACITY, history_path).unwrap_or_else(|e| {
                 warn!(
                     "Failed to create default history file: {}, using in-memory",
                     e
@@ -422,5 +428,69 @@ mod tests {
             session_id1.history_filename(),
             session_id2.history_filename()
         );
+    }
+
+    /// Saves `count` distinct lines through `history` and flushes them to disk.
+    fn write_lines(history: &mut dyn History, prefix: &str, count: usize) {
+        for i in 0..count {
+            history
+                .save(reedline::HistoryItem::from_command_line(format!(
+                    "{prefix} {i}"
+                )))
+                .unwrap();
+        }
+        history.sync().unwrap();
+    }
+
+    /// The lines a freshly opened history file holds, oldest first.
+    fn reopened_lines(history: &dyn History) -> Vec<String> {
+        history
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Forward,
+                None,
+            ))
+            .unwrap()
+            .into_iter()
+            .map(|item| item.command_line)
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::just_over_the_old_capacity(51)]
+    #[case::just_over_the_new_capacity(1_001)]
+    fn history_keeps_the_newest_lines_across_reopen(#[case] total: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let session = SessionId {
+            identifier: "sqlite:/tmp/a.db".to_string(),
+            display_name: "a".to_string(),
+        };
+
+        // Session history
+        let mut manager = SessionHistoryManager::with_config_dir(&config, dir.path().into());
+        let mut history = manager.get_session_history(&session);
+        write_lines(history.as_mut(), "session", total);
+        drop(history);
+        let mut manager = SessionHistoryManager::with_config_dir(&config, dir.path().into());
+        let lines = reopened_lines(manager.get_session_history(&session).as_ref());
+        let kept = total.min(1_000);
+        let expected: Vec<String> = (total - kept..total)
+            .map(|i| format!("session {i}"))
+            .collect();
+        assert_eq!(lines, expected);
+
+        // The default history is a separate file with the same capacity
+        let mut history = manager.get_default_history();
+        write_lines(history.as_mut(), "default", total);
+        drop(history);
+        let lines = reopened_lines(manager.get_default_history().as_ref());
+        let expected: Vec<String> = (total - kept..total)
+            .map(|i| format!("default {i}"))
+            .collect();
+        assert_eq!(lines, expected);
+
+        // ...and the session file was not touched by it
+        let lines = reopened_lines(manager.get_session_history(&session).as_ref());
+        assert!(lines.iter().all(|line| line.starts_with("session ")));
     }
 }

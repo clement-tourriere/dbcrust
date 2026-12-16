@@ -445,7 +445,7 @@ vault_cache_min_ttl_seconds = 300     # Require at least 5 minutes TTL
 **Cache Management Commands:**
 - `\vc` - Show cache status and remaining TTL
 - `\vcc` - Clear all cached credentials
-- `\vcr [role]` - Force refresh credentials
+- `\vcr [role]` - Force fresh credentials for one cached role (no argument: reload the cache from disk)
 - `\vce` - Show expired credentials
 
 ### [security] - Security Settings

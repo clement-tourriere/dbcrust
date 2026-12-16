@@ -1,6 +1,6 @@
 //! Data structures and metadata loading for the schema TUI viewer
 
-use crate::database::DatabaseType;
+use crate::database::{DatabaseType, MetadataProvider};
 use crate::db::Database;
 
 /// Top-level schema data for the TUI viewer
@@ -78,11 +78,9 @@ pub async fn load_schema_data(database: &mut Database) -> Result<SchemaData, Str
     let relationships = load_relationships(database, &db_type).await;
 
     // Now use the metadata provider (immutable borrow) for schema/table info
-    let client = database
-        .get_database_client()
+    let metadata = database
+        .metadata_provider()
         .ok_or_else(|| "No database client available".to_string())?;
-
-    let metadata = client.get_metadata_provider();
 
     // Get all schemas
     let schema_names = metadata

@@ -271,6 +271,9 @@ pub enum CommandResult {
     Continue,
     Output(String),
     Error(String),
+    /// `\s <name>`: the CLI must open the saved session and switch to it. Carries
+    /// only the session name; the CLI resolves credentials and tunnels itself.
+    ConnectSession(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EnumIter, Display)]
@@ -1675,10 +1678,11 @@ impl CommandExecutor for Command {
                     }
                 };
 
-                match config.save_session_from_connection_info_with_password_command(
+                match config.save_session_with_ssh_tunnel(
                     name,
                     connection_info,
                     password_command.as_deref(),
+                    db.ssh_tunnel_settings(),
                 ) {
                     Ok(_) => {
                         let suffix = if password_command.is_some() {
@@ -1706,15 +1710,15 @@ impl CommandExecutor for Command {
             },
 
             Command::ConnectSession { name } => {
-                // This would require full connection logic - for now show available info
-                match config.get_session(name) {
-                    Some(session) => Ok(CommandResult::Output(format!(
-                        "Session '{}' found: {}@{}:{}/{}",
-                        name, session.user, session.host, session.port, session.dbname
-                    ))),
-                    None => Ok(CommandResult::Error(format!(
+                // Switching engines needs the front end's full connect flow
+                // (password management, tunnels, Docker, Vault), so only
+                // check that the session exists and hand its name back.
+                if config.get_session(name).is_some() {
+                    Ok(CommandResult::ConnectSession(name.clone()))
+                } else {
+                    Ok(CommandResult::Error(format!(
                         "Session '{name}' not found. Use \\s to list available sessions."
-                    ))),
+                    )))
                 }
             }
 
@@ -2399,7 +2403,9 @@ impl CommandExecutor for Command {
                 }
 
                 let cached_creds = config.list_cached_vault_credentials();
-                if cached_creds.is_empty() {
+                if let Some(lock) = config.vault_cache_lock() {
+                    Ok(CommandResult::Output(lock.status_message()))
+                } else if cached_creds.is_empty() {
                     Ok(CommandResult::Output(
                         "No vault credentials cached.".to_string(),
                     ))
@@ -2415,12 +2421,11 @@ impl CommandExecutor for Command {
                         let remaining_hours = remaining_seconds / 3600;
                         let remaining_mins = (remaining_seconds % 3600) / 60;
 
-                        let status = if now >= creds.expire_time {
-                            "EXPIRED"
-                        } else if remaining_seconds < config.vault_cache_min_ttl_seconds as i64 {
-                            "EXPIRING SOON"
-                        } else {
-                            "VALID"
+                        // The same decision an ordinary lookup makes
+                        let status = match config.vault_cache_status_at(creds, now) {
+                            crate::config::VaultCacheStatus::Expired => "EXPIRED",
+                            crate::config::VaultCacheStatus::ExpiringSoon => "EXPIRING SOON",
+                            crate::config::VaultCacheStatus::Valid => "VALID",
                         };
 
                         output.push_str(&format!(
@@ -2444,10 +2449,14 @@ impl CommandExecutor for Command {
             Command::VaultCacheRefresh { role } => {
                 match role {
                     Some(role_key) => {
-                        // Force refresh specific role - would need to implement role-specific refresh
-                        Ok(CommandResult::Output(format!(
-                            "Force refresh for role '{role_key}' not yet implemented."
-                        )))
+                        match crate::vault_client::refresh_cached_role(config, role_key.trim())
+                            .await
+                        {
+                            Ok(message) => Ok(CommandResult::Output(message)),
+                            Err(e) => Ok(CommandResult::Error(format!(
+                                "Failed to refresh Vault credentials: {e}"
+                            ))),
+                        }
                     }
                     None => {
                         // Reload from file
@@ -4858,6 +4867,48 @@ mod tests {
             .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
             .await
             .expect("command runs")
+    }
+
+    /// `\\s <name>` hands the CLI a typed switch request (no text sentinel) for
+    /// a saved session and reports an unknown one as an error.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn test_connect_session_returns_typed_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch.db");
+        std::fs::File::create(&path).unwrap();
+        let database = Database::from_url(&format!("sqlite://{}", path.display()), None, None)
+            .await
+            .expect("sqlite database");
+        let database = Arc::new(Mutex::new(database));
+        let mut config = DbCrustConfig::default();
+        let info = dbcrust_core::database::ConnectionInfo::parse_url(&format!(
+            "sqlite://{}",
+            path.display()
+        ))
+        .unwrap();
+        config
+            .save_session_from_connection_info("typed_switch", &info)
+            .unwrap();
+        let mut script = String::new();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut prompt = DbPrompt::new("user".to_string(), "switch.db".to_string());
+
+        let found = Command::ConnectSession {
+            name: "typed_switch".to_string(),
+        }
+        .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
+        .await
+        .unwrap();
+        assert!(matches!(&found, CommandResult::ConnectSession(name) if name == "typed_switch"));
+
+        let missing = Command::ConnectSession {
+            name: "no_such_session".to_string(),
+        }
+        .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
+        .await
+        .unwrap();
+        assert!(matches!(&missing, CommandResult::Error(message) if message.contains("not found")));
     }
 
     #[allow(dead_code)] // unused in a build that has every add-on

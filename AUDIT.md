@@ -295,7 +295,7 @@ all before), `cargo clippy`, and `tsc`.
     runs on the main thread and writes the developer's real
     `~/.config/dbcrust/` (`config.rs:873-902`). Set `RUST_TEST_MODE=1` via
     `[env]` in `.cargo/config.toml`, or inject the config dir explicitly.
-38. **[P1] `bump-version.yml` cannot trigger the release workflow**
+38. **[P1] `bump-version.yml` cannot trigger the release workflow** (✅ resolved: the workflow was removed; the release helper is the only bump path)
     (GITHUB_TOKEN-pushed tags don't fire `push: tags`), and `cz bump`'s
     pre-bump hooks (`hk`, GPG) aren't available in CI. Use a PAT/App token;
     install hk or gate the hooks.

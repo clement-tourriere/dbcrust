@@ -184,7 +184,7 @@ impl DatabaseAwareCompleter {
             handle.block_on(async {
                 // Lock held across await for fetching table metadata
                 let mut db_guard = db_arc.lock().unwrap();
-                db_guard.get_tables_and_views(None).await
+                db_guard.get_tables_and_views_for_completion(None).await
             })
         })
         .unwrap_or_else(|_| Vec::new());
