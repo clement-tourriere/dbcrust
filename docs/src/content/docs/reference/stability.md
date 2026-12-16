@@ -5,7 +5,7 @@ description: What DBCrust 1.x promises to keep working, what it does not promise
 
 # Stability
 
-From 1.0.0, DBCrust follows [semantic versioning](https://semver.org/). This page says what that covers. If a script, an agent or a config file relies only on what is listed under "Stable", it keeps working with every 1.x release.
+From 1.0.0, DBCrust follows [semantic versioning](https://semver.org/). This page says what that covers. If a script, an agent or a config file relies only on what is listed under "Stable", it keeps working with every 1.x release. Coming from 0.x? Read [Upgrading to 1.0](/dbcrust/reference/upgrading-to-1-0/) first: a few things changed on purpose.
 
 - **Patch release** (1.0.x): fixes only.
 - **Minor release** (1.x.0): new features. Nothing listed as stable is removed or changes meaning.
@@ -18,50 +18,76 @@ From 1.0.0, DBCrust follows [semantic versioning](https://semver.org/). This pag
 - The `dbcrust` and `dbc` commands, and the subcommands `agents`, `broker`, `config` and `secrets` with their own subcommands.
 - Every flag shown by `--help`, with the same meaning: `-c/--command`, `-f/--file`, `-o/--format`, `--read-only`, `--timeout`, `--max-rows`, `--no-input`, `--ssh-tunnel`, `--completions`, `--update`.
 - SQL piped on standard input runs as a script.
-- `--completions` takes `bash`, `zsh`, `fish`, `powershell` or `nushell`. The old spelling `power-shell` still works.
+- `--completions` takes `bash`, `zsh`, `fish`, `powershell` or `nushell`. The older spellings `power-shell` and `pwsh` (and `nu`) still work.
 - The `DBCRUST_FORMAT`, `DBCRUST_CONFIG_DIR` and `DBCRUST_BROKER_SOCKET` environment variables.
 
 New flags and subcommands can be added. A file named like a new subcommand must then be opened with an explicit scheme, for example `sqlite://agents`.
 
-### Exit codes
+### Exit codes and error codes
 
-For `dbcrust` with `-c`, `-f` or piped input:
+For `dbcrust` with `-c`, `-f` or piped input, each failure has one error `code` and one exit code:
 
-| Code | Meaning |
-|---|---|
-| 0 | Success |
-| 1 | A statement failed. The run stops at the first failure. |
-| 2 | Wrong usage or arguments |
-| 3 | The connection failed, or the URL could not be resolved |
-| 4 | `--read-only` refused the statement |
-| 124 | The query was stopped by `--timeout` (or `query_timeout_seconds`). Same code as `dbcrust-agent`. |
+| Exit | Error `code` | Meaning |
+|---|---|---|
+| 0 | | Success |
+| 1 | `query_error` | A statement failed. The run stops there. |
+| 1 | `command_error` | A backslash command or saved query failed or does not parse, or it belongs to another engine (`\collections` on SQLite) |
+| 1 | `file_error` | A `-f` file could not be read |
+| 1 | `error` | Any other failure |
+| 2 | `usage_error` | Wrong usage or arguments. SQL or `-c` without a connection is a usage error. |
+| 3 | `connection_error` | The connection failed, or the URL could not be resolved. A failed `\s name` is one too. |
+| 4 | `read_only_violation` | `--read-only` refused the statement |
+| 124 | `timeout` | A statement ran past `--timeout` (or `query_timeout_seconds`), on every engine. Same code as `timeout(1)` and `dbcrust-agent`. |
+
+Ctrl-C is not caught in one-shot mode. The process dies from the signal, prints no JSON error and has no exit code of its own (a shell shows 130). Treat an interrupted run as failed.
 
 For `dbcrust-agent`:
 
-| Code | Error codes |
+| Exit | Error codes |
 |---|---|
 | 0 | Success |
-| 1 | `query_error`, `unsupported_engine`, `internal` |
+| 1 | `query_error`, `unsupported_engine`, `internal`, and a code from a newer broker this build does not know (its string is printed unchanged) |
 | 2 | Usage, `protocol_error`, `unsupported_version` |
 | 3 | `connection_error`, `broker_locked` |
 | 4 | `read_only_violation`, `ddl_refused`, `multi_statement_refused` |
 | 5 | `denied`, `unknown_alias`, `limit_exceeded` |
 | 124 | `timeout` |
 
-These numbers keep their meaning. A new code can be added for a new kind of failure.
+These numbers and names keep their meaning. A new error code can be added for a new kind of failure; treat a code you do not know like `error`.
 
 ### Machine-readable output
 
 `-o json`, `-o jsonl` and `-o csv` are stable. `table` and `expanded` are for people and are not.
 
-- **`json`**: one line per statement, `{"columns":[…],"rows":[[…]],"row_count":N,"truncated":false}`. Every value is a string, and a SQL NULL is `null`.
-- **`jsonl`**: one object per row, keyed by column name, with `null` for a SQL NULL. When the result was cut, the last line is `{"_truncated":true,"_row_count":N}`.
+- **`json`**: one line per statement, `{"columns":[…],"rows":[[…]],"row_count":N,"truncated":false}`.
+- **`jsonl`**: one object per row, keyed by column name. When the result was cut, the last line is `{"_truncated":true,"_row_count":N}`.
 - **`csv`**: RFC 4180, with a header row.
-- **`truncated`** is true when the automatic limit (`default_limit`), `--max-rows` or the output cap may have cut the result, so more rows may exist. A `LIMIT` you wrote yourself is not truncation.
-- **Errors** under `json` and `jsonl`: the last line on standard error is `{"error":{"code":"…","message":"…"}}`. The `code` is stable. The `message` is for people and can change. A backslash command that fails writes the same error and exits non-zero.
-- A statement that returns no rows of its own, such as an `INSERT`, prints nothing. Use the exit code.
+- Keys can be added to these objects. Parse them by name and ignore keys you do not know.
 
-Keys can be added to these objects. Parse them by name and ignore keys you do not know.
+#### Values
+
+These rules hold for `json`, `jsonl`, `csv` and the Python API, on every engine:
+
+- **A value is a string or null.** A SQL NULL is JSON `null` (Python `None`), in `json` and `jsonl`. An empty string, the text `NULL` and the text `\N` are strings, never NULL. `csv` has no null: it prints the engine's own NULL text.
+- **Values are complete and undecorated.** What the table shows as `JSON (2 elements, depth 2): …`, `[a, b] (2)` or a cut-off vector arrives whole, with no header, count or truncation.
+- **JSON and documents are JSON text**, compact: PostgreSQL `json`/`jsonb`, MySQL `JSON`, an Elasticsearch object, a MongoDB document or array (as MongoDB Extended JSON).
+- **Arrays on PostgreSQL and ClickHouse keep the server's own text form**, so the server can read them back: PostgreSQL `{a,"b,c"}`, ClickHouse `['a','b,c']` (and a tuple `('a',1)`, a map `{'k':'v'}`). A pgvector value is `[1,2,3]`.
+- **MongoDB**: a date alone in a cell is RFC 3339 (`2024-05-06T07:08:09.123Z`, milliseconds only when not zero); an ObjectId alone in a cell is its plain hex; a binary is `{"$binary":{"base64":"…","subType":"00"}}`. A field a document does not have is `null`. Inside a document or array, values are MongoDB Extended JSON.
+
+#### Results, limits and errors
+
+- **A `SELECT` with no row still prints its columns**: `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}`. `csv` prints the header line, `jsonl` nothing. A statement with no result set (DDL, `INSERT`, `UPDATE`) prints nothing in every format: use the exit code.
+- **`truncated` is true** when rows were left out: the automatic limit (`default_limit` or `--max-rows`) was reached and the engine had at least one more row, or the output cap (10,000 rows, 32 MB) dropped rows. A `LIMIT` you wrote yourself is never truncation. A result with exactly `--max-rows` rows and nothing behind them is `false`.
+- **Errors** under `json` and `jsonl`: the last line on standard error is `{"error":{"code":"…","message":"…"}}`. The `code` is stable. The `message` is for people and can change.
+- **Standard output holds results only.** Status sentences (`\x` toggles, `\s`, `\h`, "No saved sessions") go to standard error under `-o json|jsonl`, and so do logs, in every mode. A listing with nothing in it is an empty result, not a sentence.
+- **`\d table` prints one JSON object** for that table (its columns, indexes and constraints), not the rows envelope. Listings (`\dt`, `\l`, `\du` and the like) print the rows envelope, and their cells are never `null`. Their columns differ between engines and can gain new ones.
+
+### One run, one session
+
+- All `-c` and `-f` of one run share one connection, in command-line order. `-c BEGIN -c "INSERT …" -c ROLLBACK` really rolls back on SQLite, MySQL, PostgreSQL, Redshift and SQL Server. Session settings and temporary tables stay for the whole run.
+- **A run stops at the first failing `-c` or `-f`**, with exactly one error object. Later sources do not run.
+- If the connection is lost while a transaction is open (the server dropped it, or a timeout or Ctrl-C cost the connection, or `SET autocommit=0` was used), the next statement is refused instead of running in autocommit, and `COMMIT` on a lost connection is an error, never a success.
+- MySQL gives up connecting or reconnecting after 10 seconds (exit 3).
 
 ### Connection URLs
 
@@ -69,7 +95,7 @@ Every URL scheme and query parameter in the [URL reference](/dbcrust/reference/u
 
 ### Backslash commands
 
-Every command listed by `\h` keeps its name and its purpose. The MongoDB commands are listed there like the others. Their output is written for people. With `-o json`, commands that return a table (`\dt`, `\d`, `\l`) use the JSON format above, but their columns differ between engines and can gain new ones.
+Every command listed by `\h` keeps its name and its purpose. The MongoDB commands are listed there like the others, and answer with an error on other engines. Their output is written for people, except where the sections above say otherwise.
 
 ### Configuration and saved data
 
@@ -77,6 +103,7 @@ Every command listed by `\h` keeps its name and its purpose. The MongoDB command
 - A documented config key keeps its name, type and meaning. New keys always have a default. Keys DBCrust does not know are ignored.
 - Secrets saved by a 1.x release stay readable by later 1.x releases.
 - Aliases enrolled in the broker survive an upgrade.
+- A saved query is called as `name arg1 "arg 2"`, with `$1`, `$*` and `$@` in its SQL. The number of arguments is checked, and `'$1'` in quotes takes the argument as a value.
 
 Going back to an older release after a newer one has written these files is not promised.
 
@@ -84,13 +111,13 @@ Going back to an older release after a newer one has written these files is not 
 
 Python 3.10 or later. In the `dbcrust` package:
 
-- `connect()`, `Connection`, `Cursor` and the methods documented in the [Python API](/dbcrust/python-api/overview/). They return every row: the automatic `LIMIT` belongs to the command line. They print nothing on connect. `connect(auto_commit=False)` is refused, since there are no transactions, and `connect(timeout=…)` applies to each query;
+- `connect()`, `Connection`, `Cursor` and the methods documented in the [Python API](/dbcrust/python-api/overview/). They return every row (the automatic `LIMIT` belongs to the command line) and print nothing on connect. `connect(timeout=…)` applies to each statement, and without it the configured `query_timeout_seconds` does. `connect(auto_commit=False)` raises `DbcrustArgumentError`, and `rollback()` raises `DbcrustNotSupportedError`; `BEGIN` … `COMMIT` as statements work in the one session;
+- `Connection.database_type` and `get_server_info().database_type` are the lower-case engine family: `postgres`, `mysql`, `sqlite`, `clickhouse`, `mongodb`, `elasticsearch`, `white-dragon`, `redis`, `mssql`, `redshift`, `libsql`, `influxdb`, `s3`, `dynamodb`, `cloudwatch`, `parquet`, `csv`, `json`, `duckdb`. A new engine adds a name; no name changes;
 - `quick_query(url, sql)` and `quick_script(url, sql)`;
 - `run_command([...])`, `run_with_url(url, [...])` and `run_cli(url)`, which take the same arguments as the command line and return its exit code;
-- the exceptions `DbcrustError`, `DbcrustConnectionError`, `DbcrustCommandError`, `DbcrustConfigError` and `DbcrustArgumentError`;
-- in `dbcrust.django`: the names it exports, the `DBCRUST_PERFORMANCE_ANALYSIS` setting, the `dbcrust`, `dbcrust_ai` and `dbcrust_analyze` management commands, and the `dbcrust` pytest fixture.
-
-Rows hold strings, and `None` for a SQL NULL.
+- the exceptions `DbcrustError`, `DbcrustConnectionError`, `DbcrustCommandError`, `DbcrustTimeoutError` (a `DbcrustCommandError`), `DbcrustNotSupportedError` (a `DbcrustCommandError` and a `NotImplementedError`), `DbcrustConfigError` and `DbcrustArgumentError`;
+- a row's `get("name")` raises `KeyError` for a column it does not have (`get("name", None)` returns a default); a NULL is `None`;
+- in `dbcrust.django`: the names it exports, the `DBCRUST_PERFORMANCE_ANALYSIS` setting, the `dbcrust`, `dbcrust_ai` and `dbcrust_analyze` management commands (a failing `dbcrust_analyze` exits non-zero), and the `dbcrust` pytest fixture.
 
 ### Agents and the broker
 
@@ -98,34 +125,24 @@ Rows hold strings, and `None` for a SQL NULL.
 - Its JSON output uses the same shape as `dbcrust -o json`. A SQL NULL is `null`.
 - The MCP tools `list_connections`, `list_tables`, `describe_table`, `query` and `explain`, with their argument names.
 - The error codes in the table above.
-- Any 1.x `dbcrust-agent` works with any 1.x broker.
+- Any 1.x `dbcrust-agent` works with any 1.x broker: version 1 of the protocol only adds optional fields and error codes.
 - A limit is never loosened by an upgrade. An alias that is read-only stays read-only.
 
 ## Not covered
 
 These can change in any release.
 
-- **Text written for people**: tables, the expanded display, banners, help text, prompts, error wording, EXPLAIN rendering, and log lines.
+- **Text written for people**: tables, the expanded display, banners, help text, prompts (how the interactive prompt looks), error wording, EXPLAIN rendering, and log lines.
 - **What the read-only guard refuses.** It can become stricter in any release, including a patch release. A statement accepted today can be refused tomorrow. It never becomes more permissive on purpose.
-- **Query results themselves.** DBCrust shows what the database and its driver return. A driver upgrade can change how a rare type is written.
-- **Opt-in engines**: DuckDB, S3, DynamoDB and CloudWatch Logs. They are built from source and can change in a minor release.
+- **Query results themselves.** DBCrust shows what the database and its driver return. A driver upgrade can change how a rare type is written. The exact spelling of a type inside a MongoDB Extended JSON document is the driver's.
+- **Opt-in engines**: DuckDB, S3, DynamoDB and CloudWatch Logs. They are built from source, and what they accept and print can change in a minor release. Their exit codes and error codes are covered like any other engine.
 - **The desktop app.** It reads the same config, sessions and secrets as the command line, and those are stable. Its screens, shortcuts, `gui_state.toml` and command-line flags are not.
 - **The built-in AI assistant.** The `??` prefix and the `\ai` command stay. Providers, model names, prompts and the generated SQL change.
 - **The Rust crates.** DBCrust is an application. Its crates are not published as libraries and have no stable API.
-- **Internal Python names**: `dbcrust._internal`, the `Py*` classes' constructors, and anything not listed above.
+- **Internal Python names**: `dbcrust._internal`, `PyDatabase`, `PyConfig` and `run_cli_loop` (they still import, but are not in `__all__`), the `Py*` classes' constructors, and anything not listed above.
 - **Internal interfaces**: hidden command-line endpoints used by shell completion, the layout of the broker's state directory, the audit log format, and the legacy `~/.dbcrust` file.
 - **Shell completion scripts.** Regenerate them after an upgrade.
-
-## Upgrading from 0.x
-
-These 0.x behaviors change in 1.0:
-
-- In `json` and `jsonl` output a SQL NULL is `null` (it was an empty string or `"NULL"`, depending on the engine). In Python it is `None`.
-- The Python API has no automatic row limit and prints nothing on connect. `PostgresClient` is removed. `connect(auto_commit=False)` raises an error, and `connect(timeout=…)` is no longer ignored.
-- `--timeout` works on SQLite, and a timeout exits 124.
-- A failing backslash command under `-o json` or `-o jsonl` writes the JSON error and exits non-zero.
-- `truncated` is true when the automatic limit or `--max-rows` may have cut the result.
-- `\encryptpass` is removed. `--completions powershell` is the new spelling of `power-shell`.
+- **The [known limits](/dbcrust/reference/upgrading-to-1-0/#known-limits)** listed in the upgrade guide. A fix for one of them is not a break.
 
 ## Building from source
 
