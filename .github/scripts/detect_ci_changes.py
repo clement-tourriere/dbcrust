@@ -51,6 +51,17 @@ AWS_CRATE_PREFIXES = (
     "crates/driver-cloudwatch/",
 )
 
+# What the AWS drivers use of the core crate: they are not default members, so
+# no other job would notice a break.
+AWS_CORE_PATHS = frozenset(
+    {
+        "crates/core/src/cloudwatch_command.rs",
+        "crates/core/src/database.rs",
+        "crates/core/src/dynamodb_command.rs",
+        "crates/core/src/s3_command.rs",
+    }
+)
+
 MACOS_CRATE_PREFIXES = (
     "crates/secrets/",
     "crates/broker/",
@@ -162,6 +173,8 @@ def changed_files(base: str, root: Path = ROOT) -> list[str]:
         "core.quotepath=false",
         "diff",
         "--name-only",
+        # A rename names both paths, so moving a file out of a crate counts
+        "--no-renames",
         "-z",
         "--end-of-options",
         base,
@@ -228,7 +241,11 @@ def classify_paths(paths: list[str], features_table_changed: bool) -> dict[str, 
                 result[job] = True
             if path.startswith(MACOS_CRATE_PREFIXES):
                 result["macos"] = True
-            if path.startswith(AWS_CRATE_PREFIXES):
+            if (
+                path.startswith(AWS_CRATE_PREFIXES)
+                or path in AWS_CORE_PATHS
+                or path.endswith("/Cargo.toml")
+            ):
                 result["aws"] = True
             if path.startswith("crates/drivers/"):
                 result["features"] = True

@@ -9,7 +9,7 @@ on:
       - "v*"
   pull_request:
     paths:
-      - "gui/bundle/**"
+      - "gui/bundle/macos/**"
       - ".github/workflows/macos-app.yml"
   workflow_dispatch:
     inputs:

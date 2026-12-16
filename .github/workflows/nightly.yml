@@ -19,6 +19,9 @@ jobs:
   audit-and-gate:
     name: Nightly · cargo audit & activity gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       run_full: ${{ steps.gate.outputs.run_full }}
     steps:
@@ -32,21 +35,22 @@ jobs:
         run: cargo audit
       - name: Audit gui/Cargo.lock
         run: cargo audit --file gui/Cargo.lock
-      - name: Check if main moved in the last 25 hours
+      - name: Skip the suite if the last successful nightly tested this commit
         id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "run_full=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          tested=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            # Unreadable history means: run everything
+            tested=$(gh run list --workflow nightly.yml --branch main --status success \
+              --limit 1 --json headSha --jq '.[0].headSha // ""') || tested=""
           fi
-          last_commit=$(git log -1 --format=%ct)
-          now=$(date -u +%s)
-          age=$(( now - last_commit ))
-          echo "HEAD committer age: ${age}s"
-          if [ "$age" -le 90000 ]; then
-            echo "run_full=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ "$tested" = "$GITHUB_SHA" ]; then
             echo "run_full=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_full=true" >> "$GITHUB_OUTPUT"
           fi
 
   ci:

@@ -106,17 +106,28 @@ jobs:
           smoke_cfg=$(mktemp -d)
           trap 'rm -rf "$smoke_cfg"' EXIT
           printf 'keep_running_in_tray = false\n' > "$smoke_cfg/gui_state.toml"
-          set +e
-          DBCRUST_CONFIG_DIR="$smoke_cfg" VK_ICD_FILENAMES="$lvp_icd" \
-            xvfb-run -a -s "-screen 0 1280x800x24" \
-            timeout -s TERM -k 5 5 dbcrust-gui
-          rc=$?
-          set -e
-          # timeout returns 124 only if the app stayed alive for 5s and exited cleanly on SIGTERM
-          if [ "$rc" -ne 124 ]; then
-            echo "::error::dbcrust-gui under Xvfb exited with status $rc (expected 124 after clean SIGTERM)"
+          # The window must still be open after 5 s, then end on SIGTERM: by
+          # itself (0) or by the signal's default action (143), nothing else
+          cat > "$smoke_cfg/smoke.sh" <<'SMOKE'
+          dbcrust-gui &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid" 2> /dev/null; then
+            wait "$pid"
+            echo "::error::dbcrust-gui ended within 5 s with status $?"
             exit 1
           fi
+          kill -TERM "$pid"
+          ( sleep 10; kill -KILL "$pid" 2> /dev/null ) &
+          wait "$pid"
+          rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then
+            echo "::error::dbcrust-gui ended with status $rc after SIGTERM"
+            exit 1
+          fi
+          SMOKE
+          DBCRUST_CONFIG_DIR="$smoke_cfg" VK_ICD_FILENAMES="$lvp_icd" \
+            xvfb-run -a -s "-screen 0 1280x800x24" bash "$smoke_cfg/smoke.sh"
 
           # Also verify the tarball extracts cleanly and runs
           tar_dir=$(mktemp -d)
@@ -168,6 +179,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # PowerShell does not wait for a GUI-subsystem program it calls with `&`
+          function Assert-Version([string]$Path) {
+            $out = Join-Path $env:RUNNER_TEMP "dbcrust-version.txt"
+            $p = Start-Process -FilePath $Path -ArgumentList "--version" -RedirectStandardOutput $out -Wait -PassThru
+            $text = (Get-Content -Path $out -Raw) ?? ""
+            if ($p.ExitCode -ne 0 -or $text -notmatch '^dbcrust-gui ') {
+              throw "Unexpected --version output of ${Path}: '$text' (exit $($p.ExitCode))"
+            }
+            Write-Host "${Path}: $text"
+          }
+
           $installDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-install"
           $setup = (Resolve-Path "dist/DBCrust-windows-x86_64-setup.exe").Path
 
@@ -179,11 +201,7 @@ jobs:
           if (-not (Test-Path $exe)) { throw "Installed binary missing at $exe" }
 
           # Check --version prints when stdout is redirected
-          $ver = & $exe --version
-          if ($LASTEXITCODE -ne 0 -or $ver -notmatch '^dbcrust-gui ') {
-            throw "Unexpected --version output: '$ver' (exit $LASTEXITCODE)"
-          }
-          Write-Host "Installed version: $ver"
+          Assert-Version $exe
 
           # Start the real window for a few seconds and close cleanly
           $cfgDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-cfg"
@@ -191,6 +209,7 @@ jobs:
           Set-Content -Path (Join-Path $cfgDir "gui_state.toml") -Value "keep_running_in_tray = false`n"
           $env:DBCRUST_CONFIG_DIR = $cfgDir
           $proc = Start-Process -FilePath $exe -PassThru
+          $null = $proc.Handle  # keeps ExitCode readable after the exit
           Start-Sleep -Seconds 4
           if ($proc.HasExited) {
             throw "DBCrust.exe exited prematurely with code $($proc.ExitCode)"
@@ -215,10 +234,7 @@ jobs:
           # Also verify the portable ZIP
           $zipDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-zip"
           Expand-Archive -Path "dist/DBCrust-windows-x86_64.zip" -DestinationPath $zipDir -Force
-          $zipVer = & (Join-Path $zipDir "DBCrust.exe") --version
-          if ($LASTEXITCODE -ne 0 -or $zipVer -notmatch '^dbcrust-gui ') {
-            throw "ZIP --version failed: '$zipVer' (exit $LASTEXITCODE)"
-          }
+          Assert-Version (Join-Path $zipDir "DBCrust.exe")
           if (-not (Test-Path (Join-Path $zipDir "LICENSE.txt"))) {
             throw "LICENSE.txt missing from portable ZIP"
           }

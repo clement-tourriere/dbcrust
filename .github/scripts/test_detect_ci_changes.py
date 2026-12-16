@@ -52,7 +52,13 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_gui_docs_only_skip_builds(self):
         self.assertJobs(
             detector.classify_paths(
-                ["gui/ARCHITECTURE.md", "gui/bundle/macos/README.md"],
+                [
+                    "gui/ARCHITECTURE.md",
+                    "gui/bundle/linux/README.md",
+                    "gui/bundle/macos/README.md",
+                    "gui/bundle/windows/README.md",
+                    ".github/workflows/desktop-app.yml",
+                ],
                 features_table_changed=False,
             ),
             set(),
@@ -93,6 +99,9 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/driver-s3/src/lib.rs",
             "crates/driver-dynamodb/src/ops.rs",
             "crates/driver-cloudwatch/src/lib.rs",
+            "crates/core/src/s3_command.rs",
+            "crates/core/src/database.rs",
+            "crates/core/Cargo.toml",
         ]:
             with self.subTest(path=path):
                 self.assertJobs(
@@ -201,6 +210,15 @@ class GitIntegrationTests(unittest.TestCase):
             detector.decide("pull_request", base, full=False, root=self.root),
             detector.all_false(),
         )
+
+    def test_moving_a_file_out_of_a_crate_still_runs_the_rust_jobs(self):
+        base = self.write_and_commit({"crates/core/src/a.rs": "// text\n" * 20}, "init")
+        (self.root / "docs").mkdir()
+        self.git("mv", "crates/core/src/a.rs", "docs/a.md")
+        self.git("commit", "--quiet", "--message", "move")
+        selected = detector.decide("pull_request", base, full=False, root=self.root)
+        self.assertTrue(selected["rust"])
+        self.assertTrue(selected["docs"])
 
     def test_full_flag_forces_all_jobs(self):
         base = self.write_and_commit({"README.md": "hi\n"}, "init")

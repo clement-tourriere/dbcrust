@@ -3,8 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+  # The `full-ci` label runs every job from the next push on (or start this
+  # workflow by hand on the branch). No `labeled` trigger: a run whose jobs are
+  # all skipped would put green checks of the same name over a failed one.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
   workflow_call:
     inputs:
       full:
@@ -13,19 +16,11 @@ on:
         type: boolean
         default: false
 
-# Cancel superseded runs on PRs only, never on main. Unrelated label events
-# get an isolated noop group so they never cancel an active PR run.
+# A new push cancels the run of the same PR. Every other run has a group of its
+# own: in a shared one GitHub drops an older *pending* run, so three quick merges
+# would leave the middle commit untested.
 concurrency:
-  group: >-
-    ci-${{
-      github.event_name == 'pull_request'
-      && github.event.action == 'labeled'
-      && github.event.label.name != 'full-ci'
-      && format('noop-{0}', github.run_id)
-      || (github.event_name == 'pull_request'
-        && format('pr-{0}', github.event.pull_request.number)
-        || github.ref)
-    }}
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -42,10 +37,6 @@ jobs:
   # downstream job compiles or executes crate code.
   guard:
     name: Guard · audit, trees, python, docs drift
-    if: >-
-      github.event_name != 'pull_request'
-      || github.event.action != 'labeled'
-      || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -167,7 +158,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-rust
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: |
           cargo fmt --check
@@ -191,7 +182,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-compat
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: Install 32-bit C/C++ toolchain
         run: |
           sudo apt-get update
@@ -226,10 +217,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            gui -> gui/target
+          workspaces: gui
           shared-key: ci-gui
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       # Rune's Linux windowing libraries (Wayland, xkbcommon)
       - name: Install Rune system libraries
         run: |
@@ -259,17 +249,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            gui -> gui/target
+          workspaces: gui
           shared-key: ci-gui-windows
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: check
         run: cargo check --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --all-targets
-      - name: tests (main / nightly)
-        if: github.event_name == 'push' || inputs.full
-        run: |
-          cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core
-          cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
+      # One command per step: PowerShell only reports the last one's status
+      - name: tests (dbcrust-gui-core; main, nightly, full-ci)
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core
+      - name: tests (dbcrust-gui; main, nightly, full-ci)
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
 
   macos-cli:
     name: Rust · clippy, test (macos)
@@ -284,7 +275,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos-cli
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: tests
@@ -302,10 +293,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            gui -> gui/target
+          workspaces: gui
           shared-key: ci-macos-gui
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: clippy (dbcrust-gui-core)
         run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
       - name: tests (dbcrust-gui-core)
@@ -332,7 +322,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-aws
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: clippy
         run: cargo clippy --locked -p dbcrust-aws -p dbcrust-driver-s3 -p dbcrust-driver-dynamodb -p dbcrust-driver-cloudwatch --all-targets -- -D warnings
       - name: tests
@@ -359,7 +349,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-features-shard-${{ matrix.shard }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: Check feature shard ${{ matrix.shard }}
         run: bash .github/scripts/check_features.sh --shard "${{ matrix.shard }}"
 
