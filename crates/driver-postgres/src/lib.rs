@@ -2918,15 +2918,25 @@ mod tests {
         let err = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("verify_full") && err.contains("verify-full"), "{err}");
+        assert!(
+            err.contains("verify_full") && err.contains("verify-full"),
+            "{err}"
+        );
 
-        for mode in ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] {
+        for mode in [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ] {
             let options = HashMap::from([("sslmode".to_string(), mode.to_string())]);
             assert!(apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).is_ok());
         }
         // a missing value keeps the default
-        let none = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &HashMap::new())
-            .unwrap();
+        let none =
+            apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &HashMap::new()).unwrap();
         assert_eq!(
             none.get_ssl_mode() as u8,
             sqlx::postgres::PgConnectOptions::new().get_ssl_mode() as u8
@@ -2944,8 +2954,7 @@ mod tests {
             "sslrootcert".to_string(),
             cert.to_string_lossy().into_owned(),
         )]);
-        let built =
-            apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).unwrap();
+        let built = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).unwrap();
         assert!(format!("{built:?}").contains("root.pem"), "{built:?}");
 
         let missing = HashMap::from([(
@@ -2955,7 +2964,10 @@ mod tests {
         let err = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &missing)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("sslrootcert") && err.contains("nope.pem"), "{err}");
+        assert!(
+            err.contains("sslrootcert") && err.contains("nope.pem"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

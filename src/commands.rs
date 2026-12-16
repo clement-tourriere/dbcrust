@@ -3420,7 +3420,9 @@ impl CommandExecutor for Command {
             Command::SaveNamedQuery { .. } => "Save a named query",
             Command::DeleteNamedQuery { .. } => "Delete a named query",
             Command::ExecuteNamedQuery { .. } => "Execute a named query",
-            Command::WriteScript { .. } => "Write the edited or loaded script (\\ed, \\i) to a file",
+            Command::WriteScript { .. } => {
+                "Write the edited or loaded script (\\ed, \\i) to a file"
+            }
             Command::LoadScript { .. } => "Load script from file",
             Command::EditMultiline => "Enter multiline edit mode",
             Command::ListUsers => "List database users",

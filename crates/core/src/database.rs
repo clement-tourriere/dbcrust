@@ -1342,7 +1342,10 @@ fn parse_s3_url(url: &Url, mut info: ConnectionInfo) -> Result<ConnectionInfo, D
 /// which turns a relative path into an absolute one.
 fn relative_path_as_typed(url_str: &str) -> Option<String> {
     let rest = &url_str[url_str.find("://")? + 3..];
-    let rest = rest.strip_prefix('/').filter(|r| r.starts_with('.')).unwrap_or(rest);
+    let rest = rest
+        .strip_prefix('/')
+        .filter(|r| r.starts_with('.'))
+        .unwrap_or(rest);
     if !(rest.starts_with("./") || rest.starts_with("../")) {
         return None;
     }

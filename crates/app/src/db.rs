@@ -1467,7 +1467,10 @@ impl Database {
     /// the user believed it was only being explained. A statement that cannot
     /// be explained and is not a read is refused; reads (`SHOW`, `PRAGMA`,
     /// engine commands) run as they are.
-    fn refuse_unexplainable_write(&self, query: &str) -> std::result::Result<(), Box<dyn StdError>> {
+    fn refuse_unexplainable_write(
+        &self,
+        query: &str,
+    ) -> std::result::Result<(), Box<dyn StdError>> {
         if self.explain_active()
             && !is_query_explainable(query)
             && self.check_read_only_query(query).is_err()

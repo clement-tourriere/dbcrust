@@ -1364,9 +1364,13 @@ pub fn plain_plan_rows(rows: &[Vec<String>]) -> Vec<Vec<String>> {
             let cells: Vec<String> = row.iter().map(|cell| plain_plan_text(cell)).collect();
             let line = cells.first().map(|c| c.trim_start()).unwrap_or("");
             let decoration = line.starts_with("Performance Grade:")
-                || ["Excellent Performance", "Needs Attention", "Requires Optimization"]
-                    .iter()
-                    .any(|status| line == format!("Status: {status}"));
+                || [
+                    "Excellent Performance",
+                    "Needs Attention",
+                    "Requires Optimization",
+                ]
+                .iter()
+                .any(|status| line == format!("Status: {status}"));
             (!decoration).then_some(cells)
         })
         .collect()
@@ -1698,10 +1702,21 @@ mod tests {
         assert!(colored.iter().any(|l| l.contains('\u{1b}')));
         let rows: Vec<Vec<String>> = colored.into_iter().map(|l| vec![l]).collect();
         let plain = plain_plan_rows(&rows);
-        let text: String = plain.iter().map(|r| r[0].clone()).collect::<Vec<_>>().join("\n");
+        let text: String = plain
+            .iter()
+            .map(|r| r[0].clone())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!text.contains('\u{1b}'), "{text}");
-        assert!(!text.contains("Performance Grade") && !text.contains("Status:"), "{text}");
-        assert!(text.chars().all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)), "{text}");
+        assert!(
+            !text.contains("Performance Grade") && !text.contains("Status:"),
+            "{text}"
+        );
+        assert!(
+            text.chars()
+                .all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)),
+            "{text}"
+        );
         assert!(text.contains("Query Performance Analysis"), "{text}");
         assert!(text.starts_with("Query Performance Analysis"), "{text}");
     }

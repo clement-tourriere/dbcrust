@@ -1174,7 +1174,11 @@ async fn live_table_details_name_the_database_and_the_raw_plan_is_whole() {
         .await
         .unwrap();
     assert_eq!(plan[0], ["EXPLAIN"]);
-    assert!(plan[1][0].starts_with('{') && plan[1][0].ends_with('}'), "{}", plan[1][0]);
+    assert!(
+        plan[1][0].starts_with('{') && plan[1][0].ends_with('}'),
+        "{}",
+        plan[1][0]
+    );
     assert!(!plan[1][0].contains("(size:"), "{}", plan[1][0]);
     assert!(serde_json::from_str::<serde_json::Value>(&plan[1][0]).is_ok());
 

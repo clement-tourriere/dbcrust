@@ -2408,7 +2408,10 @@ mod tests {
             mongodb::error::Error::from(mongodb::error::ErrorKind::Command(command))
         };
         let text = operation_error("Failed to execute find", error).to_string();
-        assert!(text.contains("no text index") && text.contains("\\cmi"), "{text}");
+        assert!(
+            text.contains("no text index") && text.contains("\\cmi"),
+            "{text}"
+        );
         assert!(!text.contains("RawDocumentBuf"), "{text}");
     }
 

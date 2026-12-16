@@ -1216,7 +1216,8 @@ mod tests {
         assert!(err.to_string().contains("nothing could be cached"), "{err}");
         // with a cache that keeps the key it succeeds
         let cache: Arc<dyn UnlockCache> = Arc::new(ProcessUnlockCache::default());
-        let backend = passphrase_backend(dir.path(), "correct horse").with_unlock_cache(Some(cache));
+        let backend =
+            passphrase_backend(dir.path(), "correct horse").with_unlock_cache(Some(cache));
         backend.unlock().unwrap();
     }
 
@@ -1258,9 +1259,15 @@ mod tests {
         cache.store(&id_a, &[7u8; 32]);
         cache.store(&id_b, &[9u8; 32]);
         assert!(KeyutilsUnlockCache::is_available());
-        assert_eq!(cache.load(&id_a).as_deref().map(|v| v.as_slice()), Some(&[7u8; 32][..]));
+        assert_eq!(
+            cache.load(&id_a).as_deref().map(|v| v.as_slice()),
+            Some(&[7u8; 32][..])
+        );
         // one key per store
-        assert_eq!(cache.load(&id_b).as_deref().map(|v| v.as_slice()), Some(&[9u8; 32][..]));
+        assert_eq!(
+            cache.load(&id_b).as_deref().map(|v| v.as_slice()),
+            Some(&[9u8; 32][..])
+        );
         cache.clear(&id_a);
         assert!(cache.load(&id_a).is_none());
         assert!(cache.load(&id_b).is_some());

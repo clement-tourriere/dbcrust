@@ -678,8 +678,14 @@ mod tests {
         "csv:///tmp/a.csv?header=true&delimiter=;",
         "csv:///tmp/a.csv?header=true&delimiter=;"
     )]
-    #[case("csv:///tmp/a.csv?delimiter=;&header=true", "csv:///tmp/a.csv?delimiter=;&header=true")]
-    #[case("postgres://u@h/db?a=1;password=Cnry-7f3a9;b=2", "postgres://u@h/db?a=1;b=2")]
+    #[case(
+        "csv:///tmp/a.csv?delimiter=;&header=true",
+        "csv:///tmp/a.csv?delimiter=;&header=true"
+    )]
+    #[case(
+        "postgres://u@h/db?a=1;password=Cnry-7f3a9;b=2",
+        "postgres://u@h/db?a=1;b=2"
+    )]
     #[case("postgres://u@h/db?a=1&password=x;b=2", "postgres://u@h/db?a=1&b=2")]
     fn test_strip_url_secrets(#[case] url: &str, #[case] expected: &str) {
         assert_eq!(strip_url_secrets(url), expected);

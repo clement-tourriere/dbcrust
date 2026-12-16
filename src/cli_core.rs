@@ -3776,7 +3776,11 @@ mod tests {
         // A command that --read-only refuses exits 4 as well, not 1
         for command in ["\\cmi t a", "\\ddmi t a_1"] {
             let args = one_shot_args(&url, vec![command.into()]);
-            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4, "{command}");
+            assert_eq!(
+                core.handle_command_mode(&args).await.unwrap(),
+                4,
+                "{command}"
+            );
         }
     }
 
@@ -3790,7 +3794,10 @@ mod tests {
         let url = format!("sqlite://{}", db_path.display());
 
         let mut core = CliCore::new();
-        let args = one_shot_args(&url, vec!["CREATE TABLE t(a int); INSERT INTO t VALUES (1)".into()]);
+        let args = one_shot_args(
+            &url,
+            vec!["CREATE TABLE t(a int); INSERT INTO t VALUES (1)".into()],
+        );
         core.handle_database_connection(&args).await.unwrap();
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
 
@@ -3807,13 +3814,23 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("EXPLAIN mode is on") && err.contains("\\e"), "{err}");
+        assert!(
+            err.contains("EXPLAIN mode is on") && err.contains("\\e"),
+            "{err}"
+        );
         // a SELECT is explained, a read-only PRAGMA still runs
         let db = core.database.as_mut().unwrap();
         assert!(db.execute_query_with_info("SELECT * FROM t").await.is_ok());
-        assert!(db.execute_query_with_info("PRAGMA table_info(t)").await.is_ok());
+        assert!(
+            db.execute_query_with_info("PRAGMA table_info(t)")
+                .await
+                .is_ok()
+        );
         db.toggle_explain_mode();
-        let rows = db.execute_query_with_info("SELECT count(*) FROM t").await.unwrap();
+        let rows = db
+            .execute_query_with_info("SELECT count(*) FROM t")
+            .await
+            .unwrap();
         assert_eq!(rows.data[1][0], "1");
     }
 
@@ -4089,11 +4106,7 @@ mod tests {
         assert_eq!(v["truncated"], false);
         // an explicit --max-rows bounds statements the text is not rewritten for
         // (a grouped count(), WITH …, a statement with no LIMIT clause at all)
-        let v = run(
-            "SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i",
-            2,
-        )
-        .await;
+        let v = run("SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i", 2).await;
         assert_eq!(v["row_count"], 2);
         assert_eq!(v["truncated"], true);
         let v = run("WITH w AS (SELECT i FROM n) SELECT i FROM w ORDER BY i", 2).await;
@@ -4760,9 +4773,13 @@ mod tests {
         for text in [out.stdout.join("\n"), exported] {
             assert!(text.contains("Query Plan"), "{text}");
             assert!(!text.contains('\u{1b}'), "{text:?}");
-            assert!(!text.contains("Performance Grade") && !text.contains("Status:"), "{text}");
             assert!(
-                text.chars().all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)),
+                !text.contains("Performance Grade") && !text.contains("Status:"),
+                "{text}"
+            );
+            assert!(
+                text.chars()
+                    .all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)),
                 "{text}"
             );
         }
@@ -4812,12 +4829,22 @@ mod tests {
         let check = |target: &str| {
             CliCore::mistyped_file_target(target, &CliCore::normalize_connection_target(target))
         };
-        for missing in ["./nothere.txt", "../up/x", "/no/such/file", "~/nothere", "sub/dir", ".\\x"] {
+        for missing in [
+            "./nothere.txt",
+            "../up/x",
+            "/no/such/file",
+            "~/nothere",
+            "sub/dir",
+            ".\\x",
+        ] {
             let message = check(missing).unwrap_or_default();
             assert!(message.contains("does not exist"), "{missing}: {message}");
         }
         let message = check(&real.to_string_lossy()).unwrap();
-        assert!(message.contains("not a file type dbcrust opens"), "{message}");
+        assert!(
+            message.contains("not a file type dbcrust opens"),
+            "{message}"
+        );
         // hosts and URLs keep their meaning
         for target in [
             "localhost/mydb",

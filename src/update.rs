@@ -248,10 +248,19 @@ mod tests {
     #[test]
     fn a_binary_install_is_upgraded_with_the_installer_of_its_platform() {
         let windows = binary_install_command(true);
-        assert!(windows.contains("install.ps1") && windows.contains("iex"), "{windows}");
-        assert!(!windows.contains("curl") && !windows.contains("| sh"), "{windows}");
+        assert!(
+            windows.contains("install.ps1") && windows.contains("iex"),
+            "{windows}"
+        );
+        assert!(
+            !windows.contains("curl") && !windows.contains("| sh"),
+            "{windows}"
+        );
         let unix = binary_install_command(false);
-        assert!(unix.contains("install.sh") && unix.ends_with("| sh"), "{unix}");
+        assert!(
+            unix.contains("install.sh") && unix.ends_with("| sh"),
+            "{unix}"
+        );
     }
 
     use rstest::rstest;

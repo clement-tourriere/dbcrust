@@ -1791,7 +1791,8 @@ mod tests {
     #[test]
     fn the_timeout_option_is_seconds_above_zero() {
         use super::request_timeout;
-        let with = |v: &str| std::collections::HashMap::from([("timeout".to_string(), v.to_string())]);
+        let with =
+            |v: &str| std::collections::HashMap::from([("timeout".to_string(), v.to_string())]);
         assert_eq!(request_timeout(&Default::default()).unwrap(), None);
         assert_eq!(
             request_timeout(&with("30")).unwrap(),

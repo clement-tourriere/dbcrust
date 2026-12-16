@@ -6178,10 +6178,19 @@ mod tests {
     #[case("sqlite:////tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
     #[case("sqlite:///tmp/dbc_recent/my%20shop.db", DatabaseType::SQLite)]
     #[case("sqlite:///tmp/dbc_recent/a%23b%25c.db", DatabaseType::SQLite)]
-    #[case("csv:///tmp/dbc_recent/o.csv?header=true&delimiter=;", DatabaseType::CSV)]
-    #[case("csv:///tmp/dbc_recent/o.csv?delimiter=;&header=true", DatabaseType::CSV)]
+    #[case(
+        "csv:///tmp/dbc_recent/o.csv?header=true&delimiter=;",
+        DatabaseType::CSV
+    )]
+    #[case(
+        "csv:///tmp/dbc_recent/o.csv?delimiter=;&header=true",
+        DatabaseType::CSV
+    )]
     #[case("csv:///tmp/dbc_recent/o.csv?delimiter=%7C", DatabaseType::CSV)]
-    #[case("csv:///tmp/dbc_recent/a%20b%23c%25d.csv?header=false", DatabaseType::CSV)]
+    #[case(
+        "csv:///tmp/dbc_recent/a%20b%23c%25d.csv?header=false",
+        DatabaseType::CSV
+    )]
     #[case("parquet:///tmp/dbc_recent/*.parquet", DatabaseType::Parquet)]
     fn test_recent_file_urls_reopen_the_same_target(
         #[case] url: &str,
@@ -6223,7 +6232,10 @@ mod tests {
             .unwrap();
         let stored = config.get_recent_connections()[0].connection_url.clone();
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(stored, format!("sqlite:///{}/recent_rel.db?mode=ro", cwd.display()));
+        assert_eq!(
+            stored,
+            format!("sqlite:///{}/recent_rel.db?mode=ro", cwd.display())
+        );
     }
 
     #[rstest]
@@ -6546,7 +6558,9 @@ mod tests {
         let url_of = |needle: &str| {
             recent
                 .iter()
-                .find(|r| r.database_type == DatabaseType::SQLite && r.connection_url.contains(needle))
+                .find(|r| {
+                    r.database_type == DatabaseType::SQLite && r.connection_url.contains(needle)
+                })
                 .unwrap()
                 .connection_url
                 .clone()
@@ -6565,7 +6579,10 @@ mod tests {
             url_of("dotdot_test.db"),
             format!("sqlite:///{}/../dotdot_test.db", cwd.display())
         );
-        assert_eq!(url_of("absolute_test.db"), "sqlite:////tmp/absolute_test.db");
+        assert_eq!(
+            url_of("absolute_test.db"),
+            "sqlite:////tmp/absolute_test.db"
+        );
 
         // Test that non-SQLite databases are not affected
         let postgres_connection_info = ConnectionInfo {
