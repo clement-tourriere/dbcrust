@@ -135,7 +135,13 @@ fn open_connection<'a>(
     database: &'a str,
 ) -> Fut<'a, Result<(MySqlConnection, u64), sqlx::Error>> {
     Box::pin(async move {
-        let mut conn = config.options.clone().database(database).connect().await?;
+        let options = config.options.clone();
+        let options = if database.is_empty() {
+            options
+        } else {
+            options.database(database)
+        };
+        let mut conn = options.connect().await?;
         conn.execute("SET SESSION sql_mode = 'TRADITIONAL'").await?;
         // The query cache may be disabled or gone: best effort
         let _ = conn.execute("SET SESSION query_cache_type = ON").await;
@@ -237,9 +243,138 @@ pub(crate) enum ServerLimit {
 /// A statement the server's time limit applies to on every flavour: a
 /// `SELECT` (MySQL's `max_execution_time` covers nothing else).
 pub(crate) fn is_server_limited_statement(sql: &str) -> bool {
-    dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql)
-        .first()
+    tokens(sql)
+        .iter()
+        .find_map(Tok::as_word)
         .is_some_and(|word| word == "select" || word == "with")
+}
+
+/// A token of MySQL's own lexical grammar, as far as the session needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Tok {
+    /// A bare word or number, lowercased
+    Word(String),
+    /// A `'string'` or `"string"` (its content)
+    Quoted(String),
+    /// A `` `identifier` `` (its content)
+    Ident(String),
+    Sym(char),
+}
+
+impl Tok {
+    fn as_word(&self) -> Option<&str> {
+        match self {
+            Tok::Word(word) => Some(word),
+            _ => None,
+        }
+    }
+}
+
+/// MySQL's tokens of `sql`: comments are gone (`-- ` and `#` to the end of the
+/// line, `/* */`), except that an executable comment (`/*!50000 … */`, and
+/// MariaDB's `/*M! … */`) is code the server runs, so its content counts.
+pub(crate) fn tokens(sql: &str) -> Vec<Tok> {
+    tokens_with(sql, false)
+}
+
+/// [`tokens`], with the words as typed when `keep_case` (a database's name is
+/// case-sensitive on most servers).
+fn tokens_with(sql: &str, keep_case: bool) -> Vec<Tok> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_executable = false;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match c {
+            _ if c.is_whitespace() => i += 1,
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '-' if next == Some('-')
+                && chars
+                    .get(i + 2)
+                    .is_none_or(|c| c.is_whitespace() || c.is_control()) =>
+            {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '*' if in_executable && next == Some('/') => {
+                in_executable = false;
+                i += 2;
+            }
+            '/' if next == Some('*') => {
+                let marker = chars.get(i + 2).copied();
+                let maria = marker == Some('M') && chars.get(i + 3) == Some(&'!');
+                if marker == Some('!') || maria {
+                    // `/*!50000 code */`: the version digits are not code
+                    in_executable = true;
+                    i += if maria { 4 } else { 3 };
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    i += 2;
+                    while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+            }
+            '\'' | '"' | '`' => {
+                let quote = c;
+                let mut content = String::new();
+                i += 1;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch == quote {
+                        if chars.get(i + 1) == Some(&quote) {
+                            content.push(quote);
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if ch == '\\' && quote != '`' && i + 1 < chars.len() {
+                        content.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    content.push(ch);
+                    i += 1;
+                }
+                i += 1;
+                out.push(if quote == '`' {
+                    Tok::Ident(content)
+                } else {
+                    Tok::Quoted(content)
+                });
+            }
+            _ if c.is_alphanumeric() || c == '_' || c == '$' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+                {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                out.push(Tok::Word(if keep_case {
+                    word
+                } else {
+                    word.to_lowercase()
+                }));
+            }
+            _ => {
+                out.push(Tok::Sym(c));
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// What a statement does to the session's transaction state, judged by its
@@ -255,34 +390,60 @@ pub(crate) struct Effect {
     pub autocommit: Option<bool>,
     /// The database the statement selected (`USE db`)
     pub use_database: bool,
+    /// The name `USE` was given
+    pub use_target: Option<String>,
 }
 
 pub(crate) fn statement_effect(sql: &str) -> Effect {
-    let words = dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql);
-    let Some(first) = words.first().map(String::as_str) else {
-        return Effect::default();
-    };
-    let second = words.get(1).map(String::as_str);
+    let tokens = tokens(sql);
+    let words: Vec<&str> = tokens.iter().filter_map(Tok::as_word).collect();
     let mut effect = Effect::default();
-    match first {
+    // `statement` starts with a word, or with `(` like `(SELECT 1)`
+    let Some(Tok::Word(first)) = tokens.first() else {
+        return effect;
+    };
+    let second = words.get(1).copied();
+    match first.as_str() {
         "begin" => effect.transaction = Some(true),
         "start" if second == Some("transaction") => effect.transaction = Some(true),
-        "commit" => effect.transaction = Some(false),
-        "rollback" => {
+        "commit" | "rollback" => {
             // `ROLLBACK TO SAVEPOINT x` keeps the transaction open
-            if !words.iter().skip(1).any(|w| w == "to" || w == "savepoint") {
-                effect.transaction = Some(false);
+            let to_savepoint = first.as_str() == "rollback" && words.iter().skip(1).any(|w| *w == "to" || *w == "savepoint");
+            // `COMMIT AND CHAIN` starts the next transaction at once
+            // (`AND NO CHAIN` does not)
+            let chain = words.windows(2).any(|pair| pair == ["and", "chain"]);
+            if !to_savepoint {
+                effect.transaction = Some(chain);
             }
         }
-        "use" => effect.use_database = true,
+        "use" => {
+            effect.use_database = true;
+            effect.use_target = tokens_with(sql, true).get(1).and_then(|token| match token {
+                Tok::Word(name) | Tok::Quoted(name) | Tok::Ident(name) => Some(name.clone()),
+                Tok::Sym(_) => None,
+            });
+        }
         // DDL and the like commit implicitly (a TEMPORARY table does not)
         "create" | "drop" if second == Some("temporary") => {}
         "create" | "alter" | "drop" | "truncate" | "rename" | "grant" | "revoke" | "lock"
         | "unlock" | "analyze" | "optimize" | "repair" => effect.transaction = Some(false),
         "set" => {
-            if let Some(at) = words.iter().position(|w| w == "autocommit")
-                && let Some(value) = words.get(at + 1)
-            {
+            // `autocommit` `=`|`:=` value, the value bare or quoted
+            for (at, token) in tokens.iter().enumerate() {
+                if token.as_word() != Some("autocommit") {
+                    continue;
+                }
+                let mut value_at = at + 1;
+                if tokens.get(value_at) == Some(&Tok::Sym(':')) {
+                    value_at += 1;
+                }
+                if tokens.get(value_at) != Some(&Tok::Sym('=')) {
+                    continue;
+                }
+                let value = match tokens.get(value_at + 1) {
+                    Some(Tok::Word(value)) | Some(Tok::Quoted(value)) => value.to_lowercase(),
+                    _ => continue,
+                };
                 match value.as_str() {
                     "0" | "off" | "false" => effect.autocommit = Some(false),
                     "1" | "on" | "true" => {
@@ -343,7 +504,16 @@ pub(crate) struct SessionHandle {
     /// readable without the lock, which the running statement holds)
     connection_id: AtomicU64,
     pending_kill: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// What the client told the user about the session itself (a replaced
+    /// connection), in order
+    notices: std::sync::Mutex<Vec<String>>,
 }
+
+/// MySQL error 1049 (`ER_BAD_DB_ERROR`): the database does not exist.
+const UNKNOWN_DATABASE: u16 = 1049;
+
+/// What a replaced connection has lost, when no transaction was open.
+pub(crate) const REPLACED_CONNECTION: &str = "the connection to the server was lost and has been replaced: session variables, locks and temporary tables are gone";
 
 /// Armed while a statement runs: dropped before it finished, the future was
 /// cancelled from outside (the app's backstop) with the statement still
@@ -397,9 +567,15 @@ enum Reason {
 impl SessionHandle {
     /// Open the session's first connection (selecting `database`).
     pub(crate) async fn open(
-        config: SessionConfig,
+        mut config: SessionConfig,
         database: &str,
     ) -> Result<Arc<Self>, DatabaseError> {
+        // sqlx keeps a prepared statement per statement text, and the server
+        // binds a prepared statement to the database that was selected when
+        // it was prepared: after `USE`, the same text would keep running in
+        // the OLD database. Nothing is cached (every statement is prepared,
+        // run and closed), so a statement always means what it says now.
+        config.options = config.options.statement_cache_capacity(0);
         let handle = Arc::new(Self {
             config,
             inner: tokio::sync::Mutex::new(Session {
@@ -416,10 +592,13 @@ impl SessionHandle {
             }),
             connection_id: AtomicU64::new(0),
             pending_kill: std::sync::Mutex::new(None),
+            notices: std::sync::Mutex::new(Vec::new()),
         });
         {
             let mut session = handle.inner.lock().await;
-            handle.replace_connection(&mut session, database).await?;
+            handle
+                .replace_connection(&mut session, database, false)
+                .await?;
             // the first connection is not a replacement
             session.generation = 1;
         }
@@ -428,23 +607,42 @@ impl SessionHandle {
 
     /// Open a connection to `database`, set it up and install it as the
     /// session's. Bounded; any failure leaves the session without one.
+    /// With `fallback`, a database that no longer exists is not an obstacle:
+    /// the session opens with no database selected (`USE x`, `\c x` and
+    /// `CREATE DATABASE` can then be run) and the user is told.
     async fn replace_connection(
         &self,
         session: &mut Session,
         database: &str,
+        fallback: bool,
     ) -> Result<(), DatabaseError> {
-        let attempt = open_connection(&self.config, database);
         // the old connection is gone either way
         session.conn = None;
         self.connection_id.store(0, Ordering::Relaxed);
-        let (conn, id) = match tokio::time::timeout(CONNECT_LIMIT, attempt).await {
-            Ok(Ok(opened)) => opened,
-            Ok(Err(error)) => return Err(DatabaseError::ConnectionError(error.to_string())),
-            Err(_) => {
-                return Err(DatabaseError::ConnectionError(format!(
-                    "connecting to the MySQL server timed out after {}s",
-                    CONNECT_LIMIT.as_secs()
-                )));
+        let mut selected = database;
+        let (conn, id) = loop {
+            let attempt = open_connection(&self.config, selected);
+            match tokio::time::timeout(CONNECT_LIMIT, attempt).await {
+                Ok(Ok(opened)) => break opened,
+                Ok(Err(error)) => {
+                    if fallback
+                        && !selected.is_empty()
+                        && error_number(&error) == Some(UNKNOWN_DATABASE)
+                    {
+                        self.announce(format!(
+                            "the database `{selected}` no longer exists: no database is selected"
+                        ));
+                        selected = "";
+                        continue;
+                    }
+                    return Err(DatabaseError::ConnectionError(error.to_string()));
+                }
+                Err(_) => {
+                    return Err(DatabaseError::ConnectionError(format!(
+                        "connecting to the MySQL server timed out after {}s",
+                        CONNECT_LIMIT.as_secs()
+                    )));
+                }
             }
         };
         session.conn = Some(conn);
@@ -454,8 +652,23 @@ impl SessionHandle {
         session.dirty = false;
         // a new connection carries no limit of ours: it is armed again
         session.limit_secs = 0;
-        session.selected_database = database.to_string();
+        session.selected_database = selected.to_string();
         Ok(())
+    }
+
+    /// Tell the user something about the session itself (stderr; the GUI and
+    /// the library do not read it) and keep it for whoever asks.
+    fn announce(&self, notice: String) {
+        eprintln!("dbcrust: {notice}");
+        if let Ok(mut notices) = self.notices.lock() {
+            notices.push(notice);
+        }
+    }
+
+    /// The notices so far, oldest first.
+    #[cfg(test)]
+    pub(crate) fn notices(&self) -> Vec<String> {
+        self.notices.lock().map(|n| n.clone()).unwrap_or_default()
     }
 
     /// Steps 1 to 4 of the module's contract.
@@ -473,11 +686,18 @@ impl SessionHandle {
         }
         // 2. verify
         if let Some(conn) = session.conn.as_mut() {
-            let alive = !session.dirty
-                && matches!(
+            // the answer to the ping is only read once it arrives: until then
+            // the connection is not in sync, and if this future is dropped
+            // (the app's backstop) it stays marked so
+            let alive = !session.dirty && {
+                session.dirty = true;
+                let answered = matches!(
                     tokio::time::timeout(PING_LIMIT, conn.ping()).await,
                     Ok(Ok(()))
                 );
+                session.dirty = !answered;
+                answered
+            };
             if !alive {
                 debug!("[MySqlClient] the session connection is gone or not in sync");
                 // never awaited: the socket closes with the value
@@ -489,13 +709,18 @@ impl SessionHandle {
         if session.conn.is_none() {
             if session.in_transaction || session.autocommit_off {
                 session.lost_transaction = true;
+            } else if session.generation > 0 {
+                self.announce(REPLACED_CONNECTION.to_string());
             }
             session.in_transaction = false;
             session.autocommit_off = false;
             let wanted = database
                 .map(str::to_string)
                 .unwrap_or_else(|| session.selected_database.clone());
-            self.replace_connection(session, &wanted).await?;
+            // a database the user asked for is not substituted; the one the
+            // session was left in may be gone
+            self.replace_connection(session, &wanted, database.is_none())
+                .await?;
         }
         // 4. refuse
         if kind == Kind::User && std::mem::take(&mut session.lost_transaction) {
@@ -527,7 +752,12 @@ impl SessionHandle {
         kind: Kind,
     ) -> Result<Vec<MySqlRow>, DatabaseError> {
         let mut session = self.inner.lock().await;
-        self.ensure_ready(&mut session, kind, None).await?;
+        // `USE x` on a lost connection opens it on x straight away
+        let target = (kind == Kind::User)
+            .then(|| statement_effect(sql).use_target)
+            .flatten();
+        self.ensure_ready(&mut session, kind, target.as_deref())
+            .await?;
         let server_limited = if kind == Kind::User {
             self.arm_server_limit(&mut session, sql).await?
         } else {
@@ -548,9 +778,10 @@ impl SessionHandle {
     /// The columns `sql` would return (prepared, not run); empty when the
     /// server cannot say.
     pub(crate) async fn describe(&self, sql: &str) -> Vec<String> {
-        let mut session = self.inner.lock().await;
+        let mut guard = self.inner.lock().await;
+        let session = &mut *guard;
         if self
-            .ensure_ready(&mut session, Kind::Internal, None)
+            .ensure_ready(session, Kind::Internal, None)
             .await
             .is_err()
         {
@@ -559,12 +790,18 @@ impl SessionHandle {
         let Some(conn) = session.conn.as_mut() else {
             return Vec::new();
         };
+        session.dirty = true;
         match tokio::time::timeout(PING_LIMIT, describe_columns(conn, sql)).await {
-            Ok(Ok(columns)) => columns,
+            Ok(Ok(columns)) => {
+                session.dirty = false;
+                columns
+            }
             Ok(Err(error)) => {
                 debug!("[MySqlClient] describe failed, no columns for the empty result: {error}");
                 if connection_is_gone(&error) {
                     session.conn = None;
+                } else {
+                    session.dirty = false;
                 }
                 Vec::new()
             }
@@ -636,6 +873,8 @@ impl SessionHandle {
         let Some(conn) = session.conn.as_mut() else {
             return Ok(false);
         };
+        // each SET is a round trip whose answer must be read
+        session.dirty = true;
         let outcome: Result<ServerLimit, sqlx::Error> = async {
             if matches!(flavour, ServerLimit::Unknown | ServerLimit::MySql)
                 && try_set(conn, "max_execution_time", wanted.saturating_mul(1000)).await?
@@ -651,7 +890,10 @@ impl SessionHandle {
         }
         .await;
         match outcome {
-            Ok(found) => flavour = found,
+            Ok(found) => {
+                session.dirty = false;
+                flavour = found;
+            }
             Err(error) => {
                 // the connection broke under the setting: nothing was run
                 session.conn = None;
@@ -792,13 +1034,26 @@ impl SessionHandle {
         if let Some(on) = effect.autocommit {
             session.autocommit_off = !on;
         }
-        if effect.use_database
-            && let Ok(rows) = self.run(session, "SELECT DATABASE()", false).await
-            && let Some(row) = rows.first()
-        {
-            use sqlx::Row;
-            if let Ok(Some(name)) = row.try_get::<Option<String>, _>(0) {
-                session.selected_database = name;
+        if effect.use_database {
+            // which database the server says is selected now; if it cannot
+            // say (the connection died between the two), the connection is
+            // dropped and the next statement opens one on the name `USE` got
+            let selected = match self.run(session, "SELECT DATABASE()", false).await {
+                Ok(rows) => rows.first().and_then(|row| {
+                    use sqlx::Row;
+                    row.try_get::<Option<String>, _>(0).ok().flatten()
+                }),
+                Err(_) => None,
+            };
+            match selected {
+                Some(name) => session.selected_database = name,
+                None => {
+                    session.conn = None;
+                    self.connection_id.store(0, Ordering::Relaxed);
+                    if let Some(name) = effect.use_target {
+                        session.selected_database = name;
+                    }
+                }
             }
         }
     }
@@ -830,6 +1085,24 @@ mod tests {
     #[case("DROP TEMPORARY TABLE t", None, None)]
     #[case("INSERT INTO t VALUES (1)", None, None)]
     #[case("SELECT 'commit'", None, None)]
+    #[case("# a comment\nBEGIN", Some(true), None)]
+    #[case("-- a comment\nSTART TRANSACTION", Some(true), None)]
+    #[case("/* a comment */ BEGIN", Some(true), None)]
+    #[case("/*!50000 START TRANSACTION */", Some(true), None)]
+    #[case("/*!40101 SET autocommit = 0 */", None, Some(false))]
+    #[case("COMMIT AND CHAIN", Some(true), None)]
+    #[case("ROLLBACK WORK AND CHAIN", Some(true), None)]
+    #[case("COMMIT AND NO CHAIN", Some(false), None)]
+    #[case("COMMIT /* and chain */", Some(false), None)]
+    #[case("SET autocommit='OFF'", None, Some(false))]
+    #[case("SET autocommit = \"off\"", None, Some(false))]
+    #[case("SET autocommit := 0", None, Some(false))]
+    #[case("SET autocommit='0'", None, Some(false))]
+    #[case("SET autocommit='ON'", Some(false), Some(true))]
+    #[case("SET @a = 'autocommit = 0'", None, None)]
+    #[case("SET @a = 1 # autocommit = 0", None, None)]
+    #[case("SELECT 1 -- BEGIN", None, None)]
+    #[case("SELECT '# x', 1 /* COMMIT */", None, None)]
     fn what_a_statement_does_to_the_transaction(
         #[case] sql: &str,
         #[case] transaction: Option<bool>,
@@ -846,11 +1119,22 @@ mod tests {
         assert!(!statement_effect("select 'use x'").use_database);
     }
 
+    #[rstest]
+    #[case("use other", Some("other"))]
+    #[case("USE `we``ird`;", Some("we`ird"))]
+    #[case("# c\nuse   Shop ;", Some("Shop"))]
+    #[case("use", None)]
+    fn use_names_its_database(#[case] sql: &str, #[case] target: Option<&str>) {
+        assert_eq!(statement_effect(sql).use_target.as_deref(), target, "{sql}");
+    }
+
     #[test]
     fn only_a_select_carries_the_server_time_limit() {
         for (sql, expected) in [
             ("SELECT 1", true),
             ("  -- c\n with x as (select 1) select * from x", true),
+            ("# a comment\nSELECT 1", true),
+            ("(SELECT 1)", true),
             ("INSERT INTO t VALUES (1)", false),
             ("BEGIN", false),
             ("SHOW TABLES", false),

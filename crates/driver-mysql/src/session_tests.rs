@@ -541,7 +541,7 @@ async fn live_a_typed_use_survives_a_reconnect() {
         error
             .to_string()
             .to_lowercase()
-            .contains("unknown database"),
+            .contains("no database selected"),
         "{error}"
     );
     assert!(
@@ -695,42 +695,71 @@ async fn a_server_that_never_answers_ends_the_connect_after_ten_seconds() {
     );
 }
 
-/// A TCP proxy to the live server whose connections can be cut and whose
-/// listener can start swallowing new ones.
+/// A TCP proxy to the live server whose connections can be cut, whose answers
+/// can be delayed and whose listener can start swallowing new ones.
 struct Proxy {
     port: u16,
     cut: std::sync::Arc<tokio::sync::Notify>,
     silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Milliseconds every answer of the server is held back
+    delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 async fn proxy_to(target: String) -> Proxy {
     use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let cut = std::sync::Arc::new(tokio::sync::Notify::new());
     let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (cut_task, silent_task) = (cut.clone(), silent.clone());
+    let delay_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (cut_task, silent_task, delay_task) = (cut.clone(), silent.clone(), delay_ms.clone());
     tokio::spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
+        while let Ok((client, _)) = listener.accept().await {
             let cut = cut_task.clone();
             let silent = silent_task.clone();
+            let delay = delay_task.clone();
             let target = target.clone();
             tokio::spawn(async move {
                 if silent.load(Ordering::Relaxed) {
                     cut.notified().await;
                     return;
                 }
-                let Ok(mut server) = tokio::net::TcpStream::connect(&target).await else {
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
                     return;
                 };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let up = tokio::io::copy(&mut client_read, &mut server_write);
+                let down = async {
+                    let mut buffer = [0u8; 16 * 1024];
+                    loop {
+                        let n = server_read.read(&mut buffer).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        let held = delay.load(Ordering::Relaxed);
+                        if held > 0 {
+                            tokio::time::sleep(Duration::from_millis(held)).await;
+                        }
+                        client_write.write_all(&buffer[..n]).await?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                };
                 tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    _ = up => {}
+                    _ = down => {}
                     _ = cut.notified() => {}
                 }
             });
         }
     });
-    Proxy { port, cut, silent }
+    Proxy {
+        port,
+        cut,
+        silent,
+        delay_ms,
+    }
 }
 
 /// A reconnect to a server that stopped answering gives up after 10 s as a
@@ -782,4 +811,310 @@ async fn live_a_reconnect_is_bounded_and_the_session_recovers() {
         .store(false, std::sync::atomic::Ordering::Relaxed);
     proxy.cut.notify_waiters();
     assert_eq!(scalar(&client, "SELECT 3").await, "3");
+}
+
+/// The tables of the database the session is in now.
+async fn table_names(client: &MySqlClient) -> Vec<String> {
+    let mut tables = client
+        .get_metadata_provider()
+        .get_tables(None)
+        .await
+        .unwrap();
+    tables.sort();
+    tables
+}
+
+/// Round 4, item 1: sqlx cached a prepared statement per statement text, and
+/// the server binds it to the database that was selected when it was
+/// prepared, so the same text after `USE` or `\c` ran in the OLD database
+/// (writes landed there, reads and `\dt` listed it). The same text before and
+/// after, writes, reads and metadata.
+#[tokio::test]
+async fn live_the_same_text_after_use_or_a_database_switch_means_the_new_database() {
+    let Some(mut client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    let original = scalar(&client, "SELECT DATABASE()").await;
+    for sql in [
+        "DROP DATABASE IF EXISTS v1b_s_c1",
+        "DROP DATABASE IF EXISTS v1b_s_c2",
+        "CREATE DATABASE v1b_s_c1",
+        "CREATE DATABASE v1b_s_c2",
+        "CREATE TABLE v1b_s_c1.t (id INT)",
+        "CREATE TABLE v1b_s_c1.only_c1 (id INT)",
+        "CREATE TABLE v1b_s_c2.t (id INT)",
+    ] {
+        client.execute_query(sql).await.unwrap();
+    }
+    let insert = "INSERT INTO t VALUES (1)";
+    let count = "SELECT count(*) FROM t";
+
+    client.execute_query("USE v1b_s_c1").await.unwrap();
+    client.execute_query(insert).await.unwrap();
+    assert_eq!(scalar(&client, count).await, "1");
+    assert_eq!(table_names(&client).await, ["only_c1", "t"]);
+    assert_eq!(scalar(&client, "SELECT DATABASE()").await, "v1b_s_c1");
+
+    // `USE`: the very same texts, in the other database
+    client.execute_query("USE v1b_s_c2").await.unwrap();
+    assert_eq!(scalar(&client, count).await, "0", "c2 is still empty");
+    client.execute_query(insert).await.unwrap();
+    client.execute_query(insert).await.unwrap();
+    assert_eq!(scalar(&client, count).await, "2");
+    assert_eq!(table_names(&client).await, ["t"], "the listing is c2's");
+    assert_eq!(
+        scalar(&client, "SELECT count(*) FROM v1b_s_c1.t").await,
+        "1",
+        "nothing was written to c1"
+    );
+
+    // `\c`: again the same texts, back in the first
+    client.connect_to_database("v1b_s_c1").await.unwrap();
+    assert_eq!(scalar(&client, count).await, "1");
+    client.execute_query(insert).await.unwrap();
+    assert_eq!(scalar(&client, count).await, "2");
+    assert_eq!(table_names(&client).await, ["only_c1", "t"]);
+    client.connect_to_database("v1b_s_c2").await.unwrap();
+    assert_eq!(scalar(&client, count).await, "2");
+    assert_eq!(table_names(&client).await, ["t"]);
+    assert_eq!(
+        scalar(&client, "SELECT count(*) FROM v1b_s_c1.t").await,
+        "2"
+    );
+
+    client.connect_to_database(&original).await.unwrap();
+    client
+        .execute_query("DROP DATABASE v1b_s_c1")
+        .await
+        .unwrap();
+    client
+        .execute_query("DROP DATABASE v1b_s_c2")
+        .await
+        .unwrap();
+}
+
+/// Round 4, items 4 and 5: every way MySQL is told to open a transaction
+/// counts, however it is spelled (a `#` comment first, an executable comment,
+/// `SET autocommit` with a quoted value, `COMMIT AND CHAIN`).
+#[tokio::test]
+async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_is_lost() {
+    let Some(client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    fresh_table(&client, "v1b_s_k").await;
+    for opener in [
+        "# keep this\nBEGIN",
+        "-- keep this\nBEGIN",
+        "/* keep this */ BEGIN",
+        "/*!50000 START TRANSACTION */",
+        "SET autocommit='OFF'",
+        "SET autocommit=\"OFF\"",
+        "SET autocommit := 0",
+    ] {
+        client
+            .execute_query("DELETE FROM v1b_s_k")
+            .await
+            .unwrap();
+        client.execute_query(opener).await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_s_k VALUES (1, 0)")
+            .await
+            .unwrap();
+        kill_connection(&client).await;
+        let error = client
+            .execute_query("INSERT INTO v1b_s_k VALUES (2, 0)")
+            .await
+            .expect_err(opener);
+        assert!(is_lost_transaction(&error), "[{opener}] {error}");
+        assert_eq!(ids(&client, "v1b_s_k").await, "", "[{opener}]");
+    }
+
+    // `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN` open the next transaction
+    for ending in ["COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN"] {
+        client
+            .execute_query("DELETE FROM v1b_s_k")
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_s_k VALUES (1, 0)")
+            .await
+            .unwrap();
+        client.execute_query(ending).await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_s_k VALUES (2, 0)")
+            .await
+            .unwrap();
+        kill_connection(&client).await;
+        let error = client
+            .execute_query("INSERT INTO v1b_s_k VALUES (3, 0)")
+            .await
+            .expect_err(ending);
+        assert!(is_lost_transaction(&error), "[{ending}] {error}");
+        let expected = if ending.starts_with("COMMIT") { "1" } else { "" };
+        assert_eq!(ids(&client, "v1b_s_k").await, expected, "[{ending}]");
+    }
+
+    // and the plain ones that end the transaction do not
+    client
+        .execute_query("DELETE FROM v1b_s_k")
+        .await
+        .unwrap();
+    for ending in ["COMMIT", "COMMIT AND NO CHAIN", "ROLLBACK"] {
+        client.execute_query("BEGIN").await.unwrap();
+        client.execute_query(ending).await.unwrap();
+        kill_connection(&client).await;
+        client
+            .execute_query("INSERT INTO v1b_s_k VALUES (9, 0)")
+            .await
+            .unwrap_or_else(|e| panic!("[{ending}] {e}"));
+        client
+            .execute_query("DELETE FROM v1b_s_k")
+            .await
+            .unwrap();
+    }
+    client.execute_query("DROP TABLE v1b_s_k").await.unwrap();
+}
+
+/// Round 4, item 6: a connection replaced while no transaction was open says
+/// so once (what is gone with it); one that held a transaction refuses the
+/// next statement instead.
+#[tokio::test]
+async fn live_a_replaced_connection_without_a_transaction_says_what_is_gone() {
+    let Some(client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    assert_eq!(scalar(&client, "SELECT 1").await, "1");
+    assert!(client.session.notices().is_empty());
+    client.execute_query("SET @v1b = 5").await.unwrap();
+    kill_connection(&client).await;
+    assert_eq!(scalar(&client, "SELECT @v1b IS NULL").await, "1");
+    assert_eq!(client.session.notices(), [session::REPLACED_CONNECTION]);
+    // nothing more while the connection stays
+    assert_eq!(scalar(&client, "SELECT 2").await, "2");
+    assert_eq!(client.session.notices().len(), 1);
+
+    // an open transaction: the refusal is the message, not a notice
+    client.execute_query("BEGIN").await.unwrap();
+    kill_connection(&client).await;
+    let error = client.execute_query("SELECT 3").await.unwrap_err();
+    assert!(is_lost_transaction(&error), "{error}");
+    assert_eq!(client.session.notices().len(), 1);
+}
+
+/// Round 4, item 7: the selected database was dropped and the connection
+/// lost: `USE x` and `\c x` open the connection on x straight away, and
+/// `CREATE DATABASE` can be run.
+#[tokio::test]
+async fn live_a_dropped_current_database_does_not_block_leaving_it() {
+    let Some(mut client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    let original = scalar(&client, "SELECT DATABASE()").await;
+    for sql in [
+        "DROP DATABASE IF EXISTS v1b_s_g1",
+        "DROP DATABASE IF EXISTS v1b_s_g2",
+        "DROP DATABASE IF EXISTS v1b_s_g3",
+        "CREATE DATABASE v1b_s_g1",
+        "CREATE DATABASE v1b_s_g2",
+        "CREATE DATABASE v1b_s_g3",
+    ] {
+        client.execute_query(sql).await.unwrap();
+    }
+
+    // `USE x`
+    client.execute_query("USE v1b_s_g1").await.unwrap();
+    client
+        .execute_query("DROP DATABASE v1b_s_g1")
+        .await
+        .unwrap();
+    kill_connection(&client).await;
+    client.execute_query("USE v1b_s_g2").await.unwrap();
+    assert_eq!(scalar(&client, "SELECT DATABASE()").await, "v1b_s_g2");
+
+    // `\c x`
+    client
+        .execute_query("DROP DATABASE v1b_s_g2")
+        .await
+        .unwrap();
+    kill_connection(&client).await;
+    client.connect_to_database("v1b_s_g3").await.unwrap();
+    assert_eq!(scalar(&client, "SELECT DATABASE()").await, "v1b_s_g3");
+
+    // `CREATE DATABASE` with the current one gone
+    client
+        .execute_query("DROP DATABASE v1b_s_g3")
+        .await
+        .unwrap();
+    kill_connection(&client).await;
+    client
+        .execute_query("CREATE DATABASE v1b_s_g1")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .session
+            .notices()
+            .iter()
+            .any(|n| n.contains("no longer exists")),
+        "{:?}",
+        client.session.notices()
+    );
+    client.execute_query("USE v1b_s_g1").await.unwrap();
+    assert_eq!(scalar(&client, "SELECT DATABASE()").await, "v1b_s_g1");
+    client.connect_to_database(&original).await.unwrap();
+    client
+        .execute_query("DROP DATABASE v1b_s_g1")
+        .await
+        .unwrap();
+}
+
+/// Round 4, item 3: a statement cancelled while the connection check (the
+/// ping) is in flight leaves its answer on the wire; the next statement must
+/// not read it as its own. The proxy holds the answers back so that the
+/// cancellation lands in the ping.
+#[tokio::test]
+async fn live_a_cancel_during_the_ping_does_not_leave_an_answer_for_the_next_statement() {
+    let Some(url) = live_url() else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    let info = ConnectionInfo::parse_url(&url).unwrap();
+    let target = format!(
+        "{}:{}",
+        info.host.as_deref().unwrap_or("127.0.0.1"),
+        info.port.unwrap_or(3306)
+    );
+    let proxy = proxy_to(target).await;
+    let through = format!(
+        "mysql://{}@127.0.0.1:{}/{}",
+        info.username.as_deref().unwrap_or("root"),
+        proxy.port,
+        info.database.as_deref().unwrap_or("mysql")
+    );
+    let client = client_for(&through).await;
+    assert_eq!(scalar(&client, "SELECT 1").await, "1");
+
+    for round in 0..3 {
+        proxy
+            .delay_ms
+            .store(800, std::sync::atomic::Ordering::Relaxed);
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(300), client.execute_query("SELECT 41"))
+                .await;
+        assert!(cancelled.is_err(), "round {round}: cut off in the ping");
+        proxy.delay_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        // the held answer arrives now
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            scalar(&client, "SELECT 42").await,
+            "42",
+            "round {round}: the statement got its own answer"
+        );
+        assert_eq!(scalar(&client, "SELECT 43").await, "43");
+    }
 }
