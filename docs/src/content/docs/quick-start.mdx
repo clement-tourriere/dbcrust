@@ -1,16 +1,17 @@
 ---
-title: Quick Start
+title: Quick start
+description: Run a query in memory, then connect to a database or a file.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-Get connected in under 2 minutes.
+You can try DBCrust without a database server. If you prefer a window, [install the desktop app](/dbcrust/user-guide/gui/).
 
-## Install
+## Install the command line
 
-<Tabs>
+<Tabs syncKey="os">
   <TabItem label="macOS / Linux">
-    ```bash
+    ```sh
     curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
     ```
   </TabItem>
@@ -19,215 +20,87 @@ Get connected in under 2 minutes.
     irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
     ```
   </TabItem>
-  <TabItem label="Python (uv)">
-    ```bash
-    uv tool install dbcrust     # install globally
-    uvx dbcrust <url>           # or run without installing
-    ```
-  </TabItem>
-  <TabItem label="From source">
-    ```bash
-    git clone https://github.com/clement-tourriere/dbcrust.git
-    cd dbcrust && cargo install --path .
+  <TabItem label="Python">
+    ```sh
+    uv tool install dbcrust
     ```
   </TabItem>
 </Tabs>
 
-Both `dbcrust` and `dbc` (short alias) are available after installation.
+`dbc` is short for `dbcrust`. Open a new terminal if yours cannot find it. See [Install and update](/dbcrust/installation/) for other ways to install.
 
-See [Installation](/dbcrust/installation/) for all options including shell completion setup.
+## Run a query
 
-## First connection
+Type this in your terminal.
 
-```bash
-dbcrust postgres://user:pass@localhost:5432/mydb
+```sh
+dbc sqlite://:memory: -c "SELECT 42 AS answer"
 ```
 
-Tab-complete the URL scheme:
-
-```bash
-dbc pos[TAB]        → postgres://
-dbc docker://[TAB]  → lists running containers
-dbc session://[TAB] → lists saved sessions
+```text
+answer
+------
+    42
+(1 row)
 ```
 
-<Tabs>
-  <TabItem label="PostgreSQL">
-    ```bash
-    dbcrust postgres://user:pass@localhost:5432/mydb
-    ```
-  </TabItem>
-  <TabItem label="MySQL">
-    ```bash
-    dbcrust mysql://user:pass@localhost:3306/mydb
-    ```
-  </TabItem>
-  <TabItem label="SQLite">
-    ```bash
-    dbcrust sqlite:///path/to/db.sqlite
-    dbcrust ./path/to/db.sqlite      # scheme inferred from extension
-    ```
-  </TabItem>
-  <TabItem label="ClickHouse">
-    ```bash
-    # HTTP (default port 8123)
-    dbcrust clickhouse://user:pass@localhost:8123/default
+`-c` runs the query and exits. Add `-o json` to read the result from a program:
 
-    # HTTPS (ClickHouse HTTP TLS port, usually 8443)
-    dbcrust clickhouse://user:pass@host:8443/default
-
-    # HTTPS on a custom HTTP port (explicit TLS via query parameter)
-    dbcrust clickhouse://user:pass@host:9443/default?ssl=true
-
-    # Note: port 9440 is the native clickhouse-client TLS port, not HTTP(S)
-    ```
-  </TabItem>
-  <TabItem label="MongoDB">
-    ```bash
-    dbcrust mongodb://user:pass@localhost:27017/mydb
-    ```
-  </TabItem>
-  <TabItem label="Elasticsearch">
-    ```bash
-    dbcrust elasticsearch://localhost:9200
-    ```
-  </TabItem>
-  <TabItem label="Files">
-    ```bash
-    dbcrust ./data/sales.parquet               # scheme inferred
-    dbcrust './logs/*.csv?header=true'         # globs work too
-    dbcrust file://                            # interactive compatible-file picker
-    dbcrust json:///events.json                # explicit schemes still work
-    ```
-  </TabItem>
-  <TabItem label="Docker">
-    ```bash
-    dbcrust docker://                  # interactive picker
-    dbcrust docker://my-postgres       # direct
-    ```
-  </TabItem>
-  <TabItem label="Sessions">
-    ```bash
-    dbcrust session://production_db
-    dbcrust recent://                  # pick from history
-    ```
-  </TabItem>
-</Tabs>
-
-## Essential commands
-
-Once connected you get an interactive REPL:
-
-### Navigate
-
-```sql
-\l              -- list databases
-\dt             -- list tables
-\d users        -- describe table
-\c other_db     -- switch database
+```json
+{"columns":["answer"],"rows":[["42"]],"row_count":1,"truncated":false}
 ```
 
-### Query
+## Explore a database
 
-SQL with tab-completion on table and column names:
+Leave out `-c` to open the prompt.
 
-```sql
-SELECT id, na[TAB] FROM us[TAB] WHERE st[TAB] = 'active';
---           ↓          ↓            ↓
---          name       users        status
+```sh
+dbc sqlite://:memory:
 ```
 
-### Display
+At the prompt, type these lines one at a time.
 
-```sql
-\x              -- toggle expanded (vertical) display
-\e              -- toggle EXPLAIN mode (shows query plans)
-\ev             -- interactive EXPLAIN TUI
-\cs             -- toggle column selection for wide results
+```text
+CREATE TABLE books (title TEXT, year INTEGER);
+INSERT INTO books VALUES ('The Odyssey', -700), ('Frankenstein', 1818);
+\dt
+\d books
+SELECT title FROM books WHERE year > 0;
 ```
 
-### EXPLAIN visualization
+`\dt` lists the tables and `\d books` shows the columns. The last line returns one title:
 
-```sql
-\e
-SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.name;
+```text
+title
+------------
+Frankenstein
+(1 row)
 ```
 
-```
-○ Execution Time: 2.34 ms • Planning Time: 0.45 ms
+Type `\h` for help and `\q` to quit. This database is in memory, so the table disappears when you leave.
 
-Hash Join
-│ ○ Duration: 1.89 ms • Cost: 156 • Rows: 42
-│   Hash Cond: (u.id = o.user_id)
-├─ Seq Scan on users u
-│  │ ○ Duration: 0.23 ms • Rows: 42
-└─ Hash → Seq Scan on orders o
-   │ ○ Duration: 0.34 ms • Rows: 234
-```
+## Connect to your data
 
-### Save and reuse
+Back in your terminal, choose a command and replace the example names with yours.
 
-```sql
--- Named queries with parameters
-\ns daily SELECT * FROM orders WHERE created_at >= current_date - interval '$1 days'
-daily 7
-
--- Sessions
-\ss production_db
-\s
-
--- Files
-\w query.sql
-\i setup.sql
-\ed                -- open $EDITOR
+```sh
+dbc postgres://alice@localhost/shop
+dbc ./events.parquet
+dbc docker://
 ```
 
-### Help
+The first one asks for a password if the server wants one, and saves it in your system's keychain, or on Linux in a file encrypted with a passphrase you choose. The second opens a local file. The third lets you choose a running database container.
 
-```sql
-\h              -- show all commands
-\q              -- quit
+To come back to a database later, give it a name at the prompt:
+
+```text
+\ss shop
 ```
 
-## Desktop GUI
+Then open it from your terminal:
 
-```bash
-mise run gui:dev       # no mise? ./bin/mise run gui:dev — or: cargo run --manifest-path gui/Cargo.toml -p dbcrust-gui
+```sh
+dbc session://shop
 ```
 
-See [Desktop GUI](/dbcrust/user-guide/gui/) for the full guide.
-
-## Shell completion
-
-<Tabs>
-  <TabItem label="Bash">
-    ```bash
-    dbcrust --completions bash > ~/.local/share/bash-completion/completions/dbcrust
-    ```
-  </TabItem>
-  <TabItem label="Zsh">
-    ```bash
-    mkdir -p ~/.zfunc
-    dbcrust --completions zsh > ~/.zfunc/_dbcrust
-    dbc --completions zsh > ~/.zfunc/_dbc
-    # Add to .zshrc (before oh-my-zsh if applicable):
-    # fpath+=~/.zfunc
-    # autoload -U compinit && compinit
-    ```
-  </TabItem>
-  <TabItem label="Fish">
-    ```bash
-    dbcrust --completions fish > ~/.config/fish/completions/dbcrust.fish
-    ```
-  </TabItem>
-</Tabs>
-
-## What's next
-
-- [Basic usage](/dbcrust/user-guide/basic-usage/) — full feature walkthrough
-- [Advanced features](/dbcrust/user-guide/advanced-features/) — named queries, sessions, column selection
-- [Desktop GUI](/dbcrust/user-guide/gui/) — the native desktop app
-- [File formats](/dbcrust/user-guide/file-formats/) — Parquet, CSV, JSON
-- [Django integration](/dbcrust/django-analyzer/) — ORM analysis
-- [Python API](/dbcrust/python-api/overview/) — programmatic usage
-- [Command reference](/dbcrust/reference/backslash-commands/) — all 50+ commands
+Next: [find your database or file](/dbcrust/engines/), or [learn the prompt](/dbcrust/user-guide/basic-usage/).

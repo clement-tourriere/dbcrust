@@ -34,9 +34,6 @@ mise run py:dev
 
 # Build Python wheel
 mise run py:build
-
-# Install Python package
-pip install -e ./python
 ```
 
 ### Testing Commands

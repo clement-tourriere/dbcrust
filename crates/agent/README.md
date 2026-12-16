@@ -1,6 +1,6 @@
 # dbcrust-agent
 
-A thin, **credential-free** DBCrust client for AI coding agents (Claude Code,
+A thin, **credential-free** DBCrust client for AI agents (Claude Code,
 Codex, Cursor, …).
 
 The database owner runs the DBCrust **broker** — as a system service under its

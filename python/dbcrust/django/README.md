@@ -6,7 +6,7 @@ A powerful Django ORM query analyzer that detects performance issues, N+1 querie
 
 The Django analyzer is included with DBCrust and provides enterprise-grade performance analysis for Django applications. It automatically detects common ORM anti-patterns and provides actionable recommendations.
 
-For complete documentation, examples, and advanced usage, see the [Django Analyzer Guide](../../../docs/django-analyzer.md) in the main documentation.
+For complete documentation, examples, and advanced usage, see the [Django analyzer guide](https://clement-tourriere.github.io/dbcrust/django-analyzer/).
 
 ## Web Dashboard
 
@@ -80,7 +80,7 @@ For comprehensive documentation including:
 - **Troubleshooting**: Common issues and solutions
 - **Advanced Features**: DBCrust integration and custom patterns
 
-Please see the complete [Django Analyzer Documentation](../../../docs/django-analyzer.md).
+Please see the complete [Django analyzer guide](https://clement-tourriere.github.io/dbcrust/django-analyzer/).
 
 ## Example Output
 

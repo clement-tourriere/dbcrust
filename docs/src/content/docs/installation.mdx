@@ -1,281 +1,160 @@
 ---
-title: Installation
+title: Install and update
+description: Install the command line or the desktop app, add shell completion, update and uninstall.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-## Pre-built binaries (recommended)
+## Command line
 
-<Tabs>
+<Tabs syncKey="os">
   <TabItem label="macOS / Linux">
-    ```bash
+    ```sh
     curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
-    ```
-
-    Customise:
-
-    ```bash
-    # Specific version
-    DBCRUST_VERSION=v0.25.0 curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
-
-    # Custom directory
-    DBCRUST_INSTALL_DIR=/usr/local/bin curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
     ```
   </TabItem>
   <TabItem label="Windows">
     ```powershell
     irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
     ```
-
-    Customise:
-
-    ```powershell
-    $env:DBCRUST_VERSION = "v0.25.0"; irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
+  </TabItem>
+  <TabItem label="Python">
+    ```sh
+    uv tool install dbcrust      # or: pipx install dbcrust
+    uvx dbcrust ./data.csv       # run it without installing
     ```
   </TabItem>
 </Tabs>
 
-This installs `dbcrust`, its short alias `dbc`, and `dbcrust-agent`, the client that lets AI agents use your databases [without a password](/dbcrust/user-guide/agent-connections/).
+The script installs three programs:
 
-## Desktop app (macOS)
+- `dbcrust`, the command line
+- `dbc`, the same program with a shorter name
+- `dbcrust-agent`, the client that lets an AI agent use [a database alias](/dbcrust/user-guide/agent-connections/)
 
-Download [DBCrust-macos-universal.dmg](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg) and drag DBCrust to Applications. It is signed and notarized, for Apple Silicon and Intel, macOS 13 or later. On Linux and Windows, [build it from source](#building-the-desktop-app).
+The Python package installs the first two only.
 
-## Python package managers
+Programs go to `~/.local/bin` on macOS and Linux and to `%LOCALAPPDATA%\Programs\dbcrust` on Windows. The script adds that directory to your `PATH`. Open a new terminal, then check:
 
-### uv (recommended)
-
-```bash
-uv tool install dbcrust          # global tool
-uvx dbcrust <url>                # run without installing
-uv add dbcrust                   # add to a project
+```sh
+dbc --version
 ```
 
-### pip / pipx
+### Choose a version or a directory
 
-```bash
-pip install dbcrust
-# or
-pipx install dbcrust
+Set a variable for the shell that runs the script, after the pipe:
+
+```sh
+curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | DBCRUST_VERSION=v1.0.0 sh
 ```
+
+```powershell
+$env:DBCRUST_VERSION = "v1.0.0"; irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
+```
+
+| Variable | What it does |
+|---|---|
+| `DBCRUST_VERSION` | Installs this release instead of the latest |
+| `DBCRUST_INSTALL_DIR` | Installs to this directory |
+| `DBCRUST_NO_MODIFY_PATH=1` | Leaves `PATH` and your shell files alone |
+
+On macOS and Linux, `XDG_BIN_HOME` is used when it is set. `curl` and `tar` are required. You can also download an archive from the [releases](https://github.com/clement-tourriere/dbcrust/releases).
+
+## Desktop app
+
+[Download the app for macOS 13 or later](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg), open the file and drag DBCrust to Applications. It is signed and notarized, and runs on Apple Silicon and Intel.
+
+On Linux and Windows, [build it from source](/dbcrust/user-guide/gui/#build-from-source).
 
 ## From source
 
-### Prerequisites
+You need Rust 1.91 or later and a copy of the repository.
 
-- **Rust** stable — install from [rustup.rs](https://rustup.rs/)
-- **mise 2026.8.16+** (optional but recommended) — manages dev tools and the Rust build cache. Not installed? Use the repository's `./bin/mise` wrapper in its place: it downloads a pinned mise on first use.
-
-```bash
+```sh
 git clone https://github.com/clement-tourriere/dbcrust.git
 cd dbcrust
-
-# Option A: with mise (recommended) — or ./bin/mise without installing mise
-mise install            # installs Mr Boxington, Commitizen, hk, Bun (docs site), etc.
-mise run build          # release build
-mise run build:dev      # debug build (faster)
-mise run install        # build + install dbcrust and dbc into ~/.cargo/bin
-
-# Option B: cargo only (CLI only)
 cargo install --path . --locked --force
-
-# Slim build: PostgreSQL, MySQL and SQLite only (no DataFusion, MongoDB,
-# ClickHouse, Elasticsearch, Docker, AI, TUI or clipboard): a much smaller binary
-# and a much shorter build
-cargo install --path . --locked --force --no-default-features --features standard
-mise run install:slim    # the same through mise
 ```
 
-The default build includes every engine and add-on. See [Build features](/dbcrust/user-guide/development/#build-features) to pick exactly what you need.
+Build from source to get DuckDB, S3, DynamoDB or CloudWatch Logs, or a smaller program with fewer engines. See [Build from source](/dbcrust/user-guide/development/).
 
-With mise, Cargo builds go through [Mr Boxington](https://mr-boxington.jdx.dev/), a shared build cache: rebuilds, other branches and worktrees reuse compiled crates. See [Build cache](/dbcrust/user-guide/development/#build-cache-mr-boxington).
+## Complete commands in your shell
 
-### Building the desktop app
+DBCrust can complete flags, URL schemes, saved sessions, running containers and data files.
 
-The desktop app is pure Rust, built with [Rune](https://github.com/anomalyco/rune), so on macOS only a Rust toolchain is required. On Linux, install Rune's system libraries first, for example on Debian/Ubuntu: `sudo apt install libxkbcommon-dev libwayland-dev` to build, plus `libxkbcommon-x11-0` and a Vulkan driver to run the window.
-
-```bash
-mise run gui:dev          # run the app (dev build, optimised dependencies)
-mise run gui:build        # optimised build → gui/target/gui-release/dbcrust-gui
-mise run gui:install      # install dbcrust-gui into ~/.cargo/bin
-mise run gui:bundle       # macOS: gui/target/gui-release/bundle/DBCrust.app
-
-# no mise installed: the committed wrapper
-./bin/mise run gui:dev
-
-# cargo only
-cargo run --manifest-path gui/Cargo.toml -p dbcrust-gui
-cargo install --path gui --bin dbcrust-gui --locked
-```
-
-See [Desktop GUI](/dbcrust/user-guide/gui/) for details.
-
-### Python bindings
-
-```bash
-mise run py:dev           # maturin develop (editable install)
-mise run py:build         # build wheel
-# or
-pip install -e ./python
-```
-
-## Shell completion
-
-Enable tab-completion for URL schemes, container names, session names, compatible data files, and flags.
-
-<Tabs>
+<Tabs syncKey="shell">
   <TabItem label="Bash">
-    ```bash
+    ```sh
     mkdir -p ~/.local/share/bash-completion/completions
     dbcrust --completions bash > ~/.local/share/bash-completion/completions/dbcrust
     dbc --completions bash > ~/.local/share/bash-completion/completions/dbc
-    source ~/.bashrc
     ```
   </TabItem>
   <TabItem label="Zsh">
-    ```bash
+    ```sh
     mkdir -p ~/.zfunc
     dbcrust --completions zsh > ~/.zfunc/_dbcrust
     dbc --completions zsh > ~/.zfunc/_dbc
     ```
 
-    Add to `~/.zshrc` (before `source $ZSH/oh-my-zsh.sh` if you use oh-my-zsh):
+    Add this to `~/.zshrc`, before the line that loads oh-my-zsh if you use it:
 
-    ```bash
+    ```sh
     fpath+=~/.zfunc
     autoload -U compinit && compinit
     ```
   </TabItem>
   <TabItem label="Fish">
-    ```bash
+    ```sh
     dbcrust --completions fish > ~/.config/fish/completions/dbcrust.fish
     dbc --completions fish > ~/.config/fish/completions/dbc.fish
     ```
   </TabItem>
   <TabItem label="PowerShell">
     ```powershell
-    dbcrust --completions powershell > "$HOME\Documents\PowerShell\Completions\dbcrust.ps1"
+    dbcrust --completions powershell > dbcrust.ps1
+    . .\dbcrust.ps1      # add this line to your $PROFILE, with the full path
     ```
   </TabItem>
   <TabItem label="Nushell">
-    ```bash
+    ```sh
     dbcrust --completions nushell | save -f ($env.NU_VENDOR_AUTOLOAD_DIR | path join "dbcrust.nu")
     ```
   </TabItem>
 </Tabs>
 
-Completions are answered live by the `dbcrust` binary itself (the script calls
-it back at Tab time), so saved sessions, running Docker containers, and
-compatible files are always current — just keep `dbcrust` on your `PATH`.
+Open a new terminal and press Tab after `dbc docker://` or `dbc session://`. The script calls DBCrust each time, so the list is always current. Create it again after an update.
 
-After setup:
+## Update
 
-```bash
-dbc pos[TAB]            → postgres://
-dbc docker://[TAB]      → lists running containers
-dbc session://[TAB]     → lists saved sessions
-dbc --[TAB]             → shows flags
-```
+Coming from 0.x, read [Upgrade from 0.x](/dbcrust/reference/upgrading-to-1-0/) first.
 
-## Verify
-
-```bash
-dbcrust --version
-
-# Quick test (no external database needed)
-dbcrust sqlite://:memory: --query "SELECT 'Hello DBCrust!' as message"
-```
-
-## Supported databases
-
-| Database | Versions | URL scheme |
-|----------|----------|------------|
-| PostgreSQL | 9.6+ | `postgres://` |
-| MySQL | 5.7+ | `mysql://` |
-| SQLite | 3.6+ | `sqlite://` |
-| ClickHouse | 20.3+ | `clickhouse://` |
-| MongoDB | 4.0+ | `mongodb://`, `mongodb+srv://` |
-| Elasticsearch | 7.x+ | `elasticsearch://`, `es://` |
-
-File formats (via Apache DataFusion):
-
-| Format | URL scheme |
-|--------|------------|
-| Parquet | `parquet://` |
-| CSV | `csv://` |
-| JSON | `json://` |
-
-Bare paths such as `users.csv`, `warehouse.parquet`, and `app.sqlite` are also accepted and inferred from the extension.
-
-Special schemes:
-
-| Scheme | Purpose |
-|--------|---------|
-| `docker://` | Connect to database containers |
-| `session://` | Saved sessions |
-| `recent://` | Recent connections |
-| `file://` | Interactive compatible-file picker |
-| `vault://` | HashiCorp Vault credentials |
-
-## Updating
-
-DBCrust can update itself. It detects how it was installed (uv tool, pipx, pip, cargo, standalone binary), checks GitHub for the latest release, and runs — or prints — the matching upgrade command:
-
-```bash
+```sh
 dbcrust --update
 ```
 
-Or update manually through your install channel:
+This finds out how DBCrust was installed and whether there is a newer release. With uv, pipx and pip it runs the update. For the script and for a source build it prints the command to run.
 
-```bash
-# Pre-built binary — just re-run the installer
-curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
+The desktop app does not update itself. Download the new version and replace the old one.
 
-# uv
-uv tool upgrade dbcrust
+If you installed the broker as a service, update it too: run `sudo dbcrust broker install-service` again. It keeps your aliases and their passwords.
 
-# pipx
-pipx upgrade dbcrust
+## Uninstall
 
-# pip
-pip install --upgrade dbcrust
+1. If you installed the broker as a service, [remove it first](/dbcrust/user-guide/agent-connections/#uninstall).
+2. Remove the program: delete `dbcrust`, `dbc` and `dbcrust-agent` from the install directory, or run `uv tool uninstall dbcrust`, `pipx uninstall dbcrust`, `pip uninstall dbcrust` or `cargo uninstall dbcrust`.
+3. To remove your settings, saved sessions and queries too, delete `~/.config/dbcrust`.
 
-# From source
-git pull && mise run install      # or: cargo install --path . --locked --force
-```
-
-## Uninstalling
-
-```bash
-# uv
-uv tool uninstall dbcrust
-
-# pip
-pip uninstall dbcrust
-
-# cargo
-cargo uninstall dbcrust
-
-# Remove config (optional)
-rm -rf ~/.config/dbcrust
-```
-
-## Troubleshooting
-
-:::danger[Command not found]
-Make sure the install directory is in your `PATH`:
-```bash
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-```
+:::caution
+On Linux, that directory also holds `secrets.enc`, your saved passwords. On macOS and Windows they stay in the system keychain, under `dbcrust.store`.
 :::
 
-:::danger[SSL errors]
-Update your CA certificates, or test with SSL disabled:
-```bash
-dbcrust postgres://user:pass@localhost/db?sslmode=disable
-```
-:::
+## When the install fails
 
-:::danger[Desktop app won't build]
-Update Rust (`rustup update`; the workspace needs 1.91 or newer). On Linux, install the system libraries listed in [Building the desktop app](#building-the-desktop-app) (`libxkbcommon-dev libwayland-dev`). The backend alone builds without them: `cargo test --manifest-path gui/Cargo.toml -p dbcrust-gui-core`. On a Linux machine without a GPU (a VM, a container), install Mesa's lavapipe (`mesa-vulkan-drivers`) and set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` so the app has a Vulkan driver.
-:::
+**The command is not found.** Open a new terminal. If that is not enough, add the directory yourself:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+**The download fails.** The release may not have a program for your system. Check the [releases](https://github.com/clement-tourriere/dbcrust/releases), or build from source.

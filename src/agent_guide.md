@@ -58,7 +58,7 @@ agent runs as the user and the password path is the user's own.
 | `recent://`, bare `file://` | interactive pickers — do NOT use non-interactively |
 
 List saved sessions with `dbcrust -c '\s'`. A file literally named like a
-subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
+subcommand (`agents`, `config`) must be opened as `sqlite://./agents`.
 
 ## Execute
 
@@ -147,11 +147,14 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   toggles, `\s`, `\h`, "No saved sessions…") go to stderr, and a listing with
   nothing in it is an empty result, not a sentence. `\ddl` is plain SQL text.
 - Statements with no result set (DDL/DML) print nothing — rely on the exit code.
+  Exceptions: MongoDB `CREATE`/`DROP COLLECTION` print one message row, `COPY` on
+  files a `count` row, SQL Server and DuckDB a `Rows affected` or `Status` row.
 - Diagnostics (logs) go to stderr, never stdout. `\er` and `\config show|get`
   are rows under `-o json|jsonl|csv`.
 - Several `-c`/`-f` are one session on one connection: `-c BEGIN -c "INSERT …"
   -c ROLLBACK` really rolls back (SQLite, MySQL, PostgreSQL, Redshift, SQL
-  Server). The run stops at the first failing source (exit 1/3/4/124). If
+  Server). The run stops at the first failing source (exit 1/3/4/124). On
+  PostgreSQL, MySQL and SQLite (not on SQL Server and Redshift: check there), if
   the connection is lost while a transaction is open (a timeout or Ctrl-C that
   costs it, the server dropping it, `SET autocommit=0` counts as open) the next
   statement is refused instead of being run in autocommit; `COMMIT` on a lost
@@ -205,8 +208,10 @@ trustworthy output — treat it as failed.
   MariaDB `max_statement_time`) stop server-side; for other MySQL statements
   and Elasticsearch dbcrust gives up exactly at the limit (MySQL then sends
   `KILL QUERY`; Elasticsearch may keep running it) and a write may still commit.
-- `--max-rows N` — auto-LIMIT appended to top-level SELECTs and applied to
-  MongoDB `find`, `aggregate` (a final `$limit` stage, not on a `$out`/`$merge`
+- `--max-rows N` — given explicitly, bounds the rows of every result
+  (`truncated:true` when rows were left out). Without the flag, the automatic
+  limit of 100 covers plain SELECTs only (not `WITH`, not `count(`). It is an
+  auto-LIMIT appended to top-level SELECTs and applied to MongoDB `find`, `aggregate` (a final `$limit` stage, not on a `$out`/`$merge`
   pipeline) and a bare collection name (0 disables, as does any value past
   9223372036854775807; default 100); a statement whose tail takes no LIMIT
   (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `SETTINGS`) is cut on the rows
