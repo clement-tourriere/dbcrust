@@ -4746,6 +4746,24 @@ mod tests {
         assert!(!out.stdout.join("\n").contains("deleted successfully"));
     }
 
+    /// A saved query with `$@` cannot be tested before it is called: it is
+    /// saved, and the answer says it was not tested.
+    #[tokio::test]
+    async fn test_a_query_with_parameters_is_saved_untested() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Table,
+            &["\\ns -g v1last_in_list SELECT * FROM t WHERE a IN ($@)"],
+        )
+        .await;
+        assert_eq!(code, 0, "{:?}", out.stderr);
+        let text = out.stdout.join("\n");
+        assert!(text.contains("saved successfully"), "{text}");
+        assert!(text.contains("Not tested before saving"), "{text}");
+        let (code, _) =
+            one_shot_output(crate::cli::OutputFormat::Table, &["\\nd v1last_in_list"]).await;
+        assert_eq!(code, 0);
+    }
+
     /// A bare target that is a path is never taken for a PostgreSQL host.
     #[test]
     fn test_a_mistyped_file_name_is_not_a_postgres_host() {

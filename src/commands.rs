@@ -512,7 +512,7 @@ impl CommandShortcut {
             CommandShortcut::Ev => "Toggle EXPLAIN TUI visualizer mode",
             CommandShortcut::Config => "Configuration menu (show|get|set|edit)",
             // Script handling
-            CommandShortcut::W => "Write script to file",
+            CommandShortcut::W => "Write the edited or loaded script (\\ed, \\i) to a file",
             CommandShortcut::I => "Load script from file",
             CommandShortcut::Ed => "Edit multiline script",
             CommandShortcut::Ecopy => "Copy EXPLAIN plan to clipboard",
@@ -2055,8 +2055,12 @@ impl CommandExecutor for Command {
                     NamedQueryScope::Session(session_id)
                 };
 
+                // A query with `$1`/`$*`/`$@` is a template: its SQL only exists
+                // once a call fills it, so there is nothing to test yet
+                let untestable = crate::named_queries::Signature::of(query).has_parameters();
+
                 // Test query before saving if enabled
-                if config.test_named_query_before_saving {
+                if config.test_named_query_before_saving && !untestable {
                     let mut db = database.lock().unwrap();
                     // Try to execute the query in a transaction (rollback to avoid side effects)
                     match db.test_query_execution(query).await {
@@ -2080,8 +2084,13 @@ impl CommandExecutor for Command {
                             }
                             NamedQueryScope::Session(_) => "session".to_string(),
                         };
+                        let untested_note = if config.test_named_query_before_saving && untestable {
+                            "\nNot tested before saving: the query has parameters ($1, $*, $@), so its SQL is only known when it is called."
+                        } else {
+                            ""
+                        };
                         Ok(CommandResult::Output(format!(
-                            "Named query '{name}' saved successfully (scope: {scope_str})."
+                            "Named query '{name}' saved successfully (scope: {scope_str}).{untested_note}"
                         )))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2117,7 +2126,7 @@ impl CommandExecutor for Command {
                                 crate::config::NamedQueryScope::DatabaseType(ref db_type) => {
                                     &format!("{db_type}")
                                 }
-                                crate::config::NamedQueryScope::Session(_) => "session-local",
+                                crate::config::NamedQueryScope::Session(_) => "session",
                             };
                             Ok(CommandResult::Output(format!(
                                 "Named query '{name}' deleted successfully (scope: {scope_str})."
@@ -2214,7 +2223,7 @@ impl CommandExecutor for Command {
             Command::WriteScript { filename } => {
                 if last_script.is_empty() {
                     Ok(CommandResult::Error(
-                        "No script content to write. Use \\ed to edit a script first.".to_string(),
+                        "No script to write: \\w saves the script you edited with \\ed or loaded with \\i, not the last query.".to_string(),
                     ))
                 } else {
                     match std::fs::write(filename, last_script) {
@@ -3405,7 +3414,7 @@ impl CommandExecutor for Command {
             Command::SaveNamedQuery { .. } => "Save a named query",
             Command::DeleteNamedQuery { .. } => "Delete a named query",
             Command::ExecuteNamedQuery { .. } => "Execute a named query",
-            Command::WriteScript { .. } => "Write script to file",
+            Command::WriteScript { .. } => "Write the edited or loaded script (\\ed, \\i) to a file",
             Command::LoadScript { .. } => "Load script from file",
             Command::EditMultiline => "Enter multiline edit mode",
             Command::ListUsers => "List database users",
