@@ -34,7 +34,7 @@ KEYS = set(re.findall(r'^\s+path: "([^"]+)"', open("crates/app/src/config_editor
 FREE_TABLES = ("ssh_tunnel_patterns", "sessions", "connections", "mcp_servers", "client")
 
 # Escape sequences and other tools' backslash words that appear in prose.
-NOT_COMMANDS = {"n", "t", "r", "b", "a", "xff", "xAA", "xHH", "xNN", "INSTANCE", "z", "du",
+NOT_COMMANDS = {"n", "N", "t", "r", "b", "a", "xff", "xAA", "xHH", "xNN", "INSTANCE", "z", "du",
                 "encryptpass"}  # removed in 1.0, named in the upgrade notes
 
 # --- scan ------------------------------------------------------------------
