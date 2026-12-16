@@ -1899,7 +1899,9 @@ impl CliCore {
                 crate::database::DatabaseType::PostgreSQL
             };
 
-            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(&full_url_str);
+            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(
+                &Self::resolved_sqlite_history_url(&full_url_str),
+            );
             (database_type, sanitized_url)
         };
 
@@ -1917,6 +1919,17 @@ impl CliCore {
         self.apply_run_overrides(&mut database);
 
         Ok((database, connection_info))
+    }
+
+    /// `sqlite:///shop.db` may have opened `./shop.db`: the recent connection
+    /// must name the file that was opened, not the typed text.
+    fn resolved_sqlite_history_url(url: &str) -> String {
+        if crate::database::sqlite_three_slash_paths(url).is_none() {
+            return url.to_string();
+        }
+        ConnectionInfo::parse_url(url)
+            .map(|info| info.to_url())
+            .unwrap_or_else(|_| url.to_string())
     }
 
     /// Apply the per-run settings (`--read-only`, `-o`, expanded display) to a
@@ -4797,16 +4810,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(marker_of(&mut opened).await, name);
-        // ... and what open_connection records (the resolved connection's URL)
-        // is the absolute path, four slashes
+        // ... and what open_connection records is the file that was opened:
+        // the absolute path, four slashes once stored
         let resolved = format!("sqlite:///{}", cwd.join(format!("{name}.db")).display());
-        let info = ConnectionInfo::parse_url(&relative).unwrap();
+        let history = CliCore::resolved_sqlite_history_url(&relative);
         core.config
-            .add_recent_connection_auto_display(info.to_url(), DatabaseType::SQLite, true)
+            .add_recent_connection_auto_display(history, DatabaseType::SQLite, true)
             .unwrap();
         assert_eq!(
             core.config.get_recent_connections()[0].connection_url,
             resolved
+        );
+        assert_eq!(
+            CliCore::resolved_sqlite_history_url("sqlite:////abs/x.db"),
+            "sqlite:////abs/x.db"
         );
 
         // neither file exists: the error names both candidates
