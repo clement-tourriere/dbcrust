@@ -40,6 +40,23 @@ pub(crate) fn catalog_extension(catalog: &str) -> Option<&'static str> {
     }
 }
 
+/// A URI form with a password in its userinfo: `postgres://user:secret@host/db`
+/// (also behind a `postgres:` prefix). The text is never echoed.
+fn has_uri_password(catalog: &str) -> bool {
+    let mut rest = catalog;
+    while let Some(at) = rest.find("://") {
+        let after = &rest[at + 3..];
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.contains(':')
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 /// The statements that attach `catalog` as a DuckLake and make it current.
 pub(crate) fn attach_statements(
     info: &ConnectionInfo,
@@ -55,7 +72,7 @@ pub(crate) fn attach_statements(
         );
     }
     let lowered = catalog.to_ascii_lowercase();
-    if lowered.contains("password=") || lowered.contains("passwd=") {
+    if lowered.contains("password=") || lowered.contains("passwd=") || has_uri_password(catalog) {
         return invalid(
             "the DuckLake catalog must not carry a password: use PGPASSWORD or a ~/.pgpass entry"
                 .to_string(),
@@ -150,6 +167,8 @@ mod tests {
         "must not carry a password"
     )]
     #[case("postgres:dbname=x PASSWD=hunter2", "must not carry a password")]
+    #[case("postgres://lake:hunter2@db/lake", "must not carry a password")]
+    #[case("postgres:postgresql://lake:hunter2@db:5432/lake?sslmode=require", "must not carry a password")]
     fn bad_catalogs_are_refused(#[case] catalog: &str, #[case] expected: &str) {
         let error = attach_statements(&info(&[]), catalog)
             .unwrap_err()

@@ -73,6 +73,35 @@ fn secret_pair(key: &str, mode: Mode) -> bool {
     }
 }
 
+/// A value that itself carries a connection string: a URI with a password
+/// (`ducklake=postgres://u:p@h/db`, `endpoint=https://u:p@h`) or a libpq
+/// `password=…` pair (`ducklake=postgres:dbname=x password=p`). The password
+/// is removed (URI) or masked (key=value); a value with none is returned
+/// as it came.
+fn scrub_nested(text: &str, mode: Mode) -> String {
+    let mut scrubbed = text.to_string();
+    if scrubbed.contains("://") {
+        scrubbed = scrub_url(&scrubbed, mode);
+    }
+    scrub_key_values(&scrubbed)
+}
+
+/// [`scrub_nested`] for the value of a query pair: it arrives percent-encoded,
+/// and goes back encoded as far as the pair syntax needs.
+fn scrub_pair_value(value: &str, mode: Mode) -> String {
+    let decoded = percent_decoded(value);
+    let scrubbed = scrub_nested(&decoded, mode);
+    if scrubbed == decoded {
+        return value.to_string();
+    }
+    scrubbed
+        .replace('%', "%25")
+        .replace('&', "%26")
+        .replace(';', "%3B")
+        .replace('#', "%23")
+        .replace(' ', "%20")
+}
+
 /// Scrub a `k=v&k=v` (or `;`-separated) query string / fragment.
 fn scrub_pairs(pairs: &str, mode: Mode) -> String {
     if !pairs.contains('=') {
@@ -103,7 +132,15 @@ fn scrub_pairs(pairs: &str, mode: Mode) -> String {
                 }
                 Mode::Strip => {}
             },
-            _ => {
+            Some((key, value)) => {
+                out.push_str(separator);
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&scrub_pair_value(value, mode));
+                kept_any = true;
+                kept_separator = next_separator;
+            }
+            None => {
                 out.push_str(separator);
                 out.push_str(pair);
                 kept_any = true;
@@ -311,9 +348,7 @@ pub fn redact_options<'a>(
 pub fn scrub_options_for_storage(options: &mut HashMap<String, String>) {
     options.retain(|key, _| !is_secret_option_key(key));
     for value in options.values_mut() {
-        if value.contains("://") {
-            *value = strip_url_secrets(value);
-        }
+        *value = scrub_nested(value, Mode::Strip);
     }
 }
 
@@ -567,6 +602,11 @@ mod tests {
     #[case("duckdb://:memory:?ducklake=sqlite:/m.sqlite&s3_secret_key=Cnry-7f3a9")]
     #[case("duckdb:///x.duckdb?s3_session_token=Cnry-7f3a9&data_path=s3://b/l/")]
     #[case("duckdb://:memory:?data_path_secret=Cnry-7f3a9&ducklake=m.ducklake")]
+    // a URL option that holds a connection string with a password
+    #[case("duckdb://:memory:?ducklake=postgres://lake:Cnry-7f3a9@db/lake&data_path=/d/")]
+    #[case("duckdb://:memory:?ducklake=postgres:dbname=lake%20host=db%20password=Cnry-7f3a9")]
+    #[case("duckdb://:memory:?ducklake=postgres%3A%2F%2Flake%3ACnry-7f3a9%40db%2Flake")]
+    #[case("elasticsearch://h:9200?proxy=http://px:Cnry-7f3a9@proxy:3128")]
     // percent-encoded and unusual passwords
     #[case("postgres://u:Cnry%2D7f3a9@h/db")]
     #[case("postgres://u:Cnry-7f3a9%40x@h/db")]
@@ -621,6 +661,30 @@ mod tests {
         // The text variant must agree
         let text = redact_text(&format!("error connecting to {url}: refused"));
         assert!(!text.contains(CANARY), "{url} -> {text}");
+    }
+
+    /// What is stored (recent.toml, sessions) carries no password either, also
+    /// from an option whose value is itself a connection string.
+    #[rstest]
+    #[case("duckdb://:memory:?ducklake=postgres://lake:Cnry-7f3a9@db/lake&data_path=/d/")]
+    #[case("duckdb://:memory:?ducklake=postgres:dbname=lake%20host=db%20password=Cnry-7f3a9")]
+    #[case("duckdb://:memory:?ducklake=postgres%3A%2F%2Flake%3ACnry-7f3a9%40db%2Flake")]
+    #[case("elasticsearch://h:9200?proxy=http://px:Cnry-7f3a9@proxy:3128")]
+    fn test_stored_urls_carry_no_nested_password(#[case] url: &str) {
+        let stored = strip_url_secrets(url);
+        assert!(!stored.contains(CANARY), "{url} -> {stored}");
+        // the rest of the URL is still there
+        assert!(stored.starts_with(url.split('?').next().unwrap()), "{stored}");
+        let mut options = HashMap::from([
+            ("ducklake".to_string(), "postgres://lake:Cnry-7f3a9@db/lake".to_string()),
+            ("catalog".to_string(), "postgres:dbname=x password=Cnry-7f3a9".to_string()),
+            ("data_path".to_string(), "s3://bucket/lake/".to_string()),
+        ]);
+        scrub_options_for_storage(&mut options);
+        for value in options.values() {
+            assert!(!value.contains(CANARY), "{options:?}");
+        }
+        assert_eq!(options["data_path"], "s3://bucket/lake/");
     }
 
     #[rstest]
