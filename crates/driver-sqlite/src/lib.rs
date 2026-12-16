@@ -46,11 +46,16 @@ const TRANSACTION_NOTE: &str = "; the open transaction may have been rolled back
 (check with a new BEGIN or by reading the data back before relying on a COMMIT)";
 
 /// When the statement being timed started, shared with the progress handler
-/// of every connection. Zero means "no statement is being timed".
+/// of every connection. Zero means "no statement is being timed". The same
+/// handler watches `abort`: a statement whose future was dropped (Ctrl-C, the
+/// app's own backstop) keeps running on the connection's worker thread, so
+/// the guard sets it and the handler stops that statement at its next tick,
+/// with or without a time limit.
 #[derive(Clone)]
 struct StatementClock {
     epoch: std::time::Instant,
     started: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StatementClock {
@@ -58,6 +63,7 @@ impl StatementClock {
         Self {
             epoch: std::time::Instant::now(),
             started: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -67,10 +73,17 @@ impl StatementClock {
     }
 
     /// Start timing a statement; the clock stops when the guard is dropped.
-    fn arm(&self) -> ArmedClock<'_> {
+    /// A guard dropped without [`ArmedClock::finish`] means the statement's
+    /// future was cancelled: the statement is interrupted and the connection
+    /// is cleared of the interrupt once the statement is gone.
+    fn arm(&self, pool: &SqlitePool) -> ArmedClock<'_> {
         self.started
             .store(self.now_ms(), std::sync::atomic::Ordering::Relaxed);
-        ArmedClock(self)
+        ArmedClock {
+            clock: self,
+            pool: pool.clone(),
+            finished: false,
+        }
     }
 
     /// Milliseconds since the armed start, `None` when nothing is timed.
@@ -80,15 +93,56 @@ impl StatementClock {
             start => Some(self.now_ms().saturating_sub(start)),
         }
     }
+
+    /// Should the running statement stop now? (`false` keeps it running: the
+    /// progress handler's convention.)
+    fn keep_running(&self, limit_ms: Option<u64>) -> bool {
+        if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let Some(elapsed) = self.elapsed_ms() else {
+            return true;
+        };
+        limit_ms.is_none_or(|limit| elapsed < limit)
+    }
 }
 
-struct ArmedClock<'a>(&'a StatementClock);
+struct ArmedClock<'a> {
+    clock: &'a StatementClock,
+    pool: SqlitePool,
+    finished: bool,
+}
+
+impl ArmedClock<'_> {
+    /// The statement ended (with rows or an error): nothing to interrupt.
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
 
 impl Drop for ArmedClock<'_> {
     fn drop(&mut self) {
-        self.0
+        self.clock
             .started
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        if self.finished {
+            return;
+        }
+        // Cancelled mid-statement. The statement is still running on the
+        // connection's worker thread: tell it to stop, and clear the flag
+        // again once the connection is free (the connection returns to the
+        // pool only after the worker finished the statement, and the first
+        // acquirer in line is this task, ahead of the next statement).
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let abort = self.clock.abort.clone();
+        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pool = self.pool.clone();
+        runtime.spawn(async move {
+            let _connection = pool.acquire().await;
+            abort.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 }
 
@@ -591,13 +645,7 @@ impl SqliteClient {
                     conn.lock_handle()
                         .await?
                         .set_progress_handler(1000, move || {
-                            let Some(elapsed) = clock.elapsed_ms() else {
-                                return true;
-                            };
-                            let Some(limit_ms) = statement_limit_ms(broker_limit_ms) else {
-                                return true;
-                            };
-                            elapsed < limit_ms
+                            clock.keep_running(statement_limit_ms(broker_limit_ms))
                         });
                     Ok(())
                 })
@@ -920,9 +968,9 @@ impl SqliteClient {
         let sql = translate_regex_operators(sql, RegexTarget::Sqlite)?;
         let broker_limit_ms =
             connection_timeout_secs(&self.connection_info.options).map(|s| s.saturating_mul(1000));
-        let armed = self.clock.arm();
+        let armed = self.clock.arm(&self.pool);
         let fetched = sqlx::query(&sql).fetch_all(&self.pool).await;
-        drop(armed);
+        armed.finish();
         let rows = match fetched {
             Ok(rows) => {
                 if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(&sql) {
@@ -1864,6 +1912,59 @@ mod tests {
 
     /// Tests that change the process-wide query timeout take turns.
     static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A statement whose future is dropped (Ctrl-C, the app's backstop) is
+    /// stopped on the worker thread, with or without a time limit: the next
+    /// statement starts at once instead of waiting for it to end by itself.
+    #[tokio::test]
+    async fn test_a_cancelled_statement_is_stopped_and_the_next_one_starts_at_once() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        for limit_secs in [0, 600] {
+            cancelled_statement_stops_under(limit_secs).await;
+        }
+    }
+
+    async fn cancelled_statement_stops_under(limit_secs: u64) {
+        let connection_info = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        dbcrust_core::database::set_query_timeout_seconds(limit_secs);
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0",
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the statement was still running");
+
+        let started = std::time::Instant::now();
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            client.execute_query("SELECT 7 AS n"),
+        )
+        .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let rows = next
+            .expect("the next statement must not wait for the cancelled one")
+            .unwrap();
+        assert_eq!(rows, vec![vec!["n"], vec!["7"]]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // the flag is cleared again: a long statement afterwards runs to its end
+        let again = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 300000) \
+                 SELECT count(*) FROM r",
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, vec![vec!["count(*)"], vec!["300000"]]);
+    }
 
     /// A statement long after the last timed one began still gets its whole
     /// limit: the clock is armed per statement, never carried over.
