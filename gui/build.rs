@@ -10,7 +10,10 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon_with_id("assets/brand/dbcrust.ico", "1")
             .set("ProductName", "DBCrust")
-            .set("FileDescription", "DBCrust — Native multi-engine database workbench")
+            .set(
+                "FileDescription",
+                "DBCrust — Native multi-engine database workbench",
+            )
             .set("CompanyName", "DBCrust Authors")
             .set("LegalCopyright", "MIT License, the DBCrust authors")
             .set("OriginalFilename", "DBCrust.exe");
