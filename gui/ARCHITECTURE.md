@@ -168,10 +168,11 @@ Inter for the interface and IBM Plex Mono for SQL, identifiers and values.
 
 ## Headless scenes
 
-`dbcrust-gui --list-scenes` lists them; `--snap out.png --scene query --size 1440x900 --theme
-dark` renders one (`home`, `home-new`, `home-first-run`, `home-docker-failed`, `query`,
-`query-statements`, `query-error`, `explorer`, `explain`, `inspector`, `settings`,
-`settings-general`, `first-close`, `saved-queries`, `palette`). Scripts drive them (`--script s.json`: `tap`, `secondary-click`,
-`type`, `key` by element key). Rendering needs a Vulkan driver; on a machine without a GPU use
-Mesa's lavapipe (`mesa-vulkan-drivers`, `VK_ICD_FILENAMES=…/lvp_icd.json`).
-`mise run gui:screenshots` regenerates the documentation's images.
+`dbcrust-gui --list-scenes` lists them (available in all builds, alongside `--version` and the
+headless `--self-check` smoke test used by packaging scripts). Rendering flags (`--snap out.png
+--scene query --size 1440x900 --theme dark`, `--tree`, `--script s.json`: `tap`, `secondary-click`,
+`type`, `key` by element key) are always enabled in debug and test builds, and opt-in for release
+builds via `--features tooling` (`mise run gui:screenshots` passes it automatically). Rendering
+needs a Vulkan driver; on a machine without a GPU use Mesa's lavapipe (`mesa-vulkan-drivers`,
+`VK_ICD_FILENAMES=…/lvp_icd.json`). `mise run gui:screenshots` regenerates the documentation's
+images.

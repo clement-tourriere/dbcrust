@@ -153,7 +153,8 @@ for variant in "${variants[@]}"; do
         # Rehearsals only: the app never runs where the signing credentials are.
         # Skip executing the non-native single-arch slice (Rosetta may be absent on CI).
         if [ "$variant" = "universal" ] || [ "$variant" = "$host_arch" ]; then
-            "$mount/DBCrust.app/Contents/MacOS/DBCrust" --list-scenes >/dev/null
+            "$mount/DBCrust.app/Contents/MacOS/DBCrust" --version >/dev/null
+            "$mount/DBCrust.app/Contents/MacOS/DBCrust" --self-check >/dev/null
         fi
     else
         xcrun stapler validate "$mount/DBCrust.app"

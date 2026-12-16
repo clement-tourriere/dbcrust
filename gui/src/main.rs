@@ -62,6 +62,9 @@ fn main() {
     }
 
     dbcrust_gui_core::dbcrust_core::tls::install_default_crypto_provider();
+    if dbcrust_gui::handle_cli_flag(&args) {
+        return;
+    }
     dbcrust_gui_core::dbcrust_app::process::set_frontend_mode(
         dbcrust_gui_core::dbcrust_app::db::FrontendMode::Gui,
     );

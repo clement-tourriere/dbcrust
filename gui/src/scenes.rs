@@ -18,6 +18,29 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Scene names kept available for `--list-scenes` even in release builds
+/// compiled without the `tooling` feature (where `SCENES` builders are stripped).
+pub const SCENE_NAMES: &[&str] = &[
+    "home",
+    "home-new",
+    "home-first-run",
+    "home-docker-failed",
+    "query",
+    "explorer",
+    "query-statements",
+    "query-error",
+    "explain",
+    "inspector",
+    "settings",
+    "settings-general",
+    "first-close",
+    "saved-queries",
+    "palette",
+    "saved-call",
+    "saved-complete",
+    "saved-edit",
+];
+
 pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("home", home),
     ("home-new", home_new),

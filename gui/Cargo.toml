@@ -63,6 +63,9 @@ path = "src/main.rs"
 default = []
 # The opt-in DuckDB engine in the connection form (a C++ build, +20 MB)
 duckdb = ["dbcrust-gui-core/duckdb"]
+# Headless Rune tooling (`--snap`, `--tree`, `--script`) in release builds,
+# used by `mise run gui:screenshots`. Debug and test builds always include it.
+tooling = ["rune/tooling"]
 
 [dependencies]
 dbcrust-gui-core = { path = "core" }
@@ -71,24 +74,22 @@ dbcrust-gui-core = { path = "core" }
 # move it deliberately (see gui/ARCHITECTURE.md, "Rune").
 #
 # Features (upstream's defaults are off; what stays off: media/video, PDF,
-# web, GIF/WebP/JPEG decoders, spell checking):
+# web, GIF/WebP/JPEG decoders, spell checking, `embedded-fonts` since the app
+# bundles Inter and IBM Plex Mono via `rune-theme-opencode`, `svg` since all
+# icons use Rune's built-in monochrome rasterizer, and `tooling` which is
+# opt-in via the `tooling` feature above):
 # - `x11` / `wayland-csd-frame`: Linux windows on X11, and Adwaita frames on
 #   compositors that draw none (GNOME Wayland). Wayland itself is built in.
 # - `metal-backend`: macOS draws with Rune's Metal renderer.
 # - `dbus`, `native-file-dialog`: desktop light/dark, tray, and the native
 #   Open/Save dialogs (XDG portal on Linux) for `.sql` files and exports.
-# - `png`: compressed `--snap` output (off, screenshots are stored uncompressed).
-# - `tooling`: `--snap`/`--scene`/`--list-scenes` in release builds, which
-#   `mise run gui:screenshots` uses.
+# - `png`: tray icons, clipboard PNGs, and compressed `--snap` output.
 rune = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a", default-features = false, features = [
     "accessibility",
     "dbus",
-    "embedded-fonts",
     "metal-backend",
     "native-file-dialog",
     "png",
-    "svg",
-    "tooling",
     "wayland-csd-frame",
     "x11",
 ] }
