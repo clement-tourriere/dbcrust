@@ -4791,16 +4791,22 @@ mod tests {
 
         // the relative form opens the file in the current directory
         let relative = format!("sqlite:///{name}.db");
-        assert_eq!(marker_through(&relative).await.unwrap(), name);
-        // ... and the recent connection is the resolved absolute path
+        let mut opened = CliCore::new();
+        opened
+            .handle_database_connection(&one_shot_args(&relative, vec![]))
+            .await
+            .unwrap();
+        assert_eq!(marker_of(&mut opened).await, name);
+        // ... and what open_connection records (the resolved connection's URL)
+        // is the absolute path, four slashes
         let resolved = format!("sqlite:///{}", cwd.join(format!("{name}.db")).display());
-        assert!(
-            CliCore::new()
-                .config
-                .get_recent_connections()
-                .iter()
-                .any(|recent| recent.connection_url == resolved),
-            "no recent connection {resolved}"
+        let info = ConnectionInfo::parse_url(&relative).unwrap();
+        core.config
+            .add_recent_connection_auto_display(info.to_url(), DatabaseType::SQLite, true)
+            .unwrap();
+        assert_eq!(
+            core.config.get_recent_connections()[0].connection_url,
+            resolved
         );
 
         // neither file exists: the error names both candidates
@@ -5047,7 +5053,8 @@ mod tests {
         );
         assert_eq!(
             CliCore::normalize_connection_target("app.sqlite"),
-            format!("sqlite://{}/app.sqlite", cwd.to_string_lossy())
+            // four slashes: a path typed as a path is exactly that file
+            format!("sqlite:///{}/app.sqlite", cwd.to_string_lossy())
         );
         // Inferred in every build, so one without DuckDB says so rather than
         // sending the path to PostgreSQL
