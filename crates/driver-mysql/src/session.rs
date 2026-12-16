@@ -711,10 +711,11 @@ impl SessionHandle {
         }
         // 3. replace
         if session.conn.is_none() {
+            let mut replaced = false;
             if session.in_transaction || session.autocommit_off {
                 session.lost_transaction = true;
             } else if session.generation > 0 {
-                self.announce(REPLACED_CONNECTION.to_string());
+                replaced = true;
             }
             session.in_transaction = false;
             session.autocommit_off = false;
@@ -725,6 +726,11 @@ impl SessionHandle {
             // session was left in may be gone
             self.replace_connection(session, &wanted, database.is_none())
                 .await?;
+            // only now: a replacement that failed has replaced nothing, and
+            // the next statement (which tries again) says it
+            if replaced {
+                self.announce(REPLACED_CONNECTION.to_string());
+            }
         }
         // 4. refuse
         if kind == Kind::User && std::mem::take(&mut session.lost_transaction) {

@@ -1030,6 +1030,32 @@ async fn live_a_replaced_connection_without_a_transaction_says_what_is_gone() {
     assert_eq!(client.session.notices().len(), 1);
 }
 
+/// The "has been replaced" notice is for a connection that was replaced: a
+/// replacement that fails (here: `USE` of a database that does not exist)
+/// announces nothing, and the notice comes with the connection that is
+/// finally opened.
+#[tokio::test]
+async fn live_a_replacement_that_fails_does_not_announce_one() {
+    let _live = LIVE.lock().await;
+    let Some(client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    assert_eq!(scalar(&client, "SELECT 1").await, "1");
+    kill_connection(&client).await;
+    let error = client
+        .execute_query("USE v1c_no_such_database")
+        .await
+        .unwrap_err();
+    assert!(
+        client.session.notices().is_empty(),
+        "announced a replacement that did not happen ({error}): {:?}",
+        client.session.notices()
+    );
+    assert_eq!(scalar(&client, "SELECT 2").await, "2");
+    assert_eq!(client.session.notices(), [session::REPLACED_CONNECTION]);
+}
+
 /// Round 4, item 7: the selected database was dropped and the connection
 /// lost: `USE x` and `\c x` open the connection on x straight away, and
 /// `CREATE DATABASE` can be run.
