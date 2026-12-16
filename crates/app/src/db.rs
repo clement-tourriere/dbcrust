@@ -164,6 +164,10 @@ pub struct Database {
     output_format: dbcrust_core::output_format::OutputFormat,
     read_only: bool,
     default_limit: usize,
+    /// `--max-rows N` was given: `default_limit` is then a promise about the
+    /// printed result (cut on the rows where the SQL is not rewritten), not
+    /// just the automatic LIMIT
+    explicit_row_limit: bool,
     autocomplete_enabled: bool,
     explain_mode: bool,
     explain_tui_mode: bool, // TUI-based explain visualizer mode
@@ -777,6 +781,7 @@ impl Database {
             // picks up --read-only from the process-wide request
             read_only: dbcrust_core::database::read_only_requested(),
             default_limit: default_limit.unwrap_or(100),
+            explicit_row_limit: false,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: config.explain_mode_default,
             explain_tui_mode: false,
@@ -1778,10 +1783,14 @@ impl Database {
             // A trailing clause the text cannot take a LIMIT after (FETCH FIRST,
             // FOR UPDATE, ClickHouse FORMAT/SETTINGS) is not rewritten; the cut
             // is made on the rows instead, with the same one-row probe
+            // An explicit `--max-rows N` bounds every result: whatever the
+            // text was not rewritten for (a grouped `count(`, `WITH …`,
+            // PartiQL, a LIMIT of the statement's own) is cut on the rows
             let client_cut = (auto_limit.is_none()
                 && self.default_limit > 0
                 && self.default_limit < PROBE_LIMIT_CEILING
-                && cut_on_the_rows(&self.get_database_type(), query))
+                && ((self.explicit_row_limit && !has_own_limit(query))
+                    || cut_on_the_rows(&self.get_database_type(), query)))
             .then_some(self.default_limit);
             // What the engine may do with its own limits: a program reads
             // complete cells, and `--max-rows 0` (or a larger limit) is asked
@@ -2175,7 +2184,13 @@ impl Database {
         self.column_views = previous.column_views.clone();
         self.last_view_key = previous.last_view_key.clone();
         self.default_limit = previous.default_limit;
+        self.explicit_row_limit = previous.explicit_row_limit;
         self.autocomplete_enabled = previous.autocomplete_enabled;
+    }
+
+    /// Whether `--max-rows` set the row limit for this run.
+    pub fn set_explicit_row_limit(&mut self, explicit: bool) {
+        self.explicit_row_limit = explicit;
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -2424,6 +2439,7 @@ impl Database {
             output_format: dbcrust_core::output_format::OutputFormat::Table,
             read_only: false,
             default_limit: 100,
+            explicit_row_limit: false,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: false,
             explain_tui_mode: false,
@@ -2907,6 +2923,14 @@ fn add_engine_default_limit(
         }
         _ => add_default_limit(query, default_limit),
     }
+}
+
+/// A statement with a `LIMIT` of its own (outside quotes and comments): that
+/// limit, not `--max-rows`, says how many rows it wants.
+fn has_own_limit(query: &str) -> bool {
+    words_outside_quotes_and_comments(query)
+        .iter()
+        .any(|t| t == "limit")
 }
 
 /// Statements whose automatic limit is applied to the rows the engine sends

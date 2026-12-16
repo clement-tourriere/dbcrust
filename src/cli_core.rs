@@ -1854,6 +1854,7 @@ impl CliCore {
     /// freshly connected database.
     fn apply_run_overrides(&self, database: &mut Database) {
         database.set_output_format(self.run_overrides.format);
+        database.set_explicit_row_limit(self.run_overrides.max_rows.is_some());
         if self.run_overrides.force_expanded {
             database.set_expanded_display(true);
         }
@@ -4062,6 +4063,21 @@ mod tests {
         assert_eq!(v["truncated"], false);
         let v = run("SELECT i FROM n ORDER BY i LIMIT 4", 3).await;
         assert_eq!(v["row_count"], 4);
+        assert_eq!(v["truncated"], false);
+        // an explicit --max-rows bounds statements the text is not rewritten for
+        // (a grouped count(), WITH …, a statement with no LIMIT clause at all)
+        let v = run(
+            "SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i",
+            2,
+        )
+        .await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
+        let v = run("WITH w AS (SELECT i FROM n) SELECT i FROM w ORDER BY i", 2).await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
+        let v = run("SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i", 5).await;
+        assert_eq!(v["row_count"], 5);
         assert_eq!(v["truncated"], false);
         // the limit disabled
         let v = run("SELECT i FROM n ORDER BY i", 0).await;
