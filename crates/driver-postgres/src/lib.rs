@@ -1747,6 +1747,22 @@ fn handle_custom_postgresql_type(
                 return Ok("".to_string());
             }
 
+            // An array in the binary format is a header and length-prefixed
+            // elements, never text: decoded by its dimensions, and shown as
+            // PostgreSQL shows it
+            if type_name.ends_with("[]") && value_ref.format() == PgValueFormat::Binary {
+                let bytes = value_ref.as_bytes().map_err(|e| {
+                    DatabaseError::QueryError(format!(
+                        "Failed to get raw bytes for array type '{type_name}': {e}"
+                    ))
+                })?;
+                return format_binary_array(bytes).map_err(|message| {
+                    DatabaseError::QueryError(format!(
+                        "Cannot decode a value of type {type_name}: {message}"
+                    ))
+                });
+            }
+
             // Try to get the value as string from raw bytes
             // PostgreSQL custom types are typically stored as text representations
             match value_ref.as_str() {
@@ -1921,6 +1937,268 @@ fn format_timetz_array_binary(bytes: &[u8]) -> Result<String, String> {
     }
     let mut out = String::new();
     render(bytes, &mut at, &dims, &mut out)?;
+    Ok(out)
+}
+
+/// One element of an array in PostgreSQL's array text syntax: quoted when it
+/// is empty, says `NULL`, or holds a comma, brace, quote, backslash or space.
+fn quote_array_element(text: &str) -> String {
+    if text.is_empty()
+        || text.eq_ignore_ascii_case("null")
+        || text.contains([',', '"', '{', '}', '\\', ' '])
+    {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// `NUMERIC` in the binary format: base-10000 digits, a weight, a sign and the
+/// display scale.
+fn format_numeric_binary(bytes: &[u8]) -> Result<String, String> {
+    let short = || "NUMERIC value is truncated".to_string();
+    if bytes.len() < 8 {
+        return Err(short());
+    }
+    let short_at = |at: usize| i16::from_be_bytes([bytes[at], bytes[at + 1]]);
+    let digit_count = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let weight = i32::from(short_at(2));
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let scale = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+    match sign {
+        0xC000 => return Ok("NaN".to_string()),
+        0xD000 => return Ok("Infinity".to_string()),
+        0xF000 => return Ok("-Infinity".to_string()),
+        _ => {}
+    }
+    if bytes.len() < 8 + digit_count * 2 {
+        return Err(short());
+    }
+    let digit = |index: i32| -> u16 {
+        usize::try_from(index)
+            .ok()
+            .filter(|index| *index < digit_count)
+            .map_or(0, |index| short_at(8 + index * 2) as u16)
+    };
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
+    } else {
+        for index in 0..=weight {
+            if index == 0 {
+                out.push_str(&digit(index).to_string());
+            } else {
+                out.push_str(&format!("{:04}", digit(index)));
+            }
+        }
+    }
+    if scale > 0 {
+        out.push('.');
+        let mut fraction = String::new();
+        let mut index = weight + 1;
+        while fraction.len() < scale {
+            fraction.push_str(&format!("{:04}", digit(index)));
+            index += 1;
+        }
+        fraction.truncate(scale);
+        out.push_str(&fraction);
+    }
+    Ok(out)
+}
+
+/// One element of a binary array, by the element type's OID. `None` for a
+/// type that has no decoder here.
+fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String>> {
+    let wrong = |what: &str| format!("{what} element has {} bytes", bytes.len());
+    Some(match oid {
+        16 => match bytes {
+            [b] => Ok(if *b == 0 { "f" } else { "t" }.to_string()),
+            _ => Err(wrong("BOOL")),
+        },
+        21 => <[u8; 2]>::try_from(bytes)
+            .map(|b| i16::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("INT2")),
+        23 => <[u8; 4]>::try_from(bytes)
+            .map(|b| i32::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("INT4")),
+        26 => <[u8; 4]>::try_from(bytes)
+            .map(|b| u32::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("OID")),
+        20 => <[u8; 8]>::try_from(bytes)
+            .map(|b| i64::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("INT8")),
+        700 => <[u8; 4]>::try_from(bytes)
+            .map(|b| f32::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("FLOAT4")),
+        701 => <[u8; 8]>::try_from(bytes)
+            .map(|b| f64::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("FLOAT8")),
+        1700 => format_numeric_binary(bytes),
+        // TEXT, VARCHAR, BPCHAR, NAME, "char", JSON, XML, CITEXT-like text
+        18 | 19 | 25 | 114 | 142 | 1042 | 1043 => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "text element is not valid UTF-8".to_string()),
+        3802 => match bytes {
+            // JSONB: a version byte, then the JSON text
+            [1, rest @ ..] => std::str::from_utf8(rest)
+                .map(str::to_string)
+                .map_err(|_| "JSONB element is not valid UTF-8".to_string()),
+            _ => Err(wrong("JSONB")),
+        },
+        17 => Ok(format!("\\x{}", hex::encode(bytes))),
+        2950 => {
+            if bytes.len() == 16 {
+                let hex = hex::encode(bytes);
+                Ok(format!(
+                    "{}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                ))
+            } else {
+                Err(wrong("UUID"))
+            }
+        }
+        1082 => <[u8; 4]>::try_from(bytes)
+            .map_err(|_| wrong("DATE"))
+            .and_then(|b| {
+                chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                    .and_then(|epoch| {
+                        epoch.checked_add_signed(chrono::Duration::days(i64::from(
+                            i32::from_be_bytes(b),
+                        )))
+                    })
+                    .map(|date| date.to_string())
+                    .ok_or_else(|| "DATE element is out of range".to_string())
+            }),
+        1083 => <[u8; 8]>::try_from(bytes)
+            .map_err(|_| wrong("TIME"))
+            .and_then(|b| {
+                let micros = i64::from_be_bytes(b);
+                u32::try_from(micros / 1_000_000)
+                    .ok()
+                    .and_then(|secs| {
+                        chrono::NaiveTime::from_num_seconds_from_midnight_opt(
+                            secs,
+                            (micros % 1_000_000) as u32 * 1000,
+                        )
+                    })
+                    .map(|time| time.to_string())
+                    .ok_or_else(|| "TIME element is out of range".to_string())
+            }),
+        1114 | 1184 => <[u8; 8]>::try_from(bytes)
+            .map_err(|_| wrong("TIMESTAMP"))
+            .and_then(|b| {
+                let micros = i64::from_be_bytes(b);
+                chrono::DateTime::from_timestamp_micros(micros)
+                    .and_then(|since_unix| {
+                        // PostgreSQL's epoch is 2000-01-01
+                        since_unix.checked_add_signed(chrono::Duration::seconds(946_684_800))
+                    })
+                    .map(|moment| {
+                        if oid == 1184 {
+                            moment.to_string()
+                        } else {
+                            moment.naive_utc().to_string()
+                        }
+                    })
+                    .ok_or_else(|| "TIMESTAMP element is out of range".to_string())
+            }),
+        1186 => match bytes {
+            [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] => Ok(format_interval_components(
+                i64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
+                i32::from_be_bytes([*i, *j, *k, *l]),
+                i32::from_be_bytes([*m, *n, *o, *p]),
+            )),
+            _ => Err(wrong("INTERVAL")),
+        },
+        1266 => format_timetz_binary(bytes),
+        _ => return None,
+    })
+}
+
+/// A binary array of any dimensions, printed the way PostgreSQL prints one
+/// (`{{1,2},{3,4}}`, `{a,NULL,"b c"}`). An element type without a decoder is an
+/// error that says how to get the value as text: raw bytes are never shown as
+/// data.
+fn format_binary_array(bytes: &[u8]) -> Result<String, String> {
+    fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], String> {
+        let end = at
+            .checked_add(n)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("array value is truncated")?;
+        let slice = &bytes[*at..end];
+        *at = end;
+        Ok(slice)
+    }
+    fn int(bytes: &[u8], at: &mut usize) -> Result<i32, String> {
+        let raw = take(bytes, at, 4)?;
+        Ok(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+    fn render(
+        bytes: &[u8],
+        at: &mut usize,
+        dims: &[usize],
+        oid: u32,
+        out: &mut String,
+    ) -> Result<(), String> {
+        out.push('{');
+        for index in 0..dims[0] {
+            if index > 0 {
+                out.push(',');
+            }
+            if dims.len() > 1 {
+                render(bytes, at, &dims[1..], oid, out)?;
+                continue;
+            }
+            match int(bytes, at)? {
+                -1 => out.push_str("NULL"),
+                length if length >= 0 => {
+                    let element = take(bytes, at, length as usize)?;
+                    let text = format_binary_element(oid, element).ok_or_else(|| {
+                        format!(
+                            "arrays of this element type (OID {oid}) are not decoded by dbcrust; \
+                             cast the column to text (`col::text`) to see the value"
+                        )
+                    })??;
+                    out.push_str(&quote_array_element(&text));
+                }
+                length => return Err(format!("array element length {length} is invalid")),
+            }
+        }
+        out.push('}');
+        Ok(())
+    }
+
+    let mut at = 0;
+    let dimensions = int(bytes, &mut at)?;
+    let _has_null = int(bytes, &mut at)?;
+    let oid = u32::try_from(int(bytes, &mut at)?).map_err(|_| "array element type is invalid")?;
+    if dimensions == 0 {
+        return Ok("{}".to_string());
+    }
+    let dimensions = usize::try_from(dimensions)
+        .ok()
+        .filter(|n| (1..=6).contains(n))
+        .ok_or_else(|| format!("array has {dimensions} dimensions"))?;
+    let mut dims = Vec::with_capacity(dimensions);
+    for _ in 0..dimensions {
+        let length = int(bytes, &mut at)?;
+        let _lower_bound = int(bytes, &mut at)?;
+        dims.push(
+            usize::try_from(length).map_err(|_| format!("array dimension {length} is invalid"))?,
+        );
+    }
+    if dims.contains(&0) {
+        return Ok("{}".to_string());
+    }
+    let mut out = String::new();
+    render(bytes, &mut at, &dims, oid, &mut out)?;
     Ok(out)
 }
 
@@ -3138,6 +3416,130 @@ mod tests {
         assert!(format_timetz_array_binary(&bad_element).is_err());
     }
 
+    /// A binary array of `oid` elements with the given dimensions.
+    fn typed_array(oid: u32, dims: &[i32], elements: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend((dims.len() as i32).to_be_bytes());
+        bytes.extend(1_i32.to_be_bytes());
+        bytes.extend(oid.to_be_bytes());
+        for length in dims {
+            bytes.extend(length.to_be_bytes());
+            bytes.extend(1_i32.to_be_bytes());
+        }
+        for element in elements {
+            array_element(&mut bytes, element);
+        }
+        bytes
+    }
+
+    /// Round 4, item 10: a multi-dimensional array is printed from its binary
+    /// dimensions, not as the raw bytes of its header.
+    #[test]
+    fn a_multi_dimensional_array_is_printed_by_its_dimensions() {
+        let ints = |values: &[i32]| -> Vec<Option<Vec<u8>>> {
+            values
+                .iter()
+                .map(|v| Some(v.to_be_bytes().to_vec()))
+                .collect()
+        };
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[2, 2], ints(&[1, 2, 3, 4]))).unwrap(),
+            "{{1,2},{3,4}}"
+        );
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[2, 1, 2], ints(&[1, 2, 3, 4]))).unwrap(),
+            "{{{1,2}},{{3,4}}}"
+        );
+        let mut with_null = ints(&[7]);
+        with_null.push(None);
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[1, 2], with_null)).unwrap(),
+            "{{7,NULL}}"
+        );
+        let text = |s: &str| Some(s.as_bytes().to_vec());
+        assert_eq!(
+            format_binary_array(&typed_array(
+                25,
+                &[2, 2],
+                vec![text("a"), text("b c"), text(""), text("q\"x\\")]
+            ))
+            .unwrap(),
+            r#"{{a,"b c"},{"","q\"x\\"}}"#
+        );
+        assert_eq!(
+            format_binary_array(&typed_array(16, &[2, 1], vec![Some(vec![1]), Some(vec![0])]))
+                .unwrap(),
+            "{{t},{f}}"
+        );
+        assert_eq!(
+            format_binary_array(&typed_array(
+                701,
+                &[1, 2],
+                vec![Some(1.5_f64.to_be_bytes().to_vec()), Some(2.0_f64.to_be_bytes().to_vec())]
+            ))
+            .unwrap(),
+            "{{1.5,2}}"
+        );
+        let uuid = vec![
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc,
+            0xde, 0xf0,
+        ];
+        assert_eq!(
+            format_binary_array(&typed_array(2950, &[1, 1], vec![Some(uuid)])).unwrap(),
+            "{{12345678-9abc-def0-1234-56789abcdef0}}"
+        );
+        // 2000-01-01 and 2000-01-03
+        assert_eq!(
+            format_binary_array(&typed_array(
+                1082,
+                &[1, 2],
+                vec![Some(0_i32.to_be_bytes().to_vec()), Some(2_i32.to_be_bytes().to_vec())]
+            ))
+            .unwrap(),
+            "{{2000-01-01,2000-01-03}}"
+        );
+    }
+
+    #[rstest::rstest]
+    // ndigits, weight, sign, dscale, digits
+    #[case(&[1, 0, 0, 0, 1], "1")]
+    #[case(&[1, 0, 0, 2, 1234], "1234.00")]
+    #[case(&[2, 0, 0, 2, 1, 5000], "1.50")]
+    #[case(&[2, 1, 0, 0, 12, 3456], "123456")]
+    #[case(&[1, -1, 0, 4, 1], "0.0001")]
+    #[case(&[0, 0, 0, 3], "0.000")]
+    #[case(&[1, 0, 0x4000, 0, 5], "-5")]
+    fn numeric_binary_is_printed_like_postgresql(#[case] fields: &[i32], #[case] expected: &str) {
+        // header fields as the wire has them: ndigits, weight, sign, dscale
+        let mut bytes = Vec::new();
+        bytes.extend((fields[0] as i16).to_be_bytes());
+        bytes.extend((fields[1] as i16).to_be_bytes());
+        bytes.extend((fields[2] as u16).to_be_bytes());
+        bytes.extend((fields[3] as u16).to_be_bytes());
+        for digit in &fields[4..] {
+            bytes.extend((*digit as i16).to_be_bytes());
+        }
+        assert_eq!(format_numeric_binary(&bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_array_that_cannot_be_decoded_is_an_error_never_raw_bytes() {
+        // an element type without a decoder (an OID no array uses here)
+        let error = format_binary_array(&typed_array(
+            99_999,
+            &[2, 1],
+            vec![Some(vec![1, 2]), Some(vec![3])],
+        ))
+        .unwrap_err();
+        assert!(error.contains("::text"), "{error}");
+        assert!(format_binary_array(&[0, 0, 0]).is_err());
+        let mut truncated = typed_array(23, &[2, 2], vec![Some(1_i32.to_be_bytes().to_vec())]);
+        truncated.truncate(truncated.len() - 1);
+        assert!(format_binary_array(&truncated).is_err());
+        // an empty array has no elements, whatever the type
+        assert_eq!(format_binary_array(&typed_array(23, &[], vec![])).unwrap(), "{}");
+    }
+
     #[rstest::rstest]
     #[case("192.168.1.1", false, "192.168.1.1")]
     #[case("192.168.1.5/24", false, "192.168.1.5/24")]
@@ -3582,6 +3984,66 @@ mod tests {
             CASE WHEN 'abc' !~ 'xyz' THEN 'yes' ELSE 'no' END AS n";
         let rows = client.execute_query(sql).await.unwrap();
         assert_eq!(rows[1], vec!["yes", "yes", "yes"]);
+    }
+
+    /// Round 4, item 10, against a server: multi-dimensional arrays print as
+    /// PostgreSQL prints them, for the element types decoded, and never as
+    /// raw bytes.
+    #[tokio::test]
+    async fn live_multi_dimensional_arrays_print_by_their_dimensions() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        for (select, expected) in [
+            ("ARRAY[ARRAY[1,2],ARRAY[3,4]]", "{{1,2},{3,4}}"),
+            ("ARRAY[ARRAY[1,2],ARRAY[3,4]]::int2[]", "{{1,2},{3,4}}"),
+            ("ARRAY[ARRAY[1,2],ARRAY[3,4]]::int8[]", "{{1,2},{3,4}}"),
+            ("ARRAY[[[1,2]],[[3,4]]]", "{{{1,2}},{{3,4}}}"),
+            ("ARRAY[ARRAY['a','b c'],ARRAY[NULL,'d']]", r#"{{a,"b c"},{NULL,d}}"#),
+            ("ARRAY[ARRAY['','NULL'],ARRAY['q\"x','y,z']]", r#"{{"","NULL"},{"q\"x","y,z"}}"#),
+            ("ARRAY[ARRAY[true,false]]", "{{t,f}}"),
+            ("ARRAY[ARRAY[1.5::float8,2]]", "{{1.5,2}}"),
+            ("ARRAY[ARRAY[1.50,2],ARRAY[3,4.125]]::numeric[]", "{{1.50,2},{3,4.125}}"),
+            (
+                "ARRAY[ARRAY['12345678-9abc-def0-1234-56789abcdef0'::uuid]]",
+                "{{12345678-9abc-def0-1234-56789abcdef0}}",
+            ),
+            ("ARRAY[ARRAY['2024-02-29'::date, '2000-01-01']]", "{{2024-02-29,2000-01-01}}"),
+            ("(ARRAY[ARRAY[1,2],ARRAY[3,4]])[2:2][1:2]", "{{3,4}}"),
+        ] {
+            let rows = client
+                .execute_query(&format!("SELECT {select} AS a"))
+                .await
+                .unwrap_or_else(|e| panic!("{select}: {e}"));
+            assert_eq!(rows[1][0], expected, "{select}");
+        }
+        // a 1-D interval array used to come out as raw bytes too
+        let rows = client
+            .execute_query("SELECT ARRAY['1 day 02:00:00'::interval, '3 months']::interval[] AS a")
+            .await
+            .unwrap();
+        assert!(
+            !rows[1][0].contains('\u{0}') && !rows[1][0].starts_with("\\x"),
+            "{:?}",
+            rows[1][0]
+        );
+        assert!(rows[1][0].starts_with('{') && rows[1][0].contains("day"), "{:?}", rows[1][0]);
+        // an element type with no decoder is an error naming the way out
+        let error = client
+            .execute_query("SELECT ARRAY[ARRAY['(1,2)'::point]] AS a")
+            .await;
+        match error {
+            Ok(rows) => assert!(
+                !rows[1][0].contains('\u{0}'),
+                "raw bytes shown as data: {:?}",
+                rows[1][0]
+            ),
+            Err(e) => assert!(e.to_string().contains("::text") || e.to_string().contains("decode"), "{e}"),
+        }
     }
 
     /// Round 4, item 1: the same statement text must mean what it says NOW.
