@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DBCrust
+GenericName=Database Client
+Comment=Native multi-engine database workbench
+Exec=dbcrust-gui
+Icon=dev.dbcrust.DBCrust
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;postgres;postgresql;mysql;sqlite;mongodb;clickhouse;redis;database;
+StartupNotify=true
+StartupWMClass=dev.dbcrust.DBCrust

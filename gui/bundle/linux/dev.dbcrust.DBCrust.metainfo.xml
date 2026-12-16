@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.dbcrust.DBCrust</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>DBCrust</name>
+  <summary>Native multi-engine database workbench</summary>
+  <description>
+    <p>
+      DBCrust is a native, GPU-rendered database workbench for PostgreSQL,
+      MySQL/MariaDB, SQLite, ClickHouse, MongoDB, Elasticsearch, Redis/Valkey,
+      SQL Server, Amazon Redshift, libSQL/Turso, InfluxDB, White Dragon, and
+      Parquet, CSV, and JSON files.
+    </p>
+    <p>
+      It shares saved connections, encrypted secret storage, SSH tunnels, Vault
+      setup, and saved queries with the DBCrust command line.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.dbcrust.DBCrust.desktop</launchable>
+  <url type="homepage">https://clement-tourriere.github.io/dbcrust/</url>
+  <url type="bugtracker">https://github.com/clement-tourriere/dbcrust/issues</url>
+  <developer_name>DBCrust Authors</developer_name>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="__VERSION__" date="__DATE__"/>
+  </releases>
+</component>
