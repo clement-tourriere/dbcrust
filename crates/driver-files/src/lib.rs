@@ -1749,7 +1749,8 @@ impl DatabaseClient for DataFusionClient {
             columns: std::mem::take(&mut streamed.columns),
             rows: std::mem::take(&mut streamed.rows),
         }
-        .into_display(self.null_display());
+        // no column and no row (DDL) is no result set: nothing to print
+        .into_sql_display(self.null_display());
         if let Some(reason) = reason {
             let notice = streamed.notice_row(reason);
             display.rows.push(
@@ -1986,6 +1987,26 @@ mod tests {
         assert_eq!(results[2], vec!["2".to_string(), "Bob".to_string()]);
         assert!(results[3][0].contains("result row safety cap reached"));
         assert_eq!(results.len(), 4);
+    }
+
+    /// A statement that answers with nothing at all (DDL: no column, no row)
+    /// is an empty result, not a result set with an empty header: every
+    /// format prints nothing for it, `-o json` no `{"columns":[]}` envelope.
+    #[tokio::test]
+    async fn ddl_has_no_result_set_to_print() {
+        let (client, _sql) = client_with_small_limits(1024 * 1024, 10).await;
+        let created = client
+            .execute_query_display("CREATE TABLE v1b_made AS SELECT 1 AS a")
+            .await
+            .unwrap();
+        assert!(created.rows.is_empty(), "{:?}", created.rows);
+        assert!(created.empty_columns.is_empty());
+        // a query with columns and no row keeps its columns
+        let none = client
+            .execute_query_display("SELECT 1 AS a WHERE false")
+            .await
+            .unwrap();
+        assert_eq!(none.rows, vec![vec!["a".to_string()]]);
     }
 
     /// A csv of five rows, the third with a 600-character cell, behind a row

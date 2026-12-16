@@ -4039,6 +4039,33 @@ mod tests {
         assert!(out.stderr.is_empty(), "{out:?}");
     }
 
+    /// DDL on a file engine (DataFusion) has no result set: nothing is
+    /// printed in any format, no `{"columns":[]}` envelope under json.
+    #[tokio::test]
+    async fn test_ddl_on_a_file_prints_nothing() {
+        use crate::cli::OutputFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id,note\n1,a\n2,b\n").unwrap();
+        let url = csv.display().to_string();
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Jsonl,
+            OutputFormat::Csv,
+            OutputFormat::Table,
+        ] {
+            let mut core = CliCore::new();
+            core.run_overrides.format = format;
+            let args = one_shot_args(&url, vec!["CREATE TABLE made AS SELECT 1 AS a".into()]);
+            core.handle_database_connection(&args).await.unwrap();
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            assert!(out.stdout.is_empty(), "{format:?}: {out:?}");
+            assert!(out.stderr.is_empty(), "{format:?}: {out:?}");
+        }
+    }
+
     /// A failing backslash command under `-o json|jsonl` is the documented
     /// error object on stderr (one line), exit 1, and nothing on stdout.
     #[rstest::rstest]
