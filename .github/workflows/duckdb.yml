@@ -2,10 +2,9 @@ name: DuckDB
 
 # The DuckDB connector (`duckdb` feature) compiles the engine's C++
 # amalgamation, so even `cargo check` runs a multi-minute build script. It is
-# opt-in for users and opt-in here: this workflow runs by hand, weekly (an
-# engine bump lands as a Cargo.lock change), and on pull requests / pushes that
-# touch the connector or what it depends on. The per-pull-request feature
-# matrix in ci.yml leaves it out on purpose.
+# opt-in for users and opt-in here: PRs run Linux only when the driver,
+# registry or this workflow changes; main and the weekly run cover both OSes.
+# The feature matrix in ci.yml leaves it out on purpose.
 #
 # 32-bit and musl/cross builds are not part of it: DuckDB is not built there
 # (the 32-bit Python check in ci.yml uses the default features, which exclude it).
@@ -28,17 +27,12 @@ on:
   pull_request:
     paths:
       - "crates/driver-duckdb/**"
-      - "crates/core/src/safety.rs"
-      - "crates/core/src/database.rs"
       - "crates/drivers/**"
-      - "crates/broker/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - ".github/workflows/duckdb.yml"
 
 concurrency:
   group: duckdb-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -49,15 +43,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    # Plain cargo, one target directory: Mr Boxington cannot cache
-    # libduckdb-sys's build script, and restoring the other crates makes cargo
-    # re-run it, so under `mbx` every step below recompiled the C++ engine
-    # (over 60 minutes on ubuntu-latest). Here it is compiled once per job.
-    # No debuginfo: it multiplies the C++ objects' size and link time.
+    # Plain cargo, one target directory (cached via rust-cache on main):
+    # libduckdb-sys's C++ amalgamation compiles once per job; no debuginfo so
+    # objects and link times stay small.
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -65,6 +58,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: duckdb-${{ matrix.os }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: clippy (driver, registry, broker)
         run: |
           cargo clippy --locked -p dbcrust-driver-duckdb --all-targets -- -D warnings
