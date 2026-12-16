@@ -19,21 +19,31 @@ fn db_err(error: sqlx::Error) -> DatabaseError {
     DatabaseError::driver(DatabaseType::SQLite, error)
 }
 
-/// The pool settings. An in-memory database lives exactly as long as one of
-/// its connections: the pool must never retire an idle one (sqlx closes a
-/// connection idle for `idle_timeout` or older than `max_lifetime` and only
-/// then opens a new one, which would be a fresh, empty database).
-fn pool_options(in_memory: bool) -> SqlitePoolOptions {
-    let options = SqlitePoolOptions::new()
-        .max_connections(5) // SQLite doesn't need as many connections as network databases
+/// The pool settings: **one connection**, the session. Everything a user
+/// sends in a session (an open transaction, `PRAGMA`s, `ATTACH`, temporary
+/// tables, `last_insert_rowid()`) lives on a SQLite connection, so every
+/// statement — and every metadata query, which then sees the session's own
+/// uncommitted state — runs on that one connection; a second one would not
+/// share the transaction and would wait on its locks. Callers queue on the
+/// pool. That connection is never retired (sqlx closes an idle one past
+/// `idle_timeout` and one older than `max_lifetime`: the session state, an
+/// open transaction, and an in-memory database would be gone without a word).
+fn pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new()
+        .max_connections(1)
         .min_connections(1)
-        .acquire_timeout(std::time::Duration::from_secs(10));
-    if in_memory {
-        options.idle_timeout(None).max_lifetime(None)
-    } else {
-        options.idle_timeout(std::time::Duration::from_secs(600))
-    }
+        // a statement may legitimately run for minutes; a metadata query
+        // queued behind it waits rather than failing
+        .acquire_timeout(std::time::Duration::from_secs(3600))
+        .idle_timeout(None)
+        .max_lifetime(None)
 }
+
+/// The note added to a timeout when the session had an open transaction:
+/// SQLite rolls back the whole transaction when an interrupted statement was
+/// a write inside it.
+const TRANSACTION_NOTE: &str = "; the open transaction may have been rolled back by SQLite \
+(check with a new BEGIN or by reading the data back before relying on a COMMIT)";
 
 /// When the statement being timed started, shared with the progress handler
 /// of every connection. Zero means "no statement is being timed".
@@ -486,6 +496,9 @@ pub struct SqliteClient {
     metadata_provider: SqliteMetadataProvider,
     /// Start of the statement being timed (see `StatementClock`)
     clock: StatementClock,
+    /// A `BEGIN`/`SAVEPOINT` was sent and no `COMMIT`/`ROLLBACK` since: only
+    /// used to word the timeout error
+    in_transaction: std::sync::atomic::AtomicBool,
 }
 
 impl SqliteClient {
@@ -556,7 +569,7 @@ impl SqliteClient {
         }
 
         // Configure connection pool with SQLite-specific optimizations
-        let mut pool_options = pool_options(in_memory);
+        let mut pool_options = pool_options();
 
         // Statement deadline: SQLite has no server-side timeout, so a
         // progress handler interrupts the statement once the time since it
@@ -622,6 +635,7 @@ impl SqliteClient {
             current_database,
             metadata_provider,
             clock,
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -909,7 +923,27 @@ impl SqliteClient {
         let armed = self.clock.arm();
         let fetched = sqlx::query(&sql).fetch_all(&self.pool).await;
         drop(armed);
-        let rows = fetched.map_err(|e| statement_err(e, broker_limit_ms))?;
+        let rows = match fetched {
+            Ok(rows) => {
+                if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(&sql) {
+                    self.in_transaction
+                        .store(open, std::sync::atomic::Ordering::Relaxed);
+                }
+                rows
+            }
+            Err(error) => {
+                return Err(match statement_err(error, broker_limit_ms) {
+                    DatabaseError::Timeout(message)
+                        if self
+                            .in_transaction
+                            .load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        DatabaseError::Timeout(format!("{message}{TRANSACTION_NOTE}"))
+                    }
+                    other => other,
+                });
+            }
+        };
 
         if rows.is_empty() {
             // No row: the columns of a SELECT still exist, a statement without
@@ -1831,11 +1865,10 @@ mod tests {
     /// Tests that change the process-wide query timeout take turns.
     static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// A connection the pool opens for a statement must not inherit the start
-    /// time of an older one: a statement on a freshly opened connection, long
-    /// after the last timed statement began, still gets its whole limit.
+    /// A statement long after the last timed one began still gets its whole
+    /// limit: the clock is armed per statement, never carried over.
     #[tokio::test]
-    async fn test_a_new_connection_gets_its_own_statement_clock() {
+    async fn test_a_statement_after_a_pause_gets_its_own_statement_clock() {
         let _timeout = TIMEOUT_TESTS.lock().await;
         let path =
             std::env::temp_dir().join(format!("dbcrust_sqlite_clock_{}.db", std::process::id()));
@@ -1847,8 +1880,6 @@ mod tests {
         client.execute_query("SELECT 1").await.unwrap();
 
         dbcrust_core::database::set_query_timeout_seconds(1);
-        // hold the open connection: the next statement needs a new one
-        let held = client.pool.acquire().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
         let result = client
             .execute_query(
@@ -1856,24 +1887,217 @@ mod tests {
                  SELECT count(*) FROM r",
             )
             .await;
-        drop(held);
         dbcrust_core::database::set_query_timeout_seconds(30);
         let _ = std::fs::remove_file(&path);
         assert_eq!(result.unwrap(), vec![vec!["count(*)"], vec!["50000"]]);
     }
 
-    /// An in-memory database dies with its last connection, so the pool must
-    /// never retire an idle one; a file database keeps the 10 minute idle limit.
+    /// The session is one connection that is never retired: an in-memory
+    /// database dies with it and an open transaction or temp table with it.
     #[test]
-    fn test_in_memory_pool_never_retires_its_connections() {
-        let memory = pool_options(true);
-        assert_eq!(memory.get_idle_timeout(), None);
-        assert_eq!(memory.get_max_lifetime(), None);
-        let file = pool_options(false);
-        assert_eq!(
-            file.get_idle_timeout(),
-            Some(std::time::Duration::from_secs(600))
+    fn test_the_session_is_one_connection_that_is_never_retired() {
+        let options = pool_options();
+        assert_eq!(options.get_max_connections(), 1);
+        assert_eq!(options.get_idle_timeout(), None);
+        assert_eq!(options.get_max_lifetime(), None);
+    }
+
+    /// A new empty database file of this test run (removed by the caller).
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("dbcrust_sqlite_{}_{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create(&path).unwrap();
+        path
+    }
+
+    /// A client over a file or memory database.
+    async fn session_client(file: Option<&std::path::Path>) -> SqliteClient {
+        let url = match file {
+            Some(path) => format!("sqlite://{}", path.display()),
+            None => "sqlite://:memory:".to_string(),
+        };
+        SqliteClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn count(client: &SqliteClient, sql: &str) -> String {
+        client.execute_query(sql).await.unwrap()[1][0].clone()
+    }
+
+    /// `BEGIN … ROLLBACK` takes the rows back and `BEGIN … COMMIT` keeps them,
+    /// on a file and in memory: every statement of the session runs on the
+    /// same connection.
+    #[tokio::test]
+    async fn test_a_transaction_spans_statements() {
+        let path = temp_db("tx");
+        for file in [Some(path.as_path()), None] {
+            let client = session_client(file).await;
+            client
+                .execute_query("CREATE TABLE t (id INTEGER)")
+                .await
+                .unwrap();
+
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+            assert_eq!(count(&client, "SELECT count(*) FROM t").await, "1");
+            client.execute_query("ROLLBACK").await.unwrap();
+            assert_eq!(
+                count(&client, "SELECT count(*) FROM t").await,
+                "0",
+                "{file:?}"
+            );
+
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .unwrap();
+            client.execute_query("COMMIT").await.unwrap();
+            assert_eq!(
+                count(&client, "SELECT count(*) FROM t").await,
+                "1",
+                "{file:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Temporary tables, `last_insert_rowid()` and a `PRAGMA` are per
+    /// connection: the next statement of the session sees them.
+    #[tokio::test]
+    async fn test_session_state_survives_between_statements() {
+        let client = session_client(None).await;
+        client
+            .execute_query("CREATE TEMP TABLE scratch (v TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO scratch VALUES ('x')")
+            .await
+            .unwrap();
+        assert_eq!(count(&client, "SELECT v FROM scratch").await, "x");
+
+        client
+            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO t (v) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        assert_eq!(count(&client, "SELECT last_insert_rowid()").await, "2");
+
+        client
+            .execute_query("PRAGMA foreign_keys = ON")
+            .await
+            .unwrap();
+        assert_eq!(count(&client, "PRAGMA foreign_keys").await, "1");
+    }
+
+    /// Metadata (completion, `\dt`, `\d`) while a transaction is open does not
+    /// wait on a lock or fail, and sees the transaction's own tables, in
+    /// memory and in a file.
+    #[tokio::test]
+    async fn test_metadata_while_a_transaction_is_open() {
+        let path = temp_db("meta");
+        for file in [Some(path.as_path()), None] {
+            let client = session_client(file).await;
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("CREATE TABLE inside_tx (id INTEGER)")
+                .await
+                .unwrap();
+            client
+                .execute_query("INSERT INTO inside_tx VALUES (1)")
+                .await
+                .unwrap();
+
+            let metadata = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let tables = client
+                    .get_metadata_provider()
+                    .get_tables(None)
+                    .await
+                    .unwrap();
+                let details = client
+                    .get_metadata_provider()
+                    .get_table_details("inside_tx", None)
+                    .await;
+                (tables, details)
+            })
+            .await
+            .expect("metadata must not wait on the transaction");
+            assert!(
+                metadata.0.iter().any(|t| t == "inside_tx"),
+                "{:?}",
+                metadata.0
+            );
+            assert!(metadata.1.is_ok());
+            client.execute_query("ROLLBACK").await.unwrap();
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A statement interrupted by the timeout inside a transaction says that
+    /// the transaction may be gone; the session stays usable.
+    #[tokio::test]
+    async fn test_a_timeout_inside_a_transaction_names_the_transaction() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let client = session_client(None).await;
+        client
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let result = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 INSERT INTO t SELECT n FROM r WHERE n < 0 OR n > 0",
+            )
+            .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let error = result.unwrap_err();
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        assert!(error.to_string().contains("open transaction"), "{error}");
+
+        // the connection answers, and the table (created before BEGIN) is there
+        assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
+        // once the transaction is closed the note disappears
+        let _ = client.execute_query("ROLLBACK").await;
+        client.execute_query("COMMIT").await.ok();
+    }
+
+    /// `--read-only` (`query_only`) still applies on the one connection.
+    #[tokio::test]
+    async fn test_read_only_session_still_refuses_writes() {
+        let path = temp_db("ro");
+        {
+            let writer = session_client(Some(&path)).await;
+            writer
+                .execute_query("CREATE TABLE t (id INTEGER)")
+                .await
+                .unwrap();
+        }
+        let mut info = ConnectionInfo::parse_url(&format!("sqlite://{}", path.display())).unwrap();
+        info.options.insert(
+            dbcrust_core::options::OPT_HARDEN_READ_ONLY.to_string(),
+            "1".to_string(),
         );
+        let client = SqliteClient::new(info).await.unwrap();
+        assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
+        assert!(
+            client
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .is_err()
+        );
+        assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
     }
 
     /// `sqlite://:memory:` is SQLite's in-memory database: data written by one

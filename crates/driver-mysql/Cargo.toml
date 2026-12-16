@@ -20,6 +20,7 @@ hex = { workspace = true, features = ["std"] }
 percent-encoding = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 sqlx = { workspace = true, features = ["mysql", "runtime-tokio-rustls", "chrono", "json", "uuid", "rust_decimal"] }
+tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

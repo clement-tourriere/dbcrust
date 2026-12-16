@@ -564,7 +564,9 @@ fn configured_timeout_seconds() -> f64 {
 #[cfg(feature = "python")]
 fn auto_commit_refused() -> PyErr {
     DbcrustArgumentError::new_err(
-        "auto_commit=False is not supported: DBCrust commits every statement as it runs",
+        "auto_commit=False is not supported: DBCrust commits every statement as it runs. \
+To group statements, send BEGIN and COMMIT (or ROLLBACK) as statements in the same \
+session",
     )
 }
 
@@ -1564,6 +1566,41 @@ mod cursor_tests {
         let url = format!("sqlite://{}", path.display());
         let connection = PyConnection::new(&url, timeout, None).expect("connect");
         (dir, connection)
+    }
+
+    /// One connection is one session: `BEGIN … ROLLBACK` and `BEGIN … COMMIT`
+    /// sent as statements really group them, and a temp table survives.
+    #[test]
+    fn a_connection_is_one_session_with_real_transactions() {
+        let (_dir, connection) = connect_file("session.db", None);
+        connection
+            .execute_immediate("CREATE TABLE t (id INTEGER)")
+            .unwrap();
+        connection.execute_immediate("BEGIN").unwrap();
+        connection
+            .execute_immediate("INSERT INTO t VALUES (1)")
+            .unwrap();
+        connection.execute_immediate("ROLLBACK").unwrap();
+        assert_eq!(
+            connection
+                .execute_immediate("SELECT count(*) AS n FROM t")
+                .unwrap()
+                .row_count,
+            1
+        );
+        let mut cursor = connection.cursor().unwrap();
+        cursor.execute("SELECT count(*) AS n FROM t").unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row_get(&row, "n").unwrap().as_deref(), Some("0"));
+
+        connection.execute_immediate("BEGIN").unwrap();
+        connection
+            .execute_immediate("INSERT INTO t VALUES (2)")
+            .unwrap();
+        connection.execute_immediate("COMMIT").unwrap();
+        cursor.execute("SELECT count(*) AS n FROM t").unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row_get(&row, "n").unwrap().as_deref(), Some("1"));
     }
 
     /// `auto_commit=False` is an error (constructor and setter), never a

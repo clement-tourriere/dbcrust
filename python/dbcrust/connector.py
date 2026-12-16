@@ -218,13 +218,16 @@ class Connection:
 
         Raises instead of silently doing nothing — callers invoking
         rollback() expect their writes to be undone, and pretending to
-        comply would corrupt data. Use your framework's transaction
-        management (e.g. django.db.transaction.atomic) for atomicity.
+        comply would corrupt data. To group statements, send ``BEGIN`` and
+        then ``COMMIT`` or ``ROLLBACK`` as statements on this connection (it
+        is one session), or use your framework's transaction management
+        (e.g. django.db.transaction.atomic).
         """
         raise DbcrustNotSupportedError(
-            "DBCrust connections are autocommit-only; rollback cannot undo "
-            "already-committed statements. Use django.db.transaction.atomic "
-            "(or your framework's equivalent) for transactional behavior."
+            "rollback() cannot undo already-committed statements: connections "
+            "commit every statement as it runs. Send BEGIN and then COMMIT or "
+            "ROLLBACK as statements on this connection to group them, or use "
+            "django.db.transaction.atomic (or your framework's equivalent)."
         )
 
     def close(self):

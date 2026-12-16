@@ -30,15 +30,22 @@ fn db_err(error: sqlx::Error) -> DatabaseError {
 /// MySQL error 3024 (`ER_QUERY_TIMEOUT`, `max_execution_time`) and MariaDB's
 /// 1969 (`ER_STATEMENT_TIMEOUT`, `max_statement_time`): the server stopped the
 /// statement at its time limit.
-const SERVER_TIMEOUT_CODES: [&str; 2] = ["3024", "1969"];
+const SERVER_TIMEOUT_CODES: [u16; 2] = [3024, 1969];
+
+/// The server's error number: the real one from MySQL's error packet, else a
+/// numeric `code()` (what a driver that has no packet reports).
+fn server_error_number(db: &dyn sqlx::error::DatabaseError) -> Option<u16> {
+    db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .map(|mysql| mysql.number())
+        .or_else(|| db.code().and_then(|code| code.parse().ok()))
+}
 
 /// A statement error: the server's time limit firing is a timeout, anything
-/// else the engine's own error.
+/// else the engine's own error. (The error *number* identifies it: the
+/// SQLSTATE of 3024 is the generic `HY000`.)
 fn statement_err(error: sqlx::Error) -> DatabaseError {
     if let sqlx::Error::Database(db) = &error
-        && db
-            .code()
-            .is_some_and(|code| SERVER_TIMEOUT_CODES.contains(&code.as_ref()))
+        && server_error_number(db.as_ref()).is_some_and(|n| SERVER_TIMEOUT_CODES.contains(&n))
     {
         return DatabaseError::Timeout(format!(
             "query timed out after {}s and was stopped by the server",
@@ -47,6 +54,106 @@ fn statement_err(error: sqlx::Error) -> DatabaseError {
     }
     db_err(error)
 }
+
+/// MySQL error 1295 (`ER_UNSUPPORTED_PS`): the statement cannot go through the
+/// prepared-statement protocol (`BEGIN`, `LOCK TABLES`, `KILL`, …). It is
+/// refused before anything runs, so the same text can be sent as a plain query.
+fn is_unsupported_in_prepared_protocol(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(db) if server_error_number(db.as_ref()) == Some(1295)
+    )
+}
+
+/// `fetch_all` over the prepared protocol, and over the text protocol for a
+/// statement the prepared one refuses.
+async fn fetch_all_any_protocol(pool: &MySqlPool, sql: &str) -> Result<Vec<MySqlRow>, sqlx::Error> {
+    match sqlx::query(sql).fetch_all(pool).await {
+        Err(error) if is_unsupported_in_prepared_protocol(&error) => {
+            sqlx::raw_sql(sql).fetch_all(pool).await
+        }
+        other => other,
+    }
+}
+
+/// Which server-side statement time limit this server has, learned the first
+/// time one is set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerLimit {
+    Unknown,
+    /// MySQL: `max_execution_time` in milliseconds, SELECT only
+    MySql,
+    /// MariaDB: `max_statement_time` in seconds
+    MariaDb,
+    /// Neither accepted the setting: the client limit is the limit
+    None,
+}
+
+/// The one connection of a session, as the pool sees it: how many have been
+/// opened (a new one means the old one is gone and with it the session's
+/// transaction, variables and temporary tables) and the server's id of the
+/// current one (what `KILL QUERY` needs).
+#[derive(Default)]
+struct SessionState {
+    generation: std::sync::atomic::AtomicU64,
+    connection_id: std::sync::atomic::AtomicU64,
+}
+
+/// Armed while a statement runs: dropped before it finished, the future was
+/// cancelled (client timeout, Ctrl-C) with the statement still running on the
+/// server. It then asks the server, from a second connection, to stop that
+/// statement, so the session's next statement does not queue behind it.
+struct StatementGuard {
+    options: Option<sqlx::mysql::MySqlConnectOptions>,
+    state: std::sync::Arc<SessionState>,
+}
+
+impl StatementGuard {
+    fn finish(mut self) {
+        self.options = None;
+    }
+}
+
+impl Drop for StatementGuard {
+    fn drop(&mut self) {
+        let Some(options) = self.options.take() else {
+            return;
+        };
+        let id = self
+            .state
+            .connection_id
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if id == 0 {
+            return;
+        }
+        handle.spawn(async move {
+            use sqlx::{ConnectOptions, Connection, Executor};
+            let kill = async {
+                let mut side = options.connect().await?;
+                side.execute(&*format!("KILL QUERY {id}")).await?;
+                side.close().await
+            };
+            if let Err(error) = kill.await {
+                debug!("[MySqlClient] KILL QUERY {id} failed: {error}");
+            }
+        });
+    }
+}
+
+/// A statement the server's time limit applies to on every flavour: a
+/// `SELECT` (MySQL's `max_execution_time` covers nothing else).
+fn is_server_limited_statement(sql: &str) -> bool {
+    dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql)
+        .first()
+        .is_some_and(|word| word == "select" || word == "with")
+}
+
+/// What the user is told when the session's connection had to be replaced
+/// with a transaction open.
+const LOST_TRANSACTION: &str = "the connection was replaced (a statement was interrupted or the server closed it), so the open transaction was rolled back and session settings were lost; the statement was not run. Start again with BEGIN";
 
 /// MySQL metadata provider implementation
 pub struct MySqlMetadataProvider {
@@ -609,6 +716,18 @@ pub struct MySqlClient {
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: MySqlMetadataProvider,
+    /// How to open another connection to the same server (for `KILL QUERY`)
+    connect_options: sqlx::mysql::MySqlConnectOptions,
+    session: std::sync::Arc<SessionState>,
+    /// The generation of the connection the last statement ran on
+    seen_generation: std::sync::atomic::AtomicU64,
+    /// A `BEGIN`/`START TRANSACTION` was sent and no `COMMIT`/`ROLLBACK` since
+    in_transaction: std::sync::atomic::AtomicBool,
+    server_limit: std::sync::Mutex<ServerLimit>,
+    /// The limit the session currently carries, in seconds (0 = none)
+    session_limit_secs: std::sync::atomic::AtomicU64,
+    /// The database `USE` last selected, which a replacement connection re-selects
+    selected_database: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 impl MySqlClient {
@@ -673,21 +792,38 @@ impl MySqlClient {
             sanitize_connection_url(&database_url)
         );
 
-        // Configure connection pool with MySQL-specific optimizations
+        // The pool is the session: ONE connection, never retired. A
+        // transaction, `SET @x`, a temporary table or `USE` lives on a
+        // connection, so every statement and every metadata query runs on the
+        // same one (callers queue). A replacement is detected through
+        // `SessionState::generation`.
+        let session = std::sync::Arc::new(SessionState::default());
+        let selected_database = std::sync::Arc::new(std::sync::Mutex::new(database.clone()));
         let mut pool_options = MySqlPoolOptions::new()
-            .max_connections(10) // Same as PostgreSQL for consistency
+            .max_connections(1)
             .min_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .idle_timeout(std::time::Duration::from_secs(600)); // Keep connections alive longer
+            .acquire_timeout(std::time::Duration::from_secs(3600))
+            .idle_timeout(None)
+            .max_lifetime(None);
 
-        // Per-connection hardening (credential broker / --read-only): runs
-        // on EVERY pooled connection, unlike a one-off post-connect SET
+        // Per-connection setup, on EVERY connection the pool opens (the first
+        // and any replacement): optimizations, hardening (credential broker /
+        // --read-only), the broker's time limit, the database `USE` selected
         let read_only = connection_read_only(&connection_info.options);
         let timeout_secs = connection_timeout_secs(&connection_info.options);
-        if read_only || timeout_secs.is_some() {
+        {
+            let session = session.clone();
+            let selected = selected_database.clone();
+            let initial_database = database.clone();
             pool_options = pool_options.after_connect(move |conn, _meta| {
+                let session = session.clone();
+                let selected = selected.clone();
+                let initial_database = initial_database.clone();
                 Box::pin(async move {
                     use sqlx::Executor;
+                    conn.execute("SET SESSION sql_mode = 'TRADITIONAL'").await?;
+                    // The query cache may be disabled or gone: best effort
+                    let _ = conn.execute("SET SESSION query_cache_type = ON").await;
                     if read_only {
                         conn.execute("SET SESSION TRANSACTION READ ONLY").await?;
                     }
@@ -704,46 +840,116 @@ impl MySqlClient {
                             .execute(&*format!("SET SESSION max_statement_time = {secs}"))
                             .await;
                     }
+                    let wanted = selected
+                        .lock()
+                        .map(|name| name.clone())
+                        .unwrap_or_else(|_| initial_database.clone());
+                    if wanted != initial_database {
+                        conn.execute(&*format!("USE `{}`", wanted.replace('`', "``")))
+                            .await?;
+                    }
+                    let id: (u64,) = sqlx::query_as("SELECT CONNECTION_ID()")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    session
+                        .connection_id
+                        .store(id.0, std::sync::atomic::Ordering::Relaxed);
+                    session
+                        .generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 })
             });
         }
+        let connect_options = {
+            use std::str::FromStr;
+            sqlx::mysql::MySqlConnectOptions::from_str(&database_url)
+                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
+        };
         let pool = pool_options
-            .connect(&database_url)
+            .connect_with(connect_options.clone())
             .await
             .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
 
-        // Apply MySQL-specific optimizations
-        Self::apply_mysql_optimizations(&pool).await?;
-
         let metadata_provider = MySqlMetadataProvider::new(pool.clone());
 
+        let seen_generation = std::sync::atomic::AtomicU64::new(
+            session
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         Ok(Self {
             pool,
             connection_info,
             current_database: database,
             metadata_provider,
+            connect_options,
+            session,
+            seen_generation,
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
+            server_limit: std::sync::Mutex::new(ServerLimit::Unknown),
+            session_limit_secs: std::sync::atomic::AtomicU64::new(0),
+            selected_database,
         })
     }
 
-    /// Apply MySQL-specific performance optimizations
-    async fn apply_mysql_optimizations(pool: &MySqlPool) -> Result<(), DatabaseError> {
-        debug!("[MySqlClient] Applying MySQL optimizations");
-
-        // Set session-level optimizations for better performance
-        sqlx::query("SET SESSION sql_mode = 'TRADITIONAL'")
-            .execute(pool)
-            .await
-            .map_err(db_err)?;
-
-        // Enable better query cache behavior
-        sqlx::query("SET SESSION query_cache_type = ON")
-            .execute(pool)
-            .await
-            .ok(); // Ignore errors as query cache might be disabled
-
-        debug!("[MySqlClient] MySQL optimizations applied successfully");
+    /// Refuse the statement when the session's connection was replaced under an
+    /// open transaction: running it would silently autocommit.
+    fn check_session_continuity(&self) -> Result<(), DatabaseError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = self.session.generation.load(Relaxed);
+        let before = self.seen_generation.swap(now, Relaxed);
+        if now != before && self.in_transaction.swap(false, Relaxed) {
+            return Err(DatabaseError::QueryError(LOST_TRANSACTION.to_string()));
+        }
         Ok(())
+    }
+
+    /// Set the server-side time limit for the SELECT about to run to the
+    /// process-wide query timeout (`--timeout`), once per change. The server
+    /// then stops the statement itself (error 3024/1969, a timeout) instead of
+    /// the client giving up on one that keeps running. A server that accepts
+    /// neither variable keeps the client-side limit only, silently. A
+    /// broker-set limit (per-connection hardening) is left alone.
+    async fn arm_server_limit(&self, sql: &str) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if connection_timeout_secs(&self.connection_info.options).is_some()
+            || !is_server_limited_statement(sql)
+        {
+            return;
+        }
+        let wanted = dbcrust_core::database::query_timeout().map_or(0, |limit| limit.as_secs());
+        let Ok(mut flavour) = self.server_limit.lock().map(|guard| *guard) else {
+            return;
+        };
+        if flavour == ServerLimit::None
+            || self.session_limit_secs.load(Relaxed) == wanted
+            || (wanted == 0 && flavour == ServerLimit::Unknown)
+        {
+            return;
+        }
+        let try_set = |variable: &'static str, value: u64| {
+            let statement = format!("SET SESSION {variable} = {value}");
+            let pool = self.pool.clone();
+            async move { sqlx::raw_sql(&statement).execute(&pool).await.is_ok() }
+        };
+        if matches!(flavour, ServerLimit::Unknown | ServerLimit::MySql)
+            && try_set("max_execution_time", wanted.saturating_mul(1000)).await
+        {
+            flavour = ServerLimit::MySql;
+        } else if matches!(flavour, ServerLimit::Unknown | ServerLimit::MariaDb)
+            && try_set("max_statement_time", wanted).await
+        {
+            flavour = ServerLimit::MariaDb;
+        } else {
+            flavour = ServerLimit::None;
+        }
+        if let Ok(mut guard) = self.server_limit.lock() {
+            *guard = flavour;
+        }
+        if flavour != ServerLimit::None {
+            self.session_limit_secs.store(wanted, Relaxed);
+        }
     }
 
     /// Format JSON EXPLAIN output into a readable format
@@ -1021,10 +1227,21 @@ impl MySqlClient {
         debug!("[MySqlClient::execute_query] Executing query");
 
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
-        let rows = sqlx::query(&sql)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(statement_err)?;
+        self.check_session_continuity()?;
+        self.arm_server_limit(&sql).await;
+        // Cancelled mid-statement (the client's own timeout, Ctrl-C): the guard
+        // asks the server to stop it
+        let guard = StatementGuard {
+            options: Some(self.connect_options.clone()),
+            state: self.session.clone(),
+        };
+        let fetched = fetch_all_any_protocol(&self.pool, &sql).await;
+        guard.finish();
+        let rows = fetched.map_err(statement_err)?;
+        if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(&sql) {
+            self.in_transaction
+                .store(open, std::sync::atomic::Ordering::Relaxed);
+        }
 
         if rows.is_empty() {
             // No row: the columns of a SELECT still exist, a statement without
@@ -1081,10 +1298,20 @@ impl MySqlClient {
 
 #[async_trait]
 impl DatabaseClient for MySqlClient {
-    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
-        // No per-statement server limit is sent (yet): the limit asked for is
-        // the limit
-        std::time::Duration::ZERO
+    fn timeout_grace(&self, sql: &str) -> std::time::Duration {
+        // A SELECT carries the server's own time limit (see `arm_server_limit`):
+        // give the server's answer a moment to arrive before giving up. Anything
+        // else has no server limit, so the limit asked for is the limit.
+        let server_limited = is_server_limited_statement(sql)
+            && self
+                .server_limit
+                .lock()
+                .is_ok_and(|flavour| *flavour != ServerLimit::None);
+        if server_limited {
+            dbcrust_core::database::DEFAULT_TIMEOUT_GRACE
+        } else {
+            std::time::Duration::ZERO
+        }
     }
 
     fn null_display(&self) -> &'static str {
@@ -1273,12 +1500,16 @@ impl DatabaseClient for MySqlClient {
 
         // Execute USE statement to change database
         let use_query = format!("USE `{database}`");
-        sqlx::query(&use_query)
+        sqlx::raw_sql(&use_query)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
 
         self.current_database = database.to_string();
+        // a replacement connection selects it again
+        if let Ok(mut selected) = self.selected_database.lock() {
+            *selected = database.to_string();
+        }
 
         Ok(())
     }
@@ -1971,6 +2202,182 @@ mod tests {
 
     fn some(values: &[&str]) -> Vec<Option<String>> {
         values.iter().map(|v| Some(v.to_string())).collect()
+    }
+
+    #[test]
+    fn only_a_select_carries_the_server_time_limit() {
+        for (sql, expected) in [
+            ("SELECT 1", true),
+            ("  -- c\n with x as (select 1) select * from x", true),
+            ("INSERT INTO t VALUES (1)", false),
+            ("BEGIN", false),
+            ("SHOW TABLES", false),
+            ("", false),
+        ] {
+            assert_eq!(is_server_limited_statement(sql), expected, "{sql}");
+        }
+    }
+
+    async fn live_scalar(client: &MySqlClient, sql: &str) -> String {
+        client
+            .execute_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))[1][0]
+            .clone()
+    }
+
+    /// One session is one connection: a transaction spans statements
+    /// (`BEGIN` goes through the text protocol, the prepared one refuses it),
+    /// and temporary tables, `@variables` and `LAST_INSERT_ID()` stay.
+    #[tokio::test]
+    async fn live_a_transaction_and_session_state_span_statements() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        for sql in [
+            "DROP TABLE IF EXISTS v1b_tx",
+            "CREATE TABLE v1b_tx (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=InnoDB",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_tx (v) VALUES (1)")
+            .await
+            .unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_tx").await,
+            "1"
+        );
+        // metadata while the transaction is open neither waits nor fails
+        let tables = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get_metadata_provider().get_tables(None),
+        )
+        .await
+        .expect("metadata must not wait on the transaction")
+        .unwrap();
+        assert!(tables.iter().any(|t| t == "v1b_tx"), "{tables:?}");
+        client.execute_query("ROLLBACK").await.unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_tx").await,
+            "0"
+        );
+
+        client.execute_query("START TRANSACTION").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_tx (v) VALUES (2)")
+            .await
+            .unwrap();
+        client.execute_query("COMMIT").await.unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_tx").await,
+            "1"
+        );
+
+        client.execute_query("SET @v1b_var = 41").await.unwrap();
+        assert_eq!(live_scalar(&client, "SELECT @v1b_var + 1").await, "42");
+        client
+            .execute_query("CREATE TEMPORARY TABLE v1b_tmp (a INT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO v1b_tmp VALUES (7)")
+            .await
+            .unwrap();
+        assert_eq!(live_scalar(&client, "SELECT a FROM v1b_tmp").await, "7");
+        client
+            .execute_query("INSERT INTO v1b_tx (v) VALUES (3)")
+            .await
+            .unwrap();
+        // ids 1 and 2 were taken by the rolled-back and committed rows
+        assert_eq!(live_scalar(&client, "SELECT LAST_INSERT_ID()").await, "3");
+
+        client
+            .execute_query("DROP TEMPORARY TABLE v1b_tmp")
+            .await
+            .unwrap();
+        client.execute_query("DROP TABLE v1b_tx").await.unwrap();
+    }
+
+    /// A SELECT past `--timeout` inside a transaction is stopped by the server
+    /// (a timeout error), the session answers the next statement at once and
+    /// the transaction is still open.
+    #[tokio::test]
+    async fn live_a_timeout_inside_a_transaction_keeps_the_session() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        client
+            .execute_query("DROP TABLE IF EXISTS v1b_to")
+            .await
+            .unwrap();
+        client
+            .execute_query("CREATE TABLE v1b_to (id INT) ENGINE=InnoDB")
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_to VALUES (1)")
+            .await
+            .unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let started = std::time::Instant::now();
+        let slow = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            client.execute_query("SELECT SLEEP(8) FROM v1b_to"),
+        )
+        .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        // SLEEP() reports an interrupted sleep as 1, not an error, on MySQL: the
+        // server stopped it at its limit well before 8 s either way
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+        if let Ok(Err(error)) = &slow {
+            assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        }
+
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_to").await,
+            "1"
+        );
+        client.execute_query("ROLLBACK").await.unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_to").await,
+            "0"
+        );
+        client.execute_query("DROP TABLE v1b_to").await.unwrap();
+    }
+
+    /// A write cancelled by the client's own limit (no server limit covers it)
+    /// is killed on the server and the session is usable straight away.
+    #[tokio::test]
+    async fn live_a_cancelled_statement_is_killed_and_the_session_continues() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        let started = std::time::Instant::now();
+        // not a SELECT: the server's limit does not cover it, the future is dropped
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.execute_query("DO SLEEP(30)"),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the statement was still running");
+        assert_eq!(live_scalar(&client, "SELECT 5").await, "5");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

@@ -865,14 +865,31 @@ struct SessionState {
     /// this is still false, the previous future was dropped mid-protocol and
     /// the connection must be discarded.
     clean: bool,
+    /// A `BEGIN`/`START TRANSACTION`/`SAVEPOINT` was sent and no
+    /// `COMMIT`/`ROLLBACK` since (by the statement's words)
+    in_transaction: bool,
+    /// The connection was discarded with a transaction open: the next
+    /// statement is refused once, since running it on the new connection
+    /// would silently autocommit
+    lost_transaction: bool,
 }
 
 impl SessionState {
     fn discard(&mut self) {
         self.conn = None;
         self.backend_pid = None;
+        if self.in_transaction {
+            self.in_transaction = false;
+            self.lost_transaction = true;
+        }
     }
 }
+
+/// What the user is told when the session's connection was replaced with a
+/// transaction open.
+const LOST_TRANSACTION: &str = "the connection was replaced (a statement was interrupted or the \
+server closed it), so the open transaction was rolled back and session settings were lost; \
+the statement was not run. Start again with BEGIN";
 
 enum CancelReason {
     Interrupted,
@@ -996,6 +1013,8 @@ impl PostgreSQLClient {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         })
     }
@@ -1016,6 +1035,9 @@ impl PostgreSQLClient {
         if !session.clean {
             debug!("[PostgreSQLClient] Discarding dirty session connection");
             session.discard();
+        }
+        if std::mem::take(&mut session.lost_transaction) {
+            return Err(DatabaseError::QueryError(LOST_TRANSACTION.to_string()));
         }
 
         if session.conn.is_none() {
@@ -1102,16 +1124,25 @@ impl PostgreSQLClient {
         if cancel_expired {
             // conn is dropped here in unknown protocol state; the next
             // statement pins a fresh one
-            return Err(DatabaseError::QueryError(
-                "Query did not respond to cancellation; the session connection was discarded"
-                    .to_string(),
-            ));
+            let had_transaction = session.in_transaction;
+            session.discard();
+            return Err(DatabaseError::QueryError(format!(
+                "Query did not respond to cancellation; the session connection was discarded{}",
+                if had_transaction {
+                    " and its open transaction was rolled back"
+                } else {
+                    ""
+                }
+            )));
         }
 
         match result {
             Ok(rows) => {
                 session.clean = true;
                 session.conn = Some(conn);
+                if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(sql) {
+                    session.in_transaction = open;
+                }
                 Ok(rows)
             }
             Err(e) => {
@@ -2572,6 +2603,34 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
 mod tests {
     use super::*;
 
+    /// Discarding the pinned connection with a transaction open is remembered:
+    /// the next statement is refused once instead of silently autocommitting
+    /// on a fresh connection.
+    #[test]
+    fn discarding_the_session_in_a_transaction_is_remembered() {
+        let mut session = SessionState {
+            conn: None,
+            backend_pid: Some(7),
+            clean: true,
+            in_transaction: true,
+            lost_transaction: false,
+        };
+        session.discard();
+        assert!(session.lost_transaction && !session.in_transaction);
+        assert_eq!(session.backend_pid, None);
+
+        // no transaction, nothing lost
+        let mut idle = SessionState {
+            conn: None,
+            backend_pid: Some(8),
+            clean: true,
+            in_transaction: false,
+            lost_transaction: false,
+        };
+        idle.discard();
+        assert!(!idle.lost_transaction);
+    }
+
     /// `DatabaseError::SqlxError` used to render `SQLx error: <redacted text>`;
     /// the boxed `Driver` variant must keep that text byte for byte.
     #[test]
@@ -3235,6 +3294,8 @@ mod tests {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         };
 
@@ -3418,6 +3479,8 @@ mod tests {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         };
 
@@ -3502,6 +3565,8 @@ mod tests {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         };
 

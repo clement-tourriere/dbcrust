@@ -756,6 +756,50 @@ pub fn statement_may_return_rows(sql: &str) -> bool {
     ) || words.iter().any(|word| word == "returning")
 }
 
+/// What a statement does to the session's open transaction, judged by its
+/// words: `Some(true)` starts one (`BEGIN`, `START TRANSACTION`,
+/// `SAVEPOINT`), `Some(false)` ends it (`COMMIT`, `END`, a plain `ROLLBACK`),
+/// `None` leaves it alone (`ROLLBACK TO`, `RELEASE`, everything else). Only
+/// used to say "an open transaction may have been lost" after a statement
+/// was interrupted; never to decide what may run.
+pub fn transaction_effect(sql: &str) -> Option<bool> {
+    let words = words_outside_quotes_and_comments(sql);
+    match words.first()?.as_str() {
+        "begin" | "savepoint" => Some(true),
+        "start" => (words.get(1).map(String::as_str) == Some("transaction")).then_some(true),
+        "commit" | "end" => Some(false),
+        "rollback" => (!words
+            .iter()
+            .skip(1)
+            .any(|word| word == "to" || word == "savepoint"))
+        .then_some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod transaction_effect_tests {
+    use super::transaction_effect;
+
+    #[rstest::rstest]
+    #[case("BEGIN", Some(true))]
+    #[case("begin immediate transaction", Some(true))]
+    #[case("-- go\nSTART TRANSACTION READ ONLY", Some(true))]
+    #[case("SAVEPOINT sp1", Some(true))]
+    #[case("COMMIT", Some(false))]
+    #[case("end transaction", Some(false))]
+    #[case("ROLLBACK", Some(false))]
+    #[case("ROLLBACK TO SAVEPOINT sp1", None)]
+    #[case("ROLLBACK TO sp1", None)]
+    #[case("RELEASE sp1", None)]
+    #[case("START SLAVE", None)]
+    #[case("SELECT 'commit'", None)]
+    #[case("", None)]
+    fn what_a_statement_does_to_the_transaction(#[case] sql: &str, #[case] expected: Option<bool>) {
+        assert_eq!(transaction_effect(sql), expected, "{sql}");
+    }
+}
+
 #[cfg(test)]
 mod may_return_rows_tests {
     use super::statement_may_return_rows;

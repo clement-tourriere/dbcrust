@@ -2386,6 +2386,7 @@ dependencies = [
  "percent-encoding",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 
