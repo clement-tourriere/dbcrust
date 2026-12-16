@@ -81,7 +81,7 @@ jobs:
           CHANGELOG=$(awk "/^## v${VERSION}/{found=1; next} /^## v/{if(found) exit} found" CHANGELOG.md)
 
           {
-            echo "Fast Rust database workbench for the terminal: PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB, Elasticsearch, SQL over Parquet/CSV/JSON, optional AI, SSH/Vault, Python API, and Django ORM analysis."
+            echo "A database client for the terminal and the desktop, with a broker that lets AI agents query your databases without ever receiving the passwords."
             echo ""
             echo "Docs: https://clement-tourriere.github.io/dbcrust/"
             echo ""
@@ -101,13 +101,13 @@ jobs:
             echo "### Standalone CLI"
             echo '```bash'
             echo "curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh"
-            echo "dbc postgres://user:pass@localhost/mydb"
+            echo "dbc postgres://alice@localhost/shop"
             echo '```'
             echo ""
             echo "### Python/PyPI"
             echo '```bash'
             echo "# Quick run (no installation needed)"
-            echo "uvx dbcrust postgresql://user:pass@localhost/mydb"
+            echo "uvx dbcrust postgres://alice@localhost/shop"
             echo ""
             echo "# Install globally"
             echo "uv tool install dbcrust"
