@@ -102,6 +102,10 @@ pub struct RunOverrides {
     pub one_shot: bool,
 }
 
+/// Exit code of a one-shot run whose statement ran past `--timeout`: the one
+/// `timeout(1)` and `dbcrust-agent` use.
+const EXIT_TIMEOUT: i32 = 124;
+
 /// Outcome of one pure-SQL batch in one-shot mode.
 #[derive(Debug, PartialEq, Eq)]
 enum SqlBatchOutcome {
@@ -110,6 +114,9 @@ enum SqlBatchOutcome {
     Failed,
     /// A statement was blocked by `--read-only` (exit code 4).
     ReadOnlyViolation,
+    /// A statement ran past `--timeout` (exit code 124, error code `timeout`);
+    /// the rest of the batch was skipped.
+    Timeout,
     /// User-initiated stop (column-selection abort) — not an error.
     Aborted,
 }
@@ -134,6 +141,10 @@ pub struct CliCore {
     /// (see `build_schema_context`'s `cacheable` flag). Invalidated on DB switch.
     #[cfg(feature = "ai")]
     pub ai_schema_cache: Option<(String, String)>,
+    /// Test hook: when set, one-shot stdout/stderr lines are collected here
+    /// instead of printed, so tests can check the exact bytes a script emits.
+    #[cfg(test)]
+    captured: std::sync::Mutex<Option<CapturedOutput>>,
 }
 
 #[derive(Debug)]
@@ -265,8 +276,18 @@ impl Default for CliCore {
             agentic_conversation: crate::ai::conversation::AiConversation::new(ai_history_len),
             #[cfg(feature = "ai")]
             ai_schema_cache: None,
+            #[cfg(test)]
+            captured: std::sync::Mutex::new(None),
         }
     }
+}
+
+/// What a test run of the one-shot paths wrote, line by line.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedOutput {
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
 }
 
 /// Expand a leading `~` or `~user` to the matching home directory.
@@ -365,7 +386,76 @@ impl CliCore {
     /// (`{"error":{"code":…,"message":…}}`) when the output format is
     /// json/jsonl, plain text otherwise.
     fn emit_one_shot_error(&self, code: &str, message: &str) {
-        eprintln!("{}", self.one_shot_error_text(code, message));
+        self.emit_stderr(&self.one_shot_error_text(code, message));
+    }
+
+    /// One line (or block) on standard output, the way a result is printed.
+    fn emit_stdout(&self, text: &str) {
+        #[cfg(test)]
+        if let Some(captured) = self.captured.lock().unwrap().as_mut() {
+            captured.stdout.push(text.to_string());
+            return;
+        }
+        println!("{text}");
+    }
+
+    /// Informational text (a status sentence, a listing nobody can parse as
+    /// rows): standard output normally, standard error under `-o json|jsonl`
+    /// so stdout holds nothing but JSON there.
+    fn emit_info(&self, text: &str) {
+        match self.run_overrides.format {
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
+                self.emit_stderr(text)
+            }
+            _ => self.emit_stdout(text),
+        }
+    }
+
+    /// What a one-shot backslash command printed: data goes to standard
+    /// output, anything else (a status sentence) through [`Self::emit_info`].
+    /// Nothing at all is not a blank line under `-o json|jsonl`.
+    fn emit_command_output(&self, output: &str, is_data: bool) {
+        if output.is_empty()
+            && matches!(
+                self.run_overrides.format,
+                crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl
+            )
+        {
+            return;
+        }
+        if is_data {
+            self.emit_stdout(output);
+        } else {
+            self.emit_info(output);
+        }
+    }
+
+    /// Say on standard error that a connection failed, in words for a person:
+    /// the failure and the (sanitised) URL. Under `-o json|jsonl` stderr holds
+    /// the one JSON error of the failure, which carries the same message, and
+    /// nothing else, so nothing is printed here.
+    fn report_connection_failure(&self, headline: &str, url: &str) {
+        if matches!(
+            self.run_overrides.format,
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl
+        ) {
+            return;
+        }
+        self.emit_stderr(headline);
+        self.emit_stderr(&format!(
+            "Connection URL: {}",
+            crate::password_sanitizer::sanitize_connection_url(url)
+        ));
+    }
+
+    /// One line (or block) on standard error.
+    fn emit_stderr(&self, text: &str) {
+        #[cfg(test)]
+        if let Some(captured) = self.captured.lock().unwrap().as_mut() {
+            captured.stderr.push(text.to_string());
+            return;
+        }
+        eprintln!("{text}");
     }
 
     /// What [`Self::emit_one_shot_error`] prints: a `{"error": …}` object under
@@ -500,9 +590,15 @@ impl CliCore {
             && args.file.is_empty()
             && cli_core.can_handle_commands_without_connection(&args.command)
         {
-            cli_core
-                .handle_command_mode_standalone(&args.command)
-                .await?;
+            if let Err(e) = cli_core.handle_command_mode_standalone(&args.command).await {
+                // One-shot: the documented error object under -o json|jsonl
+                // and a non-zero exit, like every other failing command
+                if cli_core.run_overrides.one_shot {
+                    cli_core.emit_one_shot_error("command_error", &e.to_string());
+                    return Ok(1);
+                }
+                return Err(e);
+            }
             return Ok(0);
         }
 
@@ -527,6 +623,7 @@ impl CliCore {
             // Handle -c/-f sources if provided (execute and exit)
             if !args.one_shot_sources().is_empty() {
                 let exit_code = cli_core.handle_command_mode(&args).await?;
+                cli_core.finish_one_shot().await;
                 return Ok(exit_code);
             }
 
@@ -536,6 +633,7 @@ impl CliCore {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut script)
                     .map_err(|e| CliError::CommandError(format!("Failed to read stdin: {e}")))?;
                 let exit_code = cli_core.run_sql_script(&script).await?;
+                cli_core.finish_one_shot().await;
                 return Ok(exit_code);
             }
 
@@ -544,9 +642,13 @@ impl CliCore {
         } else {
             // No connection URL provided
             if !args.one_shot_sources().is_empty() {
-                return Err(CliError::ArgumentError(
-                    "Database connection required for SQL commands. Use backslash commands like \\h for help without connection.".to_string()
-                ));
+                let message = "Database connection required for SQL commands. Use backslash commands like \\h for help without connection.";
+                // One-shot: the documented usage error (JSON under -o json|jsonl)
+                if cli_core.run_overrides.one_shot {
+                    cli_core.emit_one_shot_error("usage_error", message);
+                    return Ok(2);
+                }
+                return Err(CliError::ArgumentError(message.to_string()));
             }
 
             // No URL and nothing to execute: print help instead of opening an
@@ -600,25 +702,27 @@ impl CliCore {
 
             match command_trimmed {
                 "\\h" | "\\help" | "\\?" => {
-                    println!("{}", Self::get_categorized_help());
+                    self.emit_info(&Self::get_categorized_help());
                 }
                 "\\s" => {
                     // List saved sessions
                     let sessions = self.config.list_sessions();
                     if sessions.is_empty() {
-                        println!("No saved sessions found. Use \\ss <name> to save a session.");
+                        self.emit_info(
+                            "No saved sessions found. Use \\ss <name> to save a session.",
+                        );
                     } else {
-                        println!("Saved sessions:");
+                        let mut lines = vec!["Saved sessions:".to_string()];
                         for (name, session) in sessions {
                             let db_type = session.database_type.display_name();
                             if session.database_type.is_file_based() {
                                 if let Some(ref file_path) = session.file_path {
-                                    println!("  {name} - {file_path} ({db_type})");
+                                    lines.push(format!("  {name} - {file_path} ({db_type})"));
                                 } else {
-                                    println!("  {name} - SQLite (no path)");
+                                    lines.push(format!("  {name} - SQLite (no path)"));
                                 }
                             } else {
-                                println!(
+                                lines.push(format!(
                                     "  {} - {}@{}:{}/{} ({})",
                                     name,
                                     session.user,
@@ -626,29 +730,31 @@ impl CliCore {
                                     session.port,
                                     session.dbname,
                                     db_type
-                                );
+                                ));
                             }
                         }
+                        self.emit_info(&lines.join("\n"));
                     }
                 }
                 "\\r" => {
                     // List recent connections
                     let recent = self.config.get_recent_connections();
                     if recent.is_empty() {
-                        println!("No recent connections found.");
+                        self.emit_info("No recent connections found.");
                     } else {
-                        println!("Recent connections:");
+                        let mut lines = vec!["Recent connections:".to_string()];
                         for (i, conn) in recent.iter().take(10).enumerate() {
                             let status = if conn.success { "✅" } else { "❌" };
                             let timestamp = conn.timestamp.format("%Y-%m-%d %H:%M");
-                            println!(
+                            lines.push(format!(
                                 "  {} {} {} - {}",
                                 i + 1,
                                 status,
                                 conn.display_name,
                                 timestamp
-                            );
+                            ));
                         }
+                        self.emit_info(&lines.join("\n"));
                     }
                 }
                 cmd if cmd.starts_with("\\config") => {
@@ -665,6 +771,40 @@ impl CliCore {
         Ok(())
     }
 
+    /// The settings as rows when the run asked for `-o json|jsonl|csv`
+    /// (`key`, `value`), else `None`: the text listing is for people.
+    fn config_rows_text(&self, key: Option<&str>) -> Option<Result<String, String>> {
+        use crate::cli::OutputFormat;
+        let format = self.run_overrides.format;
+        if !matches!(
+            format,
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv
+        ) {
+            return None;
+        }
+        Some(
+            crate::config_editor::listing_rows(&self.config, key).map(|rows| {
+                crate::format::render_query_results(
+                    &rows,
+                    None,
+                    format,
+                    false,
+                    &crate::database::NullMask::default(),
+                )
+            }),
+        )
+    }
+
+    fn config_summary(&self) -> Result<String, String> {
+        self.config_rows_text(None)
+            .unwrap_or_else(|| Ok(crate::config_editor::render_summary(&self.config)))
+    }
+
+    fn config_value(&self, key: Option<&str>) -> Result<String, String> {
+        self.config_rows_text(key)
+            .unwrap_or_else(|| crate::config_editor::get_value(&self.config, key))
+    }
+
     /// Handle a `\config ...` string without a database connection
     /// (`dbcrust -c '\config ...'`). Command mode never opens the interactive
     /// menu — a bare `\config` falls back to the read-only summary.
@@ -672,12 +812,8 @@ impl CliCore {
         let command = CommandParser::parse(command_str)
             .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
         let result = match command {
-            Command::ConfigMenu | Command::ShowConfig => {
-                Ok(crate::config_editor::render_summary(&self.config))
-            }
-            Command::ConfigGet { key } => {
-                crate::config_editor::get_value(&self.config, key.as_deref())
-            }
+            Command::ConfigMenu | Command::ShowConfig => self.config_summary(),
+            Command::ConfigGet { key } => self.config_value(key.as_deref()),
             Command::ConfigSet { key, value } => {
                 crate::config_editor::set_value(&mut self.config, &key, &value)
             }
@@ -710,13 +846,11 @@ impl CliCore {
                 if crate::config_editor::can_run_interactive() {
                     crate::config_editor::run_menu(&mut self.config)
                 } else {
-                    Ok(crate::config_editor::render_summary(&self.config))
+                    self.config_summary()
                 }
             }
-            Some(ConfigAction::Show) => Ok(crate::config_editor::render_summary(&self.config)),
-            Some(ConfigAction::Get { key }) => {
-                crate::config_editor::get_value(&self.config, key.as_deref())
-            }
+            Some(ConfigAction::Show) => self.config_summary(),
+            Some(ConfigAction::Get { key }) => self.config_value(key.as_deref()),
             Some(ConfigAction::Set { key, value }) => {
                 crate::config_editor::set_value(&mut self.config, key, value)
             }
@@ -913,10 +1047,9 @@ impl CliCore {
                 // Check if this is an authentication error
                 if ambient_s3 || !Self::is_authentication_error(&error_msg) {
                     // Not an auth error, return the original error
-                    eprintln!("Failed to connect to database: {}", redact_error(&e));
-                    eprintln!(
-                        "Connection URL: {}",
-                        crate::password_sanitizer::sanitize_connection_url(original_url)
+                    self.report_connection_failure(
+                        &format!("Failed to connect to database: {}", redact_error(&e)),
+                        original_url,
                     );
                     return Err(CliError::ConnectionError(e.to_string()));
                 }
@@ -1091,13 +1224,12 @@ impl CliCore {
                 Ok((database, None))
             }
             Err(e) => {
-                eprintln!(
-                    "❌ Connection failed with provided password: {}",
-                    redact_error(&e)
-                );
-                eprintln!(
-                    "Connection URL: {}",
-                    crate::password_sanitizer::sanitize_connection_url(original_url)
+                self.report_connection_failure(
+                    &format!(
+                        "❌ Connection failed with provided password: {}",
+                        redact_error(&e)
+                    ),
+                    original_url,
                 );
                 Err(CliError::ConnectionError(format!(
                     "Authentication failed: {e}"
@@ -1606,10 +1738,9 @@ impl CliCore {
                 )
                 .await
                 .map_err(|e| {
-                    eprintln!("Failed to connect to database: {}", redact_error(&e));
-                    eprintln!(
-                        "Connection URL: {}",
-                        crate::password_sanitizer::sanitize_connection_url(&full_url_str)
+                    self.report_connection_failure(
+                        &format!("Failed to connect to database: {}", redact_error(&e)),
+                        &full_url_str,
                     );
                     CliError::ConnectionError(e.to_string())
                 })?
@@ -1669,6 +1800,14 @@ impl CliCore {
         }
     }
 
+    /// The one-shot run is over: an engine that sent `KILL QUERY` for a
+    /// cancelled statement waits for it before the process exits.
+    async fn finish_one_shot(&mut self) {
+        if let Some(database) = self.database.as_mut() {
+            database.close_client().await;
+        }
+    }
+
     /// Handle -c/-f command mode (execute sources in command-line order and
     /// exit). Returns the process exit code: non-zero when any command
     /// failed, so scripts chaining `dbcrust ... -c "..." && next-step` can
@@ -1676,77 +1815,90 @@ impl CliCore {
     async fn handle_command_mode(&mut self, args: &Args) -> Result<i32, CliError> {
         let mut exit_code = 0;
         'sources: for source in args.one_shot_sources() {
-            match source {
+            // The run stops at the first failure (with exactly one error
+            // object, whichever source failed): a later -c/-f must not run
+            // after an earlier one failed, on a session that may be in doubt
+            let code = match source {
                 crate::cli::OneShotSource::Command(command) => {
                     let command_trimmed = command.trim();
 
                     if command_trimmed.starts_with('\\') {
                         // Handle backslash commands
                         match self.execute_backslash_command(command_trimmed).await? {
-                            CommandModeOutcome::Success => {}
-                            CommandModeOutcome::Failed => exit_code = exit_code.max(1),
+                            CommandModeOutcome::Success => 0,
+                            CommandModeOutcome::Failed => 1,
+                            CommandModeOutcome::Timeout => EXIT_TIMEOUT,
+                            CommandModeOutcome::ReadOnlyViolation => 4,
                             // \q is a clean stop, not an error
                             CommandModeOutcome::Exit => break 'sources,
                             // A failed `\s <name>`: exit code 3 (connection),
                             // nothing may run on the wrong database
-                            CommandModeOutcome::Stop => {
-                                exit_code = exit_code.max(3);
-                                break 'sources;
-                            }
+                            CommandModeOutcome::Stop => 3,
                         }
                     } else if let Some((name, query_args)) =
                         self.resolve_named_query_for_command_mode(command_trimmed)
                     {
                         // Execute named query
-                        if self
+                        match self
                             .execute_named_query_command_mode(name, query_args)
                             .await?
-                            == CommandModeOutcome::Failed
                         {
-                            exit_code = exit_code.max(1);
+                            CommandModeOutcome::Success => 0,
+                            CommandModeOutcome::Failed => 1,
+                            CommandModeOutcome::Timeout => EXIT_TIMEOUT,
+                            CommandModeOutcome::ReadOnlyViolation => 4,
+                            CommandModeOutcome::Exit => break 'sources,
+                            CommandModeOutcome::Stop => 3,
                         }
                     } else {
-                        match self.execute_sql_batch(command_trimmed).await? {
-                            SqlBatchOutcome::Completed => {}
-                            SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
-                            SqlBatchOutcome::ReadOnlyViolation => {
-                                exit_code = 4;
-                                break 'sources;
-                            }
-                            // User-initiated abort: stop without an error
-                            SqlBatchOutcome::Aborted => break 'sources,
+                        match self.sql_source_code(command_trimmed).await? {
+                            Some(code) => code,
+                            None => break 'sources,
                         }
                     }
                 }
                 crate::cli::OneShotSource::File(path) => match std::fs::read_to_string(&path) {
-                    Ok(script) => match self.execute_sql_batch(&script).await? {
-                        SqlBatchOutcome::Completed => {}
-                        SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
-                        SqlBatchOutcome::ReadOnlyViolation => {
-                            exit_code = 4;
-                            break 'sources;
-                        }
-                        SqlBatchOutcome::Aborted => break 'sources,
+                    Ok(script) => match self.sql_source_code(&script).await? {
+                        Some(code) => code,
+                        None => break 'sources,
                     },
                     Err(e) => {
                         self.emit_one_shot_error(
                             "file_error",
                             &format!("Error reading SQL file '{path}': {e}"),
                         );
-                        exit_code = exit_code.max(1);
-                        break 'sources;
+                        1
                     }
                 },
+            };
+            if code != 0 {
+                exit_code = code;
+                break 'sources;
             }
         }
 
         Ok(exit_code)
     }
 
+    /// Run a SQL source (`-c` text or a `-f` file) and say how it ended as an
+    /// exit code; `None` is a user-initiated abort (`Column selection aborted`),
+    /// which stops the run without an error.
+    async fn sql_source_code(&mut self, sql: &str) -> Result<Option<i32>, CliError> {
+        Ok(Some(match self.execute_sql_batch(sql).await? {
+            SqlBatchOutcome::Completed => 0,
+            SqlBatchOutcome::Failed => 1,
+            SqlBatchOutcome::Timeout => EXIT_TIMEOUT,
+            SqlBatchOutcome::ReadOnlyViolation => 4,
+            // user-initiated: stop the run, without an error
+            SqlBatchOutcome::Aborted => return Ok(None),
+        }))
+    }
+
     /// Execute a piped-stdin script (psql-style `dbcrust <url> < file.sql`).
     async fn run_sql_script(&mut self, script: &str) -> Result<i32, CliError> {
         match self.execute_sql_batch(script).await? {
             SqlBatchOutcome::Failed => Ok(1),
+            SqlBatchOutcome::Timeout => Ok(EXIT_TIMEOUT),
             SqlBatchOutcome::ReadOnlyViolation => Ok(4),
             SqlBatchOutcome::Completed | SqlBatchOutcome::Aborted => Ok(0),
         }
@@ -1789,7 +1941,10 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements(sql)
+            crate::sql_buffer::split_statements_for(
+                sql,
+                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
+            )
         } else {
             vec![sql.to_string()]
         };
@@ -1808,13 +1963,27 @@ impl CliCore {
                         // One-shot output is printed plain: the pager must
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
-                        let output = crate::format::render_query_results(
+                        let format = database.output_format();
+                        let rendered = crate::format::render_query_results_checked(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
-                            database.output_format(),
+                            format,
                             database.is_expanded_display(),
+                            &results_with_info.nulls,
+                            results_with_info.more_rows,
                         );
-                        println!("{output}");
+                        self.emit_stdout(&rendered.text);
+                        // csv has no `truncated`: say it on standard error
+                        if rendered.cut && format == crate::cli::OutputFormat::Csv {
+                            self.emit_stderr(crate::format::CSV_CUT_WARNING);
+                        }
+                    } else if let Some(output) = crate::format::render_empty_result(
+                        database.output_format(),
+                        &results_with_info.empty_columns,
+                        crate::sql_buffer::statement_may_return_rows(statement),
+                    ) {
+                        // A result set with no row still has its columns
+                        self.emit_stdout(&output);
                     }
                 }
                 Err(e) => {
@@ -1826,6 +1995,17 @@ impl CliCore {
                     if crate::safety::is_read_only_violation_message(&message) {
                         self.emit_one_shot_error("read_only_violation", &message);
                         return Ok(SqlBatchOutcome::ReadOnlyViolation);
+                    }
+                    // A statement that ran past --timeout is its own outcome: the
+                    // `timeout` error code and exit 124, whatever the engine
+                    if let Some(crate::database::DatabaseError::Timeout(_)) =
+                        e.downcast_ref::<crate::database::DatabaseError>()
+                    {
+                        self.emit_one_shot_error(
+                            "timeout",
+                            &format!("Error executing query: {message}"),
+                        );
+                        return Ok(SqlBatchOutcome::Timeout);
                     }
                     self.emit_one_shot_error(
                         "query_error",
@@ -1892,22 +2072,36 @@ impl CliCore {
         {
             Ok(CommandResult::Output(output)) => {
                 // Plain print: no pager in one-shot mode
-                println!("{output}");
+                self.emit_command_output(&output, true);
                 CommandModeOutcome::Success
             }
             Ok(CommandResult::Error(error)) => {
-                eprintln!("Named query error: {error}");
+                self.emit_one_shot_error("command_error", &format!("Named query error: {error}"));
                 CommandModeOutcome::Failed
             }
+            Ok(CommandResult::Timeout(error)) => {
+                self.emit_one_shot_error("timeout", &error);
+                CommandModeOutcome::Timeout
+            }
+            Ok(CommandResult::ReadOnlyViolation(error)) => {
+                self.emit_one_shot_error("read_only_violation", &error);
+                CommandModeOutcome::ReadOnlyViolation
+            }
             Err(e) => {
-                eprintln!("Error executing named query: {e}");
+                self.emit_one_shot_error(
+                    "command_error",
+                    &format!("Error executing named query: {e}"),
+                );
                 CommandModeOutcome::Failed
             }
             Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
             Ok(CommandResult::Continue) => CommandModeOutcome::Success,
             // A named query never switches connection
             Ok(CommandResult::ConnectSession(_)) => {
-                eprintln!("Named query error: unexpected session switch");
+                self.emit_one_shot_error(
+                    "command_error",
+                    "Named query error: unexpected session switch",
+                );
                 CommandModeOutcome::Failed
             }
         };
@@ -2017,9 +2211,16 @@ impl CliCore {
         &mut self,
         command_str: &str,
     ) -> Result<CommandModeOutcome, CliError> {
-        // Parse string command into typed Command enum
-        let command = CommandParser::parse(command_str)
-            .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
+        // Parse string command into typed Command enum. A command that does
+        // not parse is a failed command like any other: the error object under
+        // -o json|jsonl, exit 1, and stdout untouched.
+        let command = match CommandParser::parse(command_str) {
+            Ok(command) => command,
+            Err(e) => {
+                self.emit_one_shot_error("command_error", &format!("Command parsing failed: {e}"));
+                return Ok(CommandModeOutcome::Failed);
+            }
+        };
 
         // Command mode (-c) must never open the interactive menu: a bare
         // \config falls back to the read-only summary.
@@ -2030,6 +2231,7 @@ impl CliCore {
         };
 
         let is_session_switch = matches!(command, Command::ConnectSession { .. });
+        let prints_data = command.prints_data();
 
         let database = self
             .database
@@ -2070,8 +2272,16 @@ impl CliCore {
             Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
             Ok(CommandResult::Continue) => CommandModeOutcome::Success,
             Ok(CommandResult::Output(output)) => {
-                println!("{output}");
+                self.emit_command_output(&output, prints_data);
                 CommandModeOutcome::Success
+            }
+            Ok(CommandResult::Timeout(error)) => {
+                self.emit_one_shot_error("timeout", &error);
+                CommandModeOutcome::Timeout
+            }
+            Ok(CommandResult::ReadOnlyViolation(error)) => {
+                self.emit_one_shot_error("read_only_violation", &error);
+                CommandModeOutcome::ReadOnlyViolation
             }
             Ok(CommandResult::Error(error)) => {
                 // A switch that did not happen (unknown session) must stop the
@@ -2082,7 +2292,7 @@ impl CliCore {
                     self.emit_one_shot_error("connection_error", &error);
                     CommandModeOutcome::Stop
                 } else {
-                    eprintln!("Command error: {error}");
+                    self.emit_one_shot_error("command_error", &error);
                     CommandModeOutcome::Failed
                 }
             }
@@ -2113,7 +2323,7 @@ impl CliCore {
                 }
             }
             Err(e) => {
-                eprintln!("Error executing command: {e}");
+                self.emit_one_shot_error("command_error", &e.to_string());
                 CommandModeOutcome::Failed
             }
         };
@@ -2495,7 +2705,11 @@ impl CliCore {
                                 Ok(CommandResult::Output(output)) => {
                                     println!("{output}");
                                 }
-                                Ok(CommandResult::Error(error)) => {
+                                Ok(
+                                    CommandResult::Error(error)
+                                    | CommandResult::Timeout(error)
+                                    | CommandResult::ReadOnlyViolation(error),
+                                ) => {
                                     eprintln!("Named query error: {error}");
                                 }
                                 Err(e) => {
@@ -2670,7 +2884,11 @@ impl CliCore {
                 println!("{output}");
                 Ok(InteractiveOutcome::Continue)
             }
-            Ok(CommandResult::Error(error)) => {
+            Ok(
+                CommandResult::Error(error)
+                | CommandResult::Timeout(error)
+                | CommandResult::ReadOnlyViolation(error),
+            ) => {
                 eprintln!("Command error: {error}");
                 Ok(InteractiveOutcome::Continue)
             }
@@ -2727,7 +2945,10 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements(sql)
+            crate::sql_buffer::split_statements_for(
+                sql,
+                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
+            )
         } else {
             vec![sql.to_string()]
         };
@@ -3395,6 +3616,41 @@ mod tests {
         );
     }
 
+    /// Round 4, item 12: under `-o json|jsonl` a connection failure prints no
+    /// plain-text lines of its own (stderr carries the one JSON error); table
+    /// mode keeps them.
+    #[rstest::rstest]
+    #[case(crate::cli::OutputFormat::Json, false)]
+    #[case(crate::cli::OutputFormat::Jsonl, false)]
+    #[case(crate::cli::OutputFormat::Table, true)]
+    #[tokio::test]
+    async fn a_connection_failure_prints_plain_lines_only_in_text_mode(
+        #[case] format: crate::cli::OutputFormat,
+        #[case] plain_lines: bool,
+    ) {
+        if !crate::drivers::is_compiled(&crate::database::DatabaseType::Redis) {
+            return;
+        }
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let result = core
+            .connect_with_password_management("redis://app@127.0.0.1:1/0", None)
+            .await;
+        assert!(result.is_err());
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        let stderr = captured.stderr.join("\n");
+        assert_eq!(
+            stderr.contains("Failed to connect to database")
+                && stderr.contains("Connection URL: redis://"),
+            plain_lines,
+            "{stderr}"
+        );
+        if !plain_lines {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
+    }
+
     fn one_shot_args(url: &str, commands: Vec<String>) -> Args {
         Args {
             connection_url: Some(url.to_string()),
@@ -3453,6 +3709,626 @@ mod tests {
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4);
         let args = one_shot_args(&url, vec!["SELECT count(*) FROM t".into()]);
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+    }
+
+    /// Run `commands` against a fresh SQLite file holding `t` (NULL, an empty
+    /// string, the text `NULL` and the text `\N`) in the given output format;
+    /// returns what the run wrote.
+    async fn one_shot_output(
+        format: crate::cli::OutputFormat,
+        commands: &[&str],
+    ) -> (i32, CapturedOutput) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nulls.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        let setup = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE t(a int, b text); INSERT INTO t VALUES (1,NULL),(2,''),(3,'NULL'),(4,'\\N');"
+                    .into(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, commands.iter().map(|c| c.to_string()).collect());
+        let code = core.handle_command_mode(&args).await.unwrap();
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        (code, captured)
+    }
+
+    /// Tests that change the process-wide query timeout take turns.
+    static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// `--timeout` ends a CPU-bound SQLite statement: error code `timeout`
+    /// (JSON on stderr) and exit 124, with nothing on stdout.
+    #[tokio::test]
+    async fn test_timeout_is_exit_124_with_the_timeout_code() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        crate::database::set_query_timeout_seconds(1);
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &[
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+               SELECT count(*) FROM r WHERE n < 0",
+            ],
+        )
+        .await;
+        crate::database::set_query_timeout_seconds(30);
+        assert_eq!(code, 124, "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], "timeout", "{out:?}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timed out after 1s"),
+            "{out:?}"
+        );
+    }
+
+    /// A SELECT with no row prints its columns in json (`"rows":[]`) and csv
+    /// (the header), nothing in jsonl and table; a statement without a result
+    /// set prints nothing in any format.
+    #[rstest::rstest]
+    #[case::json(
+        crate::cli::OutputFormat::Json,
+        "SELECT a, b AS label FROM t WHERE a > 100",
+        Some(r#"{"columns":["a","label"],"rows":[],"row_count":0,"truncated":false}"#)
+    )]
+    #[case::csv(
+        crate::cli::OutputFormat::Csv,
+        "SELECT a, b AS label FROM t WHERE a > 100",
+        Some("a,label")
+    )]
+    #[case::jsonl(crate::cli::OutputFormat::Jsonl, "SELECT a FROM t WHERE a > 100", None)]
+    #[case::table(crate::cli::OutputFormat::Table, "SELECT a FROM t WHERE a > 100", None)]
+    #[case::expanded(
+        crate::cli::OutputFormat::Expanded,
+        "SELECT a FROM t WHERE a > 100",
+        None
+    )]
+    #[case::json_ddl(crate::cli::OutputFormat::Json, "CREATE TABLE v1_other (x int)", None)]
+    #[case::json_insert(crate::cli::OutputFormat::Json, "INSERT INTO t VALUES (9, 'z')", None)]
+    #[case::csv_update(
+        crate::cli::OutputFormat::Csv,
+        "UPDATE t SET b = 'q' WHERE a > 100",
+        None
+    )]
+    #[tokio::test]
+    async fn test_an_empty_result_set_prints_its_columns(
+        #[case] format: crate::cli::OutputFormat,
+        #[case] statement: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (code, out) = one_shot_output(format, &[statement]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(out.stdout, expected, "{out:?}");
+    }
+
+    /// `\config` and `\er` are listings: under `-o json` stdout is one JSON
+    /// envelope, not prose or a text table.
+    #[rstest::rstest]
+    #[case::config_show("\\config show")]
+    #[case::config_get("\\config get")]
+    #[case::config_get_key("\\config get query_timeout_seconds")]
+    #[case::explain_raw("\\er SELECT a FROM t")]
+    #[tokio::test]
+    async fn test_listing_commands_are_json_under_o_json(#[case] command: &str) {
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &[command]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(out.stdout.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stdout[0])
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"));
+        assert!(
+            value["columns"].is_array() && value["rows"].is_array(),
+            "{out:?}"
+        );
+        assert!(
+            !value["rows"].as_array().unwrap().is_empty(),
+            "a listing has rows: {out:?}"
+        );
+    }
+
+    /// A saved query that runs past `--timeout` or is refused by `--read-only`
+    /// keeps its class through the named-query path: exit 124 / 4 with the
+    /// `timeout` / `read_only_violation` error code, not a plain exit 1.
+    #[rstest::rstest]
+    #[case::timeout(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+         SELECT count(*) FROM r WHERE n < 0",
+        false,
+        124,
+        "timeout"
+    )]
+    #[case::read_only("DELETE FROM t", true, 4, "read_only_violation")]
+    #[tokio::test]
+    async fn test_a_named_query_keeps_its_failure_class(
+        #[case] query: &str,
+        #[case] read_only: bool,
+        #[case] expected_exit: i32,
+        #[case] expected_code: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("named.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        core.run_overrides.format = crate::cli::OutputFormat::Json;
+        let setup = one_shot_args(&url, vec!["CREATE TABLE t(a int);".into()]);
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        core.config
+            .add_named_query_with_scope("v1_slow_or_write", query, NamedQueryScope::Global)
+            .unwrap();
+        if read_only {
+            core.database.as_mut().unwrap().set_read_only(true);
+        }
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        crate::database::set_query_timeout_seconds(1);
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, vec!["v1_slow_or_write".into()]);
+        let code = core.handle_command_mode(&args).await.unwrap();
+        crate::database::set_query_timeout_seconds(30);
+        let out = core.captured.lock().unwrap().take().unwrap();
+        assert_eq!(code, expected_exit, "{out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], expected_code, "{out:?}");
+    }
+
+    /// The run stops at the first failing `-c`: the second source never
+    /// runs and exactly one error object is printed.
+    #[tokio::test]
+    async fn test_the_run_stops_at_the_first_failing_source() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &["SELEC nonsense", "SELECT 1 AS later"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "the second -c must not run: {out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &["\\ddl nosuch_table", "SELECT 1 AS later"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(
+            !out.stdout.iter().any(|line| line.contains("later")),
+            "{out:?}"
+        );
+    }
+
+    /// With `--max-rows` reached and more rows behind it, json says
+    /// `truncated: true` and still returns exactly `max-rows` rows; a result
+    /// with exactly that many rows, or the user's own LIMIT, is not truncated.
+    #[tokio::test]
+    async fn test_max_rows_marks_the_result_truncated_only_when_rows_were_cut() {
+        let run = |query: &'static str, limit: usize| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("rows.db");
+            std::fs::File::create(&db_path).unwrap();
+            let url = format!("sqlite://{}", db_path.display());
+            let mut core = CliCore::new();
+            core.run_overrides.format = crate::cli::OutputFormat::Json;
+            core.run_overrides.max_rows = Some(limit);
+            let setup = one_shot_args(
+                &url,
+                vec!["CREATE TABLE n(i int); INSERT INTO n VALUES (1),(2),(3),(4),(5);".into()],
+            );
+            core.handle_database_connection(&setup).await.unwrap();
+            assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec![query.to_string()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            serde_json::from_str::<serde_json::Value>(&out.stdout[0]).unwrap()
+        };
+
+        // 5 rows, limit 3: cut
+        let v = run("SELECT i FROM n ORDER BY i", 3).await;
+        assert_eq!(v["rows"], serde_json::json!([["1"], ["2"], ["3"]]));
+        assert_eq!(v["row_count"], 3);
+        assert_eq!(v["truncated"], true);
+        // exactly the limit: nothing behind it
+        let v = run("SELECT i FROM n ORDER BY i", 5).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+        // under the limit
+        let v = run("SELECT i FROM n ORDER BY i", 100).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+        // the user's own LIMIT is not the automatic one
+        let v = run("SELECT i FROM n ORDER BY i LIMIT 2", 100).await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], false);
+        let v = run("SELECT i FROM n ORDER BY i LIMIT 4", 3).await;
+        assert_eq!(v["row_count"], 4);
+        assert_eq!(v["truncated"], false);
+        // the limit disabled
+        let v = run("SELECT i FROM n ORDER BY i", 0).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+    }
+
+    /// One-shot run of `query` over a table `n(i)` of `rows` rows with
+    /// `--max-rows limit`, in `format`.
+    async fn run_over_rows(
+        format: crate::cli::OutputFormat,
+        rows: usize,
+        limit: usize,
+        query: &str,
+    ) -> (i32, CapturedOutput) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rows.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        core.run_overrides.max_rows = Some(limit);
+        let setup = one_shot_args(
+            &url,
+            vec![format!(
+                "CREATE TABLE n AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {rows}) SELECT i FROM c;"
+            )],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, vec![query.to_string()]);
+        let code = core.handle_command_mode(&args).await.unwrap();
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        (code, captured)
+    }
+
+    /// `--max-rows 0` asks for every row: json, jsonl and csv hold all of
+    /// them (the 10,000-row cap is the table's), `row_count` is the rows
+    /// printed and nothing is `truncated`.
+    #[tokio::test]
+    async fn test_max_rows_zero_prints_every_row_in_machine_formats() {
+        use crate::cli::OutputFormat;
+        let rows = 12_000;
+
+        let (code, out) = run_over_rows(OutputFormat::Json, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(code, 0, "{out:?}");
+        let v: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), rows);
+        assert_eq!(v["row_count"], rows);
+        assert_eq!(v["truncated"], false);
+
+        let (_, out) = run_over_rows(OutputFormat::Jsonl, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(out.stdout[0].lines().count(), rows);
+        assert!(!out.stdout[0].contains("_truncated"));
+
+        let (_, out) = run_over_rows(OutputFormat::Csv, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(out.stdout[0].lines().count(), rows + 1);
+        assert!(out.stderr.is_empty(), "nothing was cut: {out:?}");
+    }
+
+    /// A result the limit cut: json says `truncated` with `row_count` = the
+    /// rows printed, csv says so on standard error.
+    #[tokio::test]
+    async fn test_a_cut_result_is_reported_in_every_machine_format() {
+        use crate::cli::OutputFormat;
+        let (_, out) = run_over_rows(OutputFormat::Json, 50, 10, "SELECT i FROM n").await;
+        let v: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(v["row_count"], 10);
+        assert_eq!(v["truncated"], true);
+
+        let (_, out) = run_over_rows(OutputFormat::Jsonl, 50, 10, "SELECT i FROM n").await;
+        let last: serde_json::Value =
+            serde_json::from_str(out.stdout[0].lines().last().unwrap()).unwrap();
+        assert_eq!(last["_truncated"], true);
+        assert_eq!(last["_row_count"], 10);
+
+        let (code, out) = run_over_rows(OutputFormat::Csv, 50, 10, "SELECT i FROM n").await;
+        assert_eq!(code, 0);
+        assert_eq!(out.stdout[0].lines().count(), 11);
+        assert_eq!(out.stderr, [crate::format::CSV_CUT_WARNING], "{out:?}");
+
+        // the user's own LIMIT is not a cut
+        let (_, out) = run_over_rows(OutputFormat::Csv, 50, 10, "SELECT i FROM n LIMIT 5").await;
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+
+    /// DDL on a file engine (DataFusion) has no result set: nothing is
+    /// printed in any format, no `{"columns":[]}` envelope under json.
+    #[cfg(feature = "files")]
+    #[tokio::test]
+    async fn test_ddl_on_a_file_prints_nothing() {
+        use crate::cli::OutputFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id,note\n1,a\n2,b\n").unwrap();
+        let url = csv.display().to_string();
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Jsonl,
+            OutputFormat::Csv,
+            OutputFormat::Table,
+        ] {
+            let mut core = CliCore::new();
+            core.run_overrides.format = format;
+            let args = one_shot_args(&url, vec!["CREATE TABLE made AS SELECT 1 AS a".into()]);
+            core.handle_database_connection(&args).await.unwrap();
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            assert!(out.stdout.is_empty(), "{format:?}: {out:?}");
+            assert!(out.stderr.is_empty(), "{format:?}: {out:?}");
+        }
+    }
+
+    /// A statement that is only a MySQL executable comment is content on
+    /// MySQL (the server runs `START TRANSACTION`), so the INSERT after it is
+    /// inside the transaction and the ROLLBACK undoes it, for `-c` and `-f`.
+    /// Gated on `MYSQL_URL` (a live server), like the driver's own live tests.
+    #[tokio::test]
+    async fn test_mysql_executable_comment_statement_starts_a_transaction() {
+        use crate::cli::OutputFormat;
+        let Ok(url) = std::env::var("MYSQL_URL") else {
+            return;
+        };
+        let url = url.trim_end_matches('/').to_string();
+        // an own database: the URL may name none
+        let admin = |sql: &str| {
+            let mut args = one_shot_args(&url, vec![sql.to_string()]);
+            args.no_input = true;
+            args
+        };
+        let mut core = CliCore::new();
+        core.run_overrides.format = OutputFormat::Json;
+        core.handle_database_connection(&admin("SELECT 1"))
+            .await
+            .unwrap();
+        for sql in [
+            "DROP DATABASE IF EXISTS v1c_exec",
+            "CREATE DATABASE v1c_exec",
+            "CREATE TABLE v1c_exec.k (i INT) ENGINE=InnoDB",
+        ] {
+            assert_eq!(
+                core.handle_command_mode(&admin(sql)).await.unwrap(),
+                0,
+                "{sql}"
+            );
+        }
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("tx.sql");
+        std::fs::write(
+            &script,
+            "/*!50000 START TRANSACTION */;\nINSERT INTO v1c_exec.k VALUES (2);\nROLLBACK;\n",
+        )
+        .unwrap();
+        let mut by_c = one_shot_args(
+            &url,
+            vec![
+                "/*!50000 START TRANSACTION */".into(),
+                "INSERT INTO v1c_exec.k VALUES (1)".into(),
+                "ROLLBACK".into(),
+            ],
+        );
+        by_c.no_input = true;
+        let mut by_f = one_shot_args(&url, Vec::new());
+        by_f.file = vec![script.display().to_string()];
+        for (what, args) in [("-c", by_c), ("-f", by_f)] {
+            let mut run = CliCore::new();
+            run.run_overrides.format = OutputFormat::Json;
+            run.handle_database_connection(&args).await.unwrap();
+            assert_eq!(run.handle_command_mode(&args).await.unwrap(), 0, "{what}");
+        }
+
+        let mut check = CliCore::new();
+        check.run_overrides.format = OutputFormat::Json;
+        let count = admin("SELECT count(*) AS n FROM v1c_exec.k");
+        check.handle_database_connection(&count).await.unwrap();
+        *check.captured.lock().unwrap() = Some(CapturedOutput::default());
+        assert_eq!(check.handle_command_mode(&count).await.unwrap(), 0);
+        let out = check.captured.lock().unwrap().take().unwrap();
+        let _ = core
+            .handle_command_mode(&admin("DROP DATABASE IF EXISTS v1c_exec"))
+            .await;
+        assert!(
+            out.stdout.iter().any(|line| line.contains(r#"[["0"]]"#)),
+            "rows survived the ROLLBACK: {out:?}"
+        );
+    }
+
+    /// Where the engine does not run executable comments, a statement of only
+    /// that is still skipped as a comment, and the script runs.
+    #[tokio::test]
+    async fn test_sqlite_executable_comment_statement_is_still_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("exec.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE a (i INTEGER)".into(),
+                "/*!50000 START TRANSACTION */".into(),
+                "INSERT INTO a VALUES (1)".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+    }
+
+    /// A write that merely starts with `WITH` has no result set: nothing is
+    /// printed, no empty envelope under json. A `WITH … INSERT … RETURNING`
+    /// has rows and they are printed; a `WITH … SELECT` that finds no row
+    /// keeps its columns.
+    #[tokio::test]
+    async fn test_a_with_write_prints_nothing_but_with_returning_prints_its_rows() {
+        use crate::cli::OutputFormat;
+        for (statement, expected) in [
+            (
+                "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c",
+                None,
+            ),
+            (
+                "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c RETURNING x",
+                Some(r#"{"columns":["x"],"rows":[["1"]],"row_count":1,"truncated":false}"#),
+            ),
+            (
+                "WITH c(x) AS (SELECT 1) SELECT x FROM c WHERE x > 5",
+                Some(r#"{"columns":["x"],"rows":[],"row_count":0,"truncated":false}"#),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("w.db");
+            std::fs::File::create(&db_path).unwrap();
+            let url = format!("sqlite://{}", db_path.display());
+            let mut core = CliCore::new();
+            core.run_overrides.format = OutputFormat::Json;
+            let setup = one_shot_args(&url, vec!["CREATE TABLE t(x int)".into()]);
+            core.handle_database_connection(&setup).await.unwrap();
+            assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec![statement.to_string()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            match expected {
+                None => assert!(out.stdout.is_empty(), "{statement}: {out:?}"),
+                Some(json) => assert_eq!(out.stdout, [json], "{statement}"),
+            }
+        }
+    }
+
+    /// A failing backslash command under `-o json|jsonl` is the documented
+    /// error object on stderr (one line), exit 1, and nothing on stdout.
+    #[rstest::rstest]
+    #[case::unknown_command("\\timing", "Unknown command")]
+    #[case::wrong_engine("\\collections", "only available for MongoDB")]
+    #[case::wrong_engine_find("\\find t", "only available for MongoDB")]
+    #[case::wrong_engine_users("\\du", "no user accounts")]
+    #[case::missing_argument("\\dc", "collection name")]
+    #[tokio::test]
+    async fn test_failing_backslash_command_is_a_json_error(
+        #[values(crate::cli::OutputFormat::Json, crate::cli::OutputFormat::Jsonl)]
+        format: crate::cli::OutputFormat,
+        #[case] command: &str,
+        #[case] needle: &str,
+    ) {
+        let (code, out) = one_shot_output(format, &[command]).await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "stdout must stay empty: {out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], "command_error", "{out:?}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains(needle), "{message}");
+    }
+
+    /// In the other formats a failing command is also an error (exit 1, plain
+    /// text on stderr), never a row on stdout.
+    #[tokio::test]
+    async fn test_wrong_engine_command_is_an_error_not_a_row() {
+        let (code, out) =
+            one_shot_output(crate::cli::OutputFormat::Table, &["\\collections"]).await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.len(), 1);
+        assert!(
+            out.stderr[0].contains("only available for MongoDB"),
+            "{out:?}"
+        );
+    }
+
+    /// Informational text never reaches stdout under `-o json|jsonl`, but
+    /// still does in the interactive formats; data commands stay on stdout.
+    #[tokio::test]
+    async fn test_informational_output_stays_off_stdout_under_json() {
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &["\\x"]).await;
+        assert_eq!(code, 0);
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            out.stderr.iter().any(|l| l.contains("Expanded display")),
+            "{out:?}"
+        );
+
+        let (_, out) = one_shot_output(crate::cli::OutputFormat::Table, &["\\x"]).await;
+        assert!(
+            out.stdout.iter().any(|l| l.contains("Expanded display")),
+            "{out:?}"
+        );
+        assert!(out.stderr.is_empty(), "{out:?}");
+
+        // the table list is data: one JSON envelope on stdout
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &["\\dt"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(out.stdout.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert!(value["rows"].as_array().unwrap().len() == 1, "{value}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+
+    /// `-o json` and `-o jsonl` write a SQL NULL as `null`, for every
+    /// statement of a script, while an empty string and the text `NULL` or
+    /// `\N` stay strings.
+    #[tokio::test]
+    async fn test_json_formats_carry_sql_null_through_scripts() {
+        let script =
+            "SELECT a, b FROM t ORDER BY a; SELECT NULL AS n, '' AS e; SELECT b FROM t WHERE a = 1";
+
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &[script]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(
+            out.stdout,
+            vec![
+                r#"{"columns":["a","b"],"rows":[["1",null],["2",""],["3","NULL"],["4","\\N"]],"row_count":4,"truncated":false}"#,
+                r#"{"columns":["n","e"],"rows":[[null,""]],"row_count":1,"truncated":false}"#,
+                r#"{"columns":["b"],"rows":[[null]],"row_count":1,"truncated":false}"#,
+            ]
+        );
+
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Jsonl, &[script]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(
+            out.stdout,
+            vec![
+                "{\"a\":\"1\",\"b\":null}\n{\"a\":\"2\",\"b\":\"\"}\n{\"a\":\"3\",\"b\":\"NULL\"}\n{\"a\":\"4\",\"b\":\"\\\\N\"}",
+                "{\"n\":null,\"e\":\"\"}",
+                "{\"b\":null}",
+            ]
+        );
+    }
+
+    /// Table, expanded and CSV output are untouched by the NULL mask: SQLite
+    /// still shows NULL as an empty cell.
+    #[tokio::test]
+    async fn test_table_expanded_and_csv_output_are_unchanged() {
+        let query = "SELECT a, b FROM t ORDER BY a";
+
+        let (code, csv) = one_shot_output(crate::cli::OutputFormat::Csv, &[query]).await;
+        assert_eq!(code, 0);
+        assert_eq!(csv.stdout, vec!["a,b\n1,\n2,\n3,NULL\n4,\\N"]);
+
+        let (_, table) = one_shot_output(crate::cli::OutputFormat::Table, &[query]).await;
+        assert_eq!(
+            table.stdout,
+            vec!["a | b   \n--+-----\n1 |     \n2 |     \n3 | NULL\n4 | \\N  \n(4 rows)\n"]
+        );
+
+        let (_, expanded) = one_shot_output(crate::cli::OutputFormat::Expanded, &[query]).await;
+        assert_eq!(expanded.stdout.len(), 1);
+        assert!(expanded.stdout[0].contains("Record 1"), "{expanded:?}");
+        assert!(!expanded.stdout[0].contains("null"), "{expanded:?}");
     }
 
     /// -f files execute as pure SQL and missing files fail with exit 1.
@@ -4626,8 +5502,12 @@ mod tests {
 enum CommandModeOutcome {
     /// Command succeeded — keep processing remaining commands.
     Success,
-    /// Command failed — keep processing, but exit non-zero at the end.
+    /// Command failed — the run stops at the first failure (exit 1).
     Failed,
+    /// A statement the command ran went past `--timeout` (exit 124, stop).
+    Timeout,
+    /// `--read-only` refused a statement the command ran (exit 4, stop).
+    ReadOnlyViolation,
     /// \q or equivalent — stop processing and exit cleanly.
     Exit,
     /// A failure after which later sources must not run (a failed `\s <name>`

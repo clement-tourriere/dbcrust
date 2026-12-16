@@ -213,6 +213,13 @@ class DjangoAnalyzer:
         if not DJANGO_AVAILABLE:
             raise ImportError("Django is not installed. Please install Django to use this analyzer.")
 
+        # Only the redacted URL is kept (an attribute is easy to print or log):
+        # it is all `enable_explain` needs, and the connection goes through
+        # the Django alias or `database_instance`
+        if dbcrust_url:
+            from dbcrust._internal import redact_url  # ty: ignore[unresolved-import]
+
+            dbcrust_url = redact_url(dbcrust_url)
         self.dbcrust_url = dbcrust_url
         self.transaction_safe = transaction_safe
         self.enable_explain = enable_explain

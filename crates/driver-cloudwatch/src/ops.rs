@@ -121,7 +121,7 @@ impl Shared {
                         return Err(DatabaseError::QueryError("query interrupted".to_string()));
                     }
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        return Err(DatabaseError::QueryError(format!(
+                        return Err(DatabaseError::Timeout(format!(
                             "request timed out after {}s",
                             self.limits.timeout_secs()
                         )));
@@ -604,7 +604,11 @@ impl Shared {
                 if failure.running {
                     let stopped = self.stop_query(&query_id).await;
                     tracing::debug!("StopQuery {query_id}: stopped={stopped}");
-                    if let DatabaseError::QueryError(message) = &mut error {
+                    // a timeout is an error of its own kind (exit 124) and
+                    // says the same about the query
+                    if let DatabaseError::QueryError(message) | DatabaseError::Timeout(message) =
+                        &mut error
+                    {
                         if stopped {
                             message.push_str(" (the query was stopped on the server)");
                         } else {
@@ -666,7 +670,7 @@ impl Shared {
                 }
                 Some(QueryStatus::Timeout) => {
                     return Err(PollFailure {
-                        error: DatabaseError::QueryError(
+                        error: DatabaseError::Timeout(
                             "the Logs Insights query timed out on the server".to_string(),
                         ),
                         running: false,

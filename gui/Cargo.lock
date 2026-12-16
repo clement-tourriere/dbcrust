@@ -2382,10 +2382,12 @@ dependencies = [
  "async-trait",
  "chrono",
  "dbcrust-core",
+ "futures-util",
  "hex",
  "percent-encoding",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 
@@ -2435,7 +2437,9 @@ dependencies = [
  "async-trait",
  "dbcrust-core",
  "hex",
+ "libsqlite3-sys",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 

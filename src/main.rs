@@ -35,7 +35,7 @@ fn init_tracing() -> Result<(), Box<dyn StdError>> {
                 .build(&config.logging.file_path)?;
 
             registry
-                .with(fmt::layer().compact()) // Console layer
+                .with(dbcrust::log_filter::console_layer()) // Console layer (stderr)
                 .with(
                     fmt::layer() // File layer
                         .with_writer(file_appender)
@@ -48,7 +48,7 @@ fn init_tracing() -> Result<(), Box<dyn StdError>> {
         }
         (true, false) => {
             // Console output only
-            registry.with(fmt::layer().compact()).init();
+            registry.with(dbcrust::log_filter::console_layer()).init();
         }
         (false, true) => {
             // File output only

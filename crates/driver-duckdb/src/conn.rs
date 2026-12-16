@@ -297,6 +297,8 @@ impl OpenSpec {
 pub(crate) struct Batch {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// `max_rows` stopped the stream: the engine had more rows.
+    pub truncated: bool,
 }
 
 struct Request {
@@ -504,13 +506,13 @@ impl Session {
                 // The engine unwinds at its next checkpoint; wait for it so the
                 // next statement does not queue behind a still-running one
                 let _ = tokio::time::timeout(INTERRUPT_GRACE, &mut answer).await;
-                Err(DatabaseError::QueryError(match reason {
-                    Stop::Interrupted => "query interrupted".to_string(),
-                    Stop::TimedOut(limit) => format!(
+                Err(match reason {
+                    Stop::Interrupted => DatabaseError::QueryError("query interrupted".to_string()),
+                    Stop::TimedOut(limit) => DatabaseError::Timeout(format!(
                         "query timed out after {}s and was cancelled",
                         limit.as_secs()
-                    ),
-                }))
+                    )),
+                })
             }
             (None, None) => Err(DatabaseError::QueryError("query aborted".to_string())),
         }
@@ -687,6 +689,7 @@ fn execute(connection: &Connection, request: &Request) -> Result<Batch, String> 
         append_rows(&record, &mut batch.rows);
         if request.max_rows > 0 && batch.rows.len() > request.max_rows {
             batch.rows.truncate(request.max_rows);
+            batch.truncated = true;
             warn!(
                 "DuckDB result cut at {} rows (`max_rows` option; 0 = unlimited)",
                 request.max_rows

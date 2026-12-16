@@ -149,7 +149,6 @@ pub enum Command {
         database: Option<String>,
         username: Option<String>,
     },
-    EncryptPasswords,
 
     // Database-specific commands
     ListUsers,
@@ -271,9 +270,28 @@ pub enum CommandResult {
     Continue,
     Output(String),
     Error(String),
+    /// A statement the command ran went past the query timeout (JSON error
+    /// code `timeout`, exit 124). An error to the interactive loop.
+    Timeout(String),
+    /// `--read-only` refused the statement (JSON error code
+    /// `read_only_violation`, exit 4). An error to the interactive loop.
+    ReadOnlyViolation(String),
     /// `\s <name>`: the CLI must open the saved session and switch to it. Carries
     /// only the session name; the CLI resolves credentials and tunnels itself.
     ConnectSession(String),
+}
+
+impl CommandResult {
+    /// The failure of a statement a command ran, keeping its class (timeout,
+    /// read-only refusal) so a one-shot run reports the same code and exit
+    /// status as for a plain statement.
+    pub fn failed(message: String, error: &(dyn std::error::Error + 'static)) -> Self {
+        match crate::database::classify_failure(error) {
+            crate::database::FailureKind::Timeout => Self::Timeout(message),
+            crate::database::FailureKind::ReadOnlyViolation => Self::ReadOnlyViolation(message),
+            crate::database::FailureKind::Other => Self::Error(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EnumIter, Display)]
@@ -335,6 +353,17 @@ pub enum CommandShortcut {
     Pgpass,
     Myconf,
     Docker,
+    // MongoDB commands (listed for every engine, like \du or \pgpass: they
+    // answer with an error on any other engine)
+    Collections,
+    Dc,
+    Dmi,
+    Cmi,
+    Ddmi,
+    Mstats,
+    Find,
+    Aggregate,
+    Search,
     // EXPLAIN variants (Advanced)
     Er,
     Ef,
@@ -364,7 +393,6 @@ pub enum CommandShortcut {
     Savepass,
     Listpass,
     Deletepass,
-    Encryptpass,
     // Complex display commands (minimal set)
     Cd,
     Cdj,
@@ -417,6 +445,16 @@ impl CommandShortcut {
             CommandShortcut::Pgpass => "\\pgpass",
             CommandShortcut::Myconf => "\\myconf",
             CommandShortcut::Docker => "\\docker",
+            // MongoDB commands
+            CommandShortcut::Collections => "\\collections",
+            CommandShortcut::Dc => "\\dc",
+            CommandShortcut::Dmi => "\\dmi",
+            CommandShortcut::Cmi => "\\cmi",
+            CommandShortcut::Ddmi => "\\ddmi",
+            CommandShortcut::Mstats => "\\mstats",
+            CommandShortcut::Find => "\\find",
+            CommandShortcut::Aggregate => "\\aggregate",
+            CommandShortcut::Search => "\\search",
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er => "\\er",
             CommandShortcut::Ef => "\\ef",
@@ -446,7 +484,6 @@ impl CommandShortcut {
             CommandShortcut::Savepass => "\\savepass",
             CommandShortcut::Listpass => "\\listpass",
             CommandShortcut::Deletepass => "\\deletepass",
-            CommandShortcut::Encryptpass => "\\encryptpass",
             // Complex display commands (minimal set)
             CommandShortcut::Cd => "\\cd",
             CommandShortcut::Cdj => "\\cdj",
@@ -499,6 +536,19 @@ impl CommandShortcut {
             CommandShortcut::Pgpass => "Show .pgpass info",
             CommandShortcut::Myconf => "Show .my.cnf info",
             CommandShortcut::Docker => "List Docker containers",
+            CommandShortcut::Collections => "(MongoDB) List collections in current database",
+            CommandShortcut::Dc => "(MongoDB) Describe collection structure",
+            CommandShortcut::Dmi => "(MongoDB) List indexes of all collections",
+            CommandShortcut::Cmi => "(MongoDB) Create an index: <collection> <field> [type]",
+            CommandShortcut::Ddmi => "(MongoDB) Drop an index: <collection> <index_name>",
+            CommandShortcut::Mstats => "(MongoDB) Show database statistics",
+            CommandShortcut::Find => {
+                "(MongoDB) Find documents: <collection> [filter] [projection] [limit]"
+            }
+            CommandShortcut::Aggregate => {
+                "(MongoDB) Run an aggregation pipeline: <collection> <pipeline>"
+            }
+            CommandShortcut::Search => "(MongoDB) Text search: <collection> <search_term>",
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er => "Run EXPLAIN query in raw format",
             CommandShortcut::Ef => "Run EXPLAIN query in formatted output",
@@ -528,7 +578,6 @@ impl CommandShortcut {
             CommandShortcut::Savepass => "Save password to the secure store",
             CommandShortcut::Listpass => "List stored passwords (without showing passwords)",
             CommandShortcut::Deletepass => "Delete stored password",
-            CommandShortcut::Encryptpass => "Deprecated: explains `dbcrust secrets migrate`",
             // Complex display commands (minimal set)
             CommandShortcut::Cd => "Set complex data display mode",
             CommandShortcut::Cdj => "Toggle JSON pretty printing",
@@ -593,17 +642,27 @@ impl CommandShortcut {
             | CommandShortcut::Dp
             | CommandShortcut::Pgpass
             | CommandShortcut::Myconf
-            | CommandShortcut::Docker => CommandCategory::DatabaseSpecific,
+            | CommandShortcut::Docker
+            | CommandShortcut::Dmi
+            | CommandShortcut::Cmi
+            | CommandShortcut::Ddmi
+            | CommandShortcut::Mstats
+            | CommandShortcut::Find
+            | CommandShortcut::Aggregate
+            | CommandShortcut::Search => CommandCategory::DatabaseSpecific,
+            // MongoDB navigation (same category as \dt and \d)
+            CommandShortcut::Collections | CommandShortcut::Dc => {
+                CommandCategory::DatabaseNavigation
+            }
             // Vault management
             CommandShortcut::Vc
             | CommandShortcut::Vcc
             | CommandShortcut::Vcr
             | CommandShortcut::Vce => CommandCategory::VaultManagement,
             // Password management
-            CommandShortcut::Savepass
-            | CommandShortcut::Listpass
-            | CommandShortcut::Deletepass
-            | CommandShortcut::Encryptpass => CommandCategory::PasswordManagement,
+            CommandShortcut::Savepass | CommandShortcut::Listpass | CommandShortcut::Deletepass => {
+                CommandCategory::PasswordManagement
+            }
             // EXPLAIN variants (Advanced)
             CommandShortcut::Er
             | CommandShortcut::Ef
@@ -1096,7 +1155,6 @@ impl CommandParser {
                     username: None,
                 })
             }
-            "encryptpass" => Ok(Command::EncryptPasswords),
 
             // Schema viewer
             "sv" => Ok(Command::SchemaViewer),
@@ -1278,7 +1336,174 @@ impl CommandParser {
 /// Render tabular command results honoring the session's output format
 /// (`-o/--format`) and the `\x` expanded toggle.
 fn render_command_results(db: &Database, results: &[Vec<String>]) -> String {
-    crate::format::render_query_results(results, None, db.output_format(), db.is_expanded_display())
+    crate::format::render_query_results(
+        results,
+        None,
+        db.output_format(),
+        db.is_expanded_display(),
+        &crate::database::NullMask::default(),
+    )
+}
+
+/// `-o json|jsonl|csv`: a command that lists things prints rows, not prose.
+fn machine_listing_format(format: crate::cli::OutputFormat) -> bool {
+    use crate::cli::OutputFormat;
+    matches!(
+        format,
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv
+    )
+}
+
+/// What a listing command prints when there is nothing to list: the sentence
+/// for people, an empty result for `-o json|jsonl` (stdout stays JSON).
+fn nothing_found(db: &Database, sentence: &str) -> CommandResult {
+    use crate::cli::OutputFormat;
+    match db.output_format() {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            CommandResult::Output(render_command_results(db, &[]))
+        }
+        _ => CommandResult::Output(sentence.to_string()),
+    }
+}
+
+/// A command's result rows: what the session's output format asks for
+/// (`-o json|jsonl|csv|expanded`), else the interactive table (expanded with `\x`).
+fn render_listing(db: &Database, results: &[Vec<String>]) -> String {
+    render_listing_with_nulls(db, results, &crate::database::NullMask::default(), false)
+}
+
+/// [`render_listing`] for a result that knows which cells are SQL NULL (and
+/// whether an automatic limit cut it): `-o json|jsonl` writes `null` for them.
+fn render_listing_info(db: &Database, info: &crate::db::QueryResultsWithInfo) -> String {
+    render_listing_with_nulls(db, &info.data, &info.nulls, info.more_rows)
+}
+
+fn render_listing_with_nulls(
+    db: &Database,
+    results: &[Vec<String>],
+    nulls: &crate::database::NullMask,
+    more_rows: bool,
+) -> String {
+    use crate::cli::OutputFormat;
+    match db.output_format() {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv | OutputFormat::Expanded => {
+            crate::format::render_query_results_with_limit(
+                results,
+                None,
+                db.output_format(),
+                db.is_expanded_display(),
+                nulls,
+                more_rows,
+            )
+        }
+        OutputFormat::Table => {
+            if db.is_expanded_display() {
+                let tables = crate::format::format_query_results_expanded(results);
+                tables
+                    .into_iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                crate::format::format_query_results_psql(results)
+            }
+        }
+    }
+}
+
+impl Command {
+    /// Whether the output of this command is the answer the caller asked for
+    /// (rows rendered in the session's output format, or the DDL text) as
+    /// opposed to a status sentence or a human listing. One-shot mode prints
+    /// data on standard output and the rest on standard error under
+    /// `-o json|jsonl`, where stdout must stay machine-readable.
+    ///
+    /// Exhaustive on purpose: a new command has to be classified.
+    pub fn prints_data(&self) -> bool {
+        match self {
+            Command::ListDatabases
+            | Command::ListTables
+            | Command::DescribeTable { .. }
+            | Command::DumpDdl { .. }
+            | Command::ExecuteNamedQuery { .. }
+            | Command::ListUsers
+            | Command::ListIndexes
+            | Command::ListPragmas
+            | Command::ListCollections
+            | Command::DescribeCollection { .. }
+            | Command::ListMongoIndexes
+            | Command::MongoStats
+            | Command::MongoFind { .. }
+            | Command::MongoAggregate { .. }
+            | Command::MongoTextSearch { .. }
+            | Command::ExplainRaw { .. }
+            | Command::ExplainFormatted { .. }
+            // asked for by name: the value / the summary is the answer
+            | Command::ShowConfig
+            | Command::ConfigGet { .. } => true,
+            Command::Quit
+            | Command::Help
+            | Command::ConnectDatabase { .. }
+            | Command::ToggleExpandedDisplay
+            | Command::ToggleExplainMode
+            | Command::ToggleExplainTuiMode
+            | Command::ConfigMenu
+            | Command::ConfigSet { .. }
+            | Command::ConfigEdit
+            | Command::WriteScript { .. }
+            | Command::LoadScript { .. }
+            | Command::EditMultiline
+            | Command::CopyExplainPlan
+            | Command::ListNamedQueries
+            | Command::SaveNamedQuery { .. }
+            | Command::DeleteNamedQuery { .. }
+            | Command::ListSessions
+            | Command::SaveSession { .. }
+            | Command::DeleteSession { .. }
+            | Command::ConnectSession { .. }
+            | Command::ListRecentConnections
+            | Command::ClearRecentConnections
+            | Command::ClearSessionHistory { .. }
+            | Command::SetMultilineIndicator { .. }
+            | Command::TogglePager
+            | Command::ToggleBanner
+            | Command::ToggleServerInfo
+            | Command::ToggleAutocomplete
+            | Command::ToggleColumnSelection
+            | Command::SetColumnSelectionThreshold { .. }
+            | Command::ClearColumnViews
+            | Command::ResetView
+            | Command::SetVectorDisplayMode { .. }
+            | Command::ShowVectorDisplayConfig
+            | Command::ToggleVectorStatistics
+            | Command::VaultCacheStatus
+            | Command::VaultCacheClear
+            | Command::VaultCacheRefresh { .. }
+            | Command::VaultCacheExpired
+            | Command::SavePassword { .. }
+            | Command::ListPasswords
+            | Command::DeletePassword { .. }
+            | Command::ShowPgpass
+            | Command::ShowMyconf
+            | Command::ListDockerContainers
+            | Command::CreateMongoIndex { .. }
+            | Command::DropMongoIndex { .. }
+            | Command::ExplainExport { .. }
+            | Command::ShowPoolStats
+            | Command::ComplexDisplayMode { .. }
+            | Command::ComplexDisplayJsonToggle
+            | Command::SchemaViewer
+            | Command::AiStatus
+            | Command::AiSetup
+            | Command::AiSelectProvider { .. }
+            | Command::AiSelectModel { .. }
+            | Command::AiToggle { .. }
+            | Command::AiClearHistory
+            | Command::AiLogin
+            | Command::AiLogout
+            | Command::AiGenerateSql { .. } => false,
+        }
+    }
 }
 
 impl CommandExecutor for Command {
@@ -1320,7 +1545,9 @@ impl CommandExecutor for Command {
             Command::ToggleExplainTuiMode => {
                 #[cfg(not(feature = "explain-tui"))]
                 {
-                    Ok(CommandResult::Error(crate::features::FeatureNotCompiled::ExplainTui.to_string()))
+                    Ok(CommandResult::Error(
+                        crate::features::FeatureNotCompiled::ExplainTui.to_string(),
+                    ))
                 }
                 #[cfg(feature = "explain-tui")]
                 {
@@ -1363,6 +1590,22 @@ impl CommandExecutor for Command {
                             "Explain TUI visualizer mode: {status}"
                         )))
                     }
+                }
+            }
+
+            Command::ShowConfig | Command::ConfigGet { .. }
+                if machine_listing_format(database.lock().unwrap().output_format()) =>
+            {
+                let key = match self {
+                    Command::ConfigGet { key } => key.as_deref(),
+                    _ => None,
+                };
+                match crate::config_editor::listing_rows(config, key) {
+                    Ok(rows) => {
+                        let db = database.lock().unwrap();
+                        Ok(CommandResult::Output(render_command_results(&db, &rows)))
+                    }
+                    Err(e) => Ok(CommandResult::Error(e)),
                 }
             }
 
@@ -1411,7 +1654,9 @@ impl CommandExecutor for Command {
             Command::SchemaViewer => {
                 #[cfg(not(feature = "explain-tui"))]
                 {
-                    Ok(CommandResult::Error(crate::features::FeatureNotCompiled::ExplainTui.to_string()))
+                    Ok(CommandResult::Error(
+                        crate::features::FeatureNotCompiled::ExplainTui.to_string(),
+                    ))
                 }
                 #[cfg(feature = "explain-tui")]
                 {
@@ -1430,7 +1675,8 @@ impl CommandExecutor for Command {
                     drop(db);
 
                     match schema_data {
-                        Ok(data) => match crate::schema_tui::run_schema_tui(data, database.clone()) {
+                        Ok(data) => match crate::schema_tui::run_schema_tui(data, database.clone())
+                        {
                             Ok(_) => Ok(CommandResult::Continue),
                             Err(e) => Ok(CommandResult::Error(format!("Schema viewer error: {e}"))),
                         },
@@ -1446,7 +1692,7 @@ impl CommandExecutor for Command {
                 match db.list_databases().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No databases found.".to_string()))
+                            Ok(nothing_found(&db, "No databases found."))
                         } else {
                             Ok(CommandResult::Output(render_command_results(&db, &results)))
                         }
@@ -1462,7 +1708,7 @@ impl CommandExecutor for Command {
                 match db.list_tables().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No tables found.".to_string()))
+                            Ok(nothing_found(&db, "No tables found."))
                         } else {
                             Ok(CommandResult::Output(render_command_results(&db, &results)))
                         }
@@ -1497,7 +1743,7 @@ impl CommandExecutor for Command {
                         match db.list_tables().await {
                             Ok(results) => {
                                 if results.is_empty() {
-                                    Ok(CommandResult::Output("No tables found.".to_string()))
+                                    Ok(nothing_found(&db, "No tables found."))
                                 } else {
                                     Ok(CommandResult::Output(render_command_results(&db, &results)))
                                 }
@@ -1549,13 +1795,26 @@ impl CommandExecutor for Command {
                 // Parallel fetch (bounded concurrency) + the same compact DDL
                 // serialization the AI agent uses
                 let details = db.get_table_details_bulk(&names).await;
+                // A table asked for by name that does not exist is an error,
+                // not a comment line in a successful dump
+                if !tables.is_empty() {
+                    let missing: Vec<&str> = details
+                        .iter()
+                        .filter(|(_, detail)| detail.is_none())
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Ok(CommandResult::Error(format!(
+                            "Table not found: {}",
+                            missing.join(", ")
+                        )));
+                    }
+                }
                 let mut out = String::new();
                 for (name, detail) in details {
                     match detail {
                         Some(d) => {
-                            out.push_str(&crate::ddl::format_table_ddl(
-                                &d, &db_type,
-                            ));
+                            out.push_str(&crate::ddl::format_table_ddl(&d, &db_type));
                             out.push('\n');
                         }
                         None => {
@@ -1909,19 +2168,38 @@ impl CommandExecutor for Command {
                         let mut db = database.lock().unwrap();
 
                         // Execute the query
-                        match db.execute_query(&final_query).await {
+                        match db
+                            .execute_query_with_info_no_column_selection(&final_query)
+                            .await
+                        {
                             Ok(results) => {
-                                if results.is_empty() {
-                                    Ok(CommandResult::Output(
-                                        "Query executed successfully (no results).".to_string(),
+                                if results.data.is_empty() {
+                                    Ok(nothing_found(
+                                        &db,
+                                        "Query executed successfully (no results).",
                                     ))
                                 } else {
-                                    Ok(CommandResult::Output(render_command_results(&db, &results)))
+                                    // The mask keeps a SQL NULL a `null` in JSON
+                                    let rendered = crate::format::render_query_results_checked(
+                                        &results.data,
+                                        results.column_info.as_ref(),
+                                        db.output_format(),
+                                        db.is_expanded_display(),
+                                        &results.nulls,
+                                        results.more_rows,
+                                    );
+                                    if rendered.cut
+                                        && db.output_format() == crate::cli::OutputFormat::Csv
+                                    {
+                                        eprintln!("{}", crate::format::CSV_CUT_WARNING);
+                                    }
+                                    Ok(CommandResult::Output(rendered.text))
                                 }
                             }
-                            Err(e) => Ok(CommandResult::Error(format!(
-                                "Error executing named query '{name}': {e}"
-                            ))),
+                            Err(e) => Ok(CommandResult::failed(
+                                format!("Error executing named query '{name}': {e}"),
+                                &*e,
+                            )),
                         }
                     }
                     None => Ok(CommandResult::Error(format!(
@@ -1985,18 +2263,9 @@ impl CommandExecutor for Command {
                 match db.list_users().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No users found.".to_string()))
+                            Ok(nothing_found(&db, "No users found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2009,18 +2278,9 @@ impl CommandExecutor for Command {
                 match db.list_indexes().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No indexes found.".to_string()))
+                            Ok(nothing_found(&db, "No indexes found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2059,7 +2319,9 @@ impl CommandExecutor for Command {
             Command::CopyExplainPlan => {
                 #[cfg(not(feature = "clipboard"))]
                 {
-                    Ok(CommandResult::Error(crate::features::FeatureNotCompiled::Clipboard.to_string()))
+                    Ok(CommandResult::Error(
+                        crate::features::FeatureNotCompiled::Clipboard.to_string(),
+                    ))
                 }
                 #[cfg(feature = "clipboard")]
                 {
@@ -2105,18 +2367,9 @@ impl CommandExecutor for Command {
                 match db.list_pragmas().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No pragmas found.".to_string()))
+                            Ok(nothing_found(&db, "No pragmas found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2133,37 +2386,37 @@ impl CommandExecutor for Command {
                 }
                 #[cfg(feature = "docker")]
                 match crate::docker::DockerClient::new() {
-                        Ok(docker_client) => match docker_client.list_database_containers().await {
-                            Ok(containers) => {
-                                if containers.is_empty() {
-                                    Ok(CommandResult::Output(
-                                        "No database containers found.".to_string(),
-                                    ))
-                                } else {
-                                    let output = containers
-                                        .iter()
-                                        .map(|c| {
-                                            let db_type = c
-                                                .database_type
-                                                .as_ref()
-                                                .map(|dt| dt.to_string())
-                                                .unwrap_or_else(|| "Unknown".to_string());
-                                            format!("{} ({})", c.name, db_type)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    Ok(CommandResult::Output(format!(
-                                        "Available database containers:\n{output}"
-                                    )))
-                                }
+                    Ok(docker_client) => match docker_client.list_database_containers().await {
+                        Ok(containers) => {
+                            if containers.is_empty() {
+                                Ok(CommandResult::Output(
+                                    "No database containers found.".to_string(),
+                                ))
+                            } else {
+                                let output = containers
+                                    .iter()
+                                    .map(|c| {
+                                        let db_type = c
+                                            .database_type
+                                            .as_ref()
+                                            .map(|dt| dt.to_string())
+                                            .unwrap_or_else(|| "Unknown".to_string());
+                                        format!("{} ({})", c.name, db_type)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                Ok(CommandResult::Output(format!(
+                                    "Available database containers:\n{output}"
+                                )))
                             }
-                            Err(e) => Ok(CommandResult::Error(format!(
-                                "Failed to list Docker containers: {e}"
-                            ))),
-                        },
+                        }
                         Err(e) => Ok(CommandResult::Error(format!(
-                            "Failed to connect to Docker: {e}"
+                            "Failed to list Docker containers: {e}"
                         ))),
+                    },
+                    Err(e) => Ok(CommandResult::Error(format!(
+                        "Failed to connect to Docker: {e}"
+                    ))),
                 }
             }
 
@@ -2171,7 +2424,9 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.execute_explain_query_raw(query).await {
                     Ok(results) => {
-                        let output = crate::format::format_query_results_psql(&results);
+                        // `-o json|jsonl|csv|expanded` asks for rows, the
+                        // table is only the default
+                        let output = render_listing(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2186,16 +2441,7 @@ impl CommandExecutor for Command {
                 // and automatically stores the JSON plan for \ecopy
                 match db.execute_explain_query_formatted(query).await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2643,13 +2889,6 @@ impl CommandExecutor for Command {
                 }
             }
 
-            Command::EncryptPasswords => Ok(CommandResult::Output(
-                "DBCrust no longer encrypts ~/.dbcrust: its machine-derived key protected nothing from other processes of your user.\n\
-                 Saved passwords now live in the secure store (OS keychain, or a passphrase-encrypted file on Linux).\n\
-                 Run `dbcrust secrets migrate` to move existing entries; `dbcrust secrets status` shows where secrets are kept."
-                    .to_string(),
-            )),
-
             Command::ShowPoolStats => {
                 let db = database.lock().unwrap();
                 let connection_status = if db.is_connected().await {
@@ -2734,18 +2973,9 @@ impl CommandExecutor for Command {
                 match db.list_collections().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No collections found.".to_string()))
+                            Ok(nothing_found(&db, "No collections found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2773,18 +3003,9 @@ impl CommandExecutor for Command {
                 match db.list_mongo_indexes().await {
                     Ok(results) => {
                         if results.is_empty() {
-                            Ok(CommandResult::Output("No indexes found.".to_string()))
+                            Ok(nothing_found(&db, "No indexes found."))
                         } else {
-                            let output = if db.is_expanded_display() {
-                                let tables = crate::format::format_query_results_expanded(&results);
-                                tables
-                                    .into_iter()
-                                    .map(|t| t.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                crate::format::format_query_results_psql(&results)
-                            };
+                            let output = render_listing(&db, &results);
                             Ok(CommandResult::Output(output))
                         }
                     }
@@ -2836,16 +3057,7 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.mongo_stats().await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2866,19 +3078,13 @@ impl CommandExecutor for Command {
                     .await
                 {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
-                    Err(e) => Ok(CommandResult::Error(format!("Failed to execute find: {e}"))),
+                    Err(e) => Ok(CommandResult::failed(
+                        format!("Failed to execute find: {e}"),
+                        &*e,
+                    )),
                 }
             }
 
@@ -2889,21 +3095,13 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.mongo_aggregate(collection, pipeline).await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
-                    Err(e) => Ok(CommandResult::Error(format!(
-                        "Failed to execute aggregation: {e}"
-                    ))),
+                    Err(e) => Ok(CommandResult::failed(
+                        format!("Failed to execute aggregation: {e}"),
+                        &*e,
+                    )),
                 }
             }
             Command::MongoTextSearch {
@@ -2913,21 +3111,13 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.mongo_text_search(collection, search_term).await {
                     Ok(results) => {
-                        let output = if db.is_expanded_display() {
-                            let tables = crate::format::format_query_results_expanded(&results);
-                            tables
-                                .into_iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            crate::format::format_query_results_psql(&results)
-                        };
+                        let output = render_listing_info(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
-                    Err(e) => Ok(CommandResult::Error(format!(
-                        "Failed to execute text search: {e}"
-                    ))),
+                    Err(e) => Ok(CommandResult::failed(
+                        format!("Failed to execute text search: {e}"),
+                        &*e,
+                    )),
                 }
             }
 
@@ -3253,7 +3443,6 @@ impl CommandExecutor for Command {
             Command::SavePassword { .. } => "Save password to the secure store (interactive)",
             Command::ListPasswords => "List stored passwords (without showing passwords)",
             Command::DeletePassword { .. } => "Delete stored password (interactive)",
-            Command::EncryptPasswords => "Deprecated: explains `dbcrust secrets migrate`",
             // MongoDB-specific commands
             Command::ListCollections => "List collections in current database",
             Command::DescribeCollection { .. } => "Describe collection structure",
@@ -3350,7 +3539,6 @@ impl CommandExecutor for Command {
             Command::SavePassword { .. } => "\\savepass",
             Command::ListPasswords => "\\listpass",
             Command::DeletePassword { .. } => "\\deletepass",
-            Command::EncryptPasswords => "\\encryptpass",
             // MongoDB-specific commands
             Command::ListCollections => "\\collections",
             Command::DescribeCollection { .. } => "\\dc <collection_name>",
@@ -3442,8 +3630,7 @@ impl CommandExecutor for Command {
             // Password management commands
             Command::SavePassword { .. }
             | Command::ListPasswords
-            | Command::DeletePassword { .. }
-            | Command::EncryptPasswords => CommandCategory::PasswordManagement,
+            | Command::DeletePassword { .. } => CommandCategory::PasswordManagement,
             // MongoDB-specific commands
             Command::ListCollections => CommandCategory::DatabaseNavigation,
             Command::DescribeCollection { .. } => CommandCategory::DatabaseNavigation,
@@ -3700,6 +3887,55 @@ mod tests {
             "\\cdj command should be in autocomplete"
         );
         assert!(names.len() > 20); // Should have all our commands
+    }
+
+    /// The MongoDB commands are registered like every other command, so help
+    /// and completion list them and say they are MongoDB's.
+    #[rstest::rstest]
+    #[case("\\collections")]
+    #[case("\\dc")]
+    #[case("\\dmi")]
+    #[case("\\cmi")]
+    #[case("\\ddmi")]
+    #[case("\\mstats")]
+    #[case("\\find")]
+    #[case("\\aggregate")]
+    #[case("\\search")]
+    fn test_mongodb_commands_are_registered_shortcuts(#[case] name: &str) {
+        assert!(CommandParser::get_command_names().contains(&name));
+        let help = generate_help_text();
+        let line = help
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} missing from help:\n{help}"));
+        assert!(line.contains("(MongoDB)"), "{line}");
+        // the parser knows the word (a missing argument is not "unknown")
+        assert!(
+            !matches!(
+                CommandParser::parse(name),
+                Err(CommandError::UnknownCommand(_))
+            ),
+            "{name} is unknown to the parser"
+        );
+        assert!(
+            crate::cli_core::CliCore::get_command_completions(&name[..3])
+                .contains(&name.to_string())
+        );
+    }
+
+    /// Everything the help lists is a command the parser knows.
+    #[test]
+    fn test_every_listed_shortcut_is_known_to_the_parser() {
+        for shortcut in CommandShortcut::iter() {
+            let word = shortcut.command();
+            assert!(
+                !matches!(
+                    CommandParser::parse(word),
+                    Err(CommandError::UnknownCommand(_))
+                ),
+                "{word} is listed but the parser does not know it"
+            );
+        }
     }
 
     #[test]
@@ -4456,10 +4692,10 @@ mod tests {
                 username: None,
             }
         );
-        assert_eq!(
-            CommandParser::parse("\\encryptpass").unwrap(),
-            Command::EncryptPasswords
-        );
+        // `\encryptpass` is gone (deprecated since the secret store): it is
+        // an unknown command now, not a pointer to `dbcrust secrets migrate`
+        assert!(CommandParser::parse("\\encryptpass").is_err());
+        assert!(!CommandParser::get_command_names().contains(&"\\encryptpass"));
     }
 
     #[test]

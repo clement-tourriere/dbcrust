@@ -7,8 +7,8 @@ connection management based on Django's DATABASES setting.
 """
 
 import threading
-from contextlib import contextmanager
 from typing import Optional, Dict, Any, Union
+from .._internal import redact_url  # ty: ignore[unresolved-import]
 from ..connector import Connection
 from .utils import (
     get_dbcrust_url,
@@ -44,7 +44,7 @@ def connect(
     Args:
         database: Database alias from Django DATABASES (default: 'default')
         alias: Alternative parameter name for database (for compatibility)
-        timeout: Connection timeout in seconds
+        timeout: Query timeout in seconds for each statement (None = the configured query_timeout_seconds, 0 = none)
         auto_commit: Enable auto-commit mode
         cache_connections: Cache connections per thread (default: True)
         **kwargs: Additional connection parameters
@@ -131,7 +131,7 @@ def connect_all_databases(
     Connect to all configured Django databases.
 
     Args:
-        timeout: Connection timeout for all databases
+        timeout: Query timeout in seconds for each statement, for all databases
         auto_commit: Auto-commit mode for all databases
         **kwargs: Additional connection parameters
 
@@ -194,32 +194,6 @@ def connect_all_databases(
     return connections
 
 
-@contextmanager
-def transaction(database: Optional[str] = None, **kwargs):
-    """
-    NOT SUPPORTED — raises immediately.
-
-    DBCrust connections are autocommit-only: the underlying client never
-    issues BEGIN/COMMIT/ROLLBACK, so this helper could not honor its old
-    promise ("rolled back on error") — statements persisted one by one and
-    an exception mid-block silently kept earlier writes. Raising is the only
-    honest behavior until real transaction support lands in the native
-    client.
-
-    Use Django's own transaction management instead:
-
-        from django.db import transaction
-        with transaction.atomic():
-            ...
-    """
-    raise NotImplementedError(
-        "dbcrust.django.transaction() is not supported: DBCrust connections "
-        "are autocommit-only and cannot roll back. Use "
-        "django.db.transaction.atomic() instead."
-    )
-    yield  # pragma: no cover — keeps this a generator for @contextmanager
-
-
 def get_database_info(database: Optional[str] = None) -> Dict[str, Any]:
     """
     Get information about a Django database including server details.
@@ -259,9 +233,7 @@ def get_database_info(database: Optional[str] = None) -> Dict[str, Any]:
                     'port': config_info.get('port', 'N/A'),
                     'database_name': config_info.get('name', 'N/A'),
                     'user': config_info.get('user', 'N/A'),
-                    'connection_url': get_dbcrust_url(db_alias).replace(
-                        f":{config_info.get('password', '')}", ":***"
-                    ) if config_info.get('has_password') else get_dbcrust_url(db_alias)
+                    'connection_url': redact_url(get_dbcrust_url(db_alias)),
                 }
 
         except Exception as e:
@@ -310,15 +282,8 @@ def list_django_databases() -> Dict[str, Dict[str, Any]]:
             if is_supported:
                 try:
                     # Try to get the DBCrust URL
-                    url = get_dbcrust_url(alias)
-                    # Sanitize password in URL
-                    from urllib.parse import urlparse
-                    parsed = urlparse(url)
-                    if parsed.password:
-                        sanitized_url = url.replace(f":{parsed.password}", ":***")
-                    else:
-                        sanitized_url = url
-                    info['dbcrust_url'] = sanitized_url
+                    # never the password or a token: the native redaction
+                    info['dbcrust_url'] = redact_url(get_dbcrust_url(alias))
                 except Exception as e:
                     info['url_error'] = str(e)
 

@@ -28,8 +28,8 @@ mod value;
 use async_trait::async_trait;
 use conn::Session;
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    StructuredQueryResult, connection_read_only, quote_sql_ident,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, connection_read_only, quote_sql_ident,
 };
 use std::sync::Arc;
 
@@ -77,7 +77,7 @@ impl DuckDbClient {
 
     /// Run `sql` as the user typed it and map its result to a table.
     async fn execute_checked(&self, sql: &str) -> Result<StructuredQueryResult, DatabaseError> {
-        self.execute_statement(sql, true).await
+        Ok(self.execute_statement(sql, true).await?.0)
     }
 
     /// Run `sql`. `plans_as_lines` lays a typed `EXPLAIN` out one plan line
@@ -87,10 +87,10 @@ impl DuckDbClient {
         &self,
         sql: &str,
         plans_as_lines: bool,
-    ) -> Result<StructuredQueryResult, DatabaseError> {
+    ) -> Result<(StructuredQueryResult, bool), DatabaseError> {
         let statement = sql.trim();
         if statement.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            return Ok((StructuredQueryResult::default(), false));
         }
         // Connections built for `--read-only` or the credential broker also
         // pass the textual guard, whatever the caller already checked: the
@@ -110,21 +110,27 @@ impl DuckDbClient {
             .is_some_and(|word| word.eq_ignore_ascii_case("EXPLAIN"));
         if plans_as_lines && is_explain {
             if let Some(lines) = plan_lines(&batch.columns, &batch.rows) {
-                return Ok(lines);
+                return Ok((lines, batch.truncated));
             }
         }
         // A command (CREATE, SET, ATTACH…) answers with an empty `Count` or
         // `Success` table: say what happened instead
         if batch.rows.is_empty() && is_command(statement) {
-            return Ok(StructuredQueryResult {
-                columns: vec!["Status".to_string()],
-                rows: vec![vec![Some("OK".to_string())]],
-            });
+            return Ok((
+                StructuredQueryResult {
+                    columns: vec!["Status".to_string()],
+                    rows: vec![vec![Some("OK".to_string())]],
+                },
+                false,
+            ));
         }
-        Ok(StructuredQueryResult {
-            columns: batch.columns,
-            rows: batch.rows,
-        })
+        Ok((
+            StructuredQueryResult {
+                columns: batch.columns,
+                rows: batch.rows,
+            },
+            batch.truncated,
+        ))
     }
 
     /// The plan of `EXPLAIN [ANALYZE] <sql>` as rows of `(key, value)`.
@@ -141,7 +147,8 @@ impl DuckDbClient {
         }
         let structured = self
             .execute_statement(&format!("{prefix} {statement}"), false)
-            .await?;
+            .await?
+            .0;
         Ok(structured.into_display_rows("NULL"))
     }
 }
@@ -203,12 +210,9 @@ fn changes_current_database(statement: &str) -> bool {
 
 #[async_trait]
 impl DatabaseClient for DuckDbClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_checked(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            return Ok(vec![]);
-        }
-        Ok(structured.into_display_rows("NULL"))
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        let (result, cut) = self.execute_statement(sql, true).await?;
+        Ok(result.into_sql_display(self.null_display()).with_cut(cut))
     }
 
     async fn execute_query_structured(

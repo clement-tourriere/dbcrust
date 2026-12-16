@@ -118,9 +118,8 @@ pub struct PyConnection {
     rt: Arc<Runtime>,
     connection_url: String,
     database_type: Option<crate::database::DatabaseType>,
-    auto_commit: bool,
-    // Reserved for future use: connection timeout configuration
-    #[allow(dead_code)]
+    /// Seconds each statement may run (`timeout=`); `None` keeps the
+    /// process-wide default.
     timeout: Option<f64>,
 }
 
@@ -161,9 +160,9 @@ impl PyServerInfo {
         match feature.to_lowercase().as_str() {
             "transactions" => self.supports_transactions,
             "roles" => self.supports_roles,
-            "json" => matches!(self.database_type.as_str(), "PostgreSQL" | "MySQL"),
-            "schemas" => matches!(self.database_type.as_str(), "PostgreSQL" | "MySQL"),
-            "stored_procedures" => matches!(self.database_type.as_str(), "PostgreSQL" | "MySQL"),
+            "json" => matches!(self.database_type.as_str(), "postgres" | "mysql"),
+            "schemas" => matches!(self.database_type.as_str(), "postgres" | "mysql"),
+            "stored_procedures" => matches!(self.database_type.as_str(), "postgres" | "mysql"),
             _ => false,
         }
     }
@@ -187,7 +186,8 @@ impl PyServerInfo {
 #[pyclass(skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyRow {
-    data: Vec<String>,
+    /// `None` is a SQL NULL (Python `None`); an empty string is a string.
+    data: Vec<Option<String>>,
     column_names: Vec<String>,
 }
 
@@ -198,6 +198,8 @@ pub struct PyResultSet {
     rows: Vec<PyRow>,
     column_names: Vec<String>,
     row_count: usize,
+    /// A limit (`default_limit`, the engine's ceiling) cut the result
+    truncated: bool,
 }
 
 /// Cursor for multi-query execution
@@ -207,6 +209,55 @@ pub struct PyCursor {
     connection: Arc<TokioMutex<Database>>,
     rt: Arc<Runtime>,
     results: CursorResults,
+    /// The connection's `timeout=`, applied to every statement.
+    timeout: Option<f64>,
+}
+
+/// A result a limit cut is never silent in Python: a `UserWarning` says so
+/// (`result.truncated` / `cursor.truncated` tell it afterwards).
+#[cfg(feature = "python")]
+fn warn_if_truncated(truncated: bool) -> PyResult<()> {
+    if !truncated {
+        return Ok(());
+    }
+    Python::attach(|py| {
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyUserWarning>(),
+            c"dbcrust: the result was cut by a limit (default_limit or the engine's own row limit): it does not hold every row the query returned; raise or disable default_limit (0), or check `truncated`",
+            1,
+        )
+    })
+}
+
+/// Puts the process-wide query timeout back when dropped, also when the
+/// statement panics (the setting must never stay at one connection's value).
+#[cfg(feature = "python")]
+struct RestoreQueryTimeout(u64);
+
+#[cfg(feature = "python")]
+impl Drop for RestoreQueryTimeout {
+    fn drop(&mut self) {
+        crate::database::set_query_timeout_seconds(self.0);
+    }
+}
+
+/// Run `f` with the query timeout set to `timeout` seconds (rounded up to a
+/// whole second; 0 means none; a huge value is clamped to ten years), then put
+/// the previous setting back, even if `f` panics. `None` leaves the setting
+/// alone. The setting is process-wide, like `--timeout`: two connections
+/// running statements at the same moment from different threads share it, so
+/// give every connection of such a program the same `timeout=`.
+#[cfg(feature = "python")]
+fn with_query_timeout<T>(timeout: Option<f64>, f: impl FnOnce() -> T) -> T {
+    let Some(seconds) = timeout else {
+        return f();
+    };
+    let _restore =
+        RestoreQueryTimeout(crate::database::query_timeout().map_or(0, |limit| limit.as_secs()));
+    // `as` saturates: NaN is 0 (checked on entry), 1e20 is u64::MAX
+    crate::database::set_query_timeout_seconds(seconds.ceil() as u64);
+    f()
 }
 
 // Define custom Python exceptions
@@ -234,6 +285,13 @@ create_exception!(
     DbcrustCommandError,
     DbcrustError,
     "Command execution error"
+);
+#[cfg(feature = "python")]
+create_exception!(
+    _internal,
+    DbcrustTimeoutError,
+    DbcrustCommandError,
+    "A statement ran past the query timeout"
 );
 #[cfg(feature = "python")]
 create_exception!(
@@ -284,6 +342,7 @@ pub fn _internal(_py: Python<'_>, m: Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_command, &m)?)?;
     m.add_function(wrap_pyfunction!(run_cli_loop, &m)?)?;
     m.add_function(wrap_pyfunction!(py_connect, &m)?)?;
+    m.add_function(wrap_pyfunction!(redact_url, &m)?)?;
     m.add_function(wrap_pyfunction!(ai_config_status, &m)?)?;
     m.add_function(wrap_pyfunction!(run_ai_investigation, &m)?)?;
 
@@ -294,6 +353,7 @@ pub fn _internal(_py: Python<'_>, m: Bound<'_, PyModule>) -> PyResult<()> {
         _py.get_type::<DbcrustConnectionError>(),
     )?;
     m.add("DbcrustCommandError", _py.get_type::<DbcrustCommandError>())?;
+    m.add("DbcrustTimeoutError", _py.get_type::<DbcrustTimeoutError>())?;
     m.add("DbcrustConfigError", _py.get_type::<DbcrustConfigError>())?;
     m.add(
         "DbcrustArgumentError",
@@ -355,12 +415,7 @@ impl PyDatabase {
                 let mut db = self.inner.lock().await;
                 db.execute_query(query).await
             })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "Query execution failed: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
+            .map_err(|e| statement_error("Query execution failed", &*e))?;
 
         Python::attach(|py| Ok(results.into_pyobject(py)?.into_any().unbind()))
     }
@@ -502,6 +557,39 @@ impl PyConfig {
     }
 }
 
+/// A failed statement as the Python exception for what it is: a statement that
+/// ran past the query timeout is a [`DbcrustTimeoutError`] (a
+/// `DbcrustCommandError` too), anything else a plain `DbcrustCommandError`.
+#[cfg(feature = "python")]
+fn statement_error(context: &str, error: &(dyn std::error::Error + 'static)) -> PyErr {
+    let message = format!(
+        "{context}: {}",
+        crate::password_sanitizer::redact_error(&error)
+    );
+    match crate::database::classify_failure(error) {
+        crate::database::FailureKind::Timeout => DbcrustTimeoutError::new_err(message),
+        _ => DbcrustCommandError::new_err(message),
+    }
+}
+
+/// The configured `query_timeout_seconds` (0 = none), the default for a
+/// connection that was given no `timeout=`.
+#[cfg(feature = "python")]
+fn configured_timeout_seconds() -> f64 {
+    config::Config::load().query_timeout_seconds as f64
+}
+
+/// The error for `auto_commit=False` (the message avoids the word the Python
+/// wrapper uses to tell connection failures from argument errors).
+#[cfg(feature = "python")]
+fn auto_commit_refused() -> PyErr {
+    DbcrustArgumentError::new_err(
+        "auto_commit=False is not supported: DBCrust commits every statement as it runs. \
+To group statements, send BEGIN and COMMIT (or ROLLBACK) as statements in the same \
+session",
+    )
+}
+
 /// Implementation for PyConnection - Enhanced database connection API
 #[cfg(feature = "python")]
 #[pymethods]
@@ -523,12 +611,33 @@ impl PyConnection {
         let rt_arc = Arc::new(rt);
         let rt_clone = rt_arc.clone();
 
+        // Autocommit is the only mode there is: every statement is committed as
+        // it runs. Say so instead of pretending to honour `auto_commit=False`
+        // (callers who ask for it expect to be able to roll back).
+        if auto_commit == Some(false) {
+            return Err(auto_commit_refused());
+        }
+        if let Some(seconds) = timeout
+            && (!seconds.is_finite() || seconds < 0.0)
+        {
+            return Err(DbcrustArgumentError::new_err(format!(
+                "timeout must be a number of seconds, 0 or more (got {seconds})"
+            )));
+        }
+
+        // Without `timeout=`, the configured `query_timeout_seconds` (the CLI
+        // reads it at startup; a library caller never went through that)
+        let timeout = timeout.or_else(|| Some(configured_timeout_seconds()));
+
         let db_instance = rt_arc
             .block_on(async {
-                Database::from_url(
+                // A library, not a terminal: the caller's SELECT returns every
+                // row it selects (limit 0 = none) and nothing is printed
+                Database::from_url_with_mode(
                     connection_url,
-                    None, // Use default limit
+                    Some(0),
                     None, // Use default expanded display
+                    crate::db::FrontendMode::Library,
                 )
                 .await
             })
@@ -539,18 +648,9 @@ impl PyConnection {
                 ))
             })?;
 
-        // Detect database type from URL
-        let database_type = if connection_url.starts_with("postgres://")
-            || connection_url.starts_with("postgresql://")
-        {
-            Some(crate::database::DatabaseType::PostgreSQL)
-        } else if connection_url.starts_with("mysql://") {
-            Some(crate::database::DatabaseType::MySQL)
-        } else if connection_url.starts_with("sqlite://") {
-            Some(crate::database::DatabaseType::SQLite)
-        } else {
-            None
-        };
+        // The engine the connection is really talking to (a `session://`,
+        // `docker://` or file URL says nothing about it)
+        let database_type = Some(db_instance.get_database_type());
 
         Ok(PyConnection {
             inner: Arc::new(TokioMutex::new(db_instance)),
@@ -558,7 +658,6 @@ impl PyConnection {
             // Never keep (or hand back to Python) a URL's password
             connection_url: crate::password_sanitizer::redact_url(connection_url),
             database_type,
-            auto_commit: auto_commit.unwrap_or(true),
             timeout,
         })
     }
@@ -586,6 +685,7 @@ impl PyConnection {
             connection: self.inner.clone(),
             rt: self.rt.clone(),
             results: CursorResults::default(),
+            timeout: self.timeout,
         })
     }
 
@@ -613,7 +713,11 @@ impl PyConnection {
 
         Ok(PyServerInfo {
             version: server_info.server_version,
-            database_type: server_info.server_type,
+            // the same stable name as `Connection.database_type`
+            database_type: self
+                .database_type
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), |t| t.family_name().to_string()),
             supports_transactions: server_info.supports_transactions,
             supports_roles: server_info.supports_roles,
             version_major: server_info.version_major.map(|v| v as u32),
@@ -623,48 +727,38 @@ impl PyConnection {
 
     /// Execute a single query immediately (convenience method)
     pub fn execute_immediate(&self, query: &str) -> PyResult<PyResultSet> {
-        let results = self
-            .rt
-            .block_on(async {
+        let results = with_query_timeout(self.timeout, || {
+            self.rt.block_on(async {
                 let mut db = self.inner.lock().await;
-                db.execute_query(query).await
+                db.execute_query_with_info_no_column_selection(query).await
             })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "Query execution failed: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
+        })
+        .map_err(|e| statement_error("Query execution failed", &*e))?;
 
-        // Extract column names and data rows
-        if results.is_empty() {
-            return Ok(PyResultSet {
-                row_count: 0,
-                column_names: vec![],
-                rows: vec![],
-            });
-        }
+        // One set: its header, and its rows with NULL cells as None
+        let set = CursorSet::from_display(crate::database::DisplayRows {
+            rows: results.data,
+            nulls: results.nulls,
+            empty_columns: results.empty_columns,
+            cut: results.more_rows,
+        });
+        let truncated = set.truncated;
+        let column_names = set.columns;
+        let rows: Vec<PyRow> = set
+            .rows
+            .into_iter()
+            .map(|data| PyRow {
+                data,
+                column_names: column_names.clone(),
+            })
+            .collect();
 
-        // First row contains column names
-        let column_names = results[0].clone();
-
-        // Convert data rows to PyRow objects (skip header row)
-        let rows: Vec<PyRow> = if results.len() > 1 {
-            results[1..]
-                .iter()
-                .map(|row_data| PyRow {
-                    data: row_data.clone(),
-                    column_names: column_names.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        warn_if_truncated(truncated)?;
         Ok(PyResultSet {
             row_count: rows.len(),
             column_names,
             rows,
+            truncated,
         })
     }
 
@@ -679,21 +773,26 @@ impl PyConnection {
     #[getter]
     pub fn database_type(&self) -> String {
         match &self.database_type {
-            Some(db_type) => format!("{:?}", db_type),
-            None => "Unknown".to_string(),
+            Some(db_type) => db_type.family_name().to_string(),
+            None => "unknown".to_string(),
         }
     }
 
-    /// Get auto-commit setting
+    /// Auto-commit: always `True` — every statement is committed as it runs
     #[getter]
     pub fn auto_commit(&self) -> bool {
-        self.auto_commit
+        true
     }
 
-    /// Set auto-commit setting
+    /// Setting auto-commit to `False` is refused: there is no transaction
+    /// mode to switch to
     #[setter]
-    pub fn set_auto_commit(&mut self, auto_commit: bool) {
-        self.auto_commit = auto_commit;
+    pub fn set_auto_commit(&mut self, auto_commit: bool) -> PyResult<()> {
+        if auto_commit {
+            Ok(())
+        } else {
+            Err(auto_commit_refused())
+        }
     }
 }
 
@@ -702,19 +801,20 @@ impl PyConnection {
 impl PyCursor {
     /// Run one statement and keep its response as a set.
     fn run_statement(&self, statement: &str, context: &str) -> PyResult<CursorSet> {
-        let display = self
-            .rt
-            .block_on(async {
+        let display = with_query_timeout(self.timeout, || {
+            self.rt.block_on(async {
                 let mut db = self.connection.lock().await;
-                db.execute_query(statement).await
+                db.execute_query_with_info_no_column_selection(statement)
+                    .await
             })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "{context}: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
-        Ok(CursorSet::from_display(display))
+        })
+        .map_err(|e| statement_error(context, &*e))?;
+        Ok(CursorSet::from_display(crate::database::DisplayRows {
+            rows: display.data,
+            nulls: display.nulls,
+            empty_columns: display.empty_columns,
+            cut: display.more_rows,
+        }))
     }
 }
 
@@ -725,6 +825,7 @@ impl PyCursor {
     /// Execute a single SQL statement; returns its number of data rows
     pub fn execute(&mut self, query: &str) -> PyResult<usize> {
         let set = self.run_statement(query, "Query execution failed")?;
+        warn_if_truncated(set.truncated)?;
         let rows = set.rows.len();
         self.results.install(vec![set]);
         Ok(rows)
@@ -741,7 +842,9 @@ impl PyCursor {
 
         let mut sets = Vec::with_capacity(statements.len());
         for statement in &statements {
-            sets.push(self.run_statement(statement, "Script execution failed")?);
+            let set = self.run_statement(statement, "Script execution failed")?;
+            warn_if_truncated(set.truncated)?;
+            sets.push(set);
         }
 
         let total_rows = sets.iter().map(|set| set.rows.len()).sum();
@@ -796,6 +899,13 @@ impl PyCursor {
         self.results.row_count()
     }
 
+    /// True when a limit (`default_limit`, or the engine's own ceiling) cut
+    /// the current result set: the rows held are not all the query returned
+    #[getter]
+    pub fn truncated(&self) -> bool {
+        self.results.truncated()
+    }
+
     /// Get column names of the current result set
     #[getter]
     pub fn description(&self) -> Vec<String> {
@@ -813,29 +923,50 @@ impl PyCursor {
 #[cfg(feature = "python")]
 #[pymethods]
 impl PyRow {
-    /// Get data by column index
-    pub fn __getitem__(&self, index: usize) -> PyResult<&str> {
-        self.data.get(index).map(|s| s.as_str()).ok_or_else(|| {
+    /// Get data by column index (`None` for a SQL NULL)
+    pub fn __getitem__(&self, index: usize) -> PyResult<Option<&str>> {
+        self.data.get(index).map(|s| s.as_deref()).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err(format!("Index {} out of range", index))
         })
     }
 
-    /// Get data by column name (if column names are available)
-    pub fn get(&self, column_name: &str) -> PyResult<Option<&str>> {
-        if let Some(pos) = self
+    /// Get data by column name: the value (`None` for a SQL NULL). A column
+    /// the row does not have raises `KeyError`, unless a default is given
+    /// (`row.get("x", None)`), which is returned instead — so a typo never
+    /// reads as a NULL.
+    #[pyo3(signature = (column_name, *default))]
+    pub fn get(
+        &self,
+        py: Python<'_>,
+        column_name: &str,
+        default: &Bound<'_, pyo3::types::PyTuple>,
+    ) -> PyResult<Py<PyAny>> {
+        if default.len() > 1 {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "get() takes at most 2 arguments ({} given)",
+                default.len() + 1
+            )));
+        }
+        match self
             .column_names
             .iter()
             .position(|name| name == column_name)
         {
-            Ok(self.data.get(pos).map(|s| s.as_str()))
-        } else {
-            Ok(None)
+            Some(pos) => {
+                let value = self.data.get(pos).and_then(|s| s.as_deref());
+                Ok(value.into_pyobject(py)?.into_any().unbind())
+            }
+            None if default.len() == 1 => Ok(default.get_item(0)?.unbind()),
+            None => Err(pyo3::exceptions::PyKeyError::new_err(format!(
+                "no column named {column_name:?} (columns: {})",
+                self.column_names.join(", ")
+            ))),
         }
     }
 
-    /// Get all data as a list
-    pub fn values(&self) -> Vec<&str> {
-        self.data.iter().map(|s| s.as_str()).collect()
+    /// Get all data as a list (`None` for a SQL NULL)
+    pub fn values(&self) -> Vec<Option<&str>> {
+        self.data.iter().map(|s| s.as_deref()).collect()
     }
 
     /// Get column names
@@ -857,6 +988,13 @@ impl PyResultSet {
     #[getter]
     pub fn rowcount(&self) -> usize {
         self.row_count
+    }
+
+    /// True when a limit (`default_limit`, or the engine's own ceiling) cut
+    /// the result: the rows held are not all the query returned
+    #[getter]
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     /// Get column names
@@ -893,6 +1031,15 @@ pub fn py_connect(
     auto_commit: Option<bool>,
 ) -> PyResult<PyConnection> {
     PyConnection::new(connection_url, timeout, auto_commit)
+}
+
+/// A connection URL with every secret masked (`user:[REDACTED]@host`, a
+/// token or password in the query as `[REDACTED]`): the one redaction the
+/// native side and the Python wrappers share.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn redact_url(connection_url: &str) -> String {
+    crate::password_sanitizer::redact_url(connection_url)
 }
 
 /// Return non-secret AI configuration diagnostics for Python/Django callers.
@@ -1236,6 +1383,92 @@ pub async fn run_interactive_cli(url: &str) -> Result<(), Box<dyn std::error::Er
 #[cfg(all(test, feature = "python", feature = "sqlite"))]
 mod cursor_tests {
     use super::*;
+
+    /// `PyRow.get(column)` as Python sees it: the value, or `KeyError`.
+    fn row_get(row: &PyRow, column: &str) -> PyResult<Option<String>> {
+        Python::attach(|py| {
+            let none = pyo3::types::PyTuple::empty(py);
+            row.get(py, column, &none)?.extract::<Option<String>>(py)
+        })
+    }
+
+    /// An unknown column raises `KeyError` instead of reading as NULL; an
+    /// explicit default is returned for it, and a NULL column is still None.
+    #[test]
+    fn row_get_raises_key_error_for_an_unknown_column() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor.execute("SELECT NULL AS n, 7 AS seven").unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row_get(&row, "n").unwrap(), None);
+        assert_eq!(row_get(&row, "seven").unwrap().as_deref(), Some("7"));
+        let error = row_get(&row, "sevn").unwrap_err();
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<pyo3::exceptions::PyKeyError>(py));
+            // with a default
+            let default = pyo3::types::PyTuple::new(py, ["fallback"]).unwrap();
+            let value = row.get(py, "sevn", &default).unwrap();
+            assert_eq!(value.extract::<String>(py).unwrap(), "fallback");
+        });
+    }
+
+    /// A statement past the timeout raises `DbcrustTimeoutError`, which is a
+    /// `DbcrustCommandError` too; any other failure is a plain
+    /// `DbcrustCommandError`.
+    #[test]
+    fn a_timeout_is_its_own_exception_class() {
+        let (_dir, connection) = connect_file("timeout_class.db", Some(1.0));
+        let slow = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                    SELECT count(*) FROM r WHERE n < 0";
+        let error = connection.execute_immediate(slow).err().expect("timed out");
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<DbcrustTimeoutError>(py), "{error}");
+            assert!(error.is_instance_of::<DbcrustCommandError>(py), "{error}");
+        });
+        let mut cursor = connection.cursor().unwrap();
+        let error = cursor.execute(slow).expect_err("timed out");
+        Python::attach(|py| assert!(error.is_instance_of::<DbcrustTimeoutError>(py), "{error}"));
+        let error = connection
+            .execute_immediate("SELEC nonsense")
+            .err()
+            .expect("syntax error");
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<DbcrustCommandError>(py));
+            assert!(!error.is_instance_of::<DbcrustTimeoutError>(py));
+        });
+    }
+
+    /// Without `timeout=` a connection uses the configured
+    /// `query_timeout_seconds`; an explicit 0 means none; absurd values do
+    /// not panic and the process-wide setting is restored afterwards.
+    #[test]
+    fn the_default_timeout_is_the_configured_one() {
+        let default = config::Config::load().query_timeout_seconds as f64;
+        let (_dir, connection) = connect_file("default_timeout.db", None);
+        assert_eq!(connection.timeout, Some(default));
+        let (_dir, connection) = connect_file("zero_timeout.db", Some(0.0));
+        assert_eq!(connection.timeout, Some(0.0));
+
+        for huge in [1e20, f64::MAX] {
+            let (_dir, connection) = connect_file("huge_timeout.db", Some(huge));
+            let rows = connection.execute_immediate("SELECT 1 AS one").unwrap();
+            assert_eq!(rows.row_count, 1);
+        }
+        assert_eq!(
+            crate::database::query_timeout().map(|d| d.as_secs()),
+            Some(default as u64).filter(|seconds| *seconds > 0)
+        );
+    }
+
+    /// The setting comes back even when the statement panics.
+    #[test]
+    fn the_timeout_is_restored_after_a_panic() {
+        let before = crate::database::query_timeout();
+        let unwound = std::panic::catch_unwind(|| {
+            with_query_timeout(Some(3.0), || panic!("boom"));
+        });
+        assert!(unwound.is_err());
+        assert_eq!(crate::database::query_timeout(), before);
+    }
     /// A cursor over a real (empty) SQLite file; the file lives as long as the guard.
     fn sqlite_cursor() -> (tempfile::TempDir, PyCursor) {
         // The bindings build with `extension-module`, which has no
@@ -1256,11 +1489,13 @@ mod cursor_tests {
         cursor.results.install(vec![
             CursorSet {
                 columns: vec!["a".into()],
-                rows: vec![vec!["1".into()]],
+                rows: vec![vec![Some("1".into())]],
+                truncated: false,
             },
             CursorSet {
                 columns: vec!["b".into(), "c".into()],
-                rows: vec![vec!["3".into(), "4".into()]],
+                rows: vec![vec![Some("3".into()), Some("4".into())]],
+                truncated: false,
             },
         ]);
         let first = cursor.fetchone().unwrap().unwrap();
@@ -1268,9 +1503,10 @@ mod cursor_tests {
         let row = cursor.fetchone().unwrap().unwrap();
         assert_eq!(first.columns(), vec!["a"]);
         assert_eq!(row.columns(), vec!["b", "c"]);
-        assert_eq!(row.get("c").unwrap(), Some("4"));
-        assert_eq!(row.get("a").unwrap(), None);
-        assert_eq!(row.__getitem__(1).unwrap(), "4");
+        assert_eq!(row_get(&row, "c").unwrap().as_deref(), Some("4"));
+        // A column of the other set is not a NULL: it is an unknown column
+        assert!(row_get(&row, "a").is_err());
+        assert_eq!(row.__getitem__(1).unwrap(), Some("4"));
         assert_eq!(cursor.fetchmany(None).unwrap().len(), 0);
     }
 
@@ -1284,12 +1520,12 @@ mod cursor_tests {
         assert_eq!(cursor.results.set_count(), 2);
         assert_eq!(cursor.description(), vec!["a"]);
         let first = cursor.fetchone().unwrap().unwrap();
-        assert_eq!(first.get("a").unwrap(), Some("1"));
+        assert_eq!(row_get(&first, "a").unwrap().as_deref(), Some("1"));
         assert!(cursor.nextset().unwrap());
         assert_eq!(cursor.description(), vec!["b", "c"]);
         let row = cursor.fetchone().unwrap().unwrap();
-        assert_eq!(row.get("c").unwrap(), Some("4"));
-        assert_eq!(first.get("a").unwrap(), Some("1"));
+        assert_eq!(row_get(&row, "c").unwrap().as_deref(), Some("4"));
+        assert_eq!(row_get(&first, "a").unwrap().as_deref(), Some("1"));
         assert!(!cursor.nextset().unwrap());
     }
 
@@ -1299,7 +1535,7 @@ mod cursor_tests {
         assert_eq!(cursor.executescript("SELECT 'a;b' AS a").unwrap(), 1);
         assert_eq!(cursor.results.set_count(), 1);
         let row = cursor.fetchone().unwrap().unwrap();
-        assert_eq!(row.values(), vec!["a;b"]);
+        assert_eq!(row.values(), vec![Some("a;b")]);
     }
 
     #[test]
@@ -1313,7 +1549,10 @@ mod cursor_tests {
         assert_eq!(cursor.results.set_count(), 1);
         assert_eq!(cursor.description(), vec!["z"]);
         assert!(!cursor.nextset().unwrap());
-        assert_eq!(cursor.fetchone().unwrap().unwrap().values(), vec!["7"]);
+        assert_eq!(
+            cursor.fetchone().unwrap().unwrap().values(),
+            vec![Some("7")]
+        );
     }
 
     #[test]
@@ -1349,6 +1588,226 @@ mod cursor_tests {
         );
         assert_eq!(cursor.description(), vec!["a"]);
         assert_eq!(cursor.results.position(), 1);
-        assert_eq!(cursor.fetchone().unwrap().unwrap().values(), vec!["2"]);
+        assert_eq!(
+            cursor.fetchone().unwrap().unwrap().values(),
+            vec![Some("2")]
+        );
+    }
+
+    /// A SQL NULL is `None`; an empty string and the text NULL stay strings.
+    #[test]
+    fn sql_null_is_none_and_look_alikes_are_strings() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor
+            .execute("SELECT NULL AS n, '' AS e, 'NULL' AS t, '\\N' AS s, 0 AS z")
+            .unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(
+            row.values(),
+            vec![None, Some(""), Some("NULL"), Some("\\N"), Some("0")]
+        );
+        assert_eq!(row.__getitem__(0).unwrap(), None);
+        assert_eq!(row_get(&row, "n").unwrap().as_deref(), None);
+        assert_eq!(row_get(&row, "e").unwrap().as_deref(), Some(""));
+    }
+
+    fn connect_file(name: &str, timeout: Option<f64>) -> (tempfile::TempDir, PyConnection) {
+        Python::initialize();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(name);
+        std::fs::File::create(&path).expect("create database file");
+        let url = format!("sqlite://{}", path.display());
+        let connection = PyConnection::new(&url, timeout, None).expect("connect");
+        (dir, connection)
+    }
+
+    /// `dbcrust.redact_url` is the native redaction: no password, no token.
+    #[test]
+    fn redact_url_masks_the_password_and_the_token() {
+        let shown = redact_url(
+            "postgres://app:hunter2hunter2@db.example.com/shop?authToken=tok-0987654321&sslmode=require",
+        );
+        assert!(!shown.contains("hunter2hunter2"), "{shown}");
+        assert!(!shown.contains("tok-0987654321"), "{shown}");
+        assert!(
+            shown.contains("db.example.com") && shown.contains("sslmode=require"),
+            "{shown}"
+        );
+    }
+
+    /// A connection has no row limit of its own (limit 0): every row comes
+    /// and nothing is `truncated`, on the result set and on the cursor.
+    /// (What an engine's own ceiling cuts is flagged by the same attribute;
+    /// `cursor_results` tests that part, since no SQLite ceiling is small.)
+    #[test]
+    fn a_connection_without_a_limit_returns_every_row_untruncated() {
+        let (_dir, connection) = connect_file("all.db", None);
+        connection
+            .execute_immediate(
+                "CREATE TABLE n AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL \
+                 SELECT i + 1 FROM c WHERE i < 12000) SELECT i FROM c",
+            )
+            .unwrap();
+        let all = connection.execute_immediate("SELECT i FROM n").unwrap();
+        assert_eq!(all.rowcount(), 12_000);
+        assert!(!all.truncated());
+        let mut cursor = connection.cursor().unwrap();
+        assert_eq!(cursor.execute("SELECT i FROM n").unwrap(), 12_000);
+        assert!(!cursor.truncated());
+        assert_eq!(cursor.fetchall().unwrap().len(), 12_000);
+    }
+
+    /// One connection is one session: `BEGIN … ROLLBACK` and `BEGIN … COMMIT`
+    /// sent as statements really group them, and a temp table survives.
+    #[test]
+    fn a_connection_is_one_session_with_real_transactions() {
+        let (_dir, connection) = connect_file("session.db", None);
+        connection
+            .execute_immediate("CREATE TABLE t (id INTEGER)")
+            .unwrap();
+        connection.execute_immediate("BEGIN").unwrap();
+        connection
+            .execute_immediate("INSERT INTO t VALUES (1)")
+            .unwrap();
+        connection.execute_immediate("ROLLBACK").unwrap();
+        assert_eq!(
+            connection
+                .execute_immediate("SELECT count(*) AS n FROM t")
+                .unwrap()
+                .row_count,
+            1
+        );
+        let mut cursor = connection.cursor().unwrap();
+        cursor.execute("SELECT count(*) AS n FROM t").unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row_get(&row, "n").unwrap().as_deref(), Some("0"));
+
+        connection.execute_immediate("BEGIN").unwrap();
+        connection
+            .execute_immediate("INSERT INTO t VALUES (2)")
+            .unwrap();
+        connection.execute_immediate("COMMIT").unwrap();
+        cursor.execute("SELECT count(*) AS n FROM t").unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row_get(&row, "n").unwrap().as_deref(), Some("1"));
+    }
+
+    /// `auto_commit=False` is an error (constructor and setter), never a
+    /// silently ignored setting; `True` (and nothing) is what there is.
+    #[test]
+    fn auto_commit_false_is_refused() {
+        Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ac.db");
+        std::fs::File::create(&path).unwrap();
+        let url = format!("sqlite://{}", path.display());
+
+        let refused = PyConnection::new(&url, None, Some(false))
+            .err()
+            .expect("refused");
+        let message = refused.to_string();
+        assert!(
+            message.contains("auto_commit=False is not supported"),
+            "{message}"
+        );
+        assert!(
+            !message.to_lowercase().contains("connect"),
+            "the Python wrapper files messages containing 'connect' under connection errors: {message}"
+        );
+
+        let mut connection = PyConnection::new(&url, None, Some(true)).unwrap();
+        assert!(connection.auto_commit());
+        assert!(connection.set_auto_commit(true).is_ok());
+        assert!(connection.set_auto_commit(false).is_err());
+        assert!(connection.auto_commit());
+    }
+
+    /// The Python API never adds a LIMIT: a SELECT returns all its rows (the
+    /// CLI's automatic limit of 100 stays on the CLI).
+    #[test]
+    fn python_queries_have_no_automatic_limit() {
+        let (_dir, connection) = connect_file("limit.db", None);
+        connection
+            .execute_immediate("CREATE TABLE nums (n INTEGER)")
+            .unwrap();
+        connection
+            .execute_immediate(
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 250) \
+                 INSERT INTO nums SELECT n FROM c",
+            )
+            .unwrap();
+        let result = connection.execute_immediate("SELECT n FROM nums").unwrap();
+        assert_eq!(result.row_count, 250);
+        let mut cursor = connection.cursor().unwrap();
+        assert_eq!(cursor.execute("SELECT n FROM nums").unwrap(), 250);
+    }
+
+    /// `timeout=` is a per-statement deadline: a CPU-bound statement stops
+    /// with a timeout error, then the connection works again.
+    #[test]
+    fn timeout_applies_to_queries() {
+        let (_dir, connection) = connect_file("timeout.db", Some(1.0));
+        let started = std::time::Instant::now();
+        let error = connection
+            .execute_immediate(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0",
+            )
+            .err()
+            .expect("timed out");
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // the same applies through a cursor, and the connection still works
+        let mut cursor = connection.cursor().unwrap();
+        assert_eq!(cursor.execute("SELECT 1 AS one").unwrap(), 1);
+        // and the previous process-wide setting is back
+        assert_eq!(
+            crate::database::query_timeout(),
+            Some(std::time::Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn a_negative_timeout_is_an_argument_error() {
+        Python::initialize();
+        let error = PyConnection::new("sqlite:///nowhere.db", Some(-1.0), None)
+            .err()
+            .expect("refused");
+        assert!(error.to_string().contains("timeout must be"), "{error}");
+    }
+
+    /// `database_type` names the engine really connected to, not a guess from
+    /// the URL prefix (which only knew three schemes).
+    #[test]
+    fn database_type_is_the_engine_in_use() {
+        let (_dir, connection) = connect_file("type.db", None);
+        assert_eq!(connection.database_type(), "sqlite");
+
+        Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("data.csv");
+        std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+        let connection =
+            PyConnection::new(&format!("csv://{}", csv.display()), None, None).unwrap();
+        assert_eq!(connection.database_type(), "csv");
+
+        let memory = PyConnection::new("sqlite://:memory:", None, None).unwrap();
+        assert_eq!(memory.database_type(), "sqlite");
+        let rows = memory.execute_immediate("SELECT 1 AS one").unwrap();
+        assert_eq!(rows.row_count, 1);
+    }
+
+    #[test]
+    fn execute_immediate_carries_nulls_too() {
+        Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("immediate.db");
+        std::fs::File::create(&path).unwrap();
+        let connection =
+            PyConnection::new(&format!("sqlite://{}", path.display()), None, None).unwrap();
+        let result = connection
+            .execute_immediate("SELECT NULL AS n, '' AS e")
+            .unwrap();
+        assert_eq!(result.rows[0].values(), vec![None, Some("")]);
     }
 }

@@ -16,9 +16,19 @@ from dbcrust._internal import (  # ty: ignore[unresolved-import]
     PyResultSet,
     DbcrustConnectionError,
     DbcrustCommandError,
+    DbcrustTimeoutError,
     DbcrustConfigError,
     DbcrustArgumentError
 )
+
+
+class DbcrustNotSupportedError(DbcrustCommandError, NotImplementedError):
+    """
+    The operation does not exist on a DBCrust connection (``rollback()``).
+
+    A ``DbcrustCommandError``, so ``except DbcrustError`` catches it; also a
+    ``NotImplementedError``, which callers of earlier releases caught.
+    """
 
 
 def connect(
@@ -53,8 +63,10 @@ def connect(
         user: Database username (or use 'username')
         password: Database password
         database: Database name (or use 'db')
-        timeout: Connection timeout in seconds
-        auto_commit: Enable auto-commit mode (default: True)
+        timeout: Seconds each statement may run before it is stopped with a
+            timeout error (0 disables; default: the configured query timeout)
+        auto_commit: Only ``True`` (the default) is accepted: every statement
+            is committed as it runs. ``False`` raises DbcrustArgumentError.
         **kwargs: Additional database-specific options
 
     Returns:
@@ -126,7 +138,7 @@ def connect(
             raise DbcrustArgumentError(str(e))
 
     # Wrap in Python Connection class
-    return Connection(rust_connection, url)
+    return Connection(rust_connection)
 
 
 class Connection:
@@ -136,9 +148,11 @@ class Connection:
     Provides a mysql.connector-like interface for database operations.
     """
 
-    def __init__(self, rust_connection: _PyConnection, connection_url: str):
+    def __init__(self, rust_connection: _PyConnection, connection_url: Optional[str] = None):
+        # `connection_url` is accepted for old callers and not kept: it may
+        # carry a password or token, and the native connection already holds
+        # the redacted one that `connection_url` returns
         self._connection = rust_connection
-        self._connection_url = connection_url
         self._closed = False
 
     def __enter__(self) -> 'Connection':
@@ -206,13 +220,16 @@ class Connection:
 
         Raises instead of silently doing nothing — callers invoking
         rollback() expect their writes to be undone, and pretending to
-        comply would corrupt data. Use your framework's transaction
-        management (e.g. django.db.transaction.atomic) for atomicity.
+        comply would corrupt data. To group statements, send ``BEGIN`` and
+        then ``COMMIT`` or ``ROLLBACK`` as statements on this connection (it
+        is one session), or use your framework's transaction management
+        (e.g. django.db.transaction.atomic).
         """
-        raise NotImplementedError(
-            "DBCrust connections are autocommit-only; rollback cannot undo "
-            "already-committed statements. Use django.db.transaction.atomic "
-            "(or your framework's equivalent) for transactional behavior."
+        raise DbcrustNotSupportedError(
+            "rollback() cannot undo already-committed statements: connections "
+            "commit every statement as it runs. Send BEGIN and then COMMIT or "
+            "ROLLBACK as statements on this connection to group them, or use "
+            "django.db.transaction.atomic (or your framework's equivalent)."
         )
 
     def close(self):
@@ -222,8 +239,12 @@ class Connection:
 
     @property
     def connection_url(self) -> str:
-        """Get the connection URL"""
-        return self._connection_url
+        """The connection URL with any password or token replaced by ``[REDACTED]``"""
+        return self._connection.connection_url
+
+    def __repr__(self) -> str:
+        state = "closed" if self._closed else "open"
+        return f"<dbcrust.Connection {self.connection_url} ({state})>"
 
     @property
     def database_type(self) -> str:
@@ -237,8 +258,8 @@ class Connection:
 
     @auto_commit.setter
     def auto_commit(self, value: bool):
-        """Set auto-commit setting"""
-        self._connection.set_auto_commit(value)
+        """Auto-commit cannot be turned off: ``False`` raises DbcrustArgumentError"""
+        self._connection.auto_commit = value
 
     @property
     def is_closed(self) -> bool:
@@ -368,6 +389,16 @@ class Cursor:
             return -1
 
         return self._cursor.rowcount
+
+    @property
+    def truncated(self) -> bool:
+        """True when a limit (the engine's own row limit) cut the current
+        result set: the rows held are not all the query returned. A
+        ``UserWarning`` is also issued when it happens."""
+        if self._closed:
+            return False
+
+        return self._cursor.truncated
 
     @property
     def is_closed(self) -> bool:

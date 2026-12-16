@@ -4,25 +4,56 @@
 //! splits `executescript` input with [`split_cursor_script`]. Both live here,
 //! outside the feature gate, so their tests run in every `cargo test`.
 
-use crate::database::{ConnectionInfo, DatabaseType, InfluxLanguage};
+use crate::database::{ConnectionInfo, DatabaseType, DisplayRows, InfluxLanguage};
 
 /// One statement's response as the cursor keeps it: its own header and its
 /// own data rows, so `nextset` can switch both together.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CursorSet {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    /// Data rows; `None` is a SQL NULL, an empty or `"NULL"` string is a string.
+    pub rows: Vec<Vec<Option<String>>>,
+    /// The result holds less than the statement returned: the automatic row
+    /// limit (`default_limit`) or the engine's own ceiling cut it. Python
+    /// reads it as `truncated` (and is warned when it is true).
+    pub truncated: bool,
 }
 
 impl CursorSet {
     /// Split a display result (header row first, then data rows) into its
-    /// two parts. An empty response is a set with no columns and no rows.
-    pub fn from_display(display: Vec<Vec<String>>) -> Self {
-        let mut records = display.into_iter();
-        let columns = records.next().unwrap_or_default();
+    /// two parts, turning the cells its mask marks into `None`. An empty
+    /// response is a set with no columns and no rows.
+    pub fn from_display(display: DisplayRows) -> Self {
+        let DisplayRows {
+            rows,
+            nulls,
+            empty_columns,
+            cut,
+        } = display;
+        // trailing rows that are messages for people are not data
+        let mut rows = rows;
+        rows.truncate(rows.len().saturating_sub(nulls.trailing_notes()).max(1));
+        let mut records = rows.into_iter();
+        // a result with no row has no header row: its columns, when known,
+        // travel on their own
+        let columns = records.next().unwrap_or(empty_columns);
         Self {
             columns,
-            rows: records.collect(),
+            truncated: cut,
+            rows: records
+                .enumerate()
+                .map(|(r, row)| {
+                    row.into_iter()
+                        .enumerate()
+                        .map(|(c, cell)| {
+                            // NULL stays None; a decorated cell is its complete
+                            // undecorated text
+                            (!nulls.is_null(r, c))
+                                .then(|| nulls.machine(r, c).map_or(cell, str::to_string))
+                        })
+                        .collect()
+                })
+                .collect(),
         }
     }
 }
@@ -59,7 +90,7 @@ impl CursorResults {
     }
 
     /// The next unread row of the current set with its columns.
-    pub fn fetch_one(&mut self) -> Option<(Vec<String>, Vec<String>)> {
+    pub fn fetch_one(&mut self) -> Option<(Vec<Option<String>>, Vec<String>)> {
         let set = self.sets.get(self.set_index)?;
         let data = set.rows.get(self.row_index)?.clone();
         let columns = set.columns.clone();
@@ -68,7 +99,7 @@ impl CursorResults {
     }
 
     /// Every unread row of the current set, each with its columns.
-    pub fn fetch_rest(&mut self) -> Vec<(Vec<String>, Vec<String>)> {
+    pub fn fetch_rest(&mut self) -> Vec<(Vec<Option<String>>, Vec<String>)> {
         let Some(set) = self.sets.get(self.set_index) else {
             return Vec::new();
         };
@@ -98,6 +129,11 @@ impl CursorResults {
         self.current().map_or(0, |set| set.rows.len())
     }
 
+    /// The current set was cut short by a limit.
+    pub fn truncated(&self) -> bool {
+        self.current().is_some_and(|set| set.truncated)
+    }
+
     pub fn description(&self) -> Vec<String> {
         self.current()
             .map(|set| set.columns.clone())
@@ -125,7 +161,10 @@ pub fn split_cursor_script(info: Option<&ConnectionInfo>, script: &str) -> Vec<S
         {
             vec![script.to_string()]
         }
-        _ => crate::sql_buffer::split_statements(script),
+        _ => crate::sql_buffer::split_statements_for(
+            script,
+            crate::sql_buffer::runs_executable_comments(Some(&info.database_type)),
+        ),
     }
 }
 
@@ -140,10 +179,15 @@ mod tests {
             .collect()
     }
 
+    fn cells(row: &[&str]) -> Vec<Option<String>> {
+        row.iter().map(|cell| Some(cell.to_string())).collect()
+    }
+
     fn set(columns: &[&str], rows: &[&[&str]]) -> CursorSet {
         CursorSet {
             columns: columns.iter().map(|c| c.to_string()).collect(),
-            rows: display(rows),
+            rows: rows.iter().map(|row| cells(row)).collect(),
+            truncated: false,
         }
     }
 
@@ -162,7 +206,91 @@ mod tests {
         #[case] input: Vec<Vec<String>>,
         #[case] expected: CursorSet,
     ) {
-        assert_eq!(CursorSet::from_display(input), expected);
+        assert_eq!(
+            CursorSet::from_display(DisplayRows::without_nulls(input)),
+            expected
+        );
+    }
+
+    /// A decorated cell is its complete undecorated text, a missing field is
+    /// None, a message row at the end is not data, and a result with no row
+    /// has its columns.
+    #[test]
+    fn from_display_uses_the_machine_text_and_drops_messages() {
+        let rows = DisplayRows::without_nulls(display(&[
+            &["id", "tags", "gone"],
+            &["1", "[a, b] (2)", ""],
+            &["(0 rows)", "", ""],
+        ]))
+        .with_machine_cells([(0, 1, r#"["a","b"]"#.to_string())])
+        .with_null_cells([(0, 2)])
+        .with_trailing_notes(1);
+        let set = CursorSet::from_display(rows);
+        assert_eq!(set.columns, ["id", "tags", "gone"]);
+        assert_eq!(
+            set.rows,
+            vec![vec![
+                Some("1".to_string()),
+                Some(r#"["a","b"]"#.to_string()),
+                None
+            ]]
+        );
+
+        let empty = CursorSet::from_display(DisplayRows {
+            empty_columns: vec!["a".to_string(), "b".to_string()],
+            ..DisplayRows::default()
+        });
+        assert_eq!(empty, set_of(&["a", "b"]));
+
+        // a result a limit cut says so
+        let cut = CursorSet::from_display(
+            DisplayRows::without_nulls(vec![vec!["a".into()], vec!["1".into()]]).with_cut(true),
+        );
+        assert!(cut.truncated);
+        let mut results = CursorResults::default();
+        results.install(vec![cut]);
+        assert!(results.truncated());
+        assert!(!CursorSet::default().truncated);
+    }
+
+    fn set_of(columns: &[&str]) -> CursorSet {
+        set(columns, &[])
+    }
+
+    #[test]
+    fn from_display_turns_the_masked_cells_into_none() {
+        use crate::database::StructuredQueryResult;
+        // Whatever text stands for NULL in the display rows, only the masked
+        // cells become None: "", "NULL" and "\\N" strings stay strings
+        for null_text in ["", "NULL", "\\N"] {
+            let result = StructuredQueryResult {
+                columns: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                rows: vec![
+                    vec![
+                        None,
+                        Some("".into()),
+                        Some("NULL".into()),
+                        Some("\\N".into()),
+                    ],
+                    vec![Some("x".into()), None, None, None],
+                ],
+            };
+            let set = CursorSet::from_display(result.into_display(null_text));
+            assert_eq!(set.columns, vec!["a", "b", "c", "d"]);
+            assert_eq!(
+                set.rows,
+                vec![
+                    vec![
+                        None,
+                        Some("".into()),
+                        Some("NULL".into()),
+                        Some("\\N".into())
+                    ],
+                    vec![Some("x".into()), None, None, None],
+                ],
+                "null text {null_text:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -227,7 +355,7 @@ mod tests {
         assert_eq!(cursor.row_count(), 2);
 
         let (row, columns) = cursor.fetch_one().unwrap();
-        assert_eq!((row, columns), (vec!["1".into()], vec!["a".into()]));
+        assert_eq!((row, columns), (cells(&["1"]), vec!["a".to_string()]));
         // The unread second row does not stop the advance
         assert!(cursor.next_set());
         assert_eq!(cursor.position(), 0);
@@ -235,11 +363,11 @@ mod tests {
         assert_eq!(cursor.row_count(), 2);
 
         let (row, columns) = cursor.fetch_one().unwrap();
-        assert_eq!(row, vec!["3", "4"]);
+        assert_eq!(row, cells(&["3", "4"]));
         assert_eq!(columns, vec!["b", "c"]);
         let rest = cursor.fetch_rest();
         assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].0, vec!["5", "6"]);
+        assert_eq!(rest[0].0, cells(&["5", "6"]));
         assert!(cursor.fetch_rest().is_empty());
         assert!(cursor.fetch_one().is_none());
 
@@ -257,7 +385,7 @@ mod tests {
             set(&["a"], &[&["1"], &["2"], &["3"]]),
             set(&["b"], &[]),
         ]);
-        assert_eq!(cursor.fetch_one().unwrap().0, vec!["1"]);
+        assert_eq!(cursor.fetch_one().unwrap().0, cells(&["1"]));
         assert_eq!(cursor.fetch_rest().len(), 2);
         assert!(cursor.next_set());
         assert_eq!(cursor.description(), vec!["b"]);

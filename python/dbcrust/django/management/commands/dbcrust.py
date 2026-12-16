@@ -213,18 +213,17 @@ class Command(BaseCommand):
             self.stdout.write(f"   Connection URL: {display_url}")
 
     def _sanitize_url_for_display(self, url: str) -> str:
-        """Sanitize URL for safe display by hiding password."""
-        import re
+        """Sanitize URL for safe display: no password, no token."""
+        from dbcrust._internal import redact_url  # ty: ignore[unresolved-import]
 
-        return re.sub(r'://([^:]+):([^@]+)@', r'://\1:***@', url)
+        return redact_url(url)
 
     def _build_command_args(self, dbcrust_binary: str, connection_url: str, options: dict) -> list[str]:
         """Build the command arguments for launching DBCrust."""
         cmd_args = [dbcrust_binary]
 
-        if options.get('debug'):
-            cmd_args.append('--debug')
-
+        # `--debug` is this command's own switch (it prints the connection
+        # info); the dbcrust binary has no such flag and would refuse it.
         if options.get('dbcrust_args'):
             cmd_args.extend(options['dbcrust_args'])
 

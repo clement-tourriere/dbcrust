@@ -578,7 +578,7 @@ impl WhiteDragonClient {
             .await
             .map_err(|error| {
                 if error.is_timeout() {
-                    DatabaseError::QueryError(format!("White Dragon query timed out: {error}"))
+                    DatabaseError::Timeout(format!("White Dragon query timed out: {error}"))
                 } else {
                     DatabaseError::QueryError(format!("White Dragon request failed: {error}"))
                 }
@@ -1079,10 +1079,6 @@ fn group_by_column(sql: &str) -> Option<String> {
 
 #[async_trait]
 impl DatabaseClient for WhiteDragonClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        Ok(self.execute(sql).await?.into_display_rows("NULL"))
-    }
-
     async fn execute_query_structured(
         &self,
         sql: &str,

@@ -18,10 +18,14 @@ async-trait = { workspace = true }
 hex = { workspace = true, features = ["std"] }
 # `runtime-tokio` without TLS: an embedded engine needs no rustls
 sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "regexp", "chrono"] }
+# the version sqlx-sqlite already links: `sqlite3_get_autocommit` asks whether
+# a transaction is still open (no new package in the lock file)
+libsqlite3-sys = { version = "0.30", default-features = false }
+tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 
 [lints]

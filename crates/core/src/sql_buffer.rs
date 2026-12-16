@@ -314,7 +314,14 @@ pub fn is_buffer_complete(buffer: &str) -> bool {
 }
 
 /// True if `segment` contains anything besides whitespace and comments.
-fn has_sql_content(segment: &str) -> bool {
+///
+/// `executable_comments`: whether a MySQL/MariaDB executable comment
+/// (`/*!50000 START TRANSACTION */`, `/*M! … */`) counts as content. On MySQL
+/// the server runs its body, so a segment holding only one is a statement
+/// (dropping it would silently lose a `START TRANSACTION` or a `SET`); on
+/// every other engine it is an ordinary comment and a segment of only that is
+/// skipped as before. The splitter cannot see the engine, so each caller says.
+fn has_sql_content(segment: &str, executable_comments: bool) -> bool {
     let mut content = false;
     let mut state = LexState::Normal;
     let mut chars = segment.chars().peekable();
@@ -327,6 +334,14 @@ fn has_sql_content(segment: &str) -> bool {
                 }
                 '/' if matches!(chars.peek(), Some('*')) => {
                     chars.next();
+                    if executable_comments {
+                        let mut ahead = chars.clone();
+                        let first = ahead.next();
+                        if first == Some('!') || (first == Some('M') && ahead.next() == Some('!')) {
+                            content = true;
+                            break;
+                        }
+                    }
                     state = LexState::BlockComment(1);
                 }
                 c if c.is_whitespace() => {}
@@ -365,10 +380,27 @@ fn has_sql_content(segment: &str) -> bool {
 /// semicolons are dropped; whitespace/comment-only segments are skipped.
 /// A buffer with no top-level `;` comes back as a single statement.
 pub fn split_statements(buffer: &str) -> Vec<String> {
-    split_statement_spans(buffer)
+    split_statements_for(buffer, true)
+}
+
+/// [`split_statements`] for an engine that does (`true`) or does not
+/// (`false`) run MySQL executable comments; see [`runs_executable_comments`].
+pub fn split_statements_for(buffer: &str, executable_comments: bool) -> Vec<String> {
+    split_statement_spans_for(buffer, executable_comments)
         .into_iter()
         .map(|span| buffer[span].to_string())
         .collect()
+}
+
+/// Whether the engine runs `/*!…*/` and `/*M!…*/` comments as SQL: MySQL and
+/// MariaDB do (one `DatabaseType`), nothing else does. An unknown engine
+/// (`None`) is treated as MySQL, the safe side: a comment-only statement sent
+/// to another engine is a harmless no-op, a dropped `START TRANSACTION` is not.
+pub fn runs_executable_comments(database_type: Option<&crate::database::DatabaseType>) -> bool {
+    matches!(
+        database_type,
+        None | Some(crate::database::DatabaseType::MySQL)
+    )
 }
 
 /// Byte ranges of the statements [`split_statements`] would return, in
@@ -376,6 +408,15 @@ pub fn split_statements(buffer: &str) -> Vec<String> {
 /// terminating `;`, so `&buffer[range]` equals the matching
 /// `split_statements` entry.
 pub fn split_statement_spans(buffer: &str) -> Vec<std::ops::Range<usize>> {
+    split_statement_spans_for(buffer, true)
+}
+
+/// [`split_statement_spans`] for an engine that does or does not run MySQL
+/// executable comments ([`runs_executable_comments`]).
+pub fn split_statement_spans_for(
+    buffer: &str,
+    executable_comments: bool,
+) -> Vec<std::ops::Range<usize>> {
     fn trimmed(buffer: &str, start: usize, end: usize) -> std::ops::Range<usize> {
         let segment = &buffer[start..end];
         let leading = segment.len() - segment.trim_start().len();
@@ -387,13 +428,13 @@ pub fn split_statement_spans(buffer: &str) -> Vec<std::ops::Range<usize>> {
     let mut start = 0usize;
 
     scan(buffer, |sep_idx| {
-        if has_sql_content(&buffer[start..sep_idx]) {
+        if has_sql_content(&buffer[start..sep_idx], executable_comments) {
             spans.push(trimmed(buffer, start, sep_idx));
         }
         start = sep_idx + 1; // ';' is one byte
     });
 
-    if has_sql_content(&buffer[start..]) {
+    if has_sql_content(&buffer[start..], executable_comments) {
         spans.push(trimmed(buffer, start, buffer.len()));
     }
 
@@ -494,6 +535,13 @@ pub fn split_statement_spans_calls(
     });
     regions.push((start, buffer.len(), None));
 
+    // The splitter has the dialect only in smart mode; a plain-semicolon split
+    // and the generic grammar do not know the engine, so they keep an
+    // executable comment (see `has_sql_content`).
+    let executable_comments = match mode {
+        SplitMode::Semicolons => true,
+        SplitMode::Smart(dialect) => matches!(dialect, SqlDialect::MySql | SqlDialect::Generic),
+    };
     let mut spans = Vec::new();
     for (n, (region_start, end, terminator)) in regions.into_iter().enumerate() {
         let start = if n == 0 {
@@ -501,7 +549,7 @@ pub fn split_statement_spans_calls(
         } else {
             skip_trailing_comment(buffer, region_start, end)
         };
-        if !has_sql_content(&buffer[start..end]) {
+        if !has_sql_content(&buffer[start..end], executable_comments) {
             continue;
         }
         let range = trim_range(buffer, start, end);
@@ -856,7 +904,9 @@ fn paragraphs(text: &str, facts: &RegionFacts) -> Vec<std::ops::Range<usize>> {
         if piece.is_empty() {
             continue;
         }
-        if !has_sql_content(&text[piece.clone()]) {
+        // Only reached for text without an executable comment (the caller
+        // returns early on one), so the flag cannot matter.
+        if !has_sql_content(&text[piece.clone()], false) {
             comments_from.get_or_insert(piece.start);
             continue;
         }
@@ -973,6 +1023,225 @@ fn infer_pieces(
     (pieces.len() >= 2).then_some(pieces)
 }
 
+/// The lower-case words of a statement, skipping quoted text (`'…'`, `"…"`,
+/// `` `…` ``) and comments (`-- …`, `/* … */`).
+pub fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
+    words_with_depth(query)
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
+
+/// [`words_outside_quotes_and_comments`] with each word's parenthesis depth
+/// (0 = the statement's own level).
+fn words_with_depth(query: &str) -> Vec<(String, usize)> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    let flush = |word: &mut String, words: &mut Vec<(String, usize)>, depth: usize| {
+        if !word.is_empty() {
+            words.push((std::mem::take(word).to_lowercase(), depth));
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '-' && next == Some('-') {
+            flush(&mut word, &mut words, depth);
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            flush(&mut word, &mut words, depth);
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if matches!(c, '\'' | '"' | '`') {
+            flush(&mut word, &mut words, depth);
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    // a doubled quote is an escaped quote
+                    if chars.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            i += 1;
+        } else {
+            flush(&mut word, &mut words, depth);
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    flush(&mut word, &mut words, depth);
+    words
+}
+
+/// Can `sql` answer with a result set? True for the statements that read or
+/// describe (`SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN`,
+/// `DESCRIBE`, `PRAGMA`, `FROM …` and a `CALL`), and for anything with a
+/// `RETURNING` clause. DDL and plain `INSERT`/`UPDATE`/`DELETE` have none.
+/// A word-level guess for deciding whether an empty answer is "a result set
+/// with no row" or "nothing to show"; never used to decide what may run.
+pub fn statement_may_return_rows(sql: &str) -> bool {
+    let words = words_with_depth(sql);
+    let Some((first, _)) = words.first() else {
+        return false;
+    };
+    // `WITH … <statement>`: what the statement after the CTEs is decides. A
+    // write there (`WITH c AS (…) INSERT …`) has no result set unless it
+    // says RETURNING itself, at its own level
+    if first == "with"
+        && let Some(main) = words.iter().skip(1).find_map(|(word, depth)| {
+            (*depth == 0
+                && matches!(
+                    word.as_str(),
+                    "select"
+                        | "insert"
+                        | "update"
+                        | "delete"
+                        | "merge"
+                        | "replace"
+                        | "values"
+                        | "table"
+                ))
+            .then_some(word.as_str())
+        })
+        && matches!(main, "insert" | "update" | "delete" | "merge" | "replace")
+    {
+        return words
+            .iter()
+            .any(|(word, depth)| *depth == 0 && word == "returning");
+    }
+    matches!(
+        first.as_str(),
+        "select"
+            | "with"
+            | "values"
+            | "table"
+            | "show"
+            | "explain"
+            | "describe"
+            | "desc"
+            | "pragma"
+            | "from"
+            | "call"
+            | "summarize"
+            // the MongoDB shell: db.<collection>.find(…) / aggregate(…) / stats()
+            | "db"
+    ) || words.iter().any(|(word, _)| word == "returning")
+}
+
+/// What a statement does to the session's open transaction, judged by its
+/// words: `Some(true)` starts one (`BEGIN`, `START TRANSACTION`,
+/// `SAVEPOINT`), `Some(false)` ends it (`COMMIT`, `END`, a plain `ROLLBACK`),
+/// `None` leaves it alone (`ROLLBACK TO`, `RELEASE`, everything else). Only
+/// used to say "an open transaction may have been lost" after a statement
+/// was interrupted; never to decide what may run.
+pub fn transaction_effect(sql: &str) -> Option<bool> {
+    let words = words_outside_quotes_and_comments(sql);
+    match words.first()?.as_str() {
+        "begin" | "savepoint" => Some(true),
+        "start" => (words.get(1).map(String::as_str) == Some("transaction")).then_some(true),
+        "commit" | "end" => Some(false),
+        "rollback" => (!words
+            .iter()
+            .skip(1)
+            .any(|word| word == "to" || word == "savepoint"))
+        .then_some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod transaction_effect_tests {
+    use super::transaction_effect;
+
+    #[rstest::rstest]
+    #[case("BEGIN", Some(true))]
+    #[case("begin immediate transaction", Some(true))]
+    #[case("-- go\nSTART TRANSACTION READ ONLY", Some(true))]
+    #[case("SAVEPOINT sp1", Some(true))]
+    #[case("COMMIT", Some(false))]
+    #[case("end transaction", Some(false))]
+    #[case("ROLLBACK", Some(false))]
+    #[case("ROLLBACK TO SAVEPOINT sp1", None)]
+    #[case("ROLLBACK TO sp1", None)]
+    #[case("RELEASE sp1", None)]
+    #[case("START SLAVE", None)]
+    #[case("SELECT 'commit'", None)]
+    #[case("", None)]
+    fn what_a_statement_does_to_the_transaction(#[case] sql: &str, #[case] expected: Option<bool>) {
+        assert_eq!(transaction_effect(sql), expected, "{sql}");
+    }
+}
+
+#[cfg(test)]
+mod may_return_rows_tests {
+    use super::statement_may_return_rows;
+
+    #[rstest::rstest]
+    #[case("SELECT 1", true)]
+    #[case("  -- c\n select * from t", true)]
+    #[case("WITH x AS (SELECT 1) SELECT * FROM x", true)]
+    #[case("SHOW TABLES", true)]
+    #[case("PRAGMA table_info(t)", true)]
+    #[case("db.users.find({})", true)]
+    #[case("INSERT INTO t VALUES (1) RETURNING id", true)]
+    // a WITH that ends in a write has no result set unless it returns rows
+    #[case("WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c", false)]
+    #[case(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) INSERT INTO t SELECT x FROM c",
+        false
+    )]
+    #[case(
+        "with c as (select 1) update t set a = 1 where a in (select * from c)",
+        false
+    )]
+    #[case(
+        "WITH c AS (SELECT 1) DELETE FROM t WHERE a IN (SELECT * FROM c)",
+        false
+    )]
+    #[case(
+        "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c RETURNING x",
+        true
+    )]
+    #[case("WITH c AS (SELECT 1) UPDATE t SET a = 1 RETURNING a", true)]
+    #[case(
+        "WITH d AS (DELETE FROM t RETURNING a) INSERT INTO u SELECT a FROM d",
+        false
+    )]
+    #[case("WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d", true)]
+    #[case("WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b", true)]
+    #[case("/* c */ WITH c AS (SELECT ')') INSERT INTO t SELECT * FROM c", false)]
+    #[case("CREATE TABLE t (a int)", false)]
+    #[case("INSERT INTO t VALUES (1)", false)]
+    #[case("UPDATE t SET a = 1", false)]
+    #[case("DROP TABLE t", false)]
+    // text in quotes or comments is not a keyword
+    #[case("INSERT INTO t VALUES ('returning')", false)]
+    #[case("/* select */ DELETE FROM t", false)]
+    #[case("", false)]
+    fn the_statement_kind(#[case] sql: &str, #[case] expected: bool) {
+        assert_eq!(statement_may_return_rows(sql), expected, "{sql:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,6 +1264,62 @@ mod tests {
         let before = REGION_SCANS.with(|n| n.get());
         split_statement_spans_calls(sql, SplitMode::Smart(SqlDialect::PostgreSql), &|_| false);
         assert_eq!(REGION_SCANS.with(|n| n.get()) - before, 1);
+    }
+
+    #[rstest::rstest]
+    #[case("/*!50000 START TRANSACTION */", true, 1)]
+    #[case(
+        "/*!50000 START TRANSACTION */;INSERT INTO t VALUES (1);ROLLBACK",
+        true,
+        3
+    )]
+    #[case("/*M! SET sql_mode = '' */; SELECT 1", true, 2)]
+    #[case("-- note\n/*!40101 SET NAMES utf8 */", true, 1)]
+    #[case("/* ordinary */; SELECT 1", true, 1)]
+    // an engine that does not run executable comments keeps skipping them
+    #[case("/*!50000 START TRANSACTION */", false, 0)]
+    #[case(
+        "/*!50000 START TRANSACTION */;INSERT INTO t VALUES (1);ROLLBACK",
+        false,
+        2
+    )]
+    #[case("/*M! SET sql_mode = '' */; SELECT 1", false, 1)]
+    fn an_executable_comment_alone_is_a_statement_where_the_engine_runs_it(
+        #[case] script: &str,
+        #[case] executable: bool,
+        #[case] count: usize,
+    ) {
+        assert_eq!(split_statements_for(script, executable).len(), count);
+        // the default (engine unknown) is the MySQL reading
+        if executable {
+            assert_eq!(split_statements(script).len(), count);
+        }
+    }
+
+    #[test]
+    fn the_engine_decides_whether_an_executable_comment_is_content() {
+        use crate::database::DatabaseType;
+        assert!(runs_executable_comments(None));
+        assert!(runs_executable_comments(Some(&DatabaseType::MySQL)));
+        for other in [
+            DatabaseType::PostgreSQL,
+            DatabaseType::SQLite,
+            DatabaseType::ClickHouse,
+            DatabaseType::Redshift,
+            DatabaseType::LibSql,
+            DatabaseType::SqlServer,
+        ] {
+            assert!(!runs_executable_comments(Some(&other)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_smart_splitter_keeps_an_executable_comment_for_mysql_only() {
+        let sql = "/*!50000 START TRANSACTION */;\nINSERT INTO t VALUES (1)";
+        let count = |dialect| split_statement_spans_with(sql, SplitMode::Smart(dialect)).len();
+        assert_eq!(count(SqlDialect::MySql), 2);
+        assert_eq!(count(SqlDialect::PostgreSql), 1);
+        assert_eq!(count(SqlDialect::Sqlite), 1);
     }
 
     #[test]

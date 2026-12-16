@@ -400,7 +400,7 @@ class TestManagementCommand(unittest.TestCase):
         self.assertIn('Database Type: PostgreSQL', output)
         self.assertIn('Host: localhost', output)
         self.assertIn('Connection URL:', output)
-        self.assertIn('postgres://test_user:***@localhost:5432/test_db', output)
+        self.assertIn('postgres://test_user:[REDACTED]@localhost:5432/test_db', output)
     
     @patch('shutil.which')
     @patch('django.conf.settings')
@@ -414,7 +414,7 @@ class TestManagementCommand(unittest.TestCase):
         output = self.get_output()
         self.assertIn('🔍 Dry Run - Command that would be executed', output)
         self.assertIn('/usr/local/bin/dbcrust', output)
-        self.assertIn('postgres://test_user:***@localhost:5432/test_db', output)
+        self.assertIn('postgres://test_user:[REDACTED]@localhost:5432/test_db', output)
     
     @patch('django.conf.settings')
     def test_handle_unsupported_database(self, mock_settings):
@@ -487,7 +487,7 @@ class TestManagementCommand(unittest.TestCase):
         self.assertEqual(args, expected)
     
     def test_build_command_args_with_debug(self):
-        """Test building command arguments with debug flag."""
+        """--debug is the command's own switch: the binary refuses that flag."""
         options = {
             'debug': True,
             'dbcrust_args': [],
@@ -495,8 +495,8 @@ class TestManagementCommand(unittest.TestCase):
         
         args = self.command._build_command_args('/usr/local/bin/dbcrust', 'postgres://localhost/test', options)
         
-        expected = ['/usr/local/bin/dbcrust', '--debug', 'postgres://localhost/test']
-        self.assertEqual(args, expected)
+        self.assertNotIn('--debug', args)
+        self.assertEqual(args, ['/usr/local/bin/dbcrust', 'postgres://localhost/test'])
     
     def test_build_command_args_with_extra_args(self):
         """Test building command arguments with extra DBCrust args."""
@@ -513,8 +513,8 @@ class TestManagementCommand(unittest.TestCase):
     def test_sanitize_url_for_display(self):
         """Test URL sanitization for display."""
         test_cases = [
-            ('postgres://user:pass@host:5432/db', 'postgres://user:***@host:5432/db'),
-            ('mysql://user:password@localhost:3306/db', 'mysql://user:***@localhost:3306/db'),
+            ('postgres://user:pass@host:5432/db', 'postgres://user:[REDACTED]@host:5432/db'),
+            ('mysql://user:password@localhost:3306/db', 'mysql://user:[REDACTED]@localhost:3306/db'),
             ('sqlite:///path/to/db.sqlite3', 'sqlite:///path/to/db.sqlite3'),
             ('postgres://user@host:5432/db', 'postgres://user@host:5432/db'),  # No password
         ]
@@ -625,7 +625,7 @@ class TestIntegration(unittest.TestCase):
         
         # Check that the URL is correctly formed (but sanitized in debug output)
         debug_output = output
-        self.assertIn('postgres://myapp_user:***@db.example.com:5432/myapp_db', debug_output)
+        self.assertIn('postgres://myapp_user:[REDACTED]@db.example.com:5432/myapp_db', debug_output)
     
     @patch('django.conf.settings')
     def test_multiple_database_support(self, mock_settings):

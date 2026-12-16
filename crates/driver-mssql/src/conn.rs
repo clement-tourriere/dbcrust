@@ -431,13 +431,13 @@ impl Shared {
             }
             (None, Some(reason)) => {
                 cancel(&mut slot).await;
-                Err(DatabaseError::QueryError(match reason {
-                    Stop::Interrupted => "query interrupted".to_string(),
-                    Stop::TimedOut(limit) => format!(
+                Err(match reason {
+                    Stop::Interrupted => DatabaseError::QueryError("query interrupted".to_string()),
+                    Stop::TimedOut(limit) => DatabaseError::Timeout(format!(
                         "query timed out after {}s and was cancelled",
                         limit.as_secs()
-                    ),
-                }))
+                    )),
+                })
             }
             (None, None) => Err(DatabaseError::QueryError("query aborted".to_string())),
         }

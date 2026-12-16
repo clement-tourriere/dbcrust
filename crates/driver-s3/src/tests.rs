@@ -516,6 +516,8 @@ async fn the_row_limit_shrinks_the_page_and_reports_the_cut() {
         .collect();
     assert_eq!(listings.len(), 1);
     assert_eq!(listings[0].param("max-keys").as_deref(), Some("7"));
+    let shown = client.execute_query_display("ls -n 7").await.unwrap();
+    assert!(shown.cut, "the limit cut the listing: json says truncated");
 }
 
 #[tokio::test]
@@ -1059,6 +1061,34 @@ async fn ctrl_c_abandons_a_slow_request() {
     let error = client.execute_limited("ls").await.unwrap_err();
     set_thread_interrupt_flag(None);
     assert!(error.to_string().contains("interrupted"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// A request past the query timeout is a `Timeout` error (exit 124, error
+/// code `timeout`), not a plain query error.
+#[tokio::test]
+async fn the_query_timeout_is_a_timeout_error_with_its_own_exit_code() {
+    use dbcrust_core::database::{FailureKind, classify_failure, set_query_timeout_seconds};
+    let server = FakeS3::start(with_bucket(|request| {
+        if request.has_param("list-type") {
+            Reply {
+                delay: Some(Duration::from_secs(60)),
+                ..Reply::ok(list_xml(&[], &[], None))
+            }
+        } else {
+            Reply::ok("")
+        }
+    }))
+    .await;
+    let client = server.client(Some("b"), &[]).await;
+    let before = dbcrust_core::database::query_timeout().map_or(0, |limit| limit.as_secs());
+    set_query_timeout_seconds(1);
+    let started = std::time::Instant::now();
+    let error = client.execute_limited("ls").await.unwrap_err();
+    set_query_timeout_seconds(before);
+    assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+    assert_eq!(classify_failure(&error), FailureKind::Timeout);
+    assert!(error.to_string().contains("timed out after 1s"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 

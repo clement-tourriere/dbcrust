@@ -6,7 +6,7 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, MetadataProvider, ServerInfo,
+    ConnectionInfo, DatabaseClient, DatabaseError, DisplayRows, MetadataProvider, ServerInfo,
     StructuredQueryResult, connection_read_only, connection_timeout_secs, escape_sql_string,
     is_hardened_connection,
 };
@@ -28,6 +28,129 @@ const CLICKHOUSE_NULL_DISPLAY: &str = "\\N";
 /// ClickHouse's error code for a syntax error: the only failure of a
 /// `FORMAT`-suffixed statement that justifies trying it once more as DDL/DML.
 const SYNTAX_ERROR_CODE: &str = "62";
+
+/// Whether `sql` may be sent with `FORMAT TabSeparatedWithNamesAndTypes` appended: not
+/// an `INSERT`, whose tail is the data to insert.
+fn takes_format_clause(sql: &str) -> bool {
+    dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql)
+        .first()
+        .is_none_or(|word| word != "insert")
+}
+
+/// A token of a ClickHouse statement as far as the `FORMAT` clause needs it:
+/// words (lowercased), single characters, and "something quoted" (a string or
+/// a quoted identifier, never a keyword).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Quoted,
+    Symbol(char),
+}
+
+fn tokens(sql: &str) -> Vec<Token> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '#' || (c == '-' && next == Some('-')) {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '\'' || c == '"' || c == '`' {
+            i += 1;
+            while i < chars.len() && chars[i] != c {
+                // a backslash escapes the next character in a string
+                i += if chars[i] == '\\' && c != '`' { 2 } else { 1 };
+            }
+            i += 1;
+            out.push(Token::Quoted);
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(Token::Word(
+                chars[start..i].iter().collect::<String>().to_lowercase(),
+            ));
+        } else {
+            out.push(Token::Symbol(c));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Words after which a following `format` is a name, not a clause (`ORDER BY
+/// format DESC`, `WHERE format = …`, `ADD COLUMN format String`, `SELECT
+/// format FROM t`).
+const NAME_FOLLOWS: [&str; 41] = [
+    "by", "where", "prewhere", "having", "column", "as", "and", "or", "not", "select", "distinct",
+    "on", "from", "join", "set", "add", "drop", "modify", "rename", "comment", "exists", "using",
+    "then", "else", "when", "case", "in", "like", "ilike", "between", "is", "limit", "offset",
+    "with", "table", "to", "update", "into", "values", "interval", "sample",
+];
+
+/// Whether the statement names its own output format (`SELECT … FORMAT JSON`,
+/// `SHOW TABLES FORMAT CSV`, also followed by `SETTINGS …`): the clause
+/// `FORMAT <name>` at the tail of the statement, where the `format` is not
+/// being used as a name (`ORDER BY format DESC`, `WHERE format = format`,
+/// `ADD COLUMN format String`, `format(…)`, an alias). An `INSERT … FORMAT`
+/// is data, not a result format.
+fn has_own_format_clause(sql: &str) -> bool {
+    let tokens = tokens(sql);
+    if tokens
+        .first()
+        .is_none_or(|first| matches!(first, Token::Word(word) if word == "insert"))
+    {
+        return false;
+    }
+    tokens.iter().enumerate().any(|(at, token)| {
+        if !matches!(token, Token::Word(word) if word == "format") || at == 0 {
+            return false;
+        }
+        // what comes before ends a query body: a word that is not a keyword
+        // asking for a name, a literal, a closing bracket
+        let after_a_body = match &tokens[at - 1] {
+            Token::Word(word) => !NAME_FOLLOWS.contains(&word.as_str()),
+            Token::Quoted => true,
+            Token::Symbol(c) => matches!(c, ')' | ']'),
+        };
+        // `<name>` and then the end, `;`, or `SETTINGS …`
+        let named_then_end = matches!(tokens.get(at + 1), Some(Token::Word(_)))
+            && match tokens.get(at + 2) {
+                None => true,
+                Some(Token::Symbol(';')) => true,
+                Some(Token::Word(word)) => word == "settings",
+                _ => false,
+            };
+        after_a_body && named_then_end
+    })
+}
+
+/// The refusal for a statement with its own `FORMAT`: dbcrust formats the
+/// result itself (table, expanded, json, jsonl, csv); a server-side format
+/// would reach the client as text no output format could be built from, and
+/// the statement used to be reported as an empty result.
+const OWN_FORMAT_REFUSED: &str = "the statement has its own FORMAT clause; dbcrust formats results itself: remove `FORMAT <name>` and choose the output with -o/--format (table, expanded, json, jsonl, csv)";
+
+/// A column type whose values the server writes in their own text form
+/// (`[1,2]`, `('a',1)`, `{'k':'v'}`): quoted strings with `\'` and `\\`
+/// escapes that TabSeparated does not escape a second time.
+fn is_composite_type(type_name: &str) -> bool {
+    ["Array(", "Tuple(", "Map(", "Nested("]
+        .iter()
+        .any(|prefix| type_name.starts_with(prefix))
+}
 
 /// `result_rows` of an `X-ClickHouse-Summary` header (a JSON object whose
 /// values are strings): the number of data rows, without WITH TOTALS or
@@ -388,6 +511,47 @@ pub struct ClickHouseClient {
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: ClickHouseMetadataProvider,
+    /// The server refused the process-wide `max_execution_time` we send
+    /// (read-only users, a lower per-user cap): stop sending it for the rest
+    /// of the session and let the client-side limit apply.
+    server_limit_refused: std::sync::atomic::AtomicBool,
+}
+
+/// `READONLY` / `SETTING_CONSTRAINT_VIOLATION`: the server rejects a request
+/// that sets `max_execution_time`. Raised before anything runs, so resending
+/// without the setting is safe.
+const SETTING_REFUSED_CODES: [&str; 2] = ["164", "452"];
+
+/// `TIMEOUT_EXCEEDED`
+const TIMEOUT_EXCEEDED_CODE: &str = "159";
+
+/// The code of a server message that starts `Code: N. DB::Exception: …`
+/// (what an exception written into an already-started response looks like).
+fn message_exception_code(message: &str) -> Option<&str> {
+    let rest = message.trim_start().strip_prefix("Code: ")?;
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    (end > 0).then(|| &rest[..end])
+}
+
+/// A failed request: the error, and the server's exception code when it sent one.
+struct HttpFailure {
+    error: DatabaseError,
+    code: Option<String>,
+}
+
+impl HttpFailure {
+    fn plain(error: DatabaseError) -> Self {
+        Self { error, code: None }
+    }
+
+    fn server(message: String, code: Option<String>) -> Self {
+        let error = if code.as_deref() == Some(TIMEOUT_EXCEEDED_CODE) {
+            DatabaseError::Timeout(message)
+        } else {
+            DatabaseError::QueryError(message)
+        };
+        Self { error, code }
+    }
 }
 
 impl ClickHouseClient {
@@ -514,7 +678,18 @@ impl ClickHouseClient {
             connection_info,
             current_database: database,
             metadata_provider,
+            server_limit_refused: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether this request carries the process-wide `max_execution_time`
+    /// (not a broker's own limit, which is part of the connection).
+    fn sends_global_limit(&self) -> bool {
+        connection_timeout_secs(&self.connection_info.options).is_none()
+            && !self
+                .server_limit_refused
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && dbcrust_core::database::query_timeout().is_some()
     }
 
     fn add_clickhouse_auth_headers(
@@ -532,7 +707,15 @@ impl ClickHouseClient {
 
         // Per-request server-side hardening (credential broker / --read-only)
         let options = &self.connection_info.options;
-        if let Some(secs) = connection_timeout_secs(options) {
+        // The broker's per-connection limit, else the process-wide query
+        // timeout (`--timeout`): the server stops the statement itself, so a
+        // timed-out query does not keep running after dbcrust gave up on it
+        let limit_secs = connection_timeout_secs(options).or_else(|| {
+            self.sends_global_limit().then(|| {
+                dbcrust_core::database::query_timeout().map_or(1, |limit| limit.as_secs().max(1))
+            })
+        });
+        if let Some(secs) = limit_secs {
             request = request.query(&[("max_execution_time", secs.to_string())]);
         }
         if connection_read_only(options) {
@@ -542,11 +725,38 @@ impl ClickHouseClient {
         request
     }
 
-    /// Execute HTTP query via ClickHouse HTTP interface
+    /// Execute HTTP query via ClickHouse HTTP interface. A server that
+    /// refuses the process-wide `max_execution_time` (a read-only user, a
+    /// per-user cap lower than ours) gets the statement once more without it,
+    /// and is not offered it again in this session; the client-side limit
+    /// still applies.
     async fn execute_http_user_query(
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        let sent_global_limit = self.sends_global_limit();
+        match self.execute_http_user_query_once(sql).await {
+            Err(failure)
+                if sent_global_limit
+                    && failure
+                        .code
+                        .as_deref()
+                        .is_some_and(|code| SETTING_REFUSED_CODES.contains(&code)) =>
+            {
+                self.server_limit_refused
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.execute_http_user_query_once(sql)
+                    .await
+                    .map_err(|failure| failure.error)
+            }
+            other => other.map_err(|failure| failure.error),
+        }
+    }
+
+    async fn execute_http_user_query_once(
+        &self,
+        sql: &str,
+    ) -> Result<StructuredQueryResult, HttpFailure> {
         // Build HTTP URL
         let host = self.connection_info.host.as_deref().unwrap_or("localhost");
         let port = self.connection_info.port.unwrap_or(8123);
@@ -577,13 +787,29 @@ impl ClickHouseClient {
             reqwest::Client::builder()
                 .no_proxy()
                 .build()
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
+                .map_err(|e| HttpFailure::plain(DatabaseError::ConnectionError(e.to_string())))?
         } else {
             reqwest::Client::new()
         };
 
-        // Try with TabSeparatedWithNames first (for SELECT queries)
-        let formatted_sql = format!("{} FORMAT TabSeparatedWithNames", sql.trim_end_matches(';'));
+        if has_own_format_clause(sql) {
+            return Err(HttpFailure::plain(DatabaseError::QueryError(
+                OWN_FORMAT_REFUSED.to_string(),
+            )));
+        }
+
+        // Try with TabSeparatedWithNamesAndTypes first (for SELECT queries): the
+        // types say which values are composites (see `is_composite_type`). An INSERT
+        // never returns rows and its tail is data (`VALUES (…)`): a FORMAT
+        // appended there is parsed as that data and the insert fails.
+        let formatted_sql = if takes_format_clause(sql) {
+            format!(
+                "{} FORMAT TabSeparatedWithNamesAndTypes",
+                sql.trim_end_matches(';')
+            )
+        } else {
+            sql.trim_end_matches(';').to_string()
+        };
 
         // `wait_end_of_query` makes the server finish the query before it
         // sends the first byte: a failure is then a real HTTP error instead
@@ -605,7 +831,11 @@ impl ClickHouseClient {
             .body(formatted_sql.clone())
             .send()
             .await
-            .map_err(|e| DatabaseError::QueryError(format!("HTTP request failed: {e}")))?;
+            .map_err(|e| {
+                HttpFailure::plain(DatabaseError::QueryError(format!(
+                    "HTTP request failed: {e}"
+                )))
+            })?;
 
         let status = response.status();
         let exception_code = response
@@ -625,30 +855,33 @@ impl ClickHouseClient {
             .and_then(summary_result_rows);
 
         if status.is_success() {
-            // Parse TabSeparatedWithNames response
-            let text_response = response
-                .text()
-                .await
-                .map_err(|e| DatabaseError::QueryError(format!("Failed to read response: {e}")))?;
+            // Parse TabSeparatedWithNamesAndTypes response
+            let text_response = response.text().await.map_err(|e| {
+                HttpFailure::plain(DatabaseError::QueryError(format!(
+                    "Failed to read response: {e}"
+                )))
+            })?;
 
             // An exception the server wrote after the rows had started.
             if let Some(tag) = &exception_tag {
                 if let Some(message) = streamed_exception(&text_response, tag) {
-                    return Err(DatabaseError::QueryError(format!(
-                        "ClickHouse HTTP error: {message}"
-                    )));
+                    // The server's own code, as in the header of an early failure:
+                    // a timeout that struck after rows had started is still one
+                    let code = message_exception_code(&message).map(str::to_string);
+                    return Err(HttpFailure::server(
+                        format!("ClickHouse HTTP error: {message}"),
+                        code,
+                    ));
                 }
             }
 
             // A statement that produced no output at all (not even a header)
-            // is a command, not a result set.
+            // is a command, not a result set: it has no result to print.
             if text_response.is_empty() {
-                return Ok(StructuredQueryResult::from_display_rows(vec![vec![
-                    "(no results)".to_string(),
-                ]]));
+                return Ok(StructuredQueryResult::default());
             }
 
-            Self::parse_tab_separated_with_names(&text_response, result_rows)
+            Self::parse_tab_separated(&text_response, result_rows).map_err(HttpFailure::plain)
         } else if exception_code
             .as_deref()
             .is_some_and(|code| code != SYNTAX_ERROR_CODE)
@@ -659,10 +892,9 @@ impl ClickHouseClient {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            Err(DatabaseError::QueryError(format!(
-                "ClickHouse HTTP error: {}",
-                error_text.trim_end()
-            )))
+            let message = format!("ClickHouse HTTP error: {}", error_text.trim_end());
+            // 159 = TIMEOUT_EXCEEDED: `max_execution_time` stopped it
+            Err(HttpFailure::server(message, exception_code))
         } else {
             // A syntax error: the statement may be DDL/DML, which cannot carry
             // a FORMAT clause. Try without FORMAT.
@@ -681,35 +913,39 @@ impl ClickHouseClient {
             }
 
             // Execute without FORMAT
-            let response = request
-                .body(sql.to_string())
-                .send()
-                .await
-                .map_err(|e| DatabaseError::QueryError(format!("HTTP request failed: {e}")))?;
+            let response = request.body(sql.to_string()).send().await.map_err(|e| {
+                HttpFailure::plain(DatabaseError::QueryError(format!(
+                    "HTTP request failed: {e}"
+                )))
+            })?;
 
             if response.status().is_success() {
-                // DDL/DML query succeeded
-                Ok(StructuredQueryResult::from_display_rows(vec![
-                    vec!["Status".to_string()],
-                    vec!["Query executed successfully".to_string()],
-                ]))
+                // DDL/DML query succeeded: no result set
+                Ok(StructuredQueryResult::default())
             } else {
+                let code = response
+                    .headers()
+                    .get("X-ClickHouse-Exception-Code")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
                 let error_text = response
                     .text()
                     .await
                     .unwrap_or_else(|_| "Unknown error".to_string());
-                Err(DatabaseError::QueryError(format!(
-                    "ClickHouse HTTP error: {error_text}"
-                )))
+                Err(HttpFailure::server(
+                    format!("ClickHouse HTTP error: {error_text}"),
+                    code,
+                ))
             }
         }
     }
 
-    /// Parse a non-empty `TabSeparatedWithNames` response body into
+    /// Parse a non-empty `TabSeparatedWithNamesAndTypes` response body into
     /// structured rows.
     ///
-    /// The first physical record names the columns, every other one is a
-    /// data row; a header with no data rows is an empty result, not a row.
+    /// The first physical record names the columns, the second gives their
+    /// types, every other one is a data row; a header with no data rows is an
+    /// empty result, not a row.
     /// Records are split on real line ends (`\n` or `\r\n`, the last one
     /// optional) and fields on real tabs, with nothing trimmed or skipped: a
     /// blank record is one empty value, and a record whose width differs from
@@ -722,12 +958,13 @@ impl ClickHouseClient {
     /// decoded once by [`unescape_tab_separated`]. Cells keep the decoded
     /// text unchanged; display heuristics are applied only to the legacy
     /// display rows (see `display_rows`).
-    fn parse_tab_separated_with_names(
+    fn parse_tab_separated(
         text_response: &str,
         result_rows: Option<usize>,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         let mut records = text_response.lines();
         let header = records.next().unwrap_or_default();
+        let types = records.next().unwrap_or_default();
 
         let columns = header
             .split('\t')
@@ -741,6 +978,19 @@ impl ClickHouseClient {
                 })
             })
             .collect::<Result<Vec<String>, _>>()?;
+
+        // A composite value (Array, Tuple, Map) is written by the server in its
+        // own text form, `['a\'x','b,c']`, whose escapes belong to that form
+        // (they are what the server reads back), not to TabSeparated: it is
+        // kept exactly as sent. Everything else is decoded once.
+        let composite: Vec<bool> = types.split('\t').map(is_composite_type).collect();
+        if composite.len() != columns.len() {
+            return Err(DatabaseError::QueryError(format!(
+                "ClickHouse returned {} column types for {} columns",
+                composite.len(),
+                columns.len()
+            )));
+        }
 
         // WITH TOTALS and `extremes` append sections after the data, each
         // introduced by a blank record. With the server's own count of data
@@ -803,6 +1053,9 @@ impl ClickHouseClient {
                     if field == CLICKHOUSE_NULL_DISPLAY {
                         return Ok(None);
                     }
+                    if composite[column] {
+                        return Ok(Some(field.to_string()));
+                    }
                     unescape_tab_separated(field).map(Some).ok_or_else(|| {
                         DatabaseError::QueryError(format!(
                             "ClickHouse returned a value that is not valid UTF-8 \
@@ -821,22 +1074,40 @@ impl ClickHouseClient {
     /// Legacy display rows of a result: complex values (arrays, JSON, tuples)
     /// get the historical formatting, NULL renders as the raw `\N`.
     fn display_rows(&self, result: StructuredQueryResult) -> Vec<Vec<String>> {
+        self.display(result).rows
+    }
+
+    /// [`Self::display_rows`] with the mask of NULL cells.
+    fn display(&self, result: StructuredQueryResult) -> DisplayRows {
         let StructuredQueryResult { columns, rows } = result;
+        // the value as the server sent it, for the cells decorated for display
+        let mut machine_cells = Vec::new();
         let rows = rows
             .into_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(row_index, row)| {
                 row.into_iter()
                     .enumerate()
                     .map(|(index, cell)| {
                         cell.map(|value| match columns.get(index) {
-                            Some(column) => self.format_value_with_complex_display(&value, column),
+                            Some(column) => {
+                                let shown = self.format_value_with_complex_display(&value, column);
+                                if shown != value {
+                                    machine_cells.push((row_index, index, value));
+                                }
+                                shown
+                            }
                             None => value,
                         })
                     })
                     .collect()
             })
             .collect();
-        StructuredQueryResult { columns, rows }.into_display_rows(CLICKHOUSE_NULL_DISPLAY)
+        // no columns and no rows is a command (DDL, INSERT): nothing to print,
+        // not a header row of zero columns (an empty line in a table)
+        StructuredQueryResult { columns, rows }
+            .into_sql_display(CLICKHOUSE_NULL_DISPLAY)
+            .with_machine_cells(machine_cells)
     }
 
     /// Execute a raw query and return structured results (per-cell NULLs).
@@ -965,10 +1236,14 @@ impl ClickHouseClient {
 
 #[async_trait]
 impl DatabaseClient for ClickHouseClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        // NULL cells render as the raw `\N` escape, exactly as before the
-        // structured conversion.
-        Ok(self.display_rows(self.execute_raw_query(sql).await?))
+    fn null_display(&self) -> &'static str {
+        CLICKHOUSE_NULL_DISPLAY
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        // NULL cells render as the raw `\N` escape in tables and CSV, and the
+        // mask says which cells they were.
+        Ok(self.display(self.execute_raw_query(sql).await?))
     }
 
     async fn execute_query_structured(
@@ -1110,9 +1385,46 @@ mod tests {
         assert_eq!(clickhouse_type_is_nullable(data_type), expected);
     }
 
+    /// `parse_tab_separated` for a payload written as names plus data: every
+    /// column is given the type `String`.
+    fn parse_names_only(
+        payload: &str,
+        rows: Option<usize>,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
+        let (header, rest) = payload.split_once('\n').unwrap_or((payload, ""));
+        let types = vec!["String"; header.split('\t').count()].join("\t");
+        ClickHouseClient::parse_tab_separated(&format!("{header}\n{types}\n{rest}"), rows)
+    }
+
+    /// A composite value keeps the server's own text form, escapes included
+    /// (`['a\'x','b,c']` is what the server reads back); a plain string is
+    /// still decoded once. The backslash used to be lost.
+    #[test]
+    fn composite_values_keep_their_own_escapes() {
+        let payload = "id\ta\tt\ts\tm\n\
+                       UInt8\tArray(String)\tTuple(String, Int32)\tString\tMap(String, String)\n\
+                       1\t['a\\'x','b,c']\t('p\\'q',3)\ta\\\\b\t{'k\\\\':'v\\''}\n";
+        let result = ClickHouseClient::parse_tab_separated(payload, None).unwrap();
+        assert_eq!(
+            result.rows,
+            vec![cells(&[
+                Some("1"),
+                Some("['a\\'x','b,c']"),
+                Some("('p\\'q',3)"),
+                Some("a\\b"),
+                Some("{'k\\\\':'v\\''}"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_response_without_a_types_line_is_malformed() {
+        assert!(ClickHouseClient::parse_tab_separated("a\tb\n", None).is_err());
+        assert!(ClickHouseClient::parse_tab_separated("a\tb\nUInt8\n", None).is_err());
+    }
+
     fn parse(payload: &str) -> StructuredQueryResult {
-        ClickHouseClient::parse_tab_separated_with_names(payload, None)
-            .expect("well-formed payload")
+        parse_names_only(payload, None).expect("well-formed payload")
     }
 
     fn cells(values: &[Option<&str>]) -> Vec<Option<String>> {
@@ -1262,8 +1574,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_from_byte_escapes_is_an_error_without_content() {
-        let error = ClickHouseClient::parse_tab_separated_with_names("a\nsecret\\xFF\n", None)
-            .expect_err("invalid utf-8");
+        let error = parse_names_only("a\nsecret\\xFF\n", None).expect_err("invalid utf-8");
         let message = error.to_string();
         assert!(message.contains("row 1"), "{message}");
         assert!(!message.contains("secret"), "{message}");
@@ -1278,7 +1589,7 @@ mod tests {
         #[case] got: usize,
         #[case] expected: usize,
     ) {
-        let error = ClickHouseClient::parse_tab_separated_with_names(payload, None)
+        let error = parse_names_only(payload, None)
             .expect_err("bad width")
             .to_string();
         assert!(
@@ -1289,7 +1600,7 @@ mod tests {
 
     #[test]
     fn blank_data_record_in_a_wide_counted_result_is_an_error() {
-        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\n\n", Some(1))
+        let error = parse_names_only("a\tb\n\n", Some(1))
             .expect_err("a counted data row of one empty field")
             .to_string();
         assert!(error.contains("row 1 has 1 fields, expected 2"), "{error}");
@@ -1297,7 +1608,7 @@ mod tests {
 
     #[test]
     fn width_errors_never_include_cell_contents() {
-        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\nhunter2\n", None)
+        let error = parse_names_only("a\tb\nhunter2\n", None)
             .expect_err("bad width")
             .to_string();
         assert!(!error.contains("hunter2"), "{error}");
@@ -1332,6 +1643,7 @@ mod tests {
             connection_info,
             current_database: "default".to_string(),
             metadata_provider: ClickHouseMetadataProvider::new(client),
+            server_limit_refused: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1386,7 +1698,7 @@ mod tests {
     }
 
     fn parse_counted(payload: &str, rows: usize) -> Vec<Vec<Option<String>>> {
-        ClickHouseClient::parse_tab_separated_with_names(payload, Some(rows))
+        parse_names_only(payload, Some(rows))
             .expect("well-formed payload")
             .rows
     }
@@ -1427,8 +1739,8 @@ mod tests {
 
     #[test]
     fn counted_result_with_unexplained_records_is_an_error() {
-        assert!(ClickHouseClient::parse_tab_separated_with_names("a\n1\n2\n3\n", Some(1)).is_err());
-        assert!(ClickHouseClient::parse_tab_separated_with_names("a\n1\n", Some(4)).is_err());
+        assert!(parse_names_only("a\n1\n2\n3\n", Some(1)).is_err());
+        assert!(parse_names_only("a\n1\n", Some(4)).is_err());
     }
 
     #[rstest]
@@ -1603,5 +1915,316 @@ mod tests {
             );
             assert!(!text.contains("malformed"), "{sql}: {text}");
         }
+    }
+
+    // -- a fake HTTP endpoint: the requests it saw, and a canned answer --------
+
+    type Reply = (u16, Vec<(&'static str, &'static str)>, String);
+
+    /// Serve `answer(request_head)` for every request; returns the port and
+    /// the request heads seen so far.
+    async fn fake_clickhouse(
+        answer: impl Fn(&str) -> Reply + Send + Sync + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break buffer.len();
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+                // drain the body announced by content-length
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut have = buffer.len().saturating_sub(head_end + 4);
+                while have < length {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    have += n;
+                    buffer.extend_from_slice(&chunk[..n]);
+                }
+                let body_start = (head_end + 4).min(buffer.len());
+                let request_body = String::from_utf8_lossy(&buffer[body_start..]).to_string();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("{head}\r\n\r\n{request_body}"));
+                let (status, headers, body) = answer(&head);
+                let mut response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                response.push_str(&body);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, seen)
+    }
+
+    fn client_on(port: u16) -> ClickHouseClient {
+        let mut client = test_client_with_auth(None, None);
+        client.connection_info.port = Some(port);
+        client.connection_info.host = Some("127.0.0.1".to_string());
+        client
+    }
+
+    /// A read-only user (code 164) or a lower per-user cap (code 452) refuses
+    /// the process-wide `max_execution_time`: the statement runs once more
+    /// without it and the setting is not offered again in the session.
+    #[rstest::rstest]
+    #[case::read_only("164")]
+    #[case::constraint("452")]
+    #[tokio::test]
+    async fn a_refused_server_limit_is_dropped_and_the_statement_runs(#[case] code: &'static str) {
+        let (port, seen) = fake_clickhouse(move |head| {
+            if head.contains("max_execution_time") {
+                (
+                    500,
+                    vec![("X-ClickHouse-Exception-Code", code)],
+                    "Code: 164. DB::Exception: Cannot modify 'max_execution_time' setting"
+                        .to_string(),
+                )
+            } else {
+                (
+                    200,
+                    vec![("X-ClickHouse-Summary", "{\"result_rows\":\"1\"}")],
+                    "n\nUInt8\n1\n".to_string(),
+                )
+            }
+        })
+        .await;
+        let client = client_on(port);
+        let result = client
+            .execute_query_structured("SELECT 1 AS n")
+            .await
+            .unwrap();
+        assert_eq!(result.rows, vec![cells(&[Some("1")])]);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "sent once with, once without"
+        );
+        assert!(
+            seen.lock().unwrap()[1].contains("FORMAT TabSeparatedWithNamesAndTypes"),
+            "the types of the columns are asked for: {:?}",
+            seen.lock().unwrap()[1]
+        );
+        // and not again: one request, without the setting
+        client
+            .execute_query_structured("SELECT 1 AS n")
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(!seen[2].contains("max_execution_time"), "{}", seen[2]);
+    }
+
+    /// A broker's own limit is part of the connection: its refusal is an
+    /// error, never silently dropped.
+    #[tokio::test]
+    async fn a_brokers_own_server_limit_is_not_retried_away() {
+        let (port, seen) = fake_clickhouse(|_| {
+            (
+                500,
+                vec![("X-ClickHouse-Exception-Code", "164")],
+                "Code: 164. DB::Exception: readonly".to_string(),
+            )
+        })
+        .await;
+        let mut client = client_on(port);
+        client.connection_info.options.insert(
+            dbcrust_core::options::OPT_HARDEN_TIMEOUT_SECS.to_string(),
+            "5".to_string(),
+        );
+        let error = client
+            .execute_query_structured("SELECT 1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Code: 164"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// `TIMEOUT_EXCEEDED` written into a response that had already started
+    /// (rows were streaming) is a timeout too, not a plain query error.
+    #[tokio::test]
+    async fn a_timeout_after_rows_started_is_a_timeout() {
+        let body = "n\r\n1\r\n__exception__\r\nTAG\r\nCode: 159. DB::Exception: Timeout exceeded: elapsed 2000 ms\r\n60 TAG\r\n__exception__\r\n";
+        let (port, _) = fake_clickhouse(move |_| {
+            (
+                200,
+                vec![("X-ClickHouse-Exception-Tag", "TAG")],
+                body.to_string(),
+            )
+        })
+        .await;
+        let error = client_on(port)
+            .execute_query_structured("SELECT slow")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_statement_with_its_own_format_is_recognised() {
+        for (sql, expected) in [
+            ("SELECT * FROM t FORMAT JSON", true),
+            ("select 1 format JSONEachRow;", true),
+            ("SELECT 1 FORMAT CSV SETTINGS max_threads = 1", true),
+            ("SHOW TABLES FORMAT TSV", true),
+            ("SELECT format('{}', a) FROM t", false),
+            ("SELECT 'x FORMAT JSON'", false),
+            ("SELECT 1 -- FORMAT JSON", false),
+            ("SELECT a AS format FROM t", false),
+            ("SELECT a FROM t ORDER BY format DESC", false),
+            ("SELECT a FROM t ORDER BY format ASC LIMIT 3", false),
+            ("SELECT * FROM t WHERE format = format", false),
+            ("SELECT * FROM t WHERE a = 1 AND format = 'x'", false),
+            ("ALTER TABLE t ADD COLUMN format String", false),
+            (
+                "ALTER TABLE t ADD COLUMN IF NOT EXISTS format String",
+                false,
+            ),
+            (
+                "CREATE TABLE t (a UInt8, format String) ENGINE = Memory",
+                false,
+            ),
+            (
+                "SELECT t.format, u.format FROM t JOIN u ON t.format = u.format",
+                false,
+            ),
+            ("SELECT format FROM t", false),
+            ("SELECT a, format FROM t", false),
+            ("SELECT * FROM format", false),
+            ("SELECT sum(format) FROM t GROUP BY format", false),
+            ("SELECT `format` FROM t", false),
+            (
+                "SELECT x FROM t ORDER BY format SETTINGS max_threads = 1",
+                false,
+            ),
+            ("SELECT * FROM t WHERE a = 1 FORMAT JSON", true),
+            ("SELECT * FROM t ORDER BY a DESC FORMAT TSV", true),
+            ("SELECT (1) FORMAT JSON;", true),
+            ("SELECT 'a' FORMAT Vertical", true),
+            ("DESCRIBE TABLE t FORMAT JSON", true),
+            ("INSERT INTO t FORMAT JSONEachRow {\"a\":1}", false),
+            ("SELECT 1", false),
+        ] {
+            assert_eq!(has_own_format_clause(sql), expected, "{sql}");
+        }
+    }
+
+    /// The statement used to run, return nothing the client could use and be
+    /// reported as an empty result; it is refused before any request.
+    #[tokio::test]
+    async fn a_statement_with_its_own_format_is_refused_with_the_way_out() {
+        let (port, seen) = fake_clickhouse(|_| (200, vec![], String::new())).await;
+        let error = client_on(port)
+            .execute_query_structured("SELECT 1 AS a FORMAT JSON")
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("own FORMAT") && text.contains("-o/--format"),
+            "{text}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no request was sent");
+    }
+
+    /// An INSERT carries no FORMAT clause (its `VALUES` tail is data: appending
+    /// one made the server fail to parse it); a SELECT does.
+    #[test]
+    fn only_a_statement_that_can_return_rows_gets_a_format_clause() {
+        for (sql, expected) in [
+            ("SELECT 1", true),
+            ("  -- c\n WITH x AS (SELECT 1) SELECT * FROM x", true),
+            ("CREATE TABLE t (a UInt8) ENGINE = Memory", true),
+            ("INSERT INTO t VALUES (1, ['a'])", false),
+            ("  insert into t select 1;", false),
+            ("/* c */ INSERT INTO t FORMAT JSONEachRow {\"a\":1}", false),
+        ] {
+            assert_eq!(takes_format_clause(sql), expected, "{sql}");
+        }
+    }
+
+    /// A statement with no output (DDL, INSERT) has no result set at all.
+    #[tokio::test]
+    async fn a_statement_without_output_has_no_result_set() {
+        let (port, _) = fake_clickhouse(|_| (200, vec![], String::new())).await;
+        let result = client_on(port)
+            .execute_query_structured("CREATE TABLE t (a UInt8) ENGINE = Memory")
+            .await
+            .unwrap();
+        assert!(
+            result.columns.is_empty() && result.rows.is_empty(),
+            "{result:?}"
+        );
+        // and the table has nothing to print (no empty header line either)
+        let display = client_on(port)
+            .execute_query_display("CREATE TABLE t (a UInt8) ENGINE = Memory")
+            .await
+            .unwrap();
+        assert!(display.rows.is_empty(), "{:?}", display.rows);
+    }
+
+    /// An array that the display decorates keeps the text the server sent for
+    /// json/csv/Python; a plain value has none.
+    #[tokio::test]
+    async fn decorated_cells_keep_the_servers_text() {
+        let (port, _) = fake_clickhouse(|_| (200, vec![], String::new())).await;
+        let client = client_on(port);
+        let structured = StructuredQueryResult {
+            columns: vec!["id".to_string(), "tags".to_string(), "name".to_string()],
+            rows: vec![vec![
+                Some("1".to_string()),
+                Some("[1,2,3]".to_string()),
+                Some("a".to_string()),
+            ]],
+        };
+        let display = client.display(structured);
+        assert_ne!(display.rows[1][1], "[1,2,3]", "tables show the decoration");
+        assert_eq!(display.nulls.machine(0, 1), Some("[1,2,3]"));
+        assert_eq!(display.nulls.machine(0, 0), None);
+        assert_eq!(display.nulls.machine(0, 2), None);
+    }
+
+    #[test]
+    fn the_exception_code_of_a_server_message() {
+        assert_eq!(
+            message_exception_code("Code: 159. DB::Exception: x"),
+            Some("159")
+        );
+        assert_eq!(
+            message_exception_code("  Code: 62. DB::Exception"),
+            Some("62")
+        );
+        assert_eq!(message_exception_code("boom"), None);
+        assert_eq!(message_exception_code("Code: . x"), None);
     }
 }

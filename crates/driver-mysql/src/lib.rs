@@ -5,7 +5,7 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
+    ConnectionInfo, DatabaseClient, DatabaseError, DisplayRows, MetadataProvider, ServerInfo,
     StructuredQueryResult, connection_read_only, connection_timeout_secs, escape_sql_string,
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
@@ -15,25 +15,25 @@ use dbcrust_core::options::is_dbcrust_internal_connection_option;
 use dbcrust_core::password_sanitizer::sanitize_connection_url;
 use dbcrust_core::performance_analyzer::PerformanceAnalyzer;
 use dbcrust_core::regex_operators::{RegexTarget, translate_regex_operators};
+use session::{Kind, SessionConfig, SessionHandle};
+use sqlx::mysql::MySqlRow;
 use sqlx::mysql::types::MySqlTime;
-use sqlx::mysql::{MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::types::Decimal;
 use sqlx::{Column, Row};
 use tracing::debug;
 
-/// MySQL's sqlx errors as a [`DatabaseError`] (`SQLx error: …`, secrets redacted).
-fn db_err(error: sqlx::Error) -> DatabaseError {
-    DatabaseError::driver(DatabaseType::MySQL, error)
-}
+mod session;
+#[cfg(test)]
+mod session_tests;
 
 /// MySQL metadata provider implementation
 pub struct MySqlMetadataProvider {
-    pool: MySqlPool,
+    session: std::sync::Arc<SessionHandle>,
 }
 
 impl MySqlMetadataProvider {
-    pub fn new(pool: MySqlPool) -> Self {
-        Self { pool }
+    fn new(session: std::sync::Arc<SessionHandle>) -> Self {
+        Self { session }
     }
 }
 
@@ -43,17 +43,17 @@ impl MetadataProvider for MySqlMetadataProvider {
         debug!("[MySqlMetadataProvider::get_schemas] Starting query");
 
         // MySQL schemas are essentially databases
-        let rows = sqlx::query(
-            r#"
+        let rows = self
+            .session
+            .rows(
+                r#"
             SELECT SCHEMA_NAME
             FROM INFORMATION_SCHEMA.SCHEMATA
             WHERE SCHEMA_NAME NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')
             ORDER BY SCHEMA_NAME
             "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+            )
+            .await?;
 
         let schemas: Vec<String> = rows
             .iter()
@@ -107,10 +107,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             .to_string()
         };
 
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(&query).await?;
         let tables: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -169,10 +166,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(&query).await?;
         let columns: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -265,10 +259,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             return Ok(builtin_functions);
         };
 
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(&query).await?;
         let functions: Vec<String> = rows
             .iter()
             .filter_map(|row| mysql_text(row, "function_name"))
@@ -316,10 +307,12 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let table_exists = sqlx::query(&table_exists_query)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let table_exists = self
+            .session
+            .rows(&table_exists_query)
+            .await?
+            .into_iter()
+            .next();
 
         if table_exists.is_none() {
             return Err(DatabaseError::QueryError(format!(
@@ -358,10 +351,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let column_rows = sqlx::query(&columns_query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let column_rows = self.session.rows(&columns_query).await?;
 
         let mut columns = Vec::new();
         for row in column_rows {
@@ -439,10 +429,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let index_rows = sqlx::query(&indexes_query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let index_rows = self.session.rows(&indexes_query).await?;
 
         let mut indexes = Vec::new();
         for row in index_rows {
@@ -520,10 +507,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let fk_rows = sqlx::query(&fk_query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let fk_rows = self.session.rows(&fk_query).await?;
 
         let mut foreign_keys = Vec::new();
         for row in fk_rows {
@@ -583,7 +567,7 @@ impl MetadataProvider for MySqlMetadataProvider {
 
 /// MySQL database client implementation
 pub struct MySqlClient {
-    pool: MySqlPool,
+    session: std::sync::Arc<SessionHandle>,
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: MySqlMetadataProvider,
@@ -611,10 +595,11 @@ impl MySqlClient {
             .clone()
             .unwrap_or_else(|| "mysql".to_string());
 
+        // the URL names no database: each connection selects its own
         let mut database_url = if let Some(password) = &connection_info.password {
-            format!("mysql://{username}:{password}@{connection_host}:{port}/{database}")
+            format!("mysql://{username}:{password}@{connection_host}:{port}")
         } else {
-            format!("mysql://{username}@{connection_host}:{port}/{database}")
+            format!("mysql://{username}@{connection_host}:{port}")
         };
 
         // Add query parameters and preserve original hostname if resolved
@@ -651,77 +636,33 @@ impl MySqlClient {
             sanitize_connection_url(&database_url)
         );
 
-        // Configure connection pool with MySQL-specific optimizations
-        let mut pool_options = MySqlPoolOptions::new()
-            .max_connections(10) // Same as PostgreSQL for consistency
-            .min_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .idle_timeout(std::time::Duration::from_secs(600)); // Keep connections alive longer
-
-        // Per-connection hardening (credential broker / --read-only): runs
-        // on EVERY pooled connection, unlike a one-off post-connect SET
+        // The session is ONE explicitly held connection (see `session`): a
+        // transaction, `SET @x`, a temporary table or `USE` lives on a
+        // connection, and every statement and metadata query runs on it.
         let read_only = connection_read_only(&connection_info.options);
-        let timeout_secs = connection_timeout_secs(&connection_info.options);
-        if read_only || timeout_secs.is_some() {
-            pool_options = pool_options.after_connect(move |conn, _meta| {
-                Box::pin(async move {
-                    use sqlx::Executor;
-                    if read_only {
-                        conn.execute("SET SESSION TRANSACTION READ ONLY").await?;
-                    }
-                    if let Some(secs) = timeout_secs {
-                        // MySQL: milliseconds, SELECT only; MariaDB: seconds
-                        // under another name. Each is best effort.
-                        let _ = conn
-                            .execute(&*format!(
-                                "SET SESSION max_execution_time = {}",
-                                secs * 1000
-                            ))
-                            .await;
-                        let _ = conn
-                            .execute(&*format!("SET SESSION max_statement_time = {secs}"))
-                            .await;
-                    }
-                    Ok(())
-                })
-            });
-        }
-        let pool = pool_options
-            .connect(&database_url)
-            .await
-            .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
-
-        // Apply MySQL-specific optimizations
-        Self::apply_mysql_optimizations(&pool).await?;
-
-        let metadata_provider = MySqlMetadataProvider::new(pool.clone());
+        let broker_timeout_secs = connection_timeout_secs(&connection_info.options);
+        let options = {
+            use std::str::FromStr;
+            sqlx::mysql::MySqlConnectOptions::from_str(&database_url)
+                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
+        };
+        let session = SessionHandle::open(
+            SessionConfig {
+                options,
+                read_only,
+                broker_timeout_secs,
+            },
+            &database,
+        )
+        .await?;
+        let metadata_provider = MySqlMetadataProvider::new(session.clone());
 
         Ok(Self {
-            pool,
+            session,
             connection_info,
             current_database: database,
             metadata_provider,
         })
-    }
-
-    /// Apply MySQL-specific performance optimizations
-    async fn apply_mysql_optimizations(pool: &MySqlPool) -> Result<(), DatabaseError> {
-        debug!("[MySqlClient] Applying MySQL optimizations");
-
-        // Set session-level optimizations for better performance
-        sqlx::query("SET SESSION sql_mode = 'TRADITIONAL'")
-            .execute(pool)
-            .await
-            .map_err(db_err)?;
-
-        // Enable better query cache behavior
-        sqlx::query("SET SESSION query_cache_type = ON")
-            .execute(pool)
-            .await
-            .ok(); // Ignore errors as query cache might be disabled
-
-        debug!("[MySqlClient] MySQL optimizations applied successfully");
-        Ok(())
     }
 
     /// Format JSON EXPLAIN output into a readable format
@@ -961,20 +902,43 @@ impl MySqlClient {
 
     /// Shared row building for `execute_query`/`execute_query_structured`:
     /// a data cell is `None` exactly when the database value is SQL NULL.
+    /// The columns `sql` would return, from the prepared statement alone (it
+    /// is not run). Empty when it has none, when the server refuses to
+    /// prepare it (DDL) or cannot say.
+    async fn described_columns(&self, sql: &str) -> Vec<String> {
+        if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
+            return Vec::new();
+        }
+        self.session.describe(sql).await
+    }
+
     async fn execute_query_structured_impl(
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(self.execute_query_cells(sql).await?.0)
+    }
+
+    /// The rows, and the cells (data row, column, text) whose display text is
+    /// a decoration of a value (JSON, an array, GeoJSON): the text is that
+    /// value as the server sent it.
+    async fn execute_query_cells(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, Vec<(usize, usize, String)>), DatabaseError> {
         debug!("[MySqlClient::execute_query] Executing query");
 
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
-        let rows = sqlx::query(&sql)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.execute(&sql, Kind::User).await?;
 
         if rows.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            // No row: the columns of a SELECT still exist, a statement without
+            // a result set (DDL, INSERT) has none
+            let empty = StructuredQueryResult {
+                columns: self.described_columns(&sql).await,
+                rows: Vec::new(),
+            };
+            return Ok((empty, Vec::new()));
         }
 
         // Get column names from the first row
@@ -987,18 +951,20 @@ impl MySqlClient {
         // SQL NULL distinct from "" (NULL-ness is decided from the raw
         // value, never from the formatted/transformed string)
         let mut structured_rows = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut machine_cells = Vec::new();
+        for (row_index, row) in rows.into_iter().enumerate() {
             let mut structured_row = Vec::with_capacity(row.len());
             for i in 0..row.len() {
                 if mysql_value_is_null(&row, i) {
                     structured_row.push(None);
                 } else {
                     let column_name = row.column(i).name();
-                    structured_row.push(Some(format_mysql_value_with_complex_display(
-                        &row,
-                        i,
-                        column_name,
-                    )?));
+                    let (display, machine) =
+                        format_mysql_value_with_complex_display(&row, i, column_name)?;
+                    if let Some(machine) = machine {
+                        machine_cells.push((row_index, i, machine));
+                    }
+                    structured_row.push(Some(display));
                 }
             }
             structured_rows.push(structured_row);
@@ -1008,23 +974,35 @@ impl MySqlClient {
             "[MySqlClient::execute_query] Query completed with {} rows",
             structured_rows.len()
         );
-        Ok(StructuredQueryResult {
-            columns,
-            rows: structured_rows,
-        })
+        Ok((
+            StructuredQueryResult {
+                columns,
+                rows: structured_rows,
+            },
+            machine_cells,
+        ))
     }
 }
 
 #[async_trait]
 impl DatabaseClient for MySqlClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_query_structured_impl(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            // Legacy shape for empty results: no header row at all
-            return Ok(vec![]);
-        }
-        // Legacy NULL sentinel: SQL NULL has always rendered as ""
-        Ok(structured.into_display_rows(""))
+    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
+        // The driver cancels a statement itself (KILL QUERY, then waits for the
+        // server's answer, all bounded): the app's backstop must not fire
+        // before it has finished
+        session::WORST_CASE_CANCELLATION
+    }
+
+    fn null_display(&self) -> &'static str {
+        // SQL NULL has always rendered as "" in tables and CSV
+        ""
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        let (result, machine_cells) = self.execute_query_cells(sql).await?;
+        Ok(result
+            .into_sql_display_keeping_columns(self.null_display())
+            .with_machine_cells(machine_cells))
     }
 
     async fn execute_query_structured(
@@ -1040,7 +1018,7 @@ impl DatabaseClient for MySqlClient {
         // For MySQL, we can use EXPLAIN to validate query syntax without executing it
         let explain_sql = format!("EXPLAIN {sql}");
 
-        match sqlx::query(&explain_sql).fetch_all(&self.pool).await {
+        match self.session.rows(&explain_sql).await {
             Ok(_) => Ok(()),
             Err(e) => Err(DatabaseError::QueryError(format!(
                 "Query validation failed: {e}"
@@ -1054,7 +1032,7 @@ impl DatabaseClient for MySqlClient {
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
         // Try EXPLAIN FORMAT=JSON first for better structured output
         let json_explain_sql = format!("EXPLAIN FORMAT=JSON {sql}");
-        let json_result = sqlx::query(&json_explain_sql).fetch_all(&self.pool).await;
+        let json_result = self.session.rows(&json_explain_sql).await;
 
         match json_result {
             Ok(rows) if !rows.is_empty() => {
@@ -1112,7 +1090,7 @@ impl DatabaseClient for MySqlClient {
             ORDER BY SCHEMA_NAME
         "#;
 
-        let enhanced_result = sqlx::query(enhanced_query).fetch_all(&self.pool).await;
+        let enhanced_result = self.session.rows(enhanced_query).await;
 
         match enhanced_result {
             Ok(rows) => {
@@ -1164,10 +1142,7 @@ impl DatabaseClient for MySqlClient {
         // Fallback to basic SHOW DATABASES
         debug!("[MySqlClient::list_databases] Using basic SHOW DATABASES format");
         let query = "SHOW DATABASES";
-        let rows = sqlx::query(query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(query).await?;
 
         let mut results = Vec::new();
 
@@ -1199,13 +1174,10 @@ impl DatabaseClient for MySqlClient {
             database
         );
 
-        // Execute USE statement to change database
-        let use_query = format!("USE `{database}`");
-        sqlx::query(&use_query)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-
+        // `USE` on the session's connection; a connection that is gone is
+        // replaced by one opened on the new database. A replacement
+        // connection selects it again.
+        self.session.select_database(database).await?;
         self.current_database = database.to_string();
 
         Ok(())
@@ -1225,12 +1197,12 @@ impl DatabaseClient for MySqlClient {
 
     async fn is_connected(&self) -> bool {
         // Try a simple query to check if connection is still alive
-        (sqlx::query("SELECT 1").fetch_one(&self.pool).await).is_ok()
+        self.session.is_connected().await
     }
 
     async fn close(&mut self) -> Result<(), DatabaseError> {
         debug!("[MySqlClient::close] Closing MySQL connection");
-        self.pool.close().await;
+        self.session.close().await;
         Ok(())
     }
 
@@ -1239,10 +1211,16 @@ impl DatabaseClient for MySqlClient {
 
         // Query MySQL version
         let version_query = "SELECT VERSION()";
-        let version_row = sqlx::query(version_query)
-            .fetch_one(&self.pool)
+        let version_row = self
+            .session
+            .rows(version_query)
             .await
-            .map_err(|e| DatabaseError::QueryError(format!("Failed to get MySQL version: {e}")))?;
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to get MySQL version: {e}")))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                DatabaseError::QueryError("Failed to get MySQL version: no row".to_string())
+            })?;
 
         let version_string = mysql_text(&version_row, 0).ok_or_else(|| {
             DatabaseError::QueryError("Failed to read the MySQL version string".to_string())
@@ -1262,9 +1240,12 @@ impl DatabaseClient for MySqlClient {
         );
 
         // Try to get additional server information (non-critical, don't fail if these queries fail)
-        if let Ok(uptime_row) = sqlx::query("SHOW GLOBAL STATUS LIKE 'Uptime'")
-            .fetch_one(&self.pool)
+        if let Some(uptime_row) = self
+            .session
+            .rows("SHOW GLOBAL STATUS LIKE 'Uptime'")
             .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
         {
             if let Some(uptime_seconds) = mysql_text(&uptime_row, "Value") {
                 if let Ok(uptime) = uptime_seconds.parse::<u64>() {
@@ -1276,9 +1257,12 @@ impl DatabaseClient for MySqlClient {
             }
         }
 
-        if let Ok(max_conn_row) = sqlx::query("SHOW VARIABLES LIKE 'max_connections'")
-            .fetch_one(&self.pool)
+        if let Some(max_conn_row) = self
+            .session
+            .rows("SHOW VARIABLES LIKE 'max_connections'")
             .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
         {
             if let Some(max_connections) = mysql_text(&max_conn_row, "Value") {
                 server_info
@@ -1302,26 +1286,53 @@ impl DatabaseClient for MySqlClient {
     }
 }
 
-/// Format a MySQL value to string representation with complex display support
+/// A MySQL value as `(display text, machine text)`: the display text is the
+/// value with complex display applied (JSON, arrays and GeoJSON are
+/// decorated); the machine text is the value as the server sent it, given
+/// only when the display text is a decoration of it.
 fn format_mysql_value_with_complex_display(
     row: &MySqlRow,
     column_index: usize,
     column_name: &str,
-) -> Result<String, DatabaseError> {
+) -> Result<(String, Option<String>), DatabaseError> {
+    use sqlx::TypeInfo;
     let raw_value = format_mysql_value(row, column_index)?;
+    let display = decorate_mysql_value(&raw_value, column_name);
+    // A JSON column's text is the server's normalised form (`{"a": 1}`):
+    // the machine text is its compact form. Any other value that was
+    // decorated (a string that looks like JSON) is given exactly as stored.
+    let is_json_column = row.column(column_index).type_info().name() == "JSON";
+    let machine = if is_json_column {
+        compact_json(&raw_value)
+    } else {
+        raw_value
+    };
+    Ok((display.clone(), (display != machine).then_some(machine)))
+}
 
+/// `text` as compact JSON (keys in their order), or `text` itself when it does
+/// not parse.
+fn compact_json(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| text.to_string())
+}
+
+/// `raw_value` with complex display applied (unchanged when it is not a
+/// complex value).
+fn decorate_mysql_value(raw_value: &str, column_name: &str) -> String {
     // Check if this value should use complex display
-    if GenericComplexTypeDetector::should_use_complex_display(column_name, &raw_value) {
-        if let Some(detected_type) = GenericComplexTypeDetector::detect_type(&raw_value) {
-            return Ok(format_complex_value(&raw_value, detected_type));
+    if GenericComplexTypeDetector::should_use_complex_display(column_name, raw_value) {
+        if let Some(detected_type) = GenericComplexTypeDetector::detect_type(raw_value) {
+            return format_complex_value(raw_value, detected_type);
         }
     }
 
     // Check for MySQL-specific data types
-    if is_mysql_json_column(column_name) || is_potential_json(&raw_value) {
-        if let Ok(adapter) = JsonDisplayAdapter::new(raw_value.clone()) {
+    if is_mysql_json_column(column_name) || is_potential_json(raw_value) {
+        if let Ok(adapter) = JsonDisplayAdapter::new(raw_value.to_string()) {
             let config = ComplexDisplayConfig::default();
-            return Ok(adapter.format(&config));
+            return adapter.format(&config);
         }
     }
 
@@ -1330,14 +1341,14 @@ fn format_mysql_value_with_complex_display(
         // Try to convert spatial data to GeoJSON using MySQL's ST_AsGeoJSON
         // For now, we'll just detect if the raw value looks like GeoJSON
         if raw_value.contains("coordinates") && raw_value.contains("type") {
-            if let Ok(adapter) = GeoJsonDisplayAdapter::new(raw_value.clone()) {
+            if let Ok(adapter) = GeoJsonDisplayAdapter::new(raw_value.to_string()) {
                 let config = ComplexDisplayConfig::default();
-                return Ok(adapter.format(&config));
+                return adapter.format(&config);
             }
         }
     }
 
-    Ok(raw_value)
+    raw_value.to_string()
 }
 
 /// Check if a column name indicates it's a JSON column
@@ -1690,8 +1701,20 @@ fn format_mysql_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbcrust_core::database::DatabaseType;
     use rstest::rstest;
     use sqlx::{MySql, Type};
+
+    /// JSON that the display decorates keeps its whole, compact text for
+    /// json/csv/Python; a string stays exactly as stored.
+    #[test]
+    fn decorated_json_has_a_compact_machine_text() {
+        let raw = r#"{"a": 1, "b": [1, 2, {"c": null}]}"#;
+        assert_ne!(decorate_mysql_value(raw, "payload_json"), raw);
+        assert_eq!(compact_json(raw), r#"{"a":1,"b":[1,2,{"c":null}]}"#);
+        // not JSON: untouched
+        assert_eq!(compact_json("[not json"), "[not json");
+    }
 
     #[rstest]
     #[case(true, &[0], "0000-00-00")]
@@ -1779,7 +1802,7 @@ mod tests {
     /// the boxed `Driver` variant must keep that text byte for byte.
     #[test]
     fn driver_error_text_matches_the_old_sqlx_variant() {
-        let error = db_err(sqlx::Error::Configuration(
+        let error = session::db_err(sqlx::Error::Configuration(
             "bad url postgres://app:hunter2@db.internal/prod".into(),
         ));
         assert_eq!(
@@ -1863,6 +1886,168 @@ mod tests {
         values.iter().map(|v| Some(v.to_string())).collect()
     }
 
+    async fn live_scalar(client: &MySqlClient, sql: &str) -> String {
+        client
+            .execute_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))[1][0]
+            .clone()
+    }
+
+    /// One session is one connection: a transaction spans statements
+    /// (`BEGIN` goes through the text protocol, the prepared one refuses it),
+    /// and temporary tables, `@variables` and `LAST_INSERT_ID()` stay.
+    #[tokio::test]
+    async fn live_a_transaction_and_session_state_span_statements() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        for sql in [
+            "DROP TABLE IF EXISTS v1b_tx",
+            "CREATE TABLE v1b_tx (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=InnoDB",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_tx (v) VALUES (1)")
+            .await
+            .unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_tx").await,
+            "1"
+        );
+        // metadata while the transaction is open neither waits nor fails
+        let tables = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get_metadata_provider().get_tables(None),
+        )
+        .await
+        .expect("metadata must not wait on the transaction")
+        .unwrap();
+        assert!(tables.iter().any(|t| t == "v1b_tx"), "{tables:?}");
+        client.execute_query("ROLLBACK").await.unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_tx").await,
+            "0"
+        );
+
+        client.execute_query("START TRANSACTION").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_tx (v) VALUES (2)")
+            .await
+            .unwrap();
+        client.execute_query("COMMIT").await.unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_tx").await,
+            "1"
+        );
+
+        client.execute_query("SET @v1b_var = 41").await.unwrap();
+        assert_eq!(live_scalar(&client, "SELECT @v1b_var + 1").await, "42");
+        client
+            .execute_query("CREATE TEMPORARY TABLE v1b_tmp (a INT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO v1b_tmp VALUES (7)")
+            .await
+            .unwrap();
+        assert_eq!(live_scalar(&client, "SELECT a FROM v1b_tmp").await, "7");
+        client
+            .execute_query("INSERT INTO v1b_tx (v) VALUES (3)")
+            .await
+            .unwrap();
+        // ids 1 and 2 were taken by the rolled-back and committed rows
+        assert_eq!(live_scalar(&client, "SELECT LAST_INSERT_ID()").await, "3");
+
+        client
+            .execute_query("DROP TEMPORARY TABLE v1b_tmp")
+            .await
+            .unwrap();
+        client.execute_query("DROP TABLE v1b_tx").await.unwrap();
+    }
+
+    /// A SELECT past `--timeout` inside a transaction is stopped by the server
+    /// (a timeout error), the session answers the next statement at once and
+    /// the transaction is still open.
+    #[tokio::test]
+    async fn live_a_timeout_inside_a_transaction_keeps_the_session() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        client
+            .execute_query("DROP TABLE IF EXISTS v1b_to")
+            .await
+            .unwrap();
+        client
+            .execute_query("CREATE TABLE v1b_to (id INT) ENGINE=InnoDB")
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("INSERT INTO v1b_to VALUES (1)")
+            .await
+            .unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let started = std::time::Instant::now();
+        let slow = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            client.execute_query("SELECT SLEEP(8) FROM v1b_to"),
+        )
+        .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        // SLEEP() reports an interrupted sleep as 1, not an error, on MySQL: the
+        // server stopped it at its limit well before 8 s either way
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+        if let Ok(Err(error)) = &slow {
+            assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        }
+
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_to").await,
+            "1"
+        );
+        client.execute_query("ROLLBACK").await.unwrap();
+        assert_eq!(
+            live_scalar(&client, "SELECT count(*) FROM v1b_to").await,
+            "0"
+        );
+        client.execute_query("DROP TABLE v1b_to").await.unwrap();
+    }
+
+    /// A write cancelled by the client's own limit (no server limit covers it)
+    /// is killed on the server and the session is usable straight away.
+    #[tokio::test]
+    async fn live_a_cancelled_statement_is_killed_and_the_session_continues() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        let started = std::time::Instant::now();
+        // not a SELECT: the server's limit does not cover it, the future is dropped
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.execute_query("DO SLEEP(30)"),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the statement was still running");
+        assert_eq!(live_scalar(&client, "SELECT 5").await, "5");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn live_zero_and_partial_dates_print_the_way_mysql_prints_them() {
         let Some(client) = live_client().await else {
@@ -1876,26 +2061,24 @@ mod tests {
             "CREATE TABLE dbcrust_live_dates (id INT, d DATE, dt DATETIME, dt6 DATETIME(6), \
              ts TIMESTAMP NULL, ts6 TIMESTAMP(6) NULL)",
         ];
-        let pool = client.pool.clone();
         for statement in setup {
-            sqlx::query(statement).execute(&pool).await.unwrap();
+            client.execute_query(statement).await.unwrap();
         }
-        let mut connection = pool.acquire().await.unwrap();
-        sqlx::query("SET SESSION sql_mode = ''")
-            .execute(&mut *connection)
+        // the one session connection is "a session of its own" for this test
+        client
+            .execute_query("SET SESSION sql_mode = ''")
             .await
             .unwrap();
-        sqlx::query(
+        client
+            .execute_query(
             "INSERT INTO dbcrust_live_dates VALUES \
              (1, '2024-00-00', '2024-05-00 00:00:00', '2024-05-00 10:11:12.5', '2024-01-02 03:04:05', '2024-01-02 03:04:05.123456'), \
              (2, '2024-05-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00.000000', '0000-00-00 00:00:00', '0000-00-00 00:00:00.000000'), \
              (3, '0000-00-00', '2024-05-06 07:08:09', '2024-05-06 07:08:09.000001', NULL, NULL), \
              (4, '2024-02-29', NULL, NULL, NULL, NULL)",
         )
-        .execute(&mut *connection)
         .await
         .unwrap();
-        drop(connection);
 
         let d = live_column(&client, "SELECT d FROM dbcrust_live_dates ORDER BY id").await;
         assert_eq!(
@@ -1955,8 +2138,8 @@ mod tests {
             .expect("a partial date does not fail the query");
         assert_eq!(all.rows.len(), 4);
 
-        sqlx::query("DROP TABLE dbcrust_live_dates")
-            .execute(&pool)
+        client
+            .execute_query("DROP TABLE dbcrust_live_dates")
             .await
             .unwrap();
     }
@@ -1975,5 +2158,49 @@ mod tests {
             .await,
             some(&["838:59:59", "-838:59:59", "01:02:03.5", "12:00:00"])
         );
+    }
+
+    /// A fake server error with a MySQL error number.
+    #[derive(Debug)]
+    struct ServerError(&'static str);
+
+    impl std::fmt::Display for ServerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Query execution was interrupted")
+        }
+    }
+
+    impl std::error::Error for ServerError {}
+
+    impl sqlx::error::DatabaseError for ServerError {
+        fn message(&self) -> &str {
+            "Query execution was interrupted, maximum statement execution time exceeded"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// The server stopping a statement at its own limit (3024, MariaDB 1969)
+    /// is a timeout (exit 124); other server errors are not.
+    #[rstest]
+    #[case::mysql("3024", true)]
+    #[case::mariadb("1969", true)]
+    #[case::syntax("1064", false)]
+    fn the_servers_time_limit_is_a_timeout(#[case] code: &'static str, #[case] timeout: bool) {
+        let error = sqlx::Error::Database(Box::new(ServerError(code)));
+        assert_eq!(session::is_server_timeout(&error), timeout, "{error:?}");
     }
 }

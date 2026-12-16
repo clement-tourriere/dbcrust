@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use bson::{Bson, Document};
 use dbcrust_core::database::{DatabaseError, StructuredQueryResult};
-use dbcrust_core::mongodb_command::{DEFAULT_FIND_LIMIT, Find};
+use dbcrust_core::mongodb_command::Find;
 use dbcrust_core::mongodb_sql::MongoSelect;
 use mongodb::options::FindOptions;
 
@@ -20,8 +20,9 @@ pub(crate) struct FindPlan {
     /// Key order is the sort order.
     pub sort: Option<Document>,
     pub skip: Option<u64>,
-    /// Always positive: MongoDB reads `limit(0)` as "no limit".
-    pub limit: i64,
+    /// Always positive when set: MongoDB reads `limit(0)` as "no limit";
+    /// `None` is no limit at all.
+    pub limit: Option<i64>,
 }
 
 fn parse_document(text: &str, what: &str) -> Result<Document, DatabaseError> {
@@ -31,10 +32,10 @@ fn parse_document(text: &str, what: &str) -> Result<Document, DatabaseError> {
         .map_err(|e| DatabaseError::QueryError(format!("Invalid {what} JSON: {e}")))
 }
 
-fn checked_limit(limit: Option<i64>) -> Result<i64, DatabaseError> {
+fn checked_limit(limit: Option<i64>) -> Result<Option<i64>, DatabaseError> {
     match limit {
-        None => Ok(DEFAULT_FIND_LIMIT),
-        Some(limit) if limit > 0 => Ok(limit),
+        None => Ok(None),
+        Some(limit) if limit > 0 => Ok(Some(limit)),
         Some(limit) => Err(DatabaseError::QueryError(format!(
             "limit must be a positive integer, got {limit} (MongoDB treats a limit of 0 as no limit)"
         ))),
@@ -42,14 +43,14 @@ fn checked_limit(limit: Option<i64>) -> Result<i64, DatabaseError> {
 }
 
 impl FindPlan {
-    /// Every document, up to the default limit.
+    /// Every document.
     pub fn everything() -> Self {
         Self {
             filter: Document::new(),
             projection: None,
             sort: None,
             skip: None,
-            limit: DEFAULT_FIND_LIMIT,
+            limit: None,
         }
     }
 
@@ -58,10 +59,12 @@ impl FindPlan {
     /// table) because MongoDB reads `limit(0)` as "no limit".
     pub fn from_select(select: &MongoSelect) -> Result<Self, DatabaseError> {
         let limit = match select.limit {
-            None => DEFAULT_FIND_LIMIT,
-            Some(n) => i64::try_from(n)
-                .map_err(|_| DatabaseError::QueryError("LIMIT is too large".to_string()))?
-                .max(1),
+            None => None,
+            Some(n) => Some(
+                i64::try_from(n)
+                    .map_err(|_| DatabaseError::QueryError("LIMIT is too large".to_string()))?
+                    .max(1),
+            ),
         };
         Ok(Self {
             filter: select
@@ -122,20 +125,38 @@ impl FindPlan {
         options.projection = self.projection.clone();
         options.sort = self.sort.clone();
         options.skip = self.skip;
-        options.limit = Some(self.limit);
+        options.limit = self.limit;
+        // The server stops a find that runs past the query timeout itself
+        options.max_time = crate::server_time_limit();
         options
     }
 
     /// The table for the documents this plan returned.
     pub fn table(&self, documents: &[Document]) -> StructuredQueryResult {
+        self.table_with_notes(documents, &mut crate::CellNotes::default())
+    }
+
+    /// [`FindPlan::table`] that also notes, for `-o json|jsonl|csv` and
+    /// Python, the cells whose display text is a decoration of a value and the
+    /// fields a document does not have.
+    pub fn table_with_notes(
+        &self,
+        documents: &[Document],
+        notes: &mut crate::CellNotes,
+    ) -> StructuredQueryResult {
         let columns = ColumnPlan::of(self.projection.as_ref()).columns(documents);
         let rows = documents
             .iter()
-            .map(|document| {
+            .enumerate()
+            .map(|(row, document)| {
                 columns
                     .iter()
-                    .map(|column| {
-                        crate::cell_from_bson(column, resolve(document, column).as_deref())
+                    .enumerate()
+                    .map(|(column, name)| {
+                        let value = resolve(document, name);
+                        let cell = crate::bson_cell(name, value.as_deref());
+                        notes.note(row, column, &cell);
+                        cell.display
                     })
                     .collect()
             })
@@ -286,10 +307,12 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_find_uses_the_default_limit() {
+    fn a_bare_find_has_no_limit_of_its_own() {
         let plan = plan("db.orders.find()");
         assert_eq!(plan, FindPlan::everything());
-        assert_eq!(plan.options().limit, Some(100));
+        // the automatic row limit (--max-rows) is added to the text by the
+        // front end, like for every other engine; no hidden 100 here
+        assert_eq!(plan.options().limit, None);
         assert_eq!(plan.options().sort, None);
     }
 
@@ -345,10 +368,10 @@ mod tests {
     }
 
     #[test]
-    fn a_select_without_limit_gets_the_default_and_one_without_clauses_gets_none() {
+    fn a_select_without_limit_has_no_limit_of_its_own() {
         let (plan, _) = sql_plan("SELECT * FROM users");
         assert_eq!(plan, FindPlan::everything());
-        assert_eq!(plan.options().limit, Some(100));
+        assert_eq!(plan.options().limit, None);
     }
 
     #[test]
@@ -374,7 +397,7 @@ mod tests {
     fn limit_zero_is_flagged_for_the_caller_and_never_unlimited() {
         let (plan, select) = sql_plan("SELECT * FROM users LIMIT 0");
         assert_eq!(select.limit, Some(0));
-        assert!(plan.limit > 0, "the plan must not carry limit(0)");
+        assert_eq!(plan.limit, Some(1), "the plan must not carry limit(0)");
     }
 
     #[test]
@@ -508,5 +531,21 @@ mod tests {
         let documents = vec![document];
         let result = table(Some(r#"{"items.sku": 1, "_id": 0}"#), &documents);
         assert_eq!(result.rows, vec![row(&["[x, null, z] (3)"])]);
+    }
+
+    /// The server stops a find that runs past the query timeout (maxTimeMS):
+    /// the statement does not keep running after dbcrust gave up on it.
+    #[test]
+    fn a_find_carries_the_query_timeout_as_max_time() {
+        let _turn = crate::TIMEOUT_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dbcrust_core::database::set_query_timeout_seconds(7);
+        let with_limit = plan("db.orders.find()").options().max_time;
+        dbcrust_core::database::set_query_timeout_seconds(0);
+        let without = plan("db.orders.find()").options().max_time;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        assert_eq!(with_limit, Some(std::time::Duration::from_secs(7)));
+        assert_eq!(without, None);
     }
 }

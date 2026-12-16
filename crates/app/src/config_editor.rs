@@ -1259,6 +1259,37 @@ pub fn get_value(config: &Config, key: Option<&str>) -> Result<String, String> {
     }
 }
 
+/// What `\config show` / `\config get [key]` list, as rows (`key`, `value`,
+/// header first) for `-o json|jsonl|csv`: the same keys and masking as
+/// [`get_value`] / [`render_summary`], one row per setting.
+pub fn listing_rows(config: &Config, key: Option<&str>) -> Result<Vec<Vec<String>>, String> {
+    let header = vec!["key".to_string(), "value".to_string()];
+    let mut rows = vec![header];
+    let tunnel_rows = |rows: &mut Vec<Vec<String>>| {
+        for (pattern, target) in sorted_tunnel_patterns(config) {
+            rows.push(vec![
+                format!("ssh_tunnel_patterns.\"{pattern}\""),
+                sanitize_ssh_tunnel_string(&target),
+            ]);
+        }
+    };
+    match key {
+        None => {
+            for spec in SCHEMA {
+                rows.push(vec![spec.path.to_string(), masked_value(spec, config)]);
+            }
+            tunnel_rows(&mut rows);
+        }
+        Some("ssh_tunnel_patterns") => tunnel_rows(&mut rows),
+        Some(k) => match find_spec(k) {
+            // Explicit single-key get shows the real value, even for sensitive fields.
+            Some(spec) => rows.push(vec![spec.path.to_string(), (spec.get)(config)]),
+            None => return Err(unknown_key_message(k)),
+        },
+    }
+    Ok(rows)
+}
+
 /// Schema-driven read-only summary (`\config show`, non-TTY fallback).
 pub fn render_summary(config: &Config) -> String {
     let config_path = Config::get_config_file_path()

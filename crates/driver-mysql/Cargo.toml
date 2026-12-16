@@ -16,10 +16,12 @@ description = "DBCrust MySQL/MariaDB driver (sqlx)"
 dbcrust-core = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true, features = ["std"] }
 percent-encoding = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 sqlx = { workspace = true, features = ["mysql", "runtime-tokio-rustls", "chrono", "json", "uuid", "rust_decimal"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

@@ -336,6 +336,8 @@ async fn a_statement_past_the_deadline_is_interrupted_and_the_session_survives()
         .unwrap();
     let started = std::time::Instant::now();
     let error = db.execute_query(ENDLESS).await.unwrap_err();
+    // a timeout is its own kind of error (exit 124, error code `timeout`)
+    assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
     assert!(error.to_string().contains("timed out after 1s"), "{error}");
     assert!(started.elapsed() < std::time::Duration::from_secs(15));
     let after = db.execute_query_structured("SELECT 'alive'").await.unwrap();
