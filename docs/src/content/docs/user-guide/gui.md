@@ -7,7 +7,7 @@ The desktop app opens the same databases as the command line, and shares its sav
 
 ## Install on macOS
 
-1. [Download the app](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg). It needs macOS 13 or later and runs on Apple Silicon and Intel.
+1. Download the app for macOS 13 or later: [Apple Silicon](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-arm64.dmg) or [Intel](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-x86_64.dmg) (or the [universal download](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg) for both).
 2. Open the file and drag DBCrust to Applications.
 
 It is signed and notarized by Apple. To update it, download the new version and replace the old one.

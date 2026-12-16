@@ -1,6 +1,7 @@
-# The desktop app for macOS: one signed, notarized, universal DMG on the GitHub
-# Release. Apart from release.yml on purpose: Apple's notary service being down
-# must not hold back the CLI or PyPI. Setup and recovery: gui/bundle/macos/README.md
+# The desktop app for macOS: signed, notarized DMGs (Apple Silicon, Intel, and
+# universal) on the GitHub Release. Apart from release.yml on purpose: Apple's
+# notary service being down must not hold back the CLI or PyPI. Setup and
+# recovery: gui/bundle/macos/README.md
 name: "macOS app"
 
 on:
