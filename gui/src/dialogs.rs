@@ -71,6 +71,8 @@ pub enum Dialog {
         title: String,
         body: String,
     },
+    /// Unlock or create the passphrase for the encrypted secret store.
+    Secrets(crate::secrets::SecretsDialog),
     About,
 }
 
@@ -96,7 +98,11 @@ pub fn shown(s: &App) -> Option<&Dialog> {
 fn dismiss(s: &mut App) {
     let asked_to_quit = asking_to_quit(s);
     if s.question.take().is_none() {
-        s.dialog = None;
+        if matches!(s.dialog, Some(Dialog::Secrets(_))) {
+            crate::secrets::cancel(s);
+        } else {
+            s.dialog = None;
+        }
         return;
     }
     if asked_to_quit {
@@ -575,6 +581,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) {
                 .on_close(|s: &mut App| s.dialog = None)
                 .build(k, layer);
         }
+        Dialog::Secrets(d) => crate::secrets::view(d, k, layer),
         Dialog::About => {
             let body = col()
                 .w_full()

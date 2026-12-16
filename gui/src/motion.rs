@@ -48,6 +48,7 @@ const MODAL_LAYERS: &[&str] = &[
     "vault-layer",
     "docker-details-layer",
     "discard-saved-query-layer",
+    "secrets-unlock-layer",
 ];
 
 /// The overlay layer as the window mounts it: every layer root lands at

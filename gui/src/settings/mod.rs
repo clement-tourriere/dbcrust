@@ -145,6 +145,7 @@ pub struct SettingsState {
     pub saving: bool,
     pub vault_cache: Option<VaultCache>,
     pub config_dir: Option<std::path::PathBuf>,
+    pub secret_status: Option<dbcrust_gui_core::dbcrust_secrets::BackendStatus>,
     pub saved: saved_queries::Manager,
     pub tunnels: tunnels::Tunnels,
     pub last_autosave: f64,
@@ -164,16 +165,19 @@ pub fn ensure_loaded(s: &mut App) {
         s.settings.config = s.store.try_read(Config::clone);
     }
     if s.settings.vault_cache.is_none() && !s.demo {
+        let secret_store = crate::secrets::active_store(s);
         s.tasks.blocking(
-            || {
+            move || {
                 (
                     dbcrust_gui_core::ConfigStore::vault_cache(),
                     Config::get_config_directory().ok(),
+                    secret_store.status().backend,
                 )
             },
-            |s, (cache, dir), _| {
+            |s, (cache, dir, secret_status), _| {
                 s.settings.vault_cache = Some(cache);
                 s.settings.config_dir = dir;
+                s.settings.secret_status = Some(secret_status);
             },
         );
     }
@@ -687,6 +691,7 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
         Page::SshTunnels => items.push(tunnels::view(s, k, layer)),
         Page::Connections => {
             items.extend(schema_cards(s, page, k, layer));
+            items.push(secret_store_card(s, k));
             let n = s.home.recents.len();
             items.push(card(
                 k,
@@ -734,6 +739,61 @@ fn page_body(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
         column = column.child(i);
     }
     column
+}
+
+fn secret_store_card(s: &App, k: &Kit) -> El {
+    use dbcrust_gui_core::dbcrust_secrets::{BackendKind, BackendState};
+    let row_el = match &s.settings.secret_status {
+        None => row_frame(
+            k,
+            "Secret store".into(),
+            "Checking secret storage…",
+            el(),
+            None,
+            false,
+        ),
+        Some(status) => {
+            let (title, control) = match (status.kind, status.state) {
+                (BackendKind::EncryptedFile, BackendState::Locked) => (
+                    "Encrypted file · locked".to_string(),
+                    Button::new("Unlock…")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::KEY)
+                        .on_press(|s: &mut App| {
+                            crate::secrets::open_manual(s, crate::secrets::Mode::Unlock)
+                        })
+                        .build(k),
+                ),
+                (BackendKind::EncryptedFile, BackendState::Empty) => (
+                    "Encrypted file · no passphrase set".to_string(),
+                    Button::new("Set passphrase…")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::KEY)
+                        .on_press(|s: &mut App| {
+                            crate::secrets::open_manual(s, crate::secrets::Mode::Create)
+                        })
+                        .build(k),
+                ),
+                (BackendKind::EncryptedFile, BackendState::Ready) => (
+                    "Encrypted file · unlocked for this session".to_string(),
+                    Button::new("Lock")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::LOCK)
+                        .on_press(|s: &mut App| crate::secrets::lock_store(s))
+                        .build(k),
+                ),
+                (BackendKind::Keychain, BackendState::Ready) => {
+                    ("OS keychain · ready".to_string(), el())
+                }
+                (kind, state) => (format!("{} · {state:?}", kind.label()), el()),
+            };
+            row_frame(k, title, &status.detail, control, None, false)
+        }
+    };
+    card(k, Some("Secret store"), vec![row_el])
 }
 
 fn vault_cache(s: &App, k: &Kit) -> El {

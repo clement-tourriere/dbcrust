@@ -25,6 +25,7 @@ pub mod palette;
 pub mod prefs;
 pub mod query;
 pub mod scenes;
+pub mod secrets;
 pub mod settings;
 pub mod shell;
 pub mod tabs;

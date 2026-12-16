@@ -98,6 +98,27 @@ pub fn start(
     {
         return;
     }
+    crate::secrets::before_connect(s, kind, target, subject, request, identity, env);
+}
+
+/// Start a connection or test attempt directly (secret store already checked or
+/// skipped by the user).
+pub(crate) fn start_unlocked(
+    s: &mut App,
+    kind: AttemptKind,
+    target: String,
+    subject: String,
+    request: ConnectRequest,
+    identity: Option<TargetIdentity>,
+    env: Option<EnvTag>,
+) {
+    if s.home
+        .attempts
+        .iter()
+        .any(|a| a.target == target && a.is_running())
+    {
+        return;
+    }
     s.home.attempts.retain(|a| a.target != target);
     let store = s.store.clone();
     let attempt = match kind {

@@ -37,6 +37,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("saved-call", saved_call),
     ("saved-complete", saved_complete),
     ("saved-edit", saved_edit),
+    ("secrets-unlock", secrets_unlock),
+    ("secrets-create", secrets_create),
 ];
 
 fn entry(schema: &str, name: &str, kind: TableKind) -> TableEntry {
@@ -644,4 +646,44 @@ fn palette(s: &mut App) {
     if let Some(p) = s.palette.as_mut() {
         p.query.replace_text("ord".to_string());
     }
+}
+
+/// Unlocking an existing `secrets.enc` file when connecting to a saved session.
+fn secrets_unlock(s: &mut App) {
+    home(s);
+    let mut dialog = crate::secrets::SecretsDialog::new(
+        crate::secrets::Mode::Unlock,
+        "Enter your passphrase to read the saved password for “shop-prod”.",
+        crate::secrets::PendingAction::Connect {
+            kind: crate::home::attempts::AttemptKind::Connect,
+            target: dbcrust_gui_core::launcher::session_key("shop-prod"),
+            subject: "shop-prod".into(),
+            request: dbcrust_gui_core::ConnectRequest::session("shop-prod"),
+            identity: None,
+            env: None,
+        },
+    );
+    dialog.passphrase.replace_text("hunter2-wrong");
+    dialog.error = Some("Wrong passphrase. Try again.".into());
+    s.dialog = Some(crate::dialogs::Dialog::Secrets(dialog));
+}
+
+/// Creating a passphrase for a new `secrets.enc` file on first password save.
+fn secrets_create(s: &mut App) {
+    home_new(s);
+    let dialog = crate::secrets::SecretsDialog::new(
+        crate::secrets::Mode::Create,
+        "Choose a passphrase to encrypt saved passwords on this computer. There is no recovery if you forget it.",
+        crate::secrets::PendingAction::Connect {
+            kind: crate::home::attempts::AttemptKind::Connect,
+            target: "new".into(),
+            subject: "analytics".into(),
+            request: dbcrust_gui_core::ConnectRequest::url(
+                "postgres://analyst@db.analytics.internal/warehouse",
+            ),
+            identity: None,
+            env: None,
+        },
+    );
+    s.dialog = Some(crate::dialogs::Dialog::Secrets(dialog));
 }

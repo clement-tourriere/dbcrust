@@ -74,6 +74,8 @@ pub struct App {
     pub system_dark: std::cell::Cell<bool>,
     /// `.sql` files and exports on their way to disk; a quit waits for them.
     pub writes: crate::writes::FileWrites,
+    /// Optional secret-store override for tests (defaults to `dbcrust_secrets::default_store()`).
+    pub secret_store: Option<std::sync::Arc<dbcrust_gui_core::dbcrust_secrets::SecretStore>>,
 }
 
 impl App {
@@ -136,6 +138,7 @@ impl App {
             window_title: String::new(),
             system_dark: std::cell::Cell::new(true),
             writes: Default::default(),
+            secret_store: None,
         };
         if demo {
             app.home.docker = dbcrust_gui_core::launcher::DockerListState::Ready {
