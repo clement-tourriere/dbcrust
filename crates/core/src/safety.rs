@@ -160,7 +160,6 @@ fn pragma_start(tokens: &[Token]) -> Option<usize> {
 
 fn check_sql(query: &str) -> Result<(), String> {
     let trimmed = query.trim();
-    let upper = trimmed.to_uppercase();
 
     // PRAGMA gets a finer rule than the agent guard: the broker's allowlist
     // (a read name bare, a read name with the argument it takes), judged on
