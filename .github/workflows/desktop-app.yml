@@ -79,6 +79,20 @@ jobs:
             xvfb \
             xauth
 
+      # Fat LTO holds the whole program in memory: without swap the arm64 runner
+      # runs out and GitHub drops it ("lost communication with the server")
+      - name: Add swap for the link step
+        run: |
+          sudo swapoff -a
+          swap=/swapfile-lto
+          sudo fallocate -l 16G "$swap"
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          nproc
+          free -h
+          df -h /
+
       - name: Build desktop app (gui-release)
         run: cargo build --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release
 
