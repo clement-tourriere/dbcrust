@@ -314,7 +314,7 @@ dbcrust-ai = { path = "crates/ai" }
 dbcrust-broker = { path = "crates/broker", default-features = false }
 # Application layer shared by the CLI and the desktop app (`crates/app`)
 dbcrust-app = { path = "crates/app", default-features = false }
-bollard = { version = "0.21", default-features = false, features = ["http", "pipe"] }
+bollard = { version = "0.22", default-features = false, features = ["http", "pipe"] }
 
 # Engine registry and one crate per connector (`crates/drivers`,
 # `crates/driver-*`): the registry depends on all of them, each driver only on
