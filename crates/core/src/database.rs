@@ -1066,6 +1066,10 @@ impl DatabaseTypeExt for DatabaseType {
 impl DatabaseType {
     /// Create DatabaseType from URL scheme
     pub fn from_scheme(scheme: &str) -> Result<Self, DatabaseError> {
+        // URL schemes are case-insensitive (`SQLITE:///x.db`)
+        let typed = scheme;
+        let lower = scheme.to_ascii_lowercase();
+        let scheme = lower.as_str();
         match scheme {
             "postgresql" | "postgres" => Ok(DatabaseType::PostgreSQL),
             "sqlite" => Ok(DatabaseType::SQLite),
@@ -1089,7 +1093,7 @@ impl DatabaseType {
             "json" | "ndjson" => Ok(DatabaseType::JSON),
             "duckdb" => Ok(DatabaseType::DuckDB),
             "docker" => Ok(DatabaseType::PostgreSQL), // Default to PostgreSQL for docker:// URLs
-            scheme => Err(DatabaseError::UnsupportedScheme(scheme.to_string())),
+            _ => Err(DatabaseError::UnsupportedScheme(typed.to_string())),
         }
     }
 }
@@ -1378,6 +1382,16 @@ pub fn sqlite_three_slash_paths(url_str: &str) -> Option<(std::path::PathBuf, st
     let absolute = std::path::PathBuf::from(format!("/{decoded}"));
     let relative = std::env::current_dir().ok()?.join(&decoded);
     Some((absolute, relative))
+}
+
+/// `sqlite:///shop.db` when the absolute file is missing and the one in the
+/// current directory is there: (absolute, relative) — the file that opens is
+/// the second.
+pub fn sqlite_three_slash_fallback(
+    url_str: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    sqlite_three_slash_paths(url_str)
+        .filter(|(absolute, relative)| !absolute.exists() && relative.exists())
 }
 
 /// The error for `sqlite:///shop.db` when neither file exists: it names both.
@@ -2706,11 +2720,9 @@ impl ConnectionInfo {
                 // convention: absolute, but a file that is missing there and
                 // present in the current directory is that one (v0.40.0).
                 // `sqlite:////abs` and bare `/abs` paths stay strictly absolute.
-                match sqlite_three_slash_paths(url_str) {
-                    Some((absolute, relative)) if !absolute.exists() && relative.exists() => {
-                        relative.to_string_lossy().into_owned()
-                    }
-                    _ => path.to_string(),
+                match sqlite_three_slash_fallback(url_str) {
+                    Some((_, relative)) => relative.to_string_lossy().into_owned(),
+                    None => path.to_string(),
                 }
             };
 
@@ -5650,6 +5662,22 @@ mod tests {
     fn test_sqlite_relative_paths_stay_relative(#[case] url: &str, #[case] path: &str) {
         let info = ConnectionInfo::parse_url(url).unwrap();
         assert_eq!(info.file_path.as_deref(), Some(path));
+    }
+
+    /// URL schemes are case-insensitive: `SQLITE://` is SQLite, not the
+    /// PostgreSQL default of a recent connection whose scheme did not parse.
+    #[rstest]
+    #[case("SQLITE", DatabaseType::SQLite)]
+    #[case("MySQL", DatabaseType::MySQL)]
+    #[case("Postgres", DatabaseType::PostgreSQL)]
+    #[case("MONGODB+SRV", DatabaseType::MongoDB)]
+    #[case("DuckDB", DatabaseType::DuckDB)]
+    fn test_from_scheme_ignores_case(#[case] scheme: &str, #[case] expected: DatabaseType) {
+        assert_eq!(DatabaseType::from_scheme(scheme).unwrap(), expected);
+        assert!(matches!(
+            DatabaseType::from_scheme("NoSuch"),
+            Err(DatabaseError::UnsupportedScheme(s)) if s == "NoSuch"
+        ));
     }
 
     /// `sqlite:///shop.db` is absolute by the URI rule, and the file in the

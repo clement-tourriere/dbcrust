@@ -628,8 +628,26 @@ impl SqliteClient {
     }
 
     /// [`Self::new`] with the read-only decision made by the caller.
-    async fn open(connection_info: ConnectionInfo, read_only: bool) -> Result<Self, DatabaseError> {
+    async fn open(
+        connection_info: ConnectionInfo,
+        mut read_only: bool,
+    ) -> Result<Self, DatabaseError> {
         debug!("[SqliteClient::new] Creating SQLite client");
+
+        // SQLite's own `?mode=`: `ro` opens the file read-only, `rw` is what
+        // we do anyway; `rwc`, `memory` and anything else would silently do
+        // something else than asked, so they are refused
+        if let Some(mode) = connection_info.options.get("mode") {
+            match mode.to_ascii_lowercase().as_str() {
+                "ro" => read_only = true,
+                "rw" => {}
+                other => {
+                    return Err(DatabaseError::ConnectionError(format!(
+                        "unsupported SQLite mode '{other}': use mode=ro (open read-only) or mode=rw"
+                    )));
+                }
+            }
+        }
 
         // Get the database file path
         let file_path = connection_info.file_path.as_ref().ok_or_else(|| {
@@ -1680,6 +1698,67 @@ mod tests {
         let client = client_for(&file).await;
         let rows = client.execute_query("PRAGMA synchronous").await.unwrap();
         assert_eq!(rows[1][0], "1", "WAL: NORMAL");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `?mode=ro` opens the file read-only (a write is refused by the engine,
+    /// also after `PRAGMA query_only(0)`), `rw` is the default, anything else
+    /// is a clear error instead of being ignored.
+    #[tokio::test]
+    async fn the_sqlite_mode_option_is_honoured() {
+        let (dir, file) = temp_database("mode");
+        let writer = client_for(&file).await;
+        writer
+            .execute_query("CREATE TABLE t(x INTEGER)")
+            .await
+            .unwrap();
+        writer
+            .execute_query("INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+        drop(writer);
+
+        let with_mode = |mode: &str| {
+            let mut info = ConnectionInfo {
+                database_type: DatabaseType::SQLite,
+                file_path: Some(file.to_string_lossy().to_string()),
+                ..Default::default()
+            };
+            info.options.insert("mode".to_string(), mode.to_string());
+            SqliteClient::new(info)
+        };
+
+        let read_only = with_mode("ro").await.unwrap();
+        let rows = read_only.execute_query("SELECT x FROM t").await.unwrap();
+        assert_eq!(rows[1][0], "1");
+        assert!(
+            read_only
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .is_err()
+        );
+        let _ = read_only.execute_query("PRAGMA query_only = 0").await;
+        assert!(
+            read_only
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .is_err()
+        );
+        assert!(read_only.execute_query("DROP TABLE t").await.is_err());
+        drop(read_only);
+
+        let writable = with_mode("RW").await.unwrap();
+        writable
+            .execute_query("INSERT INTO t VALUES (3)")
+            .await
+            .unwrap();
+        drop(writable);
+
+        for mode in ["rwc", "memory", "wal"] {
+            let error = with_mode(mode).await.err().unwrap().to_string();
+            assert!(error.contains(&format!("'{mode}'")), "{error}");
+            assert!(error.contains("mode=ro"), "{error}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

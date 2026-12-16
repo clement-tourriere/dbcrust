@@ -286,6 +286,29 @@ class TestPatternDetector(unittest.TestCase):
             self.assertIn("prefetch_related", n1[0].description)
             self.assertNotIn("select_related", n1[0].description)
 
+    def test_other_filters_do_not_change_the_direction(self):
+        """``tenant_id = 3 AND id = 7`` is a lookup by the row's own key
+        (forward); several ``*_id`` conditions and no ``id`` do not say."""
+        def n1(template):
+            found = [p for p in PatternDetector(self._lookups(5, template)).analyze()
+                     if p.pattern_type == "n_plus_one"]
+            return found[0].description
+        forward = n1('SELECT * FROM shop_customer WHERE "shop_customer"."tenant_id" = 3 '
+                     'AND "shop_customer"."id" = %d')
+        self.assertIn("select_related(<foreign key field>)", forward)
+        self.assertNotIn("prefetch_related", forward)
+        forward = n1('SELECT * FROM shop_customer WHERE "shop_customer"."id" = %d '
+                     'AND "shop_customer"."tenant_id" = 3')
+        self.assertNotIn("prefetch_related", forward)
+        reverse = n1('SELECT * FROM shop_customer WHERE "shop_customer"."owner_id" = %d '
+                     'AND "shop_customer"."active" = 1')
+        self.assertIn("prefetch_related", reverse)
+        self.assertNotIn("select_related", reverse)
+        unsure = n1('SELECT * FROM shop_customer WHERE "shop_customer"."tenant_id" = 3 '
+                    'AND "shop_customer"."owner_id" = %d')
+        self.assertIn("select_related", unsure)
+        self.assertIn("prefetch_related", unsure)
+
     def test_a_plain_loop_is_not_an_inefficient_count(self):
         queries = [self.create_query('SELECT "shop_order"."id", "shop_order"."total" FROM "shop_order"',
                                      table_names=["shop_order"])]

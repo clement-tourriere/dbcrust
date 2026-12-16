@@ -50,7 +50,7 @@ agent runs as the user and the password path is the user's own.
 | URL | Connects to |
 |---|---|
 | `postgres://user:pass@host:5432/db` | PostgreSQL (`mysql://`, `clickhouse://`, `mongodb://`, `elasticsearch://` likewise) |
-| `sqlite:////abs/to.db` (`sqlite:///name.db`: that absolute path, else `name.db` in the current directory), `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database) |
+| `sqlite:////abs/to.db` (`sqlite:///name.db`: that absolute path, else `name.db` in the current directory), `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database; `?mode=ro` opens the file read-only, `mode=rw` is the default, other modes are an error) |
 | `./data.csv` `./data.parquet` `./data.json` | SQL over files via DataFusion (globs: `'parquet:///data/*.parquet'`) |
 | `session://name` | saved session — the password comes from the secret store (OS keychain, or a passphrase-encrypted file on Linux; locked = fails fast, never prompts); best option for agents |
 | `docker://container/db` | database running in a Docker container |

@@ -1794,6 +1794,17 @@ impl CliCore {
         if let Some(message) = crate::database::sqlite_three_slash_not_found(&full_url_str) {
             return Err(CliError::ConnectionError(message));
         }
+        // An absolute path that is not there, opened as the file of the same
+        // name in the current directory (an entry saved by 0.40.0): say which
+        if let Some((absolute, relative)) =
+            crate::database::sqlite_three_slash_fallback(&full_url_str)
+        {
+            self.emit_stderr(&format!(
+                "note: {} does not exist; opened {} (the current directory) instead",
+                absolute.display(),
+                relative.display()
+            ));
+        }
 
         // Handle vault URLs
         if full_url_str.starts_with("vault://") {
@@ -4843,29 +4854,46 @@ mod tests {
         );
         assert!(marker_through(&format!("/{name}.db")).await.is_err());
 
-        // a session saved by 0.40.0 for sqlite:///shop.db holds `/shop.db`
-        let session = format!("three-slash-{name}");
-        let old_entry = ConnectionInfo::parse_url(&format!("sqlite:////{name}.db")).unwrap();
-        assert_eq!(
-            old_entry.file_path.as_deref(),
-            Some(format!("/{name}.db").as_str())
+        // an entry written by 0.40.0 for sqlite:///shop.db holds `/shop.db` and
+        // reopens as that URL does (see the app crate's tests for the stored
+        // form): the fallback opens the current directory's file and says so
+        let mut legacy = CliCore::new();
+        *legacy.captured.lock().unwrap() = Some(CapturedOutput::default());
+        legacy
+            .handle_database_connection(&one_shot_args(&relative, vec![]))
+            .await
+            .unwrap();
+        let stderr = legacy
+            .captured
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .stderr
+            .join("\n");
+        assert!(
+            stderr.contains(&format!("/{name}.db does not exist"))
+                && stderr.contains(&cwd.join(format!("{name}.db")).display().to_string()),
+            "{stderr}"
         );
+        // ... while a session saved by this version is exact: that file or an error
+        let session = format!("three-slash-{name}");
+        let exact_entry = ConnectionInfo::parse_url(&format!("sqlite:////{name}.db")).unwrap();
         core.config
-            .save_session_from_connection_info(&session, &old_entry)
+            .save_session_from_connection_info(&session, &exact_entry)
             .unwrap();
         assert_eq!(
             core.config
                 .get_session(&session)
                 .unwrap()
-                .file_path
-                .as_deref(),
-            Some(format!("/{name}.db").as_str())
+                .reconstruct_connection_url()
+                .unwrap(),
+            format!("sqlite:////{name}.db")
         );
-        assert_eq!(
+        assert!(
             marker_through(&format!("session://{session}"))
                 .await
-                .unwrap(),
-            name
+                .is_err()
         );
         // a session saved now keeps the absolute path of the resolved file
         let now = ConnectionInfo::parse_url(&relative).unwrap();

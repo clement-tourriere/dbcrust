@@ -769,24 +769,30 @@ class PatternDetector:
         if not from_match or not where_match:
             return None
         table = from_match.group(1)
-        condition = re.search(
-            r'(?:["`]?(\w+)["`]?\.)?["`]?(\w+)["`]?\s*=\s*' + self._SQL_VALUE,
-            where_match.group(1),
-        )
-        if not condition:
+        conditions = [
+            (m.group(1) or table, m.group(2))
+            for m in re.finditer(
+                r'(?:["`]?(\w+)["`]?\.)?["`]?(\w+)["`]?\s*=\s*' + self._SQL_VALUE,
+                where_match.group(1),
+            )
+        ]
+        if not conditions:
             return None
-        qualifier = condition.group(1) or table
-        column = condition.group(2)
         joined = [m.lower() for m in re.findall(r'\bJOIN\s+["`]?(\w+)["`]?', sql, re.IGNORECASE)]
-        if qualifier.lower() != table.lower():
-            if qualifier.lower() in joined and column.lower().endswith('_id'):
-                return {'kind': 'm2m', 'table': table, 'through': qualifier}
-            return None
-        if column.lower() == 'id':
+        own = [c for q, c in conditions if q.lower() == table.lower()]
+        through = [(q, c) for q, c in conditions
+                   if q.lower() in joined and c.lower().endswith('_id')]
+        own_keys = [c for c in own if c.lower().endswith('_id')]
+        # the row's own primary key decides, whatever else filters it
+        # (``tenant_id = 3 AND id = 7`` is still a forward lookup)
+        if any(c.lower() == 'id' for c in own):
             return {'kind': 'forward', 'table': table}
-        if column.lower().endswith('_id'):
-            return {'kind': 'reverse', 'table': table, 'fk': column[:-3]}
-        return None
+        # several candidate keys and no ``id``: the SQL does not say which
+        if len(own_keys) + len(through) != 1:
+            return None
+        if own_keys:
+            return {'kind': 'reverse', 'table': table, 'fk': own_keys[0][:-3]}
+        return {'kind': 'm2m', 'table': table, 'through': through[0][0]}
 
     @staticmethod
     def _n_plus_one_fix_text(relation: Optional[Dict[str, str]]) -> str:

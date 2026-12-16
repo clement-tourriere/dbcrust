@@ -248,7 +248,7 @@ fn scrub_url(url: &str, mode: Mode) -> String {
 
 static KEY_VALUE_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(^|[?&;,\s#'"(])((?:[\w.\-]*(?:password|passwd|pwd|secret|token|api[_\-.]?key|access[_\-.]?key|credential|authorization|authmechanismproperties)[\w.\-]*)|pass|auth)(\s*=\s*)('[^']*'|"[^"]*"|[^\s&;#]+)"#,
+        r#"(?i)(^|[?&;,:\s#'"(])((?:[\w.\-]*(?:password|passwd|pwd|secret|token|api[_\-.]?key|access[_\-.]?key|credential|authorization|authmechanismproperties)[\w.\-]*)|pass|auth)(\s*=\s*)('[^']*'|"[^"]*"|[^\s&;#]+)"#,
     )
     .expect("valid secret key=value regex")
 });
@@ -606,6 +606,8 @@ mod tests {
     #[case("duckdb://:memory:?ducklake=postgres://lake:Cnry-7f3a9@db/lake&data_path=/d/")]
     #[case("duckdb://:memory:?ducklake=postgres:dbname=lake%20host=db%20password=Cnry-7f3a9")]
     #[case("duckdb://:memory:?ducklake=postgres%3A%2F%2Flake%3ACnry-7f3a9%40db%2Flake")]
+    #[case("duckdb://:memory:?ducklake=postgres:password=Cnry-7f3a9%20dbname=lake")]
+    #[case("duckdb://:memory:?ducklake=postgres:password=Cnry-7f3a9 dbname=lake")]
     #[case("elasticsearch://h:9200?proxy=http://px:Cnry-7f3a9@proxy:3128")]
     // percent-encoded and unusual passwords
     #[case("postgres://u:Cnry%2D7f3a9@h/db")]
@@ -669,6 +671,8 @@ mod tests {
     #[case("duckdb://:memory:?ducklake=postgres://lake:Cnry-7f3a9@db/lake&data_path=/d/")]
     #[case("duckdb://:memory:?ducklake=postgres:dbname=lake%20host=db%20password=Cnry-7f3a9")]
     #[case("duckdb://:memory:?ducklake=postgres%3A%2F%2Flake%3ACnry-7f3a9%40db%2Flake")]
+    #[case("duckdb://:memory:?ducklake=postgres:password=Cnry-7f3a9%20dbname=lake")]
+    #[case("duckdb://:memory:?ducklake=postgres:password=Cnry-7f3a9 dbname=lake")]
     #[case("elasticsearch://h:9200?proxy=http://px:Cnry-7f3a9@proxy:3128")]
     fn test_stored_urls_carry_no_nested_password(#[case] url: &str) {
         let stored = strip_url_secrets(url);
@@ -687,6 +691,10 @@ mod tests {
                 "catalog".to_string(),
                 "postgres:dbname=x password=Cnry-7f3a9".to_string(),
             ),
+            (
+                "catalog_first".to_string(),
+                "postgres:password=Cnry-7f3a9 dbname=lake".to_string(),
+            ),
             ("data_path".to_string(), "s3://bucket/lake/".to_string()),
         ]);
         scrub_options_for_storage(&mut options);
@@ -694,6 +702,18 @@ mod tests {
             assert!(!value.contains(CANARY), "{options:?}");
         }
         assert_eq!(options["data_path"], "s3://bucket/lake/");
+    }
+
+    /// A libpq string right after a `scheme:` (no space, no `&`) is still a
+    /// `password=` pair.
+    #[test]
+    fn test_a_password_pair_after_a_colon_is_redacted() {
+        let text = redact_text("ducklake=postgres:password=Cnry-7f3a9 dbname=lake");
+        assert_eq!(text, "ducklake=postgres:password=[REDACTED] dbname=lake");
+        assert!(
+            !redact_url("duckdb://:memory:?ducklake=postgres:password=Cnry-7f3a9 dbname=lake")
+                .contains(CANARY)
+        );
     }
 
     #[rstest]

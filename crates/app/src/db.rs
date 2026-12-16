@@ -1486,7 +1486,7 @@ impl Database {
     ) -> std::result::Result<(), Box<dyn StdError>> {
         if self.explain_active()
             && !is_query_explainable(query)
-            && !is_harmless_unexplainable(query)
+            && !is_harmless_unexplainable(query, &self.get_database_type())
             && self.check_read_only_query(query).is_err()
         {
             return Err(
@@ -2907,16 +2907,147 @@ async fn current_database_from(client: &dyn DatabaseClient, sql: &str) -> Option
         .cloned()
 }
 
+/// One token of a statement, quoted text collapsed to a single token.
+#[derive(Debug, PartialEq)]
+enum StatementToken {
+    Word(String),
+    Quoted,
+    Other(char),
+}
+
+/// A statement as words, quoted names/strings and single other characters;
+/// comments are dropped (`--` only when MySQL would read it as one: followed
+/// by a space). `None` for text it cannot tell apart safely: an unterminated
+/// quote, or a `/*! … */` comment that MySQL executes.
+fn statement_tokens(query: &str) -> Option<Vec<StatementToken>> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '-'
+            && next == Some('-')
+            && chars.get(i + 2).is_none_or(|c| c.is_whitespace())
+        {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            if chars.get(i + 2) == Some(&'!') {
+                return None;
+            }
+            i += 2;
+            while !(chars.get(i) == Some(&'*') && chars.get(i + 1) == Some(&'/')) {
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            i += 2;
+        } else if matches!(c, '\'' | '"' | '`') {
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return None,
+                    Some('\\') if c != '`' => i += 2,
+                    Some(&q) if q == c => {
+                        if chars.get(i + 1) == Some(&c) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Some(_) => i += 1,
+                }
+            }
+            tokens.push(StatementToken::Quoted);
+        } else if c.is_alphanumeric() || matches!(c, '_' | '$' | '@') {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '@'))
+            {
+                i += 1;
+            }
+            tokens.push(StatementToken::Word(
+                chars[start..i].iter().collect::<String>().to_lowercase(),
+            ));
+        } else {
+            tokens.push(StatementToken::Other(c));
+            i += 1;
+        }
+    }
+    Some(tokens)
+}
+
 /// What EXPLAIN mode lets through although it cannot explain it, on top of the
-/// reads the safety check accepts: describing a table, `TABLE t`, `USE db` and
-/// transaction control. None of them changes data on its own.
-fn is_harmless_unexplainable(query: &str) -> bool {
-    let words = dbcrust_core::sql_buffer::words_outside_quotes_and_comments(query);
-    match words.first().map(String::as_str) {
-        Some(
-            "desc" | "describe" | "table" | "use" | "begin" | "commit" | "rollback" | "values",
-        ) => true,
-        Some("start") => words.get(1).map(String::as_str) == Some("transaction"),
+/// reads the safety check accepts. The WHOLE statement is judged, not its first
+/// word: transaction control (`begin|commit|rollback [work|transaction|tran]`,
+/// `start transaction`) on any engine; on MySQL/MariaDB also `use <name>`,
+/// `desc|describe <table> [column]` and `table t …`/`values …` without any
+/// `INTO` (`INTO OUTFILE`/`@var` write or assign). Anything else is refused as
+/// before.
+fn is_harmless_unexplainable(query: &str, database_type: &DatabaseType) -> bool {
+    use StatementToken::{Other, Quoted, Word};
+    let Some(mut tokens) = statement_tokens(query) else {
+        return false;
+    };
+    if tokens.last() == Some(&Other(';')) {
+        tokens.pop();
+    }
+    if tokens.contains(&Other(';')) {
+        return false;
+    }
+    let words: Vec<Option<&str>> = tokens
+        .iter()
+        .map(|token| match token {
+            Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    let transaction_word =
+        |word: Option<&str>| matches!(word, Some("work" | "transaction" | "tran"));
+    match words.first().copied().flatten() {
+        Some("begin" | "commit" | "rollback") => {
+            tokens.len() == 1 || (tokens.len() == 2 && transaction_word(words[1]))
+        }
+        Some("start") => tokens.len() == 2 && words[1] == Some("transaction"),
+        _ if *database_type != DatabaseType::MySQL => false,
+        Some("use") => tokens.len() == 2 && matches!(tokens[1], Word(_) | Quoted),
+        Some("desc" | "describe") => {
+            let name = |token: &StatementToken| match token {
+                Word(word) => !matches!(
+                    word.as_str(),
+                    "analyze"
+                        | "format"
+                        | "select"
+                        | "insert"
+                        | "update"
+                        | "delete"
+                        | "replace"
+                        | "with"
+                        | "table"
+                        | "values"
+                        | "for"
+                        | "into"
+                        | "explain"
+                ),
+                Quoted => true,
+                Other(_) => false,
+            };
+            let any = |token: &StatementToken| matches!(token, Word(_) | Quoted);
+            match tokens.as_slice() {
+                [_, table] => name(table),
+                [_, table, column] => name(table) && any(column),
+                [_, schema, Other('.'), table] => name(schema) && any(table),
+                [_, schema, Other('.'), table, column] => name(schema) && any(table) && any(column),
+                _ => false,
+            }
+        }
+        Some("table" | "values") => !words.contains(&Some("into")),
         _ => false,
     }
 }
@@ -3898,20 +4029,71 @@ mod tests {
             assert!(!is_query_explainable(query), "{query}");
         }
         // what runs although it cannot be explained
+        let mysql = DatabaseType::MySQL;
         for query in [
             "desc t",
             "DESCRIBE t",
+            "desc shop.t",
+            "desc t name",
+            "desc `my t`",
             "table t",
+            "table t order by a limit 2",
+            "values row(1, 'into')",
             "use shop",
+            "use `my db`;",
             "begin",
-            "commit",
+            "commit work",
             "/* x */ rollback",
             "start transaction",
         ] {
-            assert!(is_harmless_unexplainable(query), "{query}");
+            assert!(is_harmless_unexplainable(query, &mysql), "{query}");
         }
-        for query in ["delete from t", "start slave", "insert into t values (1)"] {
-            assert!(!is_harmless_unexplainable(query), "{query}");
+        for query in [
+            "delete from t",
+            "start slave",
+            "insert into t values (1)",
+            // only the first word is harmless: the rest is not
+            "table t into outfile '/tmp/x'",
+            "table t INTO @a",
+            "values row(1) into outfile '/tmp/x'",
+            "table t /*!50000 into outfile '/tmp/x' */",
+            "table t --into outfile '/tmp/x'",
+            "table t; delete from t",
+            "use db delete from t",
+            "use a b",
+            "commit delete from t",
+            "begin delete from t end",
+            "rollback to savepoint x",
+            "desc analyze select 1",
+            "desc analyze t",
+            "desc select * from t",
+            "desc t into outfile 'x'",
+            "describe t; drop table t",
+            "table t 'unterminated",
+        ] {
+            assert!(!is_harmless_unexplainable(query, &mysql), "{query}");
+        }
+        // other engines: transaction words only, and nothing after them
+        for engine in [DatabaseType::SqlServer, DatabaseType::PostgreSQL] {
+            for query in [
+                "begin",
+                "commit tran",
+                "rollback transaction",
+                "begin work;",
+            ] {
+                assert!(is_harmless_unexplainable(query, &engine), "{query}");
+            }
+            for query in [
+                "begin delete from t end",
+                "use db",
+                "use db delete from t",
+                "commit delete from t",
+                "desc t",
+                "table t",
+                "values (1)",
+            ] {
+                assert!(!is_harmless_unexplainable(query, &engine), "{query}");
+            }
         }
     }
 
