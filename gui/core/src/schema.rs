@@ -2,8 +2,9 @@
 //! building safe identifiers for generated SQL.
 
 use crate::types::{TableDetails, TableEntry, TableKind};
-use dbcrust_app::db::{ColumnInfo, IndexInfo};
+use dbcrust_app::db::ColumnInfo;
 use dbcrust_core::database::DatabaseType;
+use dbcrust_core::ddl::{balanced_group, format_table_ddl_summary, split_top_level};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -426,19 +427,7 @@ pub fn foreign_keys(details: &TableDetails) -> Vec<ForeignKey> {
         .collect()
 }
 
-/// Column names of an index, from its `definition` (a full `CREATE INDEX`
-/// statement on PostgreSQL, `(a, b)` elsewhere). Expressions stay verbatim.
-pub fn index_columns(index: &IndexInfo) -> Vec<String> {
-    let definition = index.definition.as_str();
-    let lower = definition.to_ascii_lowercase();
-    let from = lower
-        .find(" using ")
-        .map(|at| at + " using ".len())
-        .unwrap_or(0);
-    balanced_group(definition, from)
-        .map(|(list, _)| split_top_level(&list))
-        .unwrap_or_default()
-}
+pub use dbcrust_core::ddl::index_columns;
 
 /// Columns of the primary key, empty when none is reported. (SQLite does not
 /// report the implicit `INTEGER PRIMARY KEY` rowid alias as an index.)
@@ -500,127 +489,7 @@ pub fn supports_ddl(db_type: &DatabaseType) -> bool {
 /// reports. It is a summary for reading and copying, not an exact dump:
 /// engine-specific storage options are not included.
 pub fn ddl_summary(db_type: &DatabaseType, details: &TableDetails) -> String {
-    let entry = TableEntry {
-        schema: Some(details.schema.clone()).filter(|schema| !schema.is_empty()),
-        name: details.name.clone(),
-        kind: TableKind::Table,
-        owner: None,
-    };
-    let reference = table_reference(db_type, &entry);
-
-    // (line, trailing comment)
-    let mut lines: Vec<(String, Option<String>)> = Vec::new();
-    for column in &details.columns {
-        let mut line = format!(
-            "{} {}",
-            quote_identifier(db_type, &column.name),
-            column.data_type
-        );
-        if !column.nullable {
-            line.push_str(" NOT NULL");
-        }
-        if let Some(default) = column.default_value.as_deref().filter(|d| !d.is_empty()) {
-            line.push_str(&format!(" DEFAULT {default}"));
-        }
-        let note = column
-            .enum_values
-            .as_ref()
-            .filter(|values| !values.is_empty())
-            .map(|values| format!("enum: {}", values.join(", ")));
-        lines.push((line, note));
-    }
-
-    let quoted_list = |columns: &[String]| {
-        columns
-            .iter()
-            .map(|column| quote_identifier(db_type, column))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let mut trailing_indexes: Vec<String> = Vec::new();
-    for index in &details.indexes {
-        let columns = index_columns(index);
-        if index.is_primary {
-            if !columns.is_empty() {
-                lines.push((format!("PRIMARY KEY ({})", quoted_list(&columns)), None));
-            }
-        } else if index.name.starts_with("sqlite_autoindex_") {
-            if !columns.is_empty() {
-                lines.push((format!("UNIQUE ({})", quoted_list(&columns)), None));
-            }
-        } else if index
-            .definition
-            .trim_start()
-            .to_ascii_uppercase()
-            .starts_with("CREATE ")
-        {
-            trailing_indexes.push(format!(
-                "{};",
-                index.definition.trim().trim_end_matches(';')
-            ));
-        } else if !columns.is_empty() {
-            let mut statement = format!(
-                "CREATE {}INDEX {} ON {reference} ({})",
-                if index.is_unique { "UNIQUE " } else { "" },
-                quote_identifier(db_type, &index.name),
-                columns.join(", ")
-            );
-            if let Some(predicate) = index.predicate.as_deref().filter(|p| !p.is_empty()) {
-                statement.push_str(&format!(" WHERE {predicate}"));
-            }
-            statement.push(';');
-            trailing_indexes.push(statement);
-        }
-    }
-
-    for fk in &details.foreign_keys {
-        lines.push((
-            format!(
-                "CONSTRAINT {} {}",
-                quote_identifier(db_type, &fk.name),
-                fk.definition.trim()
-            ),
-            None,
-        ));
-    }
-    for check in &details.check_constraints {
-        let definition = check.definition.trim();
-        let body = if definition.to_ascii_uppercase().starts_with("CHECK") {
-            definition.to_string()
-        } else {
-            format!("CHECK ({definition})")
-        };
-        lines.push((
-            format!(
-                "CONSTRAINT {} {body}",
-                quote_identifier(db_type, &check.name)
-            ),
-            None,
-        ));
-    }
-
-    let last = lines.len().saturating_sub(1);
-    let body = lines
-        .iter()
-        .enumerate()
-        .map(|(index, (line, note))| {
-            let comma = if index == last { "" } else { "," };
-            let note = note
-                .as_ref()
-                .map(|note| format!(" -- {note}"))
-                .unwrap_or_default();
-            format!("    {line}{comma}{note}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let mut ddl = format!("CREATE TABLE {reference} (\n{body}\n);");
-    for statement in trailing_indexes {
-        ddl.push_str("\n\n");
-        ddl.push_str(&statement);
-    }
-    ddl
+    format_table_ddl_summary(details, db_type)
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,83 +1091,6 @@ fn split_qualified(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Small text helpers
 // ---------------------------------------------------------------------------
-
-/// The text between the first `(` at or after `from` and its matching `)`,
-/// plus the index just past the `)`.
-fn balanced_group(text: &str, from: usize) -> Option<(String, usize)> {
-    let open = text.get(from..)?.find('(')? + from;
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    for (offset, c) in text[open..].char_indices() {
-        match (in_quote, c) {
-            (Some(quote), c) if c == quote => in_quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'' | '`') => in_quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let end = open + offset;
-                    return Some((text[open + 1..end].to_string(), end + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Split on commas outside parentheses and quotes; identifiers lose their
-/// surrounding quotes.
-fn split_top_level(list: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut current = String::new();
-    for c in list.chars() {
-        match (in_quote, c) {
-            (Some(quote), c) if c == quote => {
-                in_quote = None;
-                current.push(c);
-            }
-            (Some(_), _) => current.push(c),
-            (None, '"' | '\'' | '`') => {
-                in_quote = Some(c);
-                current.push(c);
-            }
-            (None, '(') => {
-                depth += 1;
-                current.push(c);
-            }
-            (None, ')') => {
-                depth = depth.saturating_sub(1);
-                current.push(c);
-            }
-            (None, ',') if depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-            }
-            _ => current.push(c),
-        }
-    }
-    parts.push(current);
-    parts
-        .into_iter()
-        .map(|part| unquote_identifier(part.trim()))
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-fn unquote_identifier(text: &str) -> String {
-    for quote in ['"', '`'] {
-        if let Some(inner) = text
-            .strip_prefix(quote)
-            .and_then(|rest| rest.strip_suffix(quote))
-        {
-            return inner.replace(&format!("{quote}{quote}"), &quote.to_string());
-        }
-    }
-    text.to_string()
-}
 
 #[cfg(test)]
 mod tests {

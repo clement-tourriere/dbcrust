@@ -5347,6 +5347,12 @@ mod tests {
             .execute_query("CREATE TABLE pets (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
             .await
             .expect("create table");
+        database
+            .execute_query(
+                "CREATE TABLE \"Order Items\" (\"select\" INTEGER PRIMARY KEY, \"unit price\" REAL NOT NULL)",
+            )
+            .await
+            .expect("create quoted table");
         let database = Arc::new(Mutex::new(database));
         let mut config = DbCrustConfig::default();
         let mut script = String::new();
@@ -5358,8 +5364,11 @@ mod tests {
             .expect("command runs");
         match result {
             CommandResult::Output(ddl) => {
-                assert!(ddl.contains("CREATE TABLE main.pets ("), "{ddl}");
+                assert!(ddl.contains("CREATE TABLE pets ("), "{ddl}");
                 assert!(ddl.contains("name TEXT NOT NULL"), "{ddl}");
+                assert!(ddl.contains("CREATE TABLE \"Order Items\" ("), "{ddl}");
+                assert!(ddl.contains("\"select\" INTEGER"), "{ddl}");
+                assert!(ddl.contains("\"unit price\" REAL NOT NULL"), "{ddl}");
             }
             other => panic!("unexpected {other:?}"),
         }

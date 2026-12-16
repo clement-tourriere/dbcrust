@@ -64,7 +64,7 @@ mise run cache:gc         # reclaim disk space (`-- --dry-run` to preview)
 | `src/config_editor.rs` | The interactive `\config` menu, SSH tunnel manager and `$EDITOR` round-trip (inquire); re-exports the schema from `dbcrust_app::config_editor` |
 | `src/prompt.rs` | Reedline interactive REPL |
 | `src/completion.rs` | SQL autocomplete with metadata caching |
-| `crates/core/src/ddl.rs` | `TableCatalog` + `collect_table_names`/`format_table_ddl`: shared by `\ddl` and the AI schema context, so `\ddl` works without the `ai` feature |
+| `crates/core/src/ddl.rs` | `TableCatalog` + `collect_table_names`/`format_table_ddl`/`format_table_ddl_summary`: shared by `\ddl`, the AI schema context, and the desktop app, so `\ddl` works without the `ai` feature |
 | `crates/core/src/format.rs` | Output formatting (table, expanded, CSV, JSON, JSONL) — `render_query_results` is the dispatch |
 | `crates/core/src/database.rs` | `DatabaseClient` + `MetadataProvider` traits |
 | `crates/drivers/` | `dbcrust-drivers` (lib `dbcrust_drivers`, layer 1: core + the driver crates only): the `connectors!` table (`"<feature>" => engines => client type`, one row per driver crate), `create_database_client`, `is_compiled`/`compiled_engines`/`required_feature`. One cargo feature per driver forwarding to an optional `dep:dbcrust-driver-*`; default = all drivers (workspace entry is `default-features = false`, the root presets pick). A disabled engine returns `DatabaseError::ConnectorNotBuilt { engine, feature }` |
