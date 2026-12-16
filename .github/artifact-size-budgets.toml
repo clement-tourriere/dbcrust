@@ -1,0 +1,34 @@
+# Maximum allowed sizes (in bytes) for release artifacts checked by
+# `.github/scripts/check_artifact_sizes.py` (used by `build-binaries.yml` and
+# `macos-app.yml`).
+#
+# Policy: budget = ceil(measured * 1.10).
+# A value of `0` warns in the job summary with the measured size and a suggested
+# +10% budget without failing the job, so unmeasured platforms can be filled in
+# after their first release/rehearsal run.
+
+[artifacts]
+# Native CLI release archives (dbcrust + thin dbc launcher + dbcrust-agent)
+# Measured on x86_64-unknown-linux-gnu with fat LTO: 16,635,765 B (15.87 MiB) -> +10% = 18,299,342 B
+"dbcrust-x86_64-unknown-linux-gnu.tar.gz" = 18_299_342
+"dbcrust-x86_64-unknown-linux-musl.tar.gz" = 0
+"dbcrust-aarch64-unknown-linux-gnu.tar.gz" = 0
+"dbcrust-aarch64-apple-darwin.tar.gz" = 0
+"dbcrust-x86_64-apple-darwin.tar.gz" = 0
+"dbcrust-x86_64-pc-windows-msvc.zip" = 0
+
+# Python sdist & wheels (exact binary archive names above take precedence over globs)
+"dbcrust-*.tar.gz" = 0
+"dbcrust-*-manylinux_*_x86_64.whl" = 0
+"dbcrust-*-manylinux_*_i686.whl" = 0
+"dbcrust-*-manylinux_*_aarch64.whl" = 0
+"dbcrust-*-musllinux_*_x86_64.whl" = 0
+"dbcrust-*-musllinux_*_aarch64.whl" = 0
+"dbcrust-*-macosx_*_arm64.whl" = 0
+"dbcrust-*-macosx_*_x86_64.whl" = 0
+"dbcrust-*-win_amd64.whl" = 0
+
+# macOS desktop app DMGs (ULMO)
+"DBCrust-macos-arm64.dmg" = 0
+"DBCrust-macos-x86_64.dmg" = 0
+"DBCrust-macos-universal.dmg" = 0

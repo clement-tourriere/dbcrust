@@ -146,7 +146,14 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_python_and_root_docs_need_only_guard(self):
         self.assertJobs(
             detector.classify_paths(
-                ["python/dbcrust/django/analyzer.py", "README.md", "CLAUDE.md"],
+                [
+                    "python/dbcrust/django/analyzer.py",
+                    "README.md",
+                    "CLAUDE.md",
+                    ".github/artifact-size-budgets.toml",
+                    ".github/scripts/check_artifact_sizes.py",
+                    ".github/scripts/test_check_artifact_sizes.py",
+                ],
                 False,
             ),
             set(),

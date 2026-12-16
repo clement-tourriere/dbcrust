@@ -12,6 +12,8 @@ on:
     paths:
       - "gui/bundle/macos/**"
       - ".github/workflows/macos-app.yml"
+      - ".github/artifact-size-budgets.toml"
+      - ".github/scripts/check_artifact_sizes.py"
   workflow_dispatch:
     inputs:
       tag:
@@ -108,6 +110,8 @@ jobs:
           [ "$(grep -cE '(minos|version) 13\.0$' build.txt)" -eq 2 ]
       - name: Rehearse the packaging (ad-hoc signature)
         run: bash gui/bundle/macos/release.sh --adhoc gui/target/gui-release/bundle/DBCrust.app rehearsal
+      - name: Check rehearsal DMG sizes
+        run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (macOS rehearsal DMGs)" rehearsal
       # A tar keeps the executable bit, which artifacts lose
       - run: tar -C gui/target/gui-release/bundle -cf DBCrust.app.tar DBCrust.app
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -169,6 +173,8 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
           rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+      - name: Check signed DMG sizes
+        run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (macOS signed DMGs)" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signed-dmg
