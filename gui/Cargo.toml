@@ -145,12 +145,47 @@ opt-level = 0
 debug = true
 split-debuginfo = "unpacked"
 
-# Desktop app builds (`mise run gui:*`). Rune lays out and shapes text on the
-# CPU, and the editor highlights SQL whenever the view is built: size-optimised
-# (`release`) or unoptimised (`dev`) code makes typing and scrolling lag.
+# Desktop app builds (`mise run gui:*`): optimised for size like the CLI, except
+# the crates that lay out, shape and draw every frame. With all of it at level 3
+# the Linux binary is 139 MB (DataFusion and sqlparser mostly), this way 81 MB,
+# for 8% more instructions per frame; with nothing at level 2 a frame costs
+# twice as much. Measured with `perf` on `--scene query` while typing.
 [profile.gui-release]
 inherits = "release"
-opt-level = 3
+lto = "fat"
+
+[profile.gui-release.package.rune]
+opt-level = 2
+
+[profile.gui-release.package.rune-core]
+opt-level = 2
+
+[profile.gui-release.package.rune-motion]
+opt-level = 2
+
+[profile.gui-release.package.rune-paint]
+opt-level = 2
+
+[profile.gui-release.package.rune-text]
+opt-level = 2
+
+[profile.gui-release.package.rune-render]
+opt-level = 2
+
+[profile.gui-release.package.rune-taffy]
+opt-level = 2
+
+[profile.gui-release.package.parley]
+opt-level = 2
+
+[profile.gui-release.package.parley_engine]
+opt-level = 2
+
+[profile.gui-release.package.harfrust]
+opt-level = 2
+
+[profile.gui-release.package.skrifa]
+opt-level = 2
 
 # `mise run gui:dev`: dependencies (Rune, wgpu, parley, taffy…) optimised once
 # and cached; the app's own crates stay quick to rebuild and debuggable.
