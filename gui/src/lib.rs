@@ -154,3 +154,32 @@ pub fn is_headless(args: &[String]) -> bool {
         )
     })
 }
+
+/// Did the caller ask for the version (`--version` / `-V`)?
+pub fn is_version_flag(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| matches!(a.as_str(), "--version" | "-V"))
+}
+
+/// The version line printed by `--version`.
+pub fn version_line() -> String {
+    format!("dbcrust-gui {}", env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod cli_flag_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_version_and_headless_flags() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(is_version_flag(&args(&["dbcrust-gui", "--version"])));
+        assert!(is_version_flag(&args(&["dbcrust-gui", "-V"])));
+        assert!(!is_version_flag(&args(&["dbcrust-gui", "--list-scenes"])));
+        assert!(is_headless(&args(&["dbcrust-gui", "--list-scenes"])));
+        assert!(is_headless(&args(&["dbcrust-gui", "--snap", "out.png"])));
+        assert!(!is_headless(&args(&["dbcrust-gui"])));
+        assert!(version_line().starts_with("dbcrust-gui "));
+    }
+}

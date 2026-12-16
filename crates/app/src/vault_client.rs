@@ -418,6 +418,7 @@ async fn run_credential_process(command_str: &str) -> Result<(String, Option<Str
     let mut command = if cfg!(target_os = "windows") {
         let mut command = tokio::process::Command::new("cmd");
         command.args(["/C", command_str]);
+        crate::process::suppress_console_window_tokio(&mut command);
         command
     } else {
         let mut command = tokio::process::Command::new("sh");

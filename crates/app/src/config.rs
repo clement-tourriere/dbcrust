@@ -68,7 +68,10 @@ pub fn resolve_password_command(command_str: &str) -> Result<String, String> {
     }
 
     let output = if cfg!(target_os = "windows") {
-        Command::new("cmd").args(["/C", command_str]).output()
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", command_str]);
+        crate::process::suppress_console_window(&mut cmd);
+        cmd.output()
     } else {
         Command::new("sh").args(["-c", command_str]).output()
     }
@@ -3570,9 +3573,10 @@ impl Config {
 
                 // Execute the command
                 let output = if cfg!(target_os = "windows") {
-                    Command::new("cmd")
-                        .args(["/C", command_str])
-                        .output()
+                    let mut cmd = Command::new("cmd");
+                    cmd.args(["/C", command_str]);
+                    crate::process::suppress_console_window(&mut cmd);
+                    cmd.output()
                         .map_err(|e| format!("Failed to execute command '{command_str}': {e}"))?
                 } else {
                     Command::new("sh")

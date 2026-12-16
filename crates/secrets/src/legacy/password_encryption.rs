@@ -76,16 +76,26 @@ fn derive_machine_key() -> Result<[u8; 32], PasswordEncryptionError> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let run_hidden = |program: &str, args: &[&str]| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args);
+            if !crate::is_interactive() {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.output()
+        };
         // Windows: Use Machine GUID from registry or WMI
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args(&["-Command", "Get-CimInstance -Class Win32_ComputerSystemProduct | Select-Object -ExpandProperty UUID"])
-            .output()
-        {
+        if let Ok(output) = run_hidden(
+            "powershell",
+            &[
+                "-Command",
+                "Get-CimInstance -Class Win32_ComputerSystemProduct | Select-Object -ExpandProperty UUID",
+            ],
+        ) {
             hasher.update(&output.stdout);
-        } else if let Ok(output) = std::process::Command::new("wmic")
-            .args(&["csproduct", "get", "UUID", "/value"])
-            .output()
-        {
+        } else if let Ok(output) = run_hidden("wmic", &["csproduct", "get", "UUID", "/value"]) {
             hasher.update(&output.stdout);
         }
     }

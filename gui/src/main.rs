@@ -1,13 +1,70 @@
 //! DBCrust desktop app entry point.
 
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 use dbcrust_gui::app::App;
 use dbcrust_gui_core::ConfigStore;
 use dbcrust_gui_core::gui_state::GuiState;
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_needed() {
+    // Release builds use `windows_subsystem = "windows"` so double-clicking
+    // never flashes a terminal. When invoked from a terminal with CLI/headless
+    // flags (`--version`, `--list-scenes`, `--snap`…), attach to the parent
+    // console while preserving any standard handles the caller redirected.
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut std::ffi::c_void) -> i32;
+        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
+    }
+
+    // SAFETY: standard kernel32 calls at process startup before spawning
+    // threads; redirected standard handles are preserved unchanged.
+    unsafe {
+        let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let saved_err = GetStdHandle(STD_ERROR_HANDLE);
+        let out_valid = !saved_out.is_null() && GetFileType(saved_out) != FILE_TYPE_UNKNOWN;
+        let err_valid = !saved_err.is_null() && GetFileType(saved_err) != FILE_TYPE_UNKNOWN;
+        if out_valid && err_valid {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            if out_valid {
+                SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+            }
+            if err_valid {
+                SetStdHandle(STD_ERROR_HANDLE, saved_err);
+            }
+        }
+    }
+}
+
 fn main() {
-    dbcrust_gui_core::dbcrust_core::tls::install_default_crypto_provider();
     let args: Vec<String> = std::env::args().collect();
+    let version = dbcrust_gui::is_version_flag(&args);
     let headless = dbcrust_gui::is_headless(&args);
+    #[cfg(target_os = "windows")]
+    if version || headless {
+        attach_parent_console_if_needed();
+    }
+    if version {
+        println!("{}", dbcrust_gui::version_line());
+        return;
+    }
+
+    dbcrust_gui_core::dbcrust_core::tls::install_default_crypto_provider();
+    dbcrust_gui_core::dbcrust_app::process::set_frontend_mode(
+        dbcrust_gui_core::dbcrust_app::db::FrontendMode::Gui,
+    );
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("DBCRUST_GUI_LOG")

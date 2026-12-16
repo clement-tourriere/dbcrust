@@ -29,6 +29,7 @@ pub struct PendingOutput {
 /// Start `command` (stdin closed, stdout captured) without waiting for it;
 /// [`PendingOutput::wait`] collects its stdout. `timeout` counts from now.
 pub fn spawn_with_timeout(command: &mut Command, timeout: Duration) -> Option<PendingOutput> {
+    dbcrust_app::process::configure_std_command(command, dbcrust_app::db::FrontendMode::Gui);
     let deadline = Instant::now() + timeout;
     let mut child = command
         .stdin(Stdio::null())

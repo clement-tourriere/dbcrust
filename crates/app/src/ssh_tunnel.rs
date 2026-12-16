@@ -100,6 +100,7 @@ impl SSHTunnel {
         self.local_port = local_port;
 
         let mut cmd = Command::new("ssh");
+        crate::process::suppress_console_window_tokio(&mut cmd);
         cmd.arg(format!(
             "-L{}:{}:{}",
             self.local_port, self.remote_host, self.remote_port
