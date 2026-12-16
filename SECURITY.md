@@ -14,9 +14,11 @@ Fixes are released as a new version. They are not backported.
 
 ## Report a vulnerability
 
-Report it privately through GitHub: **[Report a vulnerability](https://github.com/clement-tourriere/dbcrust/security/advisories/new)** (the *Security* tab of the repository, then *Report a vulnerability*).
+Report it privately through GitHub's private vulnerability reporting: open the *Security* tab of the repository and choose *Report a vulnerability* ([direct link](https://github.com/clement-tourriere/dbcrust/security/advisories/new)).
 
-Please do not open a public issue, and do not include real passwords, tokens or production data. A good report has:
+If that button or link is not there, private reporting is not switched on yet. Do not put the details in a public issue. Open an issue that only says you have a security report, with no details, and I will arrange a private way to receive it.
+
+Never include real passwords, tokens or production data. A good report has:
 
 - the DBCrust version (`dbcrust --version`), the operating system and how you installed it;
 - the engine and the kind of connection (direct URL, saved session, broker alias, desktop app);
@@ -27,7 +29,7 @@ Please do not open a public issue, and do not include real passwords, tokens or 
 
 DBCrust is maintained by one person. There is no bug bounty and no guaranteed response time.
 
-- I read every report and reply in the private advisory.
+- I read every report and reply in that private channel.
 - If I confirm the problem, I fix it, release a new version, and publish the advisory with credit to you unless you ask otherwise.
 - If I decide it is not a vulnerability, I say why.
 - If you plan to publish your findings, tell me the date in the report so we can agree on it.
