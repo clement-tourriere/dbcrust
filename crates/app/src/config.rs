@@ -279,6 +279,23 @@ fn stored_address(info: &dbcrust_core::database::ConnectionInfo) -> (String, u16
     (host, port)
 }
 
+/// The host a secret is bound to. A Redis server on a unix socket is its socket
+/// path: every socket (and TCP on localhost) is a target of its own, so a
+/// password saved for one is never sent to another.
+fn secret_host(database_type: &DatabaseType, host: &str, file_path: Option<&str>) -> String {
+    match file_path {
+        Some(socket) if *database_type == DatabaseType::Redis => format!("unix:{socket}"),
+        _ => host.to_string(),
+    }
+}
+
+/// Host and port that the secrets of a parsed connection are bound to.
+pub fn secret_address(info: &dbcrust_core::database::ConnectionInfo) -> (String, u16) {
+    let (host, port) = stored_address(info);
+    let host = secret_host(&info.database_type, &host, info.file_path.as_deref());
+    (host, port)
+}
+
 /// The store binding of a parsed connection: the one a session saved from it,
 /// or its entry in the recent connections, looks its password up with.
 /// `None` for Docker containers and engines without a password.
@@ -288,7 +305,7 @@ pub fn binding_for_connection_info(
     if info.is_docker_connection() {
         return None;
     }
-    let (host, port) = stored_address(info);
+    let (host, port) = secret_address(info);
     connection_binding(
         &info.database_type,
         &host,
@@ -668,7 +685,7 @@ impl RecentConnection {
         let password = if let Some(command) = password_command {
             Some(resolve_password_command(&command)?)
         } else {
-            let (host, port) = stored_address(&info);
+            let (host, port) = secret_address(&info);
             lookup_connection_password(
                 &self.database_type,
                 &host,
@@ -984,17 +1001,10 @@ impl SavedSession {
                 Zeroizing::new(password.clone()),
             );
         }
-        if secrets.is_empty() || self.host.starts_with("DOCKER:") {
+        if secrets.is_empty() {
             return;
         }
-        let Some(binding) = connection_binding(
-            &self.database_type,
-            &self.host,
-            self.port,
-            &self.dbname,
-            &self.user,
-            tls_mode_from_options(&self.options).as_deref(),
-        ) else {
+        let Some(binding) = self.target_binding() else {
             return;
         };
         if let Err(e) = dbcrust_secrets::default_store().merge_connection_options(&binding, secrets)
@@ -1016,16 +1026,27 @@ impl SavedSession {
 
     /// The stored secret that opening this session reads, if it reads one.
     pub fn secret_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
-        if self.host.starts_with("DOCKER:")
-            || self.options.contains_key("vault_mount")
+        if self.options.contains_key("vault_mount")
             || self.database_type.is_file_based()
             || password_command_from_options(&self.options).is_some()
         {
             return None;
         }
+        self.target_binding()
+    }
+
+    fn secret_host(&self) -> String {
+        secret_host(&self.database_type, &self.host, self.file_path.as_deref())
+    }
+
+    /// What the secrets of this session are bound to (`None` for a container).
+    pub fn target_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
+        if self.host.starts_with("DOCKER:") {
+            return None;
+        }
         connection_binding(
             &self.database_type,
-            &self.host,
+            &self.secret_host(),
             self.port,
             &self.dbname,
             &self.user,
@@ -1178,7 +1199,7 @@ impl SavedSession {
                     }
                     let password = lookup_connection_password(
                         &self.database_type,
-                        &self.host,
+                        &self.secret_host(),
                         self.port,
                         &self.dbname,
                         &self.user,
@@ -4923,6 +4944,23 @@ mod tests {
             let reopened = ConnectionInfo::parse_url(&reopened).unwrap();
             assert_eq!(reopened.password.as_deref(), Some("s3cret-pw"));
         });
+    }
+
+    /// A password goes to the socket it was saved for, and nowhere else.
+    #[test]
+    fn redis_sockets_and_tcp_are_separate_secret_targets() {
+        let binding = |url: &str| {
+            binding_for_connection_info(&ConnectionInfo::parse_url(url).unwrap()).unwrap()
+        };
+        let a = binding("redis+unix:///run/redis-a.sock?db=2&user=app");
+        for other in [
+            "redis+unix:///run/redis-b.sock?db=2&user=app",
+            "redis+unix:///run/Redis-a.sock?db=2&user=app",
+            "redis://app@localhost:6379/2",
+        ] {
+            assert!(!a.matches(&binding(other)), "{other}");
+            assert_ne!(a.record_id(), binding(other).record_id(), "{other}");
+        }
     }
 
     #[rstest]

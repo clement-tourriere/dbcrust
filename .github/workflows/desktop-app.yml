@@ -209,11 +209,16 @@ jobs:
             Write-Host "${Path}: $text"
           }
 
-          $installDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-install"
+          # The default folder, beside a CLI from docs/public/install.ps1: on
+          # Windows `dbcrust.exe` and `DBCrust.exe` are one file name
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\DBCrust Desktop"
+          $cli = Join-Path $env:LOCALAPPDATA "Programs\dbcrust\dbcrust.exe"
+          New-Item -ItemType Directory -Force -Path (Split-Path $cli) | Out-Null
+          Set-Content -Path $cli -Value "the CLI"
           $setup = (Resolve-Path "dist/DBCrust-windows-x86_64-setup.exe").Path
 
           # Silent per-user install (no admin)
-          $inst = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=""$installDir""" -Wait -PassThru
+          $inst = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
           if ($inst.ExitCode -ne 0) { throw "Silent install failed with $($inst.ExitCode)" }
 
           $exe = Join-Path $installDir "DBCrust.exe"
@@ -249,6 +254,7 @@ jobs:
           if ($rem.ExitCode -ne 0) { throw "Silent uninstall failed with $($rem.ExitCode)" }
           Start-Sleep -Seconds 2
           if (Test-Path $exe) { throw "DBCrust.exe still present after uninstall" }
+          if ((Get-Content -Path $cli) -ne "the CLI") { throw "The installer touched the CLI's dbcrust.exe" }
 
           # Also verify the portable ZIP
           $zipDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-zip"

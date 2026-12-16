@@ -1115,29 +1115,8 @@ impl CliCore {
             | crate::database::DatabaseType::CloudWatchLogs => {}
         }
 
-        // The AWS connectors have no host unless a custom endpoint is given:
-        // the binding of their secret uses an empty host and port 0 then
-        let aws = database_type.is_aws();
-        let host = connection_info
-            .host
-            .as_deref()
-            .unwrap_or(if aws { "" } else { "localhost" });
-        let port = connection_info.port.unwrap_or(match database_type {
-            crate::database::DatabaseType::PostgreSQL => 5432,
-            crate::database::DatabaseType::MySQL => 3306,
-            crate::database::DatabaseType::MongoDB => 27017,
-            crate::database::DatabaseType::Elasticsearch => 9200,
-            crate::database::DatabaseType::Redis => 6379,
-            crate::database::DatabaseType::SqlServer => 1433,
-            crate::database::DatabaseType::Redshift => 5439,
-            crate::database::DatabaseType::LibSql => 443,
-            // v3's 8181 is made explicit when the URL is parsed
-            crate::database::DatabaseType::InfluxDB => 8086,
-            crate::database::DatabaseType::S3
-            | crate::database::DatabaseType::DynamoDB
-            | crate::database::DatabaseType::CloudWatchLogs => 0,
-            _ => 8123,
-        });
+        let (host, port) = crate::config::secret_address(&connection_info);
+        let host = host.as_str();
         let database_name = connection_info.database.as_deref().unwrap_or("");
         let username = connection_info.username.as_deref().unwrap_or("");
         let tls_mode = crate::config::tls_mode_from_options(&connection_info.options);
@@ -1331,6 +1310,11 @@ impl CliCore {
         password: &str,
     ) -> Result<String, url::ParseError> {
         let mut parsed_url = url::Url::parse(original_url)?;
+        if matches!(parsed_url.scheme(), "redis+unix" | "unix") {
+            // No authority to hold it: the socket URL takes it in the query
+            parsed_url.query_pairs_mut().append_pair("pass", password);
+            return Ok(parsed_url.to_string());
+        }
         parsed_url
             .set_password(Some(password))
             .map_err(|_| url::ParseError::EmptyHost)?;

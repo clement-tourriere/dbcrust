@@ -19,7 +19,9 @@ AppPublisher=DBCrust Authors
 AppPublisherURL=https://clement-tourriere.github.io/dbcrust/
 AppSupportURL=https://github.com/clement-tourriere/dbcrust/issues
 AppUpdatesURL=https://github.com/clement-tourriere/dbcrust/releases
-DefaultDirName={autopf}\DBCrust
+; Not "DBCrust": the CLI installer uses %LOCALAPPDATA%\Programs\dbcrust, the same
+; folder on Windows, and its dbcrust.exe the same file name as our DBCrust.exe.
+DefaultDirName={autopf}\DBCrust Desktop
 DefaultGroupName=DBCrust
 AllowNoIcons=yes
 LicenseFile=..\..\..\LICENSE

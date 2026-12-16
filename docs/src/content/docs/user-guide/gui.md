@@ -53,7 +53,7 @@ Make sure `~/.local/bin` is on your `PATH`. To upgrade, extract the newer archiv
 Windows builds are **beta and unsigned** (x86_64, Windows 10 or later, static CRT so no Visual C++ runtime is required).
 
 - **Installer (recommended):** download [DBCrust-windows-x86_64-setup.exe](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64-setup.exe) and its [`.sha256` checksum](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64-setup.exe.sha256). It installs per user without administrator rights, adds a Start Menu entry and registers an uninstaller.
-- **Portable archive:** download [DBCrust-windows-x86_64.zip](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip) and its [`.sha256` checksum](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip.sha256), then extract `DBCrust.exe` anywhere.
+- **Portable archive:** download [DBCrust-windows-x86_64.zip](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip) and its [`.sha256` checksum](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip.sha256), then extract `DBCrust.exe` into a folder of its own. Do not put it beside the command-line `dbcrust.exe`: Windows treats both as the same file name.
 
 Verify the download in PowerShell before running it:
 

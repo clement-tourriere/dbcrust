@@ -374,7 +374,7 @@ impl SqlCompleter {
     fn format_table_completion(name: &str, database_type: DatabaseType) -> String {
         // Quote-aware split so packed names like `analytics."v1.events"`
         // round-trip instead of becoming a 3-part reference.
-        let (schema, table) = crate::db::metadata_table_parts(name, &database_type);
+        let (schema, table) = dbcrust_core::model::listed_table_parts(name, &database_type);
         let quoted_table = crate::ident::quote_identifier(&database_type, &table);
         match schema {
             Some(schema) => format!(
@@ -449,17 +449,25 @@ impl SqlCompleter {
         if raw_tables.is_empty() {
             return;
         }
+        let entries = Self::table_entries(raw_tables, database_type);
+        let names = CompletionNames::new(&entries);
+        self.prepared_tables = Some((database_type.clone(), entries, names));
+    }
+
+    fn table_entries(listed: Vec<TableInfo>, database_type: &DatabaseType) -> Vec<TableEntry> {
         let default_schema = Self::default_schema_name(database_type);
-        let entries: Vec<TableEntry> = raw_tables
+        listed
             .into_iter()
             .map(|table| {
                 let clean_name = table
                     .name
                     .find(" (use ")
                     .map_or(table.name.as_str(), |idx| &table.name[..idx]);
-                let (schema, name) = crate::db::metadata_table_parts(clean_name, database_type);
-                let schema = schema
-                    .or(table.schema)
+                let (schema, name) =
+                    dbcrust_core::model::listed_table_parts(clean_name, database_type);
+                let schema = table
+                    .schema
+                    .or(schema)
                     .or_else(|| default_schema.map(str::to_string));
                 let kind = match database_type {
                     DatabaseType::MongoDB => TableKind::Collection,
@@ -473,9 +481,7 @@ impl SqlCompleter {
                     owner: None,
                 }
             })
-            .collect();
-        let names = CompletionNames::new(&entries);
-        self.prepared_tables = Some((database_type.clone(), entries, names));
+            .collect()
     }
 
     /// Get columns for a table (with caching)
@@ -1236,59 +1242,42 @@ impl SqlCompleter {
         if needs_catalog {
             self.ensure_prepared_tables(&database_type);
 
-            // If the user typed `schema.|` for a schema absent from the default
-            // listing, ask the catalog specifically for that schema.
-            if let Context::SchemaTables(ref want_schema) = plan.context {
-                let has_schema = self
+            // A schema the statement names but the default listing lacks (MySQL
+            // lists the current database only): ask the catalog for that one
+            if database_type != DatabaseType::MongoDB {
+                let listed = self
                     .prepared_tables
                     .as_ref()
-                    .is_some_and(|(_, entries, _)| {
-                        entries.iter().any(|e| {
-                            e.schema
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(want_schema))
-                        })
-                    });
-                if !has_schema {
-                    let fetched = self.get_tables(Some(want_schema));
-                    if !fetched.is_empty() {
-                        extra_tables = Some(
-                            fetched
-                                .into_iter()
-                                .map(|t| {
-                                    let (_, name) =
-                                        crate::db::metadata_table_parts(&t.name, &database_type);
-                                    TableEntry {
-                                        schema: Some(want_schema.clone()),
-                                        name,
-                                        kind: TableKind::Table,
-                                        owner: None,
-                                    }
-                                })
-                                .collect(),
-                        );
+                    .map_or(&[][..], |(_, entries, _)| entries.as_slice());
+                let mut fetched = Vec::new();
+                for schema in plan.missing_schemas(listed) {
+                    let found = self.get_tables(Some(&schema));
+                    fetched.extend(Self::table_entries(found, &database_type));
+                }
+                if !fetched.is_empty() {
+                    if let Some((_, entries, _)) = &self.prepared_tables {
+                        fetched.extend(entries.iter().cloned());
                     }
+                    extra_tables = Some(fetched);
                 }
             }
         }
 
-        let needed_lookups: Vec<(String, String)> = if needs_catalog && extra_tables.is_none() {
-            match self.prepared_tables.as_ref() {
-                Some((cached_type, entries, _)) if cached_type == &database_type => plan
-                    .needed_tables(entries, Some(&database_type))
-                    .into_iter()
-                    .map(|entry| {
-                        (
-                            entry.qualified_name(),
-                            dbcrust_core::ident::table_reference(&database_type, entry),
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
+        let catalog: &[TableEntry] = match (&extra_tables, &self.prepared_tables) {
+            (Some(tables), _) => tables,
+            (None, Some((cached_type, tables, _))) if *cached_type == database_type => tables,
+            _ => &[],
         };
+        let needed_lookups: Vec<(String, String)> = plan
+            .needed_tables(catalog, Some(&database_type))
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.qualified_name(),
+                    dbcrust_core::ident::table_reference(&database_type, entry),
+                )
+            })
+            .collect();
 
         let mut columns: HashMap<String, Vec<ColumnCandidate>> = HashMap::new();
         for (qualified_name, lookup_name) in needed_lookups {
@@ -2438,12 +2427,14 @@ mod tests {
                         ("customers", None),
                         ("order_items", None),
                         ("order items", None),
+                        ("analytics.metrics", Some("analytics")),
                     ],
                     DatabaseType::SQLite => vec![
                         ("orders", Some("main")),
                         ("customers", Some("main")),
                         ("order_items", Some("main")),
                         ("sqlite_sequence", Some("main")),
+                        ("events.2026", Some("main")),
                     ],
                     _ => vec![("orders", None), ("customers", None)],
                 };
@@ -2451,7 +2442,15 @@ mod tests {
                     .into_iter()
                     .filter(|(_, s)| match schema {
                         Some(want) => s.is_some_and(|have| have.eq_ignore_ascii_case(want)),
-                        None => true,
+                        // Only these drivers list every schema by default
+                        None => {
+                            matches!(
+                                self.db_type,
+                                DatabaseType::PostgreSQL
+                                    | DatabaseType::Redshift
+                                    | DatabaseType::SqlServer
+                            ) || !matches!(s, Some("analytics"))
+                        }
                     })
                     .map(|(name, _)| {
                         if let Some(want) = schema {
@@ -2476,6 +2475,7 @@ mod tests {
                     (_, "orders") => &["id", "customer_id", "status", "total"],
                     (_, "customers") => &["id", "name", "email"],
                     (_, "order_items") => &["id", "order_id", "price"],
+                    (_, "events.2026") => &["day"],
                     (_, "Orders") => &["Id", "Label"],
                     (_, "order items") | (_, "Order Items") => &["item_id"],
                     (_, "events") if schema.is_none() => &["event_id", "payload"],
@@ -2589,6 +2589,44 @@ mod tests {
         fn at_caret(marked: &str) -> (String, usize) {
             let caret = marked.find('|').expect("caret marker |");
             (marked.replacen('|', "", 1), caret)
+        }
+
+        fn values(db_type: DatabaseType, marked: &str) -> Vec<String> {
+            let (line, pos) = at_caret(marked);
+            completer_for(db_type)
+                .complete(&line, pos)
+                .into_iter()
+                .map(|s| s.value)
+                .collect()
+        }
+
+        /// MySQL and ClickHouse list the current database only: a table of
+        /// another one, named in full, still offers its columns.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn columns_of_a_table_outside_the_default_listing() {
+            for db_type in [DatabaseType::MySQL, DatabaseType::ClickHouse] {
+                for sql in [
+                    "SELECT m.| FROM analytics.metrics AS m",
+                    "SELECT | FROM analytics.metrics m JOIN orders o ON true",
+                ] {
+                    let found = values(db_type.clone(), sql);
+                    for column in ["ts", "val"] {
+                        assert!(
+                            found.iter().any(|v| v == column),
+                            "{db_type:?} {sql}: {found:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A dot in a SQLite table name is part of the name.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_dotted_sqlite_table_is_one_name() {
+            let found = values(DatabaseType::SQLite, "SELECT * FROM ev|");
+            assert!(found.iter().any(|v| v == "\"events.2026\""), "{found:?}");
+            let found = values(DatabaseType::SQLite, "SELECT e.| FROM \"events.2026\" e");
+            assert!(found.iter().any(|v| v == "day"), "{found:?}");
         }
 
         /// The 78-position caret matrix shared with `gui/core/src/completion.rs`.

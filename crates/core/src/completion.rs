@@ -413,6 +413,9 @@ pub struct TableRef {
     /// function) whose columns are unknown.
     pub path: Vec<String>,
     pub alias: Option<String>,
+    /// The alias (or the table name) as the statement spells it, quotes
+    /// included: `O` unquoted is `o` in PostgreSQL, so it is repeated as typed.
+    pub handle_sql: String,
 }
 
 impl TableRef {
@@ -732,7 +735,11 @@ impl Machine {
                             j += 2;
                         }
                         let index = m.refs.len();
-                        m.refs.push(TableRef { path, alias: None });
+                        m.refs.push(TableRef {
+                            path,
+                            alias: None,
+                            handle_sql: tokens[j].text(src).to_string(),
+                        });
                         let frame = m.top();
                         frame.expect_table = false;
                         frame.after_table = true;
@@ -756,6 +763,7 @@ impl Machine {
                         let alias = ident_text(src, &token);
                         if let Some(reference) = slot.and_then(|ix| m.refs.get_mut(ix)) {
                             reference.alias = Some(alias);
+                            reference.handle_sql = token.text(src).to_string();
                         }
                         m.top().after_alias = true;
                         prev = String::from("<ident>");
@@ -804,6 +812,7 @@ impl Machine {
                                     m.refs.push(TableRef {
                                         path: Vec::new(),
                                         alias: None,
+                                        handle_sql: String::new(),
                                     });
                                     m.top().last_ref = Some(index);
                                 }
@@ -1035,6 +1044,36 @@ fn resolve_qualified<'a>(
 }
 
 impl Plan {
+    /// Schemas the statement names that `tables` does not list: the caller asks
+    /// the catalog for them, so that `analytics.orders` resolves even if the
+    /// engine lists only the current database by default.
+    pub fn missing_schemas(&self, tables: &[TableEntry]) -> Vec<String> {
+        let mut missing: Vec<String> = Vec::new();
+        let in_from = match &self.context {
+            Context::SchemaTables(schema) => Some(schema),
+            _ => None,
+        };
+        let named = self
+            .tables
+            .iter()
+            .filter_map(|reference| match reference.path.as_slice() {
+                [.., schema, _] => Some(schema),
+                _ => None,
+            });
+        for schema in in_from.into_iter().chain(named) {
+            let listed = tables
+                .iter()
+                .any(|t| t.schema.as_deref().is_some_and(|s| eq_ci(s, schema)));
+            if !listed
+                && missing.len() < MAX_TABLES_PER_STATEMENT
+                && !missing.iter().any(|m| m == schema)
+            {
+                missing.push(schema.clone());
+            }
+        }
+        missing
+    }
+
     /// The schema objects whose columns [`suggest`] needs (describe them and
     /// pass the result as `columns`, keyed by `TableEntry::qualified_name`).
     pub fn needed_tables<'a>(
@@ -1662,6 +1701,13 @@ fn add_expression_candidates(
             resolved.push((reference, entry));
         }
     }
+    let handle_insert = |reference: &TableRef, handle: &str| {
+        if plan.quote.is_some() || reference.handle_sql.is_empty() {
+            ident(handle)
+        } else {
+            reference.handle_sql.clone()
+        }
+    };
     // A column present in several referenced tables is inserted qualified
     let mut seen_names: HashMap<String, usize> = HashMap::new();
     for (_, entry) in &resolved {
@@ -1685,7 +1731,7 @@ fn add_expression_candidates(
             let col_insert =
                 format_column_insert(&column.name, columns, plan, schema.db_type, ident);
             let insert = if ambiguous {
-                format!("{}.{col_insert}", ident(handle))
+                format!("{}.{col_insert}", handle_insert(reference, handle))
             } else {
                 col_insert
             };
@@ -1712,7 +1758,7 @@ fn add_expression_candidates(
             };
             out.push(
                 handle.to_string(),
-                ident(handle),
+                handle_insert(reference, handle),
                 CandidateKind::Alias,
                 detail,
                 false,
@@ -2968,6 +3014,38 @@ mod tests {
             resolve_table(&tables, Some(&pg), &["archive".into(), "orders".into()]).unwrap();
         assert_eq!(found.qualified_name(), "archive.orders");
         assert!(resolve_table(&tables, Some(&pg), &["missing".into()]).is_none());
+    }
+
+    #[test]
+    fn a_qualified_column_repeats_the_alias_as_typed() {
+        let tables = shop();
+        let pg = DatabaseType::PostgreSQL;
+        let columns: HashMap<String, Vec<ColumnCandidate>> = tables
+            .iter()
+            .map(|t| {
+                let id = ColumnCandidate::new("id", "");
+                (t.qualified_name(), vec![id])
+            })
+            .collect();
+        let inserts = |sql: &str| -> Vec<String> {
+            let (text, caret) = at_caret(sql);
+            let plan = analyze(&text, caret, Some(&pg)).unwrap();
+            let view = SchemaView {
+                db_type: Some(&pg),
+                tables: &tables,
+                columns: &columns,
+            };
+            suggest(&plan, &view)
+                .into_iter()
+                .map(|c| c.insert)
+                .collect()
+        };
+        // Unquoted, PostgreSQL reads `O` as `o`: quoting it would break it
+        let found = inserts("SELECT | FROM orders O JOIN customers \"C\" ON true");
+        for expected in ["O.id", "\"C\".id"] {
+            assert!(found.iter().any(|i| i == expected), "{expected}: {found:?}");
+        }
+        assert!(!found.iter().any(|i| i.starts_with("\"O\"")), "{found:?}");
     }
 
     #[test]
