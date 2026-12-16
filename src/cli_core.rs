@@ -3572,6 +3572,8 @@ mod tests {
         (core, db, url)
     }
 
+    // The test is single-task: the lock is held across the query on purpose.
+    #[allow(clippy::await_holding_lock)]
     async fn people_left(db: &Arc<Mutex<Database>>) -> String {
         let rows = db
             .lock()
