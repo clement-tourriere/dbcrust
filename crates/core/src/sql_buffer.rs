@@ -902,9 +902,15 @@ fn judge_with(
         return ParagraphVerdict::NoCalls;
     }
     let paragraphs = paragraphs(text, facts);
+    // A paragraph that goes on with a statement (`order by id`) is not a call
+    // when text came before it, whatever saved queries are named.
     let calls: Vec<bool> = paragraphs
         .iter()
-        .map(|p| is_call(&text[p.clone()]))
+        .enumerate()
+        .map(|(at, p)| {
+            let piece = &text[p.clone()];
+            !(at > 0 && crate::named_query::continues_sql(piece)) && is_call(piece)
+        })
         .collect();
     if !calls.iter().any(|c| *c) {
         return ParagraphVerdict::NoCalls;
@@ -1159,6 +1165,28 @@ mod tests {
             with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
             want
         );
+    }
+
+    /// A saved query named like a clause does not turn the rest of a statement
+    /// into a piece of its own; alone in its region it is still a piece.
+    #[test]
+    fn a_clause_after_other_text_is_never_a_call_piece() {
+        let is_call = |piece: &str| {
+            crate::named_query::parse_call_block(piece, &|n| {
+                matches!(n, "order" | "where" | "count_people")
+            })
+            .is_some()
+        };
+        let pieces = |buffer: &str| {
+            split_statement_spans_calls(buffer, SplitMode::Smart(SqlDialect::Generic), &is_call)
+                .len()
+        };
+        assert_eq!(pieces("select * from people\n\norder by id"), 1);
+        assert_eq!(pieces("select * from people\n\n-- by id\nORDER by id"), 1);
+        assert_eq!(pieces("delete from t\n\nwhere id = 1"), 1);
+        assert_eq!(pieces("count_people\n\nwhere id = 1"), 1);
+        assert_eq!(pieces("order 1 2\n\nselect 2"), 2);
+        assert_eq!(pieces("select 1\n\ncount_people"), 2);
     }
 
     #[test]

@@ -56,6 +56,8 @@ fn first_call<'a>(body: &'a str, callable: &[SavedQuery]) -> Option<&'a str> {
 /// The name of the first call that starts a paragraph of `body`.
 fn paragraph_call(body: &str, callable: &[SavedQuery]) -> Option<String> {
     let mut after_blank = true;
+    // Text came before the line (a paragraph that goes on with it is not a call).
+    let mut seen = false;
     for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -66,12 +68,13 @@ fn paragraph_call(body: &str, callable: &[SavedQuery]) -> Option<String> {
         if line.starts_with("--") {
             continue;
         }
-        if after_blank {
+        if after_blank && !(seen && named_query::continues_sql(line)) {
             if let Some(name) = first_call(line, callable) {
                 return Some(name.to_string());
             }
         }
         after_blank = false;
+        seen = true;
     }
     None
 }
@@ -419,5 +422,48 @@ mod tests {
             panic!("refused")
         };
         assert!(message.contains("needs 100 arguments, got 3"), "{message}");
+    }
+
+    /// A saved query named like a clause is a call alone in its region, and
+    /// the rest of the statement after other text, in every mode.
+    #[test]
+    fn a_saved_query_named_like_a_clause_is_not_a_call_after_other_text() {
+        let clauses = vec![
+            saved("order", "select '$1', '$2'"),
+            saved("where", "select '$1'"),
+            saved("count_people", "select count(*) from people"),
+        ];
+        let semicolons = SplitConfig {
+            mode: SplitMode::Semicolons,
+            unsplit: false,
+        };
+        for config in [SMART, semicolons] {
+            for text in [
+                "select * from people\n\norder by id",
+                "select * from people\n\n-- sorted\nORDER by id",
+                "delete from t\n\nwhere id = 1",
+                "count_people\n\norder 1 2",
+            ] {
+                let got = expand_statement(text, config, &clauses, &DatabaseType::PostgreSQL);
+                if text.starts_with("count_people") {
+                    // a call then a clause: not two calls, and never sent as SQL
+                    assert!(
+                        got.is_err() || got == Ok(Expanded::Sql),
+                        "{text:?}: {got:?}"
+                    );
+                    assert!(
+                        !matches!(&got, Ok(Expanded::Calls(steps)) if steps.len() == 2),
+                        "{text:?}"
+                    );
+                } else {
+                    assert_eq!(got, Ok(Expanded::Sql), "{text:?}");
+                }
+            }
+            // alone in its region it is still the call
+            assert_eq!(
+                expand_statement("order 1 2", config, &clauses, &DatabaseType::PostgreSQL),
+                calls(&[("order", "select '1', '2'")])
+            );
+        }
     }
 }

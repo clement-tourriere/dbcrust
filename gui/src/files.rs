@@ -416,17 +416,34 @@ pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
     let Some(q) = s.query_mut(tab) else { return };
     let text = q.editor.text.clone();
     if text.trim().is_empty() {
-        let end = call.len();
-        q.set_text(call);
-        q.editor.set_caret(end);
-    } else {
-        let caret = q.editor.focus.min(text.len());
-        let end = after_statement(&text, &index, caret);
-        let placed = place(&text, &index, &known, caret, end, &call);
-        q.editor.set_selection(placed.from, placed.to);
-        q.editor.insert(&placed.insert);
-        q.editor.set_caret(placed.caret);
+        fill(q, call);
+        return;
     }
+    let caret = q.editor.focus.min(text.len());
+    let end = after_statement(&text, &index, caret);
+    let Some(placed) = place(&text, &index, &known, caret, end, &call) else {
+        // No way of writing it here keeps the statements as they were: it
+        // goes to a tab of its own.
+        let conn = q.conn;
+        let tab = crate::tabs::open_query(s, conn, None, String::new());
+        if let Some(q) = s.query_mut(tab) {
+            fill(q, call);
+        }
+        return;
+    };
+    q.editor.set_selection(placed.from, placed.to);
+    q.editor.insert(&placed.insert);
+    q.editor.set_caret(placed.caret);
+    q.editor.focused = true;
+    q.completion.close();
+    q.completion.hint_hidden_for = None;
+}
+
+/// `call` as the whole text of an empty tab, caret after it.
+fn fill(q: &mut crate::query::QueryTab, call: String) {
+    let end = call.len();
+    q.set_text(call);
+    q.editor.set_caret(end);
     q.editor.focused = true;
     q.completion.close();
     q.completion.hint_hidden_for = None;
@@ -446,7 +463,8 @@ struct Placed {
 /// the same statements with the pick as one more after the caret's own: at
 /// the end of that statement (on a line of its own after a `--`), and after
 /// the pick when something follows. Never anywhere else, and the text of no
-/// statement changes.
+/// statement changes. `None` when no way of writing it keeps the statements
+/// as they were (the pick holds a `'` or a `/*` that swallows what follows).
 fn place(
     text: &str,
     index: &StatementIndex,
@@ -454,7 +472,7 @@ fn place(
     caret: usize,
     end: End,
     call: &str,
-) -> Placed {
+) -> Option<Placed> {
     use dbcrust_gui_core::dbcrust_core::sql_buffer::ends_in_line_comment;
     let (prefix, suffix) = text.split_at(end.at);
     let content = prefix.trim_end();
@@ -494,7 +512,7 @@ fn place(
         }
     };
     if !splits {
-        return build(false, false);
+        return Some(build(false, false));
     }
     // The statements the buffer must have afterwards: its own, and the
     // pick's, right after the one the caret is in.
@@ -524,7 +542,6 @@ fn place(
             variants.push((true, true));
         }
     }
-    let last = *variants.last().unwrap_or(&(false, false));
     for (close, after) in variants {
         let placed = build(close, after);
         let mut result = String::with_capacity(text.len() + placed.insert.len());
@@ -532,10 +549,10 @@ fn place(
         result.push_str(&placed.insert);
         result.push_str(&text[placed.to..]);
         if statements_of(&result) == want {
-            return placed;
+            return Some(placed);
         }
     }
-    build(last.0, last.1)
+    None
 }
 
 /// The statement the caret is in ends inside a string, a quoted name, a block

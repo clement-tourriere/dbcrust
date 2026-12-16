@@ -1090,3 +1090,38 @@ fn a_pick_never_goes_into_a_statement_that_is_left_open() {
         }
     }
 }
+
+/// A pick whose own text swallows what follows it (`'` opens a string,
+/// `/*` a comment) cannot be written into a buffer that has statements after
+/// it without changing them, with or without a `;`: it never goes in. It
+/// opens a tab of its own, and the buffer stays as it was.
+#[test]
+fn a_pick_that_no_way_of_writing_keeps_the_statements_goes_to_a_new_tab() {
+    let (mut rt, tab, _dir) = connected();
+    let buffer = "select 1;\nselect 2;";
+    for (n, sql) in ["select 1 as [Customer's ID]", "select 1 /*"]
+        .into_iter()
+        .enumerate()
+    {
+        let key = save(&mut rt, &format!("odd{n}"), sql);
+        for semicolons_mode in [false, true] {
+            if semicolons_mode {
+                semicolons(&mut rt);
+            } else {
+                smart(&mut rt);
+            }
+            // Carets in the first statement: the pick would go before the second
+            for caret in [0, 3, 8] {
+                set(&mut rt, tab, buffer, caret);
+                let tabs = rt.state.tabs.len();
+                let key = key.clone();
+                rt.update(move |s, _| crate::files::use_saved_query(s, tab, &key));
+                let at = format!("{sql:?} caret {caret} semicolons {semicolons_mode}");
+                assert_eq!(rt.state.tabs.len(), tabs + 1, "{at}");
+                assert_eq!(rt.state.query(tab).unwrap().text(), buffer, "{at}");
+                let new = rt.state.tabs.last().unwrap().id;
+                assert_eq!(rt.state.query(new).unwrap().text(), sql, "{at}");
+            }
+        }
+    }
+}

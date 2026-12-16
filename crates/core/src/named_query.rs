@@ -74,6 +74,105 @@ pub const RESERVED_FIRST_WORDS: &[&str] = &[
     "TABLE",
 ];
 
+/// SQL words that can begin a line that continues a statement. A paragraph
+/// that starts with one never calls a saved query when other text came before
+/// it in the region (`select * from people` / blank / `order by id` is one
+/// statement, even with a saved query named `order`); alone in its region the
+/// name still calls it. Compared ASCII case-insensitively.
+pub const CONTINUATION_WORDS: &[&str] = &[
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "ORDER",
+    "GROUP",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "FOR",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "MINUS",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "NATURAL",
+    "OUTER",
+    "LATERAL",
+    "STRAIGHT_JOIN",
+    "ON",
+    "USING",
+    "WINDOW",
+    "QUALIFY",
+    "RETURNING",
+    "OUTPUT",
+    "OPTION",
+    "SET",
+    "VALUES",
+    "FROM",
+    "INTO",
+    "AS",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "CASE",
+    "IN",
+    "IS",
+    "LIKE",
+    "ILIKE",
+    "BETWEEN",
+    "BY",
+    "ASC",
+    "DESC",
+    "DISTINCT",
+    "OVER",
+    "WITHIN",
+    "PARTITION",
+    "SETTINGS",
+    "FORMAT",
+    "SAMPLE",
+    "TABLESAMPLE",
+    "PREWHERE",
+    "FINAL",
+    "GLOBAL",
+    "ARRAY",
+    "ANTI",
+    "SEMI",
+    "ASOF",
+    "COLLATE",
+    "ESCAPE",
+    "CONFLICT",
+    "NOTHING",
+];
+
+/// Whether `paragraph` (comments before it ignored) starts with one of
+/// [`CONTINUATION_WORDS`]: where other text of the region came first, it is
+/// the rest of that statement, never a call.
+pub fn continues_sql(paragraph: &str) -> bool {
+    let mut rest = paragraph;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("--") {
+            rest = rest.find('\n').map_or("", |n| &rest[n..]);
+        } else if rest.starts_with("/*") {
+            rest = rest.find("*/").map_or("", |n| &rest[n + 2..]);
+        } else {
+            break;
+        }
+    }
+    let word = rest.split(char::is_whitespace).next().unwrap_or("");
+    let word = word.strip_suffix(';').unwrap_or(word);
+    CONTINUATION_WORDS
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(word))
+}
+
 /// Whether typing `name` alone calls exactly that saved query: reading it as
 /// a call gives back `name` and no arguments. A name with a space (`Active
 /// users`), a reserved word, one starting a comment or a quote, or ending in
@@ -475,17 +574,29 @@ pub fn expand(template: &str, args: &[String]) -> Result<String, CallError> {
 
 /// Every content line of `text` is a call whose name `known` accepts: the
 /// calls, in order. `None` if any content line is not (or there is none).
-/// Blank lines and `--` comment lines are skipped.
+/// Blank lines and `--` comment lines are skipped, except that a line that
+/// goes on with a statement after a blank line ends it (`None`).
 pub fn parse_call_block<'a>(
     text: &'a str,
     known: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<(&'a str, Vec<String>)>> {
     let mut calls = Vec::new();
+    let mut blank = false;
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("--") {
+        if line.is_empty() {
+            blank = true;
             continue;
         }
+        if line.starts_with("--") {
+            continue;
+        }
+        // After a call and a blank line, `order by id` goes on with a
+        // statement: it is not a second call (see [`CONTINUATION_WORDS`]).
+        if blank && !calls.is_empty() && continues_sql(line) {
+            return None;
+        }
+        blank = false;
         let (name, args) = parse_call(line)?;
         if !known(name) {
             return None;
@@ -595,23 +706,69 @@ pub fn glued_call(
         return None;
     }
 
-    let call_name = |paragraph: &str| -> Option<String> {
+    let call_name = |at: usize, paragraph: &str| -> Option<String> {
+        // Text came before: a paragraph that goes on with a statement is
+        // that statement, not a call.
+        if at > 0 && continues_sql(paragraph) {
+            return None;
+        }
         if certain {
             parse_call_block(paragraph, known).map(|calls| calls[0].0.to_string())
         } else {
             let first = paragraph.split_whitespace().next()?;
-            let first = first.strip_suffix(';').unwrap_or(first);
+            let first = first.split(';').next().unwrap_or(first);
             known(first).then(|| first.to_string())
         }
     };
-    let names: Vec<Option<String>> = paragraphs.iter().map(|p| call_name(p)).collect();
-    let first_call = names.iter().flatten().next()?;
+    let names: Vec<Option<String>> = paragraphs
+        .iter()
+        .enumerate()
+        .map(|(at, p)| call_name(at, p))
+        .collect();
+    let first_call = match names.iter().flatten().next() {
+        Some(name) => name.clone(),
+        None if certain => return None,
+        // Comments that cannot be told from text: a call may stand at the
+        // start of any line, or right after a `*/` on it.
+        None => uncertain_call(body, known, breaks)?,
+    };
     if names.iter().all(Option::is_some) {
         return None;
     }
     crate::safety::check_read_only(body, db_type)
         .is_err()
-        .then(|| first_call.clone())
+        .then_some(first_call)
+}
+
+/// A known name that starts the first line of `body`, or a line after its
+/// first blank one, or follows a `*/` on such a line: where the text has a
+/// comment that cannot be read, any of those may be a call whatever the
+/// comment is. A continuation word after a blank line is the statement's own.
+fn uncertain_call(
+    body: &str,
+    known: &dyn Fn(&str) -> bool,
+    breaks: impl Fn(char) -> bool,
+) -> Option<String> {
+    let mut blank_seen = false;
+    for (n, line) in body.split(breaks).enumerate() {
+        if line.trim().is_empty() {
+            blank_seen = true;
+            continue;
+        }
+        if n > 0 && !blank_seen {
+            continue;
+        }
+        let starts = std::iter::once(0).chain(line.match_indices("*/").map(|(i, _)| i + 2));
+        for start in starts {
+            let rest = line[start..].trim_start();
+            let word = rest.split_whitespace().next().unwrap_or("");
+            let word = word.split(';').next().unwrap_or(word);
+            if !word.is_empty() && known(word) && !(blank_seen && continues_sql(word)) {
+                return Some(word.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1162,6 +1319,13 @@ mod tests {
             " \n\n ",
             "\n\u{3000}\n",
             "\n\u{2029}",
+            // a comment that cannot be read, directly above the call
+            "\n\n/*! note */\n",
+            "\n\n/* count remaining in C:\\tmp */\n",
+            // …and on the same line before it
+            "\n\n/*! note */ ",
+            "\n\n/* count remaining in C:\\tmp */ ",
+            "\n\n/* a\n b C:\\ */ ",
         ];
         let calls = [
             "count_people",
@@ -1172,6 +1336,9 @@ mod tests {
             "count_people 1 'a b'",
             "count_people\n\naaa",
             "aaa\n-- between\ncount_people",
+            // …and after it
+            "count_people /*! note */",
+            "count_people /* count remaining in C:\\tmp */",
         ];
         let heads = ["", "-- lead\n", "/* lead */ ", "\n\n  "];
         let tails = ["", ";", "; -- note", " -- note", "\n", "\n\n"];
@@ -1283,5 +1450,103 @@ mod tests {
             .is_some()
         );
         assert!(glued("delete from people /* unterminated\n\ncount_people", &db).is_some());
+    }
+
+    /// Comments that cannot be read (`/*!`, a backslash) are judged as raw
+    /// text: a call at the start of ANY line after the first blank one, or
+    /// right after a `*/`, is a call.
+    #[rstest]
+    #[case("delete from people returning id\n\n/*! note */\ncount_people")]
+    #[case("delete from people returning id\n\n/* count remaining in C:\\tmp */\ncount_people")]
+    #[case("delete from people returning id\n\n/*! note */ count_people")]
+    #[case("delete from people returning id\n\n/* count remaining in C:\\tmp */ count_people")]
+    #[case("delete from people returning id\n\n/* a */ /*! b */ count_people")]
+    #[case("delete from people returning id\n\n/*! note */\ncount_people /*! after */")]
+    #[case("delete from people returning id\n\nselect 1\n/*! n */\ncount_people")]
+    fn an_unreadable_comment_next_to_a_call_does_not_hide_it(#[case] text: &str) {
+        for db in engines() {
+            assert_eq!(glued(text, &db).as_deref(), Some("count_people"), "{db:?}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_comment_changes_nothing_for_a_read_or_a_text_of_calls() {
+        let db = crate::database::DatabaseType::PostgreSQL;
+        for text in [
+            "select 1\n\n/*! note */\ncount_people",
+            "count_people 'C:\\tmp'\n\ncount_people 'x'",
+            "delete from people\n\n/*! note */\nwhere id = 1",
+        ] {
+            assert_eq!(glued(text, &db), None, "{text:?}");
+        }
+    }
+
+    fn glued_with(text: &str, names: &[&str]) -> Option<String> {
+        glued_call(text, &crate::database::DatabaseType::PostgreSQL, &|n| {
+            names.contains(&n)
+        })
+    }
+
+    /// A saved query named like a clause is a call only at the start of its
+    /// region; after other text it is the rest of the statement.
+    #[rstest]
+    #[case("order", "select * from people\n\norder by id")]
+    #[case("order", "select * from people\n\n-- sorted\norder by id")]
+    #[case("where", "delete from t\n\nwhere id = 1")]
+    #[case("limit", "select * from t\n\nlimit 5")]
+    #[case("group", "select a, count(*) from t\n\ngroup by a")]
+    #[case("returning", "delete from t where a = 1\n\nreturning id")]
+    #[case("on", "select * from a join b\n\non a.id = b.id")]
+    #[case("settings", "select 1 from t\n\nsettings max_threads = 1")]
+    fn a_clause_after_other_text_is_never_a_call(#[case] name: &str, #[case] text: &str) {
+        assert_eq!(glued_with(text, &[name]), None, "{text:?}");
+        // uppercase too
+        assert_eq!(
+            glued_with(&text.to_uppercase(), &[&name.to_uppercase()]),
+            None
+        );
+        // the clause first in its region is a call, as in v0.40.0
+        assert!(parse_call_block(&format!("{name} 1 2"), &|n| n == name).is_some());
+        // and a call of another name next to the write is still refused
+        let write = format!("delete from t\n\n{name} 1\n\ncount_people");
+        assert_eq!(
+            glued_with(&write, &[name, "count_people"]).as_deref(),
+            Some("count_people")
+        );
+    }
+
+    #[test]
+    fn after_a_call_a_clause_is_not_a_second_call() {
+        let known = |n: &str| n == "order" || n == "count_people";
+        assert!(parse_call_block("order 1 2", &known).is_some());
+        assert!(parse_call_block("count_people\n\norder 1 2", &known).is_none());
+        assert!(parse_call_block("count_people\norder 1 2", &known).is_some());
+    }
+
+    #[test]
+    fn continues_sql_reads_the_first_word_after_comments() {
+        for yes in [
+            "order by id",
+            "ORDER BY id",
+            "-- x\norder by id",
+            "/* x */ where a",
+            "limit;",
+            "\n  and a = 1",
+        ] {
+            assert!(continues_sql(yes), "{yes:?}");
+        }
+        for no in [
+            "count_people",
+            "orders",
+            "ordering 1",
+            "",
+            "-- only",
+            "select 1",
+        ] {
+            assert!(!continues_sql(no), "{no:?}");
+        }
+        for word in CONTINUATION_WORDS {
+            assert!(continues_sql(&format!("{word} x")), "{word}");
+        }
     }
 }
