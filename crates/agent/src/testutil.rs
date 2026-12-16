@@ -66,7 +66,7 @@ impl Script {
         if let Some((code, message)) = &self.fail {
             return ServerMessage::Error {
                 id: Some(id),
-                code: *code,
+                code: code.clone(),
                 message: message.clone(),
             };
         }

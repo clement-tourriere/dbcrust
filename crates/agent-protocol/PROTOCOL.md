@@ -87,8 +87,10 @@ Result cells are strings (the broker renders values); `null` is SQL NULL.
 `unsupported_version`, `internal`.
 
 A receiver MUST NOT fail on an error code it does not know: it treats the
-reply as an error of unspecified kind and shows `message`. (In Rust,
-`ErrorCode::Unknown`, which a sender never produces.)
+reply as an error of unspecified kind, shows `message`, and reports the
+code string it received (for example `rate_limited`) rather than replacing it.
+(In Rust, `ErrorCode::Unknown(String)` holds the received string; a sender
+never produces it.)
 
 ## Example
 
