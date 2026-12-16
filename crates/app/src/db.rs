@@ -2936,7 +2936,8 @@ fn statement_tokens(query: &str) -> Option<Vec<StatementToken>> {
                 i += 1;
             }
         } else if c == '/' && next == Some('*') {
-            if chars.get(i + 2) == Some(&'!') {
+            // `/*!` (MySQL) and `/*M!` (MariaDB) are executed, not comments.
+            if matches!(chars.get(i + 2..), Some(['!', ..] | ['M' | 'm', '!', ..])) {
                 return None;
             }
             i += 2;
@@ -4057,6 +4058,7 @@ mod tests {
             "table t INTO @a",
             "values row(1) into outfile '/tmp/x'",
             "table t /*!50000 into outfile '/tmp/x' */",
+            "values (1) /*M! into outfile '/tmp/x' */",
             "table t --into outfile '/tmp/x'",
             "table t; delete from t",
             "use db delete from t",
