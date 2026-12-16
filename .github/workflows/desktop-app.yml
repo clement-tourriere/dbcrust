@@ -105,19 +105,16 @@ jobs:
 
           smoke_cfg=$(mktemp -d)
           trap 'rm -rf "$smoke_cfg"' EXIT
-          DBCRUST_CONFIG_DIR="$smoke_cfg" VK_ICD_FILENAMES="$lvp_icd" \
-            xvfb-run -a -s "-screen 0 1280x800x24" dbcrust-gui &
-          app_pid=$!
-          sleep 4
-          kill -0 "$app_pid"
-          kill -TERM "$app_pid"
+          printf 'keep_running_in_tray = false\n' > "$smoke_cfg/gui_state.toml"
           set +e
-          wait "$app_pid"
+          DBCRUST_CONFIG_DIR="$smoke_cfg" VK_ICD_FILENAMES="$lvp_icd" \
+            xvfb-run -a -s "-screen 0 1280x800x24" \
+            timeout -s TERM -k 5 5 dbcrust-gui
           rc=$?
           set -e
-          # Clean exit (0) or normal SIGTERM termination (143)
-          if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then
-            echo "::error::dbcrust-gui exited with unexpected status $rc under Xvfb"
+          # timeout returns 124 only if the app stayed alive for 5s and exited cleanly on SIGTERM
+          if [ "$rc" -ne 124 ]; then
+            echo "::error::dbcrust-gui under Xvfb exited with status $rc (expected 124 after clean SIGTERM)"
             exit 1
           fi
 
