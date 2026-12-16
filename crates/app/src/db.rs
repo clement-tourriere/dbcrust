@@ -1947,9 +1947,22 @@ impl Database {
             return database_client
                 .explain_query(query)
                 .await
+                .map(|rows| self.plan_for_output(rows))
                 .map_err(|e| e.into());
         } else {
             Err("No database client available".into())
+        }
+    }
+
+    /// The plan as the terminal shows it (colours, emoji, grade) only when it
+    /// is read on a terminal; a pipe, a file or an embedding program gets
+    /// plain text.
+    fn plan_for_output(&self, rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+        use std::io::IsTerminal;
+        if self.frontend_mode == FrontendMode::Cli && std::io::stdout().is_terminal() {
+            rows
+        } else {
+            dbcrust_core::performance_analyzer::plain_plan_rows(&rows)
         }
     }
 
@@ -2017,7 +2030,7 @@ impl Database {
 
             // Then get the formatted output for display
             let results = database_client.explain_query(query).await?;
-            Ok(results)
+            Ok(self.plan_for_output(results))
         } else {
             Err("No database client available".into())
         }

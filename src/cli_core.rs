@@ -4686,6 +4686,30 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    /// `\\ef` into a pipe and `\\ex` into a file: the plan only, no colour
+    /// codes, emoji or grade.
+    #[tokio::test]
+    async fn test_explain_output_to_a_pipe_or_a_file_is_plain() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let export = format!("\\ex SELECT * FROM t {}", file.path().display());
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Table,
+            &["\\ef SELECT * FROM t", &export],
+        )
+        .await;
+        assert_eq!(code, 0);
+        let exported = std::fs::read_to_string(file.path()).unwrap();
+        for text in [out.stdout.join("\n"), exported] {
+            assert!(text.contains("Query Plan"), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+            assert!(!text.contains("Performance Grade") && !text.contains("Status:"), "{text}");
+            assert!(
+                text.chars().all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)),
+                "{text}"
+            );
+        }
+    }
+
     /// A bare target that is a path is never taken for a PostgreSQL host.
     #[test]
     fn test_a_mistyped_file_name_is_not_a_postgres_host() {

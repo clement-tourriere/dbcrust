@@ -2454,6 +2454,8 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.execute_explain_query_formatted(query).await {
                     Ok(results) => {
+                        // A file keeps the plan only: no colours, emoji or grade
+                        let results = dbcrust_core::performance_analyzer::plain_plan_rows(&results);
                         let output = crate::format::format_query_results_psql(&results);
                         match std::fs::write(filename, &output) {
                             Ok(_) => Ok(CommandResult::Output(format!(

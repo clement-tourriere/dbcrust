@@ -1355,6 +1355,64 @@ impl PerformanceAnalyzer {
     }
 }
 
+/// A plan as plain text for a file or a pipe: no colour codes, no emoji, and
+/// no performance grade or status line (those are a terminal's decoration,
+/// and a file keeps only what a plan says).
+pub fn plain_plan_rows(rows: &[Vec<String>]) -> Vec<Vec<String>> {
+    rows.iter()
+        .filter_map(|row| {
+            let cells: Vec<String> = row.iter().map(|cell| plain_plan_text(cell)).collect();
+            let line = cells.first().map(|c| c.trim_start()).unwrap_or("");
+            let decoration = line.starts_with("Performance Grade:")
+                || ["Excellent Performance", "Needs Attention", "Requires Optimization"]
+                    .iter()
+                    .any(|status| line == format!("Status: {status}"));
+            (!decoration).then_some(cells)
+        })
+        .collect()
+}
+
+fn plain_plan_text(text: &str) -> String {
+    // colour codes: ESC [ ... final byte
+    let mut without_codes = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        without_codes.push(c);
+    }
+    // emoji and pictographs (and their joiners), with the one space after them
+    let is_emoji = |c: char| {
+        matches!(c as u32,
+            0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE00..=0xFE0F | 0x200D)
+    };
+    let mut plain = String::with_capacity(without_codes.len());
+    let mut after_emoji = false;
+    for c in without_codes.chars() {
+        if is_emoji(c) {
+            after_emoji = true;
+            continue;
+        }
+        if after_emoji && c == ' ' {
+            after_emoji = false;
+            // `⚠️  Needs` keeps no leading gap either
+            continue;
+        }
+        after_emoji = false;
+        plain.push(c);
+    }
+    plain
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,5 +1689,20 @@ mod tests {
         assert!(formatted.iter().any(|line| line.contains("Rows Examined:")));
         assert!(formatted.iter().any(|line| line.contains("Rows Returned:")));
         assert!(formatted.iter().any(|line| line.contains("Efficiency:")));
+    }
+
+    #[test]
+    fn plain_plan_rows_have_no_colour_emoji_or_grade() {
+        let metrics = vec![PerformanceMetrics::new("Seq Scan".to_string())];
+        let colored = PerformanceAnalyzer::format_metrics_with_colors(&metrics);
+        assert!(colored.iter().any(|l| l.contains('\u{1b}')));
+        let rows: Vec<Vec<String>> = colored.into_iter().map(|l| vec![l]).collect();
+        let plain = plain_plan_rows(&rows);
+        let text: String = plain.iter().map(|r| r[0].clone()).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(!text.contains("Performance Grade") && !text.contains("Status:"), "{text}");
+        assert!(text.chars().all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)), "{text}");
+        assert!(text.contains("Query Performance Analysis"), "{text}");
+        assert!(text.starts_with("Query Performance Analysis"), "{text}");
     }
 }
