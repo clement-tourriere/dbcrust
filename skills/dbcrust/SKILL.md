@@ -62,8 +62,18 @@ save a session instead.
 - One statement per call, only the columns you need, with filters or aggregates.
 - Always write an explicit LIMIT in the dialect's syntax. `--max-rows` only
   auto-appends a LIMIT to some top-level SELECTs; it is not a hard cap.
-- `truncated: true` means the result is incomplete; a row count equal to the
-  limit means it may be. Say so, and narrow the query or count to check.
+- `truncated: true` means rows were left out: the `--max-rows` limit was
+  reached with more rows behind it, or the output guards cut the result. Say so,
+  and narrow the query or count to check. A statement with your own `LIMIT` is
+  never marked truncated, so a row count equal to your limit may still be
+  incomplete.
+- In `-o json` a SQL NULL is `null`; the strings `"NULL"` and `""` are values.
+  A SELECT with no row still prints its columns and `"rows":[]`; DDL/INSERT
+  print nothing; a failing statement stops the run.
+- Exit 124 / error code `timeout`: the statement ran past `--timeout`; narrow it.
+  `command_error` (exit 1): a backslash command failed or does not exist for this
+  engine (e.g. `\collections` on SQLite). Both arrive as the JSON error object on
+  stderr; stdout carries only results.
 
 ## Safety rules
 

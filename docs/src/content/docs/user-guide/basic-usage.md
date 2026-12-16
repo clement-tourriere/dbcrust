@@ -229,6 +229,24 @@ dbcrust session://prod -o csv -c "SELECT * FROM users" > users.csv
 
 In one-shot mode stdout carries results only (status messages go to stderr and the pager never engages), so output pipes cleanly into `jq`, files, and other tools.
 
+#### ClickHouse values and NULLs
+
+ClickHouse results are read as `TabSeparatedWithNames`, byte for byte: leading and trailing spaces and empty values are kept, a result with column names and no rows is an empty result (not a fake row), and TabSeparated escapes (`\t`, `\n`, `\\`, `\xHH`, …) are decoded exactly once. A result row whose width differs from its header is reported as an error rather than truncated.
+
+`WITH TOTALS` and `extremes = 1` add sections after the data. DBCrust asks the server for the number of data rows (it runs each statement with `wait_end_of_query=1`, so the server finishes the query before it answers), so the totals row and the min/max rows are shown after the data rows, one row each, and an empty value in a one-column result is never mistaken for a section break. A failure of a statement that parsed (a timeout, a missing table, `throwIf`) is reported with the server's own message, and the statement is not run a second time. The client asks for uncompressed responses: ClickHouse 26 compresses with ZSTD by default, which the client library cannot read.
+
+The desktop app reads the structured result, where SQL NULL is a real NULL and the string `\N` (sent by ClickHouse as `\\N`) stays a string. The CLI (table, `-o json`, `-o csv`, the Python API) renders from the legacy display rows, where NULL is written `\N`, so a NULL and the text `\N` look the same there.
+
+#### PostgreSQL `timetz`
+
+`timetz` (time with time zone) values are shown the way PostgreSQL prints them: the time, with its fractional seconds when there are any, then the UTC offset as `±HH`, `±HH:MM` or `±HH:MM:SS` (`12:34:56+02`, `08:00:00-03:30`, `12:34:56.5+05:30`). `24:00:00` is kept as written, `NULL` is an empty cell, and `timetz[]` columns show each element the same way.
+
+#### Values a driver cannot decode
+
+SQLite and MySQL never show a placeholder in a cell. A value that cannot be decoded fails the query with the column number, and selecting it as text (`CAST(col AS TEXT)` in SQLite, `CAST(col AS CHAR)` in MySQL) shows it. MySQL `TIME` values are read in full (`-838:59:59` to `838:59:59`, with fractional seconds).
+
+MySQL `DATE`, `DATETIME` and `TIMESTAMP` values are printed from what the server sent, so a zero date (`0000-00-00`, `0000-00-00 00:00:00`) and a partial date (`2024-05-00`) show as MySQL shows them, not as NULL and not as an error. A fraction (`DATETIME(6)`) is shown when it is not zero, without trailing zeros.
+
 ### Guardrails and exit codes
 
 ```bash
@@ -572,6 +590,10 @@ DBCrust maintains a persistent history of your commands:
 -- History is saved between sessions
 ```
 
+Each history file (one per connection, plus the shared default) keeps the most
+recent 1,000 lines. Earlier versions kept only 50; lines they already discarded
+are not recovered.
+
 ### Session Management
 
 DBCrust provides two distinct features for managing connections:
@@ -686,9 +708,9 @@ Save frequently used queries with parameters:
 -- Save a parameterized query
 \ns active_users SELECT * FROM users WHERE status = '$1' AND created_at > '$2';
 
--- Use the named query
-active_users premium '2024-01-01'
-active_users trial '2024-06-01'
+-- Use the named query: one line, arguments separated by spaces
+active_users premium 2024-01-01
+active_users trial "2024-06-01 12:00"   -- quotes keep an argument with spaces together
 
 -- List all named queries
 \n
@@ -711,6 +733,21 @@ Named queries support flexible parameter substitution:
 -- All remaining parameters
 \ns search_users SELECT * FROM users WHERE name ILIKE '%$*%';
 ```
+
+Where a parameter stands decides how its argument is written:
+
+- **Inside quotes in the saved SQL** (`'$1'`, `"$1"`, `` `$1` ``): the argument is a value, taken without the quotes you typed and escaped for the quote around it. `is_applied "accounts_core" 001` fills `'$1'` as `'accounts_core'`, and `O'Brien` becomes `O''Brien`.
+- **Bare** (`$1`): the argument goes in as typed, quotes included, so `user_by_id 123` and `by_name 'John'` both work, and `$1` can be an identifier or an expression.
+- **In a comment or a dollar-quoted body** (`$$ … $$`): not a parameter; it stays as written.
+
+A call must give the arguments the query asks for. Too few or too many is an error, and nothing is sent to the database:
+
+```
+is_django_migration_applied needs 2 arguments, got 1. Usage: is_django_migration_applied <$1> <$2>
+count_people takes no arguments, got 1.
+```
+
+A name that is also the first word of SQL (`select`, `insert`, `show`, …) is always SQL, never a call.
 
 ## 🎨 Customization
 

@@ -38,10 +38,10 @@ Nested keys are written `table.key`: `logging.level` is `level` in the `[logging
 | `read_only_default` | Reject write statements unless --read-only=false is passed (best-effort guard; default: false) |
 | `max_recent_connections` | Number of recent connections to remember (default: 10) |
 | `query_timeout_seconds` | Query execution timeout (default: 30) — applies immediately |
-| `metadata_timeout_seconds` | Timeout for metadata/autocomplete queries (default: 10) |
+| `metadata_timeout_seconds` | Time limit for each schema lookup made by autocomplete; range 1–86,400, anything else falls back to 10 (default: 10). `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds whatever it says. The value is read when a connection is made, so a change applies to the next connection |
 | `vault_credential_cache_enabled` | Cache HashiCorp Vault credentials between sessions (default: true) |
-| `vault_cache_renewal_threshold` | Renew credentials when this fraction of TTL remains (default: 0.25) |
-| `vault_cache_min_ttl_seconds` | Don't cache credentials with TTL below this (default: 300) |
+| `vault_cache_renewal_threshold` | Fraction of a renewable lease below which the next connection fetches fresh credentials; no renewal request is sent. Values outside 0–1 use the default (default: 0.25) |
+| `vault_cache_min_ttl_seconds` | Leases with fewer seconds left are neither cached nor reused (default: 300) |
 | `vault_credential_process` | Command run lazily for vault:// targets; prints a token or JSON credentials |
 | `vector_display.display_mode` | How pgvector/embedding values are rendered (default: truncated) |
 | `vector_display.truncation_length` | Elements shown at start/end when truncated (default: 5) |

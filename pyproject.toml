@@ -75,7 +75,6 @@ exclude = [
     "python/dbcrust/django/example_middleware_usage.py",
     "python/dbcrust/django/debug_logging.py",
     "python/dbcrust/django/troubleshoot_logging.py",
-    "python/example.py",
 ]
 # The source distribution keeps the workspace manifest, whose `default-members`
 # lists the `dbcrust-agent` client; maturin only copies the CLI's own path
@@ -105,5 +104,4 @@ exclude = [
     "python/dbcrust/django/example_middleware_usage.py",
     "python/dbcrust/django/debug_logging.py",
     "python/dbcrust/django/troubleshoot_logging.py",
-    "python/example.py",
 ]

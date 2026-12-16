@@ -115,8 +115,7 @@ pub fn view(
     let surfaces = theme::surfaces(k);
 
     let mut spans: Vec<Span> = Vec::new();
-    let config = super::split_config(s, q);
-    let index = q.index(config);
+    let index = super::index_of(s, q);
     if index.statements().len() > 1 {
         if let Some(range) = index.highlight(q.selection()) {
             spans.push(Span::new(range.start, range.end).bg(surfaces.statement, 1.0));
@@ -160,11 +159,14 @@ pub fn view(
         ),
         None => "Write SQL — choose a connection above to run it".to_string(),
     };
+    let height = q.editor_height.max(MIN_EDITOR);
     let input = text_input(&q.editor, st)
         .key("sql")
         .label("SQL editor")
+        .nowrap()
         .grow(1.0)
         .min_w(0.0)
+        .min_h(height)
         .pt(PAD_TOP)
         .pr(24.0)
         .pb(24.0)
@@ -177,15 +179,19 @@ pub fn view(
         .on_input_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| key(s, tab, ev, tx))
         .on_input_change(move |s: &mut App, _tx: &mut Tx| changed(s, tab));
 
-    let height = q.editor_height.max(MIN_EDITOR);
     let content = row()
         .key("editor-content")
         .min_h(height)
         .items_start()
         .child(gutter)
         .child(input);
+    // The whole box is the field: a press on blank space (under the text, on
+    // the line numbers) goes to the one text input inside, which puts the
+    // caret where a native field would and starts a selection from there.
     let viewport = col()
         .key("editor-scroll")
+        .role("textbox")
+        .cursor(Cursor::Text)
         .w_full()
         .h(height)
         .fill(surfaces.panel)
@@ -193,7 +199,14 @@ pub fn view(
         .scroll_edge_fade(12.0)
         .child(content);
 
-    completion::popup(s, tab, k, cx.caret("sql"), layer);
+    completion::popup(
+        s,
+        tab,
+        k,
+        cx.caret("sql"),
+        cx.window_layout("content"),
+        layer,
+    );
     viewport
 }
 
@@ -302,7 +315,8 @@ fn key(s: &mut App, tab: TabId, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
             }
-            false
+            // The argument hint of a saved query hides first.
+            completion::hide_hint(s, tab)
         }
         _ => false,
     }

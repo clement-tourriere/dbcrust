@@ -24,6 +24,7 @@ tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 rstest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "sync", "time"] }
 
 [lints]
 workspace = true

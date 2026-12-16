@@ -250,8 +250,7 @@ pub fn with_sheet(
                 .child(fields),
         )
         .child(widgets::rule(k))
-        .child(footer)
-        .transition(rune::Transition::move_edge(rune::Edge::Trailing));
+        .child(footer);
     row()
         .w_full()
         .h_full()

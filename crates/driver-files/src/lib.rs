@@ -4,23 +4,27 @@ use datafusion::arrow::array::{
     BinaryArray, BinaryViewArray, FixedSizeBinaryArray, LargeBinaryArray, LargeStringArray,
     RecordBatch, StringArray, StringViewArray,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::datasource::file_format::options::{
     CsvReadOptions, JsonReadOptions, ParquetReadOptions,
 };
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::prelude::SessionConfig;
+use datafusion::prelude::{DataFrame, SessionConfig};
 use dbcrust_core::database::{
     ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DatabaseTypeExt, MetadataProvider,
     ServerInfo, StructuredQueryResult,
 };
 use dbcrust_core::model::{ColumnInfo, TableDetails};
 use futures_util::StreamExt;
+use paths::{Compression, FileFamily, NameSource, PathPlan, eligible, expand_glob, plan_path};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::debug;
+
+mod paths;
 
 /// DataFusion errors as a [`DatabaseError`] (`DataFusion error: …`). The file
 /// engines (Parquet, CSV, JSON) share this client, so the variant only selects
@@ -132,6 +136,406 @@ impl DataFusionSafetyLimits {
     }
 }
 
+/// One file chosen for a table, with the outer compression it needs undone.
+#[derive(Debug, Clone)]
+struct SelectedFile {
+    path: PathBuf,
+    compression: Compression,
+}
+
+/// The eligible files of a pattern (see [`FileFamily`] for the suffixes);
+/// none is an error, and so is a matching file in an unreadable compression.
+fn select_glob(
+    plan: &paths::GlobPlan,
+    family: FileFamily,
+    pattern: &str,
+) -> Result<Vec<SelectedFile>, DatabaseError> {
+    let selected: Vec<SelectedFile> = expand_glob(plan)?
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            eligible(&name, family).map(|compression| SelectedFile { path, compression })
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(DatabaseError::ConnectionError(format!(
+            "No {} files match '{pattern}'",
+            family.label()
+        )));
+    }
+    Ok(selected)
+}
+
+/// A selected file ready to be read.
+#[derive(Debug)]
+struct PreparedInput {
+    /// File DataFusion reads (the original, or a temporary decompressed or
+    /// converted copy).
+    read_path: PathBuf,
+    /// The user's file, for messages.
+    label: String,
+    /// Delimiter its name implies (tab for `.tsv`/`.tab`, else comma).
+    inferred_delimiter: u8,
+}
+
+/// Prepared inputs, owning the temporary files they read.
+#[derive(Debug)]
+struct Prepared {
+    inputs: Vec<PreparedInput>,
+    temps: Vec<tempfile::NamedTempFile>,
+    /// Files left out because they hold nothing at all (0 bytes, blank, or a
+    /// JSON document with no record).
+    skipped: usize,
+}
+
+fn prep_error(label: &str, action: &str, error: impl std::fmt::Display) -> DatabaseError {
+    DatabaseError::ConnectionError(format!("Failed to {action} '{label}': {error}"))
+}
+
+/// Blocking file work: undo gzip, and turn every JSON document that is not
+/// line-delimited into line-delimited JSON, each into its own temporary file.
+fn prepare_inputs(
+    selected: Vec<SelectedFile>,
+    family: FileFamily,
+) -> Result<Prepared, DatabaseError> {
+    let mut prepared = Prepared {
+        inputs: Vec::with_capacity(selected.len()),
+        temps: Vec::new(),
+        skipped: 0,
+    };
+    for file in selected {
+        let label = file.path.to_string_lossy().into_owned();
+        let name = file
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (logical, _) = paths::split_compression(&name);
+
+        // The file the system would open (`link/../x.csv` resolves the link
+        // first), so the `file:` URL built from it cannot name another file.
+        let mut read_path = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
+        match file.compression {
+            Compression::None => {}
+            Compression::Gzip => {
+                let suffix = Path::new(&logical)
+                    .extension()
+                    .map(|ext| format!(".{}", ext.to_string_lossy()))
+                    .unwrap_or_default();
+                let temp = decompress_gzip(&read_path, &suffix, &label)?;
+                read_path = temp.path().to_path_buf();
+                prepared.temps.push(temp);
+            }
+            Compression::Unsupported(suffix) => {
+                return Err(DatabaseError::ConnectionError(format!(
+                    "'{label}' is compressed with {suffix}, which is not supported \
+                     (only .gz and .gzip can be read)"
+                )));
+            }
+        }
+
+        if family != FileFamily::Parquet
+            && is_blank_file(&read_path).map_err(|e| prep_error(&label, "read", e))?
+        {
+            // Nothing in it: zero rows, and no columns to disagree about.
+            prepared.skipped += 1;
+            continue;
+        }
+
+        if family == FileFamily::Json {
+            let line_delimited_by_name = [".jsonl", ".ndjson", ".json-lines"]
+                .iter()
+                .any(|suffix| logical.ends_with(suffix));
+            if !line_delimited_by_name
+                && !looks_line_delimited(&read_path).map_err(|e| prep_error(&label, "read", e))?
+            {
+                let converted = convert_json_file(&read_path, &label)?;
+                if is_blank_file(converted.path()).map_err(|e| prep_error(&label, "read", e))? {
+                    // `[]`: a document with no record
+                    prepared.skipped += 1;
+                    continue;
+                }
+                read_path = converted.path().to_path_buf();
+                prepared.temps.push(converted);
+            }
+        }
+
+        let inferred_delimiter = if logical.ends_with(".tsv") || logical.ends_with(".tab") {
+            b'\t'
+        } else {
+            b','
+        };
+        prepared.inputs.push(PreparedInput {
+            read_path,
+            label,
+            inferred_delimiter,
+        });
+    }
+    Ok(prepared)
+}
+
+/// Whether a file holds nothing but whitespace (only small files are read
+/// to find out; a large one is never blank).
+fn is_blank_file(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > LIMIT {
+        return Ok(false);
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    Ok(content.iter().all(u8::is_ascii_whitespace))
+}
+
+/// For each column of a CSV file, whether its first records (as many as
+/// schema inference reads) hold no value at all. Inference calls such a
+/// column text, which would turn the same column of another file into text
+/// too; knowing it carries no information lets the other files decide.
+fn csv_columns_without_values(
+    path: &Path,
+    columns: usize,
+    delimiter: u8,
+    has_header: bool,
+) -> std::io::Result<Vec<bool>> {
+    use datafusion::arrow::csv::ReaderBuilder;
+    use datafusion::arrow::datatypes::Field;
+    let text = Arc::new(Schema::new(
+        (0..columns)
+            .map(|index| Field::new(format!("c{index}"), DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
+    let mut reader = ReaderBuilder::new(text)
+        .with_header(has_header)
+        .with_delimiter(delimiter)
+        .with_batch_size(1000)
+        .build(std::fs::File::open(path)?)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut empty = vec![true; columns];
+    if let Some(batch) = reader.next() {
+        let batch = batch.map_err(|e| std::io::Error::other(e.to_string()))?;
+        for (index, flag) in empty.iter_mut().enumerate() {
+            *flag = batch.column(index).null_count() == batch.num_rows();
+        }
+    }
+    Ok(empty)
+}
+
+/// Stream-decompress a gzip file (concatenated members included) into a new
+/// temporary file named with the logical suffix.
+fn decompress_gzip(
+    source: &Path,
+    suffix: &str,
+    label: &str,
+) -> Result<tempfile::NamedTempFile, DatabaseError> {
+    use std::io::Write;
+    let input = std::fs::File::open(source).map_err(|e| prep_error(label, "open", e))?;
+    let mut decoder = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(input));
+    let mut temp = tempfile::Builder::new()
+        .prefix("dbcrust-")
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|e| prep_error(label, "create a temporary file for", e))?;
+    std::io::copy(&mut decoder, &mut temp).map_err(|e| prep_error(label, "decompress", e))?;
+    temp.flush()
+        .map_err(|e| prep_error(label, "write the decompressed copy of", e))?;
+    Ok(temp)
+}
+
+/// Whether the start of a JSON file is already line-delimited JSON: its
+/// first (up to 1000) non-blank lines are each a complete JSON object.
+fn looks_line_delimited(path: &Path) -> std::io::Result<bool> {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut records = 0;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !matches!(
+            serde_json::from_str::<serde_json::Value>(&line),
+            Ok(serde_json::Value::Object(_))
+        ) {
+            return Ok(false);
+        }
+        records += 1;
+        if records >= 1000 {
+            break;
+        }
+    }
+    Ok(records > 0)
+}
+
+/// Convert a regular JSON document (array, pretty-printed object, …) into a
+/// temporary line-delimited JSON file.
+fn convert_json_file(path: &Path, label: &str) -> Result<tempfile::NamedTempFile, DatabaseError> {
+    let content = std::fs::read_to_string(path).map_err(|e| prep_error(label, "read", e))?;
+    let ndjson = DataFusionClient::convert_json_to_ndjson(&content)
+        .map_err(|e| prep_error(label, "convert JSON file", e))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix("dbcrust-")
+        .suffix(".json")
+        .tempfile()
+        .map_err(|e| prep_error(label, "create a temporary file for", e))?;
+    std::io::Write::write_all(&mut temp, ndjson.as_bytes())
+        .and_then(|()| std::io::Write::flush(&mut temp))
+        .map_err(|e| prep_error(label, "write the converted copy of", e))?;
+    Ok(temp)
+}
+
+/// The one delimiter every file's name implies; two different ones need an
+/// explicit `delimiter=` option.
+fn common_delimiter(inputs: &[PreparedInput]) -> Result<u8, DatabaseError> {
+    let first = inputs
+        .first()
+        .map_or(b',', |input| input.inferred_delimiter);
+    if let Some(other) = inputs
+        .iter()
+        .find(|input| input.inferred_delimiter != first)
+    {
+        return Err(DatabaseError::ConnectionError(format!(
+            "The matched files need different CSV delimiters (e.g. '{}'); \
+             add a delimiter option such as ?delimiter=%2C to read them as one table",
+            other.label
+        )));
+    }
+    Ok(first)
+}
+
+/// An absolute path as an encoded `file:` URL, so no character in it can be
+/// read as a pattern.
+fn file_url(path: &Path) -> Result<String, DatabaseError> {
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .map_err(|()| {
+            DatabaseError::ConnectionError(format!(
+                "Cannot read '{}' as a file URL",
+                path.display()
+            ))
+        })
+}
+
+fn read_error(family: FileFamily, label: &str, error: &dyn std::fmt::Display) -> DatabaseError {
+    DatabaseError::ConnectionError(format!(
+        "Failed to read {} file '{label}': {error}",
+        family.label()
+    ))
+}
+
+fn describe_columns(schema: &Schema) -> String {
+    schema
+        .fields()
+        .iter()
+        .map(|field| format!("{}: {}", field.name(), field.data_type()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The type two files' column of the same name widens to: no information
+/// (`Null`) yields to the other side, the same type stays, integers and
+/// floats become floats, and anything else is text.
+fn widen_type(a: &DataType, b: &DataType) -> DataType {
+    match (a, b) {
+        (DataType::Null, other) | (other, DataType::Null) => other.clone(),
+        (a, b) if a == b => a.clone(),
+        (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64) => {
+            DataType::Float64
+        }
+        _ => DataType::Utf8,
+    }
+}
+
+/// The schema the combined table is read with.
+///
+/// CSV files must have the same column names in the same order (they are
+/// read by position); their types are widened with [`widen_type`] (a column
+/// with no value in any file is text). Parquet and JSON files are merged by
+/// column name: a column missing from some files reads as NULL there, and a
+/// column whose types cannot be merged is an error.
+fn common_schema(
+    family: FileFamily,
+    inputs: &[PreparedInput],
+    schemas: &[Arc<Schema>],
+) -> Result<Arc<Schema>, DatabaseError> {
+    use datafusion::arrow::datatypes::Field;
+    if family != FileFamily::Csv {
+        let merged = Schema::try_merge(schemas.iter().map(|schema| schema.as_ref().clone()))
+            .map_err(|e| {
+                DatabaseError::ConnectionError(format!(
+                    "The matched {} files have incompatible schemas: {e}",
+                    family.label()
+                ))
+            })?;
+        // `try_merge` keeps a column's nullability from the files that have
+        // it; a file without the column reads it as NULL.
+        let fields: Vec<Field> = merged
+            .fields()
+            .iter()
+            .map(|field| {
+                let everywhere = schemas
+                    .iter()
+                    .all(|schema| schema.field_with_name(field.name()).is_ok());
+                if everywhere {
+                    field.as_ref().clone()
+                } else {
+                    field.as_ref().clone().with_nullable(true)
+                }
+            })
+            .collect();
+        return Ok(Arc::new(Schema::new(fields)));
+    }
+
+    let (Some(first), Some(first_input)) = (schemas.first(), inputs.first()) else {
+        return Err(DatabaseError::ConnectionError(
+            "No files to read".to_string(),
+        ));
+    };
+    let mut types: Vec<DataType> = first
+        .fields()
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect();
+    for (schema, input) in schemas.iter().zip(inputs).skip(1) {
+        let same_names = schema.fields().len() == first.fields().len()
+            && schema
+                .fields()
+                .iter()
+                .zip(first.fields())
+                .all(|(a, b)| a.name() == b.name());
+        if !same_names {
+            return Err(DatabaseError::ConnectionError(format!(
+                "The matched {} files do not share one schema: '{}' has columns ({}) but '{}' \
+                 has ({})",
+                family.label(),
+                input.label,
+                describe_columns(schema),
+                first_input.label,
+                describe_columns(first),
+            )));
+        }
+        for (widened, field) in types.iter_mut().zip(schema.fields()) {
+            *widened = widen_type(widened, field.data_type());
+        }
+    }
+    Ok(Arc::new(Schema::new(
+        first
+            .fields()
+            .iter()
+            .zip(types)
+            .map(|(field, data_type)| {
+                // A column that no file has a value for is text
+                let data_type = if data_type == DataType::Null {
+                    DataType::Utf8
+                } else {
+                    data_type
+                };
+                Field::new(field.name(), data_type, true)
+            })
+            .collect::<Vec<_>>(),
+    )))
+}
+
 /// DataFusion client for querying file formats (Parquet, CSV, JSON, etc.)
 pub struct DataFusionClient {
     /// DataFusion session context (shared with metadata provider)
@@ -140,7 +544,8 @@ pub struct DataFusionClient {
     /// Connection information
     connection_info: ConnectionInfo,
 
-    /// Registered tables (file paths -> table names)
+    /// Registered tables: the absolute path or pattern as resolved (symlinks
+    /// not followed) -> the table's name
     registered_tables: std::collections::HashMap<String, String>,
 
     /// Metadata provider
@@ -149,7 +554,8 @@ pub struct DataFusionClient {
     /// Conservative DataFusion resource and output safety limits
     safety_limits: DataFusionSafetyLimits,
 
-    /// Temporary files created for JSON conversion (kept alive during session)
+    /// Temporary files for converted JSON and decompressed gzip inputs (kept
+    /// alive during the session, removed when the client is dropped)
     #[allow(dead_code)]
     temp_files: Vec<tempfile::NamedTempFile>,
 }
@@ -157,6 +563,15 @@ pub struct DataFusionClient {
 impl DataFusionClient {
     /// Create a new DataFusionClient from connection info
     pub async fn new(connection_info: ConnectionInfo) -> Result<Self, DatabaseError> {
+        let cwd = std::env::current_dir().map_err(|e| {
+            DatabaseError::ConnectionError(format!("Could not get current directory: {e}"))
+        })?;
+        Self::new_in(connection_info, &cwd).await
+    }
+
+    /// [`Self::new`] with relative paths resolved against `cwd` instead of the
+    /// process working directory.
+    async fn new_in(connection_info: ConnectionInfo, cwd: &Path) -> Result<Self, DatabaseError> {
         debug!(
             "[DataFusionClient::new] Creating DataFusion client for {:?}",
             connection_info.database_type
@@ -212,262 +627,341 @@ impl DataFusionClient {
 
         // Register file(s) based on the file_path
         if let Some(ref file_path) = connection_info.file_path {
-            client.register_file(file_path).await?;
+            client.register_file(file_path, cwd).await?;
         }
 
         Ok(client)
     }
 
-    /// Register a file or glob pattern as a table
-    async fn register_file(&mut self, path: &str) -> Result<(), DatabaseError> {
+    /// The file family this client reads.
+    fn file_family(&self) -> Result<FileFamily, DatabaseError> {
+        match self.connection_info.database_type {
+            DatabaseType::Parquet => Ok(FileFamily::Parquet),
+            DatabaseType::CSV => Ok(FileFamily::Csv),
+            DatabaseType::JSON => Ok(FileFamily::Json),
+            _ => Err(DatabaseError::FeatureNotSupported {
+                database_type: self.connection_info.database_type.clone(),
+                feature: "file registration".to_string(),
+            }),
+        }
+    }
+
+    /// Register a file, an existing directory or a glob pattern as one table.
+    ///
+    /// An existing file or directory is taken literally even when its name
+    /// contains `*`, `?` or `[`. Anything else with a wildcard is a pattern:
+    /// its matching regular files of this engine's formats are listed here
+    /// (see [`paths`]) and read as one table, named after the directory in
+    /// front of the first wildcard component. A pattern matching no eligible
+    /// file is an error; it never falls back to the directory.
+    ///
+    /// Relative paths are resolved against `cwd`; DataFusion only ever sees
+    /// absolute `file:` URLs, so it never reads a path as a glob itself.
+    async fn register_file(&mut self, path: &str, cwd: &Path) -> Result<(), DatabaseError> {
         debug!(
             "[DataFusionClient::register_file] Registering file: {}",
             path
         );
 
-        // DataFusion's object_store layer requires absolute paths to resolve
-        // local files. Relative paths (e.g. "./data.csv" or "data.csv") silently
-        // register an empty listing table — queries return no rows and \d shows
-        // no columns — because the directory walk finds nothing at the relative
-        // location. Resolve to an absolute path before handing it to DataFusion.
-        // Mirrors the path resolution SqliteClient already does.
-        let resolved_path = if std::path::Path::new(path).is_absolute() {
-            path.to_string()
-        } else {
-            let cwd = std::env::current_dir().map_err(|e| {
-                DatabaseError::ConnectionError(format!("Could not get current directory: {e}"))
-            })?;
-            // canonicalize() collapses "./", "../", and symlinks for non-glob
-            // paths. For glob patterns it fails on the wildcard characters, so
-            // fall back to cwd.join(path) which still yields an absolute path.
-            match std::fs::canonicalize(path) {
-                Ok(abs) => abs.to_string_lossy().into_owned(),
-                Err(_) => cwd.join(path).to_string_lossy().into_owned(),
-            }
-        };
-        let path: &str = &resolved_path;
-
-        // Check if path contains glob patterns
-        let is_glob = path.contains('*') || path.contains('?') || path.contains('[');
-
-        // Determine the actual path to register and table name
-        let (register_path, table_name) = if is_glob {
-            // For glob patterns, use the parent directory and name table after it
-            let path_obj = std::path::Path::new(path);
-            let dir_path = path_obj.parent().ok_or_else(|| {
-                DatabaseError::ConnectionError("Invalid glob pattern path".to_string())
-            })?;
-
-            let table_name = dir_path
-                .file_name()
-                .and_then(|s| s.to_str())
+        let family = self.file_family()?;
+        let planned = plan_path(path, cwd, &|candidate| candidate.exists())?;
+        let table_name = match &planned.name_source {
+            NameSource::Path(path) => Self::extract_table_name(&path.to_string_lossy()),
+            NameSource::FixedDirectory(name) => name
+                .as_deref()
                 .map(Self::sanitize_table_name)
-                .unwrap_or_else(|| "data".to_string());
-
-            (dir_path.to_str().unwrap().to_string(), table_name)
-        } else {
-            // For single files, use the filename as table name
-            let table_name = Self::extract_table_name(path);
-            (path.to_string(), table_name)
+                .unwrap_or_else(|| "data".to_string()),
         };
-
         debug!(
             "[DataFusionClient::register_file] Table name: {}, Path: {}",
-            table_name, register_path
+            table_name, planned.resolved
         );
 
-        // Register based on database type using DataFusion's register_* methods
-        // Methods on SessionContext take &self, so we can call them through the Arc
-        match self.connection_info.database_type {
-            DatabaseType::Parquet => {
-                // Configure options to preserve column names from Parquet metadata
-                let options = ParquetReadOptions {
-                    skip_metadata: Some(false), // Preserve metadata including column names
-                    ..Default::default()
-                };
-
-                Arc::as_ref(&self.ctx)
-                    .register_parquet(&table_name, &register_path, options)
-                    .await
-                    .map_err(|e| {
-                        DatabaseError::ConnectionError(format!(
-                            "Failed to register Parquet file: {e}"
-                        ))
-                    })?;
-
-                // Normalize column names to lowercase for case-insensitive access
-                self.normalize_parquet_column_names(&table_name).await?;
+        match planned.plan {
+            PathPlan::Directory(dir) => {
+                // The directory the system would open (`link/..` follows the link)
+                let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+                self.register_directory(family, &table_name, &dir).await?;
             }
-            DatabaseType::CSV => {
-                // Build CSV options from query parameters
-                let mut options = CsvReadOptions::default();
-
-                // Check for has_header option
-                if let Some(header) = self.connection_info.options.get("header") {
-                    options.has_header = header.to_lowercase() == "true";
-                }
-
-                // Check for delimiter option
-                if let Some(delimiter) = self.connection_info.options.get("delimiter") {
-                    if let Some(c) = delimiter.chars().next() {
-                        options.delimiter = c as u8;
-                    }
-                }
-
-                Arc::as_ref(&self.ctx)
-                    .register_csv(&table_name, &register_path, options)
-                    .await
-                    .map_err(|e| {
-                        DatabaseError::ConnectionError(format!("Failed to register CSV file: {e}"))
-                    })?;
+            PathPlan::File(file) => {
+                let compression = file
+                    .file_name()
+                    .map(|name| paths::split_compression(&name.to_string_lossy()).1)
+                    .unwrap_or(Compression::None);
+                let selected = vec![SelectedFile {
+                    path: file,
+                    compression,
+                }];
+                self.register_files(family, &table_name, selected).await?;
             }
-            DatabaseType::JSON => {
-                // DataFusion's register_json only supports NDJSON (newline-delimited JSON)
-                // Check file extension to determine if it's already NDJSON format
-                let is_ndjson = register_path.ends_with(".jsonl")
-                    || register_path.ends_with(".ndjson")
-                    || register_path.ends_with(".json-lines");
-
-                if is_ndjson {
-                    // File is already NDJSON format - register directly without conversion
-                    debug!("[DataFusionClient::register_file] Detected NDJSON file by extension");
-
-                    // DataFusion requires .json extension, so create a symlink if needed
-                    if !register_path.ends_with(".json") {
-                        // Create a temporary .json symlink
-                        let temp_dir = std::env::temp_dir();
-                        let temp_path = temp_dir.join(format!("{table_name}.json"));
-
-                        // Remove existing symlink if it exists
-                        let _ = std::fs::remove_file(&temp_path);
-
-                        // Create symlink (works on Unix-like systems)
-                        #[cfg(unix)]
-                        {
-                            std::os::unix::fs::symlink(&register_path, &temp_path).map_err(
-                                |e| {
-                                    DatabaseError::ConnectionError(format!(
-                                        "Failed to create symlink: {e}"
-                                    ))
-                                },
-                            )?;
-                        }
-
-                        // On Windows or if symlink fails, copy the file
-                        #[cfg(not(unix))]
-                        {
-                            std::fs::copy(&register_path, &temp_path).map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to copy file: {}",
-                                    e
-                                ))
-                            })?;
-                        }
-
-                        Arc::as_ref(&self.ctx)
-                            .register_json(
-                                &table_name,
-                                temp_path.to_str().unwrap(),
-                                JsonReadOptions::default(),
-                            )
-                            .await
-                            .map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to register NDJSON file: {e}"
-                                ))
-                            })?;
-                    } else {
-                        Arc::as_ref(&self.ctx)
-                            .register_json(&table_name, &register_path, JsonReadOptions::default())
-                            .await
-                            .map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to register NDJSON file: {e}"
-                                ))
-                            })?;
-                    }
-                } else {
-                    // Regular JSON file - try NDJSON first (fast path), then convert if needed
-                    let result = Arc::as_ref(&self.ctx)
-                        .register_json(&table_name, &register_path, JsonReadOptions::default())
-                        .await;
-
-                    // If that fails, try converting regular JSON to NDJSON
-                    if result.is_err() {
-                        debug!(
-                            "[DataFusionClient::register_file] NDJSON registration failed, trying JSON conversion"
-                        );
-
-                        // Read the JSON file and convert to NDJSON
-                        let json_content =
-                            std::fs::read_to_string(&register_path).map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to read JSON file: {e}"
-                                ))
-                            })?;
-
-                        let ndjson_content =
-                            Self::convert_json_to_ndjson(&json_content).map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to convert JSON to NDJSON: {e}"
-                                ))
-                            })?;
-
-                        // Write to temporary NDJSON file with .json extension
-                        let temp_file = tempfile::Builder::new()
-                            .suffix(".json")
-                            .tempfile()
-                            .map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to create temp file: {e}"
-                                ))
-                            })?;
-
-                        std::fs::write(temp_file.path(), &ndjson_content).map_err(|e| {
+            PathPlan::Glob(plan) => {
+                let pattern = planned.resolved.clone();
+                let selected =
+                    tokio::task::spawn_blocking(move || select_glob(&plan, family, &pattern))
+                        .await
+                        .map_err(|e| {
                             DatabaseError::ConnectionError(format!(
-                                "Failed to write temp NDJSON file: {e}"
+                                "Listing files was interrupted: {e}"
                             ))
-                        })?;
-
-                        // Register the temporary NDJSON file
-                        let temp_path = temp_file.path().to_str().unwrap().to_string();
-                        Arc::as_ref(&self.ctx)
-                            .register_json(&table_name, &temp_path, JsonReadOptions::default())
-                            .await
-                            .map_err(|e| {
-                                DatabaseError::ConnectionError(format!(
-                                    "Failed to register converted JSON file: {e}"
-                                ))
-                            })?;
-
-                        // Keep the temp file alive by storing it
-                        self.temp_files.push(temp_file);
-                        debug!(
-                            "[DataFusionClient::register_file] Successfully registered JSON file via NDJSON conversion"
-                        );
-                    } else {
-                        debug!(
-                            "[DataFusionClient::register_file] Successfully registered NDJSON file directly"
-                        );
-                    }
-                }
-            }
-            _ => {
-                return Err(DatabaseError::FeatureNotSupported {
-                    database_type: self.connection_info.database_type.clone(),
-                    feature: "file registration".to_string(),
-                });
+                        })??;
+                self.register_files(family, &table_name, selected).await?;
             }
         }
 
         self.registered_tables
-            .insert(register_path.clone(), table_name.clone());
+            .insert(planned.resolved, table_name.clone());
         debug!(
             "[DataFusionClient::register_file] Successfully registered table: {}",
             table_name
         );
 
         Ok(())
+    }
+
+    /// Register an existing directory as a listing table over the files in
+    /// it (the engine's default extension), the way directories always were.
+    async fn register_directory(
+        &self,
+        family: FileFamily,
+        table_name: &str,
+        dir: &Path,
+    ) -> Result<(), DatabaseError> {
+        let url = url::Url::from_directory_path(dir)
+            .map_err(|()| {
+                DatabaseError::ConnectionError(format!(
+                    "Cannot read '{}' as a directory URL",
+                    dir.display()
+                ))
+            })?
+            .to_string();
+        let ctx = Arc::as_ref(&self.ctx);
+
+        match family {
+            FileFamily::Parquet => {
+                // Configure options to preserve column names from Parquet metadata
+                let options = ParquetReadOptions {
+                    skip_metadata: Some(false), // Preserve metadata including column names
+                    ..Default::default()
+                };
+                ctx.register_parquet(table_name, &url, options)
+                    .await
+                    .map_err(|e| {
+                        DatabaseError::ConnectionError(format!(
+                            "Failed to register Parquet directory: {e}"
+                        ))
+                    })?;
+
+                // Normalize column names to lowercase for case-insensitive access
+                self.normalize_parquet_column_names(table_name).await?;
+            }
+            FileFamily::Csv => {
+                let mut options = CsvReadOptions::default().has_header(self.csv_has_header());
+                if let Some(delimiter) = self.csv_delimiter_option() {
+                    options.delimiter = delimiter;
+                }
+                ctx.register_csv(table_name, &url, options)
+                    .await
+                    .map_err(|e| {
+                        DatabaseError::ConnectionError(format!(
+                            "Failed to register CSV directory: {e}"
+                        ))
+                    })?;
+            }
+            FileFamily::Json => {
+                ctx.register_json(table_name, &url, JsonReadOptions::default())
+                    .await
+                    .map_err(|e| {
+                        DatabaseError::ConnectionError(format!(
+                            "Failed to register JSON directory: {e}"
+                        ))
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `header=` option (a header row unless it says otherwise).
+    fn csv_has_header(&self) -> bool {
+        self.connection_info
+            .options
+            .get("header")
+            .is_none_or(|header| header.eq_ignore_ascii_case("true"))
+    }
+
+    /// `delimiter=` option: its first character.
+    fn csv_delimiter_option(&self) -> Option<u8> {
+        self.connection_info
+            .options
+            .get("delimiter")
+            .and_then(|delimiter| delimiter.chars().next())
+            .map(|c| c as u8)
+    }
+
+    /// Register the given files as one lazily read table.
+    ///
+    /// Gzip files are decompressed and JSON documents normalised to
+    /// line-delimited JSON into temporary files first (off the async
+    /// executor); every file's schema is then inferred on its own and the
+    /// set must agree (JSON: compatible schemas are merged by field name),
+    /// so no file is read through another file's column layout. Nothing is
+    /// registered, and no temporary file kept, unless all of that succeeds.
+    async fn register_files(
+        &mut self,
+        family: FileFamily,
+        table_name: &str,
+        selected: Vec<SelectedFile>,
+    ) -> Result<(), DatabaseError> {
+        let prepared = tokio::task::spawn_blocking(move || prepare_inputs(selected, family))
+            .await
+            .map_err(|e| {
+                DatabaseError::ConnectionError(format!("Preparing files was interrupted: {e}"))
+            })??;
+
+        if prepared.inputs.is_empty() {
+            return Err(DatabaseError::ConnectionError(format!(
+                "No usable {} file: the {} matched file{} {} empty",
+                family.label(),
+                prepared.skipped,
+                if prepared.skipped == 1 { "" } else { "s" },
+                if prepared.skipped == 1 { "is" } else { "are" },
+            )));
+        }
+
+        let delimiter = match (family, self.csv_delimiter_option()) {
+            (FileFamily::Csv, Some(explicit)) => explicit,
+            (FileFamily::Csv, None) => common_delimiter(&prepared.inputs)?,
+            _ => b',',
+        };
+
+        let urls = prepared
+            .inputs
+            .iter()
+            .map(|input| file_url(&input.read_path))
+            .collect::<Result<Vec<String>, _>>()?;
+
+        let mut schemas = Vec::with_capacity(urls.len());
+        for (input, url) in prepared.inputs.iter().zip(&urls) {
+            let frame = self
+                .read_files(family, vec![url.clone()], delimiter, None)
+                .await
+                .map_err(|e| read_error(family, &input.label, &e))?;
+            let mut schema = frame.schema().as_arrow().clone();
+            if family == FileFamily::Csv {
+                schema = self
+                    .mark_columns_without_values(schema, input, delimiter)
+                    .await?;
+            }
+            schemas.push(Arc::new(schema));
+        }
+        let schema = common_schema(family, &prepared.inputs, &schemas)?;
+
+        let urls_label = prepared
+            .inputs
+            .first()
+            .map_or_else(String::new, |input| input.label.clone());
+        let frame = self
+            .read_files(family, urls, delimiter, Some(&schema))
+            .await
+            .map_err(|e| read_error(family, &urls_label, &e))?;
+        self.ctx
+            .register_table(table_name, frame.into_view())
+            .map_err(|e| {
+                DatabaseError::ConnectionError(format!(
+                    "Failed to register {} table: {e}",
+                    family.label()
+                ))
+            })?;
+
+        if family == FileFamily::Parquet {
+            // Normalize column names once, after the whole set is one table
+            self.normalize_parquet_column_names(table_name).await?;
+        }
+
+        self.temp_files.extend(prepared.temps);
+        Ok(())
+    }
+
+    /// The inferred CSV schema with `Null` for every text column that has no
+    /// value in the records inference looked at (see
+    /// [`csv_columns_without_values`]).
+    async fn mark_columns_without_values(
+        &self,
+        schema: Schema,
+        input: &PreparedInput,
+        delimiter: u8,
+    ) -> Result<Schema, DatabaseError> {
+        use datafusion::arrow::datatypes::Field;
+        if !schema
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Utf8 | DataType::Utf8View))
+        {
+            return Ok(schema);
+        }
+        let path = input.read_path.clone();
+        let columns = schema.fields().len();
+        let has_header = self.csv_has_header();
+        let empty = tokio::task::spawn_blocking(move || {
+            csv_columns_without_values(&path, columns, delimiter, has_header)
+        })
+        .await
+        .map_err(|e| DatabaseError::ConnectionError(format!("Reading files was interrupted: {e}")))?
+        .map_err(|e| prep_error(&input.label, "read", e))?;
+        Ok(Schema::new(
+            schema
+                .fields()
+                .iter()
+                .zip(empty)
+                .map(|(field, empty)| {
+                    if empty && matches!(field.data_type(), DataType::Utf8 | DataType::Utf8View) {
+                        Field::new(field.name(), DataType::Null, true)
+                    } else {
+                        field.as_ref().clone()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    /// A lazy read of explicit `file:` URLs (no extension filter, no glob).
+    async fn read_files(
+        &self,
+        family: FileFamily,
+        urls: Vec<String>,
+        delimiter: u8,
+        schema: Option<&Schema>,
+    ) -> Result<DataFrame, datafusion::error::DataFusionError> {
+        match family {
+            FileFamily::Csv => {
+                let mut options = CsvReadOptions::default()
+                    .file_extension("")
+                    .has_header(self.csv_has_header())
+                    .delimiter(delimiter);
+                if let Some(schema) = schema {
+                    options = options.schema(schema);
+                }
+                self.ctx.read_csv(urls, options).await
+            }
+            FileFamily::Parquet => {
+                let mut options = ParquetReadOptions {
+                    file_extension: "",
+                    // Preserve metadata including column names
+                    skip_metadata: Some(false),
+                    ..Default::default()
+                };
+                if let Some(schema) = schema {
+                    options = options.schema(schema);
+                }
+                self.ctx.read_parquet(urls, options).await
+            }
+            FileFamily::Json => {
+                let mut options = JsonReadOptions::default().file_extension("");
+                if let Some(schema) = schema {
+                    options = options.schema(schema);
+                }
+                self.ctx.read_json(urls, options).await
+            }
+        }
     }
 
     /// Normalize Parquet column names to lowercase for case-insensitive SQL access
@@ -653,8 +1147,9 @@ impl DataFusionClient {
             }
         }
 
+        // `[]` is a document with no record: zero rows, not an error
         if ndjson_lines.is_empty() {
-            return Err("No data to convert".to_string());
+            return Ok(String::new());
         }
 
         Ok(ndjson_lines.join("\n") + "\n")
@@ -781,7 +1276,7 @@ impl DataFusionClient {
     }
 
     fn query_timeout_error(max_query_seconds: usize, elapsed: Duration) -> DatabaseError {
-        DatabaseError::QueryError(format!(
+        DatabaseError::Timeout(format!(
             "DataFusion query stopped after {:.1}s (safety timeout: {}s). Use a narrower predicate/projection/LIMIT or raise datafusion_max_query_seconds if this scan is intentional.",
             elapsed.as_secs_f64(),
             max_query_seconds
@@ -1137,15 +1632,6 @@ impl MetadataProvider for DataFusionMetadataProvider {
 
 #[async_trait]
 impl DatabaseClient for DataFusionClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        // NULL cells render as the text "NULL", exactly as before the
-        // structured conversion.
-        Ok(self
-            .execute_datafusion_query(sql)
-            .await?
-            .into_display_rows(DATAFUSION_NULL_DISPLAY))
-    }
-
     async fn execute_query_structured(
         &self,
         sql: &str,
@@ -1192,11 +1678,12 @@ impl DatabaseClient for DataFusionClient {
     }
 
     fn get_current_database(&self) -> String {
-        // Return the file name or "datafusion" as database name
-        self.connection_info
-            .file_path
-            .as_ref()
-            .map(|p| Self::extract_table_name(p))
+        // The table this client registered (a glob is named after its fixed
+        // directory), or "datafusion" when nothing was opened
+        self.registered_tables
+            .values()
+            .next()
+            .cloned()
             .unwrap_or_else(|| "datafusion".to_string())
     }
 
@@ -1659,5 +2146,778 @@ mod tests {
         );
         assert_eq!(details.columns[0].name, "id");
         assert_eq!(details.columns[1].name, "name");
+    }
+
+    // ---- glob selection ---------------------------------------------------
+
+    use rstest::rstest;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Csv,
+        Parquet,
+        Json,
+    }
+
+    impl Kind {
+        fn database_type(self) -> DatabaseType {
+            match self {
+                Kind::Csv => DatabaseType::CSV,
+                Kind::Parquet => DatabaseType::Parquet,
+                Kind::Json => DatabaseType::JSON,
+            }
+        }
+
+        fn ext(self) -> &'static str {
+            match self {
+                Kind::Csv => "csv",
+                Kind::Parquet => "parquet",
+                Kind::Json => "jsonl",
+            }
+        }
+    }
+
+    async fn write_parquet_ids(path: &Path, ids: &[i64], column: &str) {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::Field;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            column,
+            DataType::Int64,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids.to_vec()))]).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .write_parquet(
+                path.to_str().unwrap(),
+                datafusion::dataframe::DataFrameWriteOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn write_text(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// A file of the given kind under `root` with one row per id.
+    async fn fixture(kind: Kind, root: &Path, relative: &str, ids: &[i64]) {
+        let path = root.join(relative);
+        match kind {
+            Kind::Parquet => write_parquet_ids(&path, ids, "id").await,
+            Kind::Csv => {
+                let rows: String = ids.iter().map(|id| format!("{id}\n")).collect();
+                write_text(&path, &format!("id\n{rows}"));
+            }
+            Kind::Json => {
+                let rows: String = ids.iter().map(|id| format!("{{\"id\":{id}}}\n")).collect();
+                write_text(&path, &rows);
+            }
+        }
+    }
+
+    async fn open(
+        kind: Kind,
+        pattern: &str,
+        cwd: &Path,
+        options: &[(&str, &str)],
+    ) -> Result<DataFusionClient, DatabaseError> {
+        let mut connection_info = ConnectionInfo {
+            database_type: kind.database_type(),
+            file_path: Some(pattern.to_string()),
+            ..Default::default()
+        };
+        for (key, value) in options {
+            connection_info
+                .options
+                .insert((*key).to_string(), (*value).to_string());
+        }
+        DataFusionClient::new_in(connection_info, cwd).await
+    }
+
+    async fn ids(client: &DataFusionClient, table: &str) -> Vec<String> {
+        client
+            .execute_query(&format!("SELECT id FROM \"{table}\" ORDER BY id"))
+            .await
+            .unwrap()
+            .into_iter()
+            .skip(1)
+            .map(|mut row| row.remove(0))
+            .collect()
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[rstest]
+    #[case::csv(Kind::Csv)]
+    #[case::parquet(Kind::Parquet)]
+    #[case::json(Kind::Json)]
+    #[tokio::test]
+    async fn glob_reads_only_the_matching_files(#[case] kind: Kind) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kind.ext();
+        fixture(kind, dir.path(), &format!("logs/app-1.{e}"), &[1, 2]).await;
+        fixture(kind, dir.path(), &format!("logs/app-2.{e}"), &[3]).await;
+        // Same extension but another name, nested decoy, foreign format
+        fixture(kind, dir.path(), &format!("logs/other.{e}"), &[90]).await;
+        fixture(kind, dir.path(), &format!("logs/sub/app-3.{e}"), &[91]).await;
+        write_text(&dir.path().join("logs/app-4.txt"), "id\n92\n");
+        write_text(&dir.path().join("logs/app-5.md"), "# 93\n");
+
+        let pattern = dir.path().join(format!("logs/app-*.{e}"));
+        let client = open(kind, pattern.to_str().unwrap(), dir.path(), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&client, "logs").await, strings(&["1", "2", "3"]));
+        assert_eq!(client.get_current_database(), "logs");
+        let tables = client.metadata_provider.get_tables(None).await.unwrap();
+        assert_eq!(tables, vec!["logs"]);
+    }
+
+    #[rstest]
+    #[case::csv(Kind::Csv)]
+    #[case::parquet(Kind::Parquet)]
+    #[case::json(Kind::Json)]
+    #[tokio::test]
+    async fn a_single_match_still_names_the_table_after_the_directory(#[case] kind: Kind) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kind.ext();
+        fixture(kind, dir.path(), &format!("metrics/only.{e}"), &[7]).await;
+        fixture(kind, dir.path(), &format!("metrics/other.txt.{e}"), &[8]).await;
+
+        let client = open(kind, &format!("metrics/o*ly.{e}"), dir.path(), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&client, "metrics").await, strings(&["7"]));
+        assert_eq!(client.get_current_database(), "metrics");
+    }
+
+    #[tokio::test]
+    async fn relative_patterns_resolve_against_the_given_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(Kind::Csv, dir.path(), "data/a.csv", &[1]).await;
+        fixture(Kind::Csv, dir.path(), "data/b.csv", &[2]).await;
+        fixture(Kind::Csv, dir.path(), "elsewhere/c.csv", &[9]).await;
+
+        let client = open(Kind::Csv, "*.csv", &dir.path().join("data"), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "data").await, strings(&["1", "2"]));
+
+        let client = open(Kind::Csv, "./data/../data/[ab].csv", dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "data").await, strings(&["1", "2"]));
+    }
+
+    #[tokio::test]
+    async fn existing_literal_names_with_wildcard_characters_are_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(Kind::Csv, dir.path(), "a[1].csv", &[1]).await;
+        fixture(Kind::Csv, dir.path(), "a1.csv", &[2]).await;
+        fixture(Kind::Csv, dir.path(), "logs[1]/x.csv", &[3]).await;
+        fixture(Kind::Csv, dir.path(), "logs1/decoy.csv", &[4]).await;
+
+        let client = open(Kind::Csv, "a[1].csv", dir.path(), &[]).await.unwrap();
+        let tables = client.metadata_provider.get_tables(None).await.unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(ids(&client, &tables[0]).await, strings(&["1"]));
+
+        let client = open(Kind::Csv, "logs[1]/*.csv", dir.path(), &[])
+            .await
+            .unwrap();
+        let tables = client.metadata_provider.get_tables(None).await.unwrap();
+        assert_eq!(ids(&client, &tables[0]).await, strings(&["3"]));
+    }
+
+    #[rstest]
+    #[case::csv(Kind::Csv)]
+    #[case::parquet(Kind::Parquet)]
+    #[case::json(Kind::Json)]
+    #[tokio::test]
+    async fn a_pattern_without_eligible_files_is_an_error(#[case] kind: Kind) {
+        let dir = tempfile::tempdir().unwrap();
+        // Unrelated files exist next to the pattern; none may be read instead
+        write_text(&dir.path().join("logs/readme.txt"), "x");
+        write_text(&dir.path().join("logs/data.bin"), "x");
+        fixture(Kind::Csv, dir.path(), "logs/foreign.csv", &[1]).await;
+        let e = match kind {
+            Kind::Csv => "tsv",
+            other => other.ext(),
+        };
+
+        let error = open(kind, &format!("logs/nomatch-*.{e}"), dir.path(), &[])
+            .await
+            .err()
+            .expect("no match must fail")
+            .to_string();
+        assert!(error.contains("No "), "{error}");
+        assert!(error.contains("nomatch-*"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn pattern_extension_filter_ignores_other_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(Kind::Csv, dir.path(), "d/a.csv", &[1]).await;
+        write_text(&dir.path().join("d/b.json"), "{\"id\": 2}\n");
+        // `*` matches both files; only the CSV engine's own are read
+        let client = open(Kind::Csv, "d/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["1"]));
+        let client = open(Kind::Json, "d/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["2"]));
+    }
+
+    #[tokio::test]
+    async fn malformed_pattern_is_a_connection_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = open(Kind::Csv, "a[.csv", dir.path(), &[])
+            .await
+            .err()
+            .expect("malformed pattern")
+            .to_string();
+        assert!(error.contains("Invalid glob pattern"), "{error}");
+    }
+
+    #[rstest]
+    #[case::csv(Kind::Csv)]
+    #[case::parquet(Kind::Parquet)]
+    #[case::json(Kind::Json)]
+    #[tokio::test]
+    async fn double_star_recurses_including_the_root_directory(#[case] kind: Kind) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kind.ext();
+        fixture(kind, dir.path(), &format!("logs/top.{e}"), &[1]).await;
+        fixture(kind, dir.path(), &format!("logs/x/mid.{e}"), &[2]).await;
+        fixture(kind, dir.path(), &format!("logs/x/y/deep.{e}"), &[3]).await;
+        fixture(kind, dir.path(), &format!("other/skip.{e}"), &[99]).await;
+
+        let client = open(kind, &format!("logs/**/*.{e}"), dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "logs").await, strings(&["1", "2", "3"]));
+        assert_eq!(client.get_current_database(), "logs");
+    }
+
+    #[tokio::test]
+    async fn names_with_spaces_and_percent_signs_are_not_re_read_as_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(Kind::Csv, dir.path(), "my logs/50% off/a one.csv", &[1]).await;
+        fixture(Kind::Csv, dir.path(), "my logs/50% off/b two.csv", &[2]).await;
+
+        let client = open(Kind::Csv, "my logs/50% off/*.csv", dir.path(), &[])
+            .await
+            .unwrap();
+        let tables = client.metadata_provider.get_tables(None).await.unwrap();
+        assert_eq!(tables, vec!["_50%_off"]);
+        assert_eq!(ids(&client, "_50%_off").await, strings(&["1", "2"]));
+        // The single spaced file is an existing literal, not a pattern
+        let client = open(Kind::Csv, "my logs/50% off/a one.csv", dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(client.get_current_database(), "a_one");
+    }
+
+    #[tokio::test]
+    async fn tsv_files_infer_a_tab_delimiter_unless_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("t/a.tsv"), "id\tname\n1\tx\n");
+        write_text(&dir.path().join("t/b.TAB"), "id\tname\n2\ty\n");
+        write_text(&dir.path().join("p/a.csv"), "id,name\n3,x\n");
+        write_text(&dir.path().join("p/b.tsv"), "id\tname\n4\ty\n");
+
+        let client = open(Kind::Csv, "t/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "t").await, strings(&["1", "2"]));
+
+        // Files that imply different delimiters need an explicit one
+        let error = open(Kind::Csv, "p/*", dir.path(), &[])
+            .await
+            .err()
+            .expect("mixed delimiters")
+            .to_string();
+        assert!(error.contains("different CSV delimiters"), "{error}");
+        assert!(error.contains("b.tsv"), "{error}");
+
+        // An explicit delimiter applies to every file
+        write_text(&dir.path().join("s/a.csv"), "id;name\n5;x\n");
+        write_text(&dir.path().join("s/b.tsv"), "id;name\n6;y\n");
+        let client = open(Kind::Csv, "s/*", dir.path(), &[("delimiter", ";")])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "s").await, strings(&["5", "6"]));
+    }
+
+    #[tokio::test]
+    async fn csv_files_with_different_headers_do_not_combine() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("d/a.csv"), "id,name\n1,x\n");
+        write_text(&dir.path().join("d/b.csv"), "id,other\n2,y\n");
+        let error = open(Kind::Csv, "d/*.csv", dir.path(), &[])
+            .await
+            .err()
+            .expect("different headers")
+            .to_string();
+        assert!(error.contains("do not share one schema"), "{error}");
+        assert!(error.contains("name") && error.contains("other"), "{error}");
+
+        // Same names in another order are mislabelled by position: refused too
+        write_text(&dir.path().join("e/a.csv"), "id,name\n1,x\n");
+        write_text(&dir.path().join("e/b.csv"), "name,id\ny,2\n");
+        assert!(open(Kind::Csv, "e/*.csv", dir.path(), &[]).await.is_err());
+    }
+
+    async fn rows(client: &DataFusionClient, sql: &str) -> Vec<Vec<String>> {
+        client
+            .execute_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .into_iter()
+            .skip(1)
+            .collect()
+    }
+
+    fn row(values: &[&str]) -> Vec<String> {
+        strings(values)
+    }
+
+    #[tokio::test]
+    async fn parquet_files_with_different_columns_combine_with_nulls() {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::datatypes::Field;
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet_ids(&dir.path().join("d/a.parquet"), &[1], "id").await;
+        // b has an extra column
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("extra", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["x"])),
+            ],
+        )
+        .unwrap();
+        SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .write_parquet(
+                dir.path().join("d/b.parquet").to_str().unwrap(),
+                datafusion::dataframe::DataFrameWriteOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let client = open(Kind::Parquet, "d/*.parquet", dir.path(), &[])
+            .await
+            .expect("different column sets combine");
+        let all = rows(&client, "SELECT id, extra FROM d ORDER BY id").await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0][0], "1");
+        assert_ne!(all[0][1], "x", "the file without the column reads NULL");
+        assert_eq!(all[1], row(&["2", "x"]));
+    }
+
+    #[tokio::test]
+    async fn parquet_files_whose_column_types_conflict_do_not_combine() {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::Field;
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet_ids(&dir.path().join("d/a.parquet"), &[1], "id").await;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec!["x"]))]).unwrap();
+        SessionContext::new()
+            .read_batch(batch)
+            .unwrap()
+            .write_parquet(
+                dir.path().join("d/b.parquet").to_str().unwrap(),
+                datafusion::dataframe::DataFrameWriteOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let error = open(Kind::Parquet, "d/*.parquet", dir.path(), &[])
+            .await
+            .err()
+            .expect("conflicting types")
+            .to_string();
+        assert!(error.contains("incompatible"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn csv_empty_files_are_ignored_and_header_only_files_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("d/a.csv"), "id,v\n1,10\n");
+        write_text(&dir.path().join("d/b.csv"), "");
+        write_text(&dir.path().join("d/c.csv"), "id,v\n");
+        write_text(&dir.path().join("d/d.csv"), "id,v\n2,20\n");
+        let client = open(Kind::Csv, "d/*.csv", dir.path(), &[])
+            .await
+            .expect("an empty and a header-only file do not break the set");
+        assert_eq!(
+            rows(&client, "SELECT id, v FROM d ORDER BY id").await,
+            vec![row(&["1", "10"]), row(&["2", "20"])]
+        );
+        // Types stay numeric: the header-only file says nothing about them
+        assert_eq!(
+            rows(&client, "SELECT sum(v) FROM d").await,
+            vec![row(&["30"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn csv_files_with_no_data_at_all_give_an_empty_table_or_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("h/a.csv"), "id,v\n");
+        write_text(&dir.path().join("h/b.csv"), "id,v\n");
+        let client = open(Kind::Csv, "h/*.csv", dir.path(), &[])
+            .await
+            .expect("header-only files are a table without rows");
+        assert!(rows(&client, "SELECT id, v FROM h").await.is_empty());
+
+        write_text(&dir.path().join("z/a.csv"), "");
+        write_text(&dir.path().join("z/b.csv"), "");
+        let error = open(Kind::Csv, "z/*.csv", dir.path(), &[])
+            .await
+            .err()
+            .expect("nothing usable")
+            .to_string();
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn csv_column_types_are_widened_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Int64 + Float64 is Float64
+        write_text(&dir.path().join("n/a.csv"), "id,v\n1,10\n");
+        write_text(&dir.path().join("n/b.csv"), "id,v\n2,2.5\n");
+        let client = open(Kind::Csv, "n/*.csv", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            rows(&client, "SELECT id, v FROM n ORDER BY id").await,
+            vec![row(&["1", "10.0"]), row(&["2", "2.5"])]
+        );
+        assert_eq!(
+            rows(&client, "SELECT sum(v) FROM n").await,
+            vec![row(&["12.5"])]
+        );
+
+        // Anything else is text
+        write_text(&dir.path().join("t/a.csv"), "id,v\n1,10\n");
+        write_text(&dir.path().join("t/b.csv"), "id,v\n2,abc\n");
+        let client = open(Kind::Csv, "t/*.csv", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            rows(&client, "SELECT v FROM t ORDER BY id").await,
+            vec![row(&["10"]), row(&["abc"])]
+        );
+
+        // A column that is empty in one file takes the other file's type
+        write_text(&dir.path().join("e/a.csv"), "id,v\n1,\n");
+        write_text(&dir.path().join("e/b.csv"), "id,v\n2,7\n");
+        let client = open(Kind::Csv, "e/*.csv", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            rows(&client, "SELECT sum(v) FROM e").await,
+            vec![row(&["7"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn json_empty_files_and_empty_arrays_are_zero_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("j/a.json"), "[{\"id\": 1}, {\"id\": 2}]");
+        write_text(&dir.path().join("j/b.json"), "");
+        write_text(&dir.path().join("j/c.json"), "  \n");
+        write_text(&dir.path().join("j/d.json"), "[]");
+        write_text(&dir.path().join("j/e.jsonl"), "{\"id\": 3}\n");
+        let client = open(Kind::Json, "j/*", dir.path(), &[])
+            .await
+            .expect("empty JSON files are zero rows");
+        assert_eq!(ids(&client, "j").await, strings(&["1", "2", "3"]));
+
+        write_text(&dir.path().join("k/a.json"), "[]");
+        write_text(&dir.path().join("k/b.json"), "");
+        let error = open(Kind::Json, "k/*.json", dir.path(), &[])
+            .await
+            .err()
+            .expect("no record anywhere")
+            .to_string();
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::csv(Kind::Csv)]
+    #[case::parquet(Kind::Parquet)]
+    #[case::json(Kind::Json)]
+    #[tokio::test]
+    async fn a_file_reached_directly_and_through_a_symlink_is_read_once(#[case] kind: Kind) {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kind.ext();
+        fixture(kind, dir.path(), &format!("d/a.{e}"), &[1]).await;
+        fixture(kind, dir.path(), &format!("d/b.{e}"), &[2]).await;
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("d/a.{e}")),
+            dir.path().join(format!("d/alias.{e}")),
+        )
+        .unwrap();
+        // A link to a directory with the same files, reached by `**`
+        std::fs::create_dir_all(dir.path().join("d/sub")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join(format!("d/b.{e}")),
+            dir.path().join(format!("d/sub/b-link.{e}")),
+        )
+        .unwrap();
+
+        let client = open(kind, &format!("d/*.{e}"), dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["1", "2"]));
+        let client = open(kind, &format!("d/**/*.{e}"), dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["1", "2"]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_literal_path_through_a_symlink_opens_what_the_system_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        // link -> other/sub, so `link/..` is `other`, not the directory holding `link`
+        write_text(&dir.path().join("x.csv"), "id\n1\n");
+        write_text(&dir.path().join("other/x.csv"), "id\n2\n");
+        std::fs::create_dir_all(dir.path().join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other/sub"), dir.path().join("link")).unwrap();
+
+        let client = open(Kind::Csv, "link/../x.csv", dir.path(), &[])
+            .await
+            .unwrap();
+        let tables = client.metadata_provider.get_tables(None).await.unwrap();
+        assert_eq!(ids(&client, &tables[0]).await, strings(&["2"]));
+    }
+
+    #[tokio::test]
+    async fn parquet_column_names_are_normalised_once_for_the_whole_table() {
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet_ids(&dir.path().join("d/a.parquet"), &[1], "ID").await;
+        write_parquet_ids(&dir.path().join("d/b.parquet"), &[2], "ID").await;
+        let client = open(Kind::Parquet, "d/*.parquet", dir.path(), &[])
+            .await
+            .unwrap();
+        // The unquoted lower-case name works
+        assert_eq!(ids(&client, "d").await, strings(&["1", "2"]));
+    }
+
+    fn gzip(content: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(content).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn plain_and_gzip_files_read_as_one_table() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("g/a.csv"), "id\n1\n");
+        std::fs::write(dir.path().join("g/b.csv.gz"), gzip(b"id\n2\n")).unwrap();
+        // Two gzip members in one file are both read
+        let mut members = gzip(b"id\n3\n");
+        members.extend(gzip(b"4\n"));
+        std::fs::write(dir.path().join("g/c.CSV.GZIP"), members).unwrap();
+
+        let client = open(Kind::Csv, "g/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "g").await, strings(&["1", "2", "3", "4"]));
+        assert_eq!(client.temp_files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gzip_wrapped_parquet_and_json_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write_parquet_ids(&dir.path().join("raw.parquet"), &[5, 6], "id").await;
+        let bytes = std::fs::read(dir.path().join("raw.parquet")).unwrap();
+        std::fs::create_dir_all(dir.path().join("p")).unwrap();
+        std::fs::write(dir.path().join("p/a.parquet.gz"), gzip(&bytes)).unwrap();
+        let client = open(Kind::Parquet, "p/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "p").await, strings(&["5", "6"]));
+
+        write_text(&dir.path().join("j/x.txt"), "ignored");
+        std::fs::write(
+            dir.path().join("j/a.json.gz"),
+            gzip(b"[{\"id\":1},{\"id\":2}]"),
+        )
+        .unwrap();
+        let client = open(Kind::Json, "j/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "j").await, strings(&["1", "2"]));
+    }
+
+    #[tokio::test]
+    async fn invalid_gzip_and_unsupported_compression_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("g/a.csv"), "id\n1\n");
+        write_text(&dir.path().join("g/b.csv.gz"), "this is not gzip");
+        let error = open(Kind::Csv, "g/*", dir.path(), &[])
+            .await
+            .err()
+            .expect("corrupt gzip")
+            .to_string();
+        assert!(error.contains("b.csv.gz"), "{error}");
+
+        write_text(&dir.path().join("z/a.csv"), "id\n1\n");
+        write_text(&dir.path().join("z/b.csv.zst"), "frame");
+        let error = open(Kind::Csv, "z/*", dir.path(), &[])
+            .await
+            .err()
+            .expect("zstd shard must not be skipped")
+            .to_string();
+        assert!(
+            error.contains(".zst") && error.contains("b.csv.zst"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_arrays_and_line_delimited_files_combine_with_optional_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(
+            &dir.path().join("j/a.json"),
+            "[{\"id\":1,\"tag\":\"x\"},{\"id\":2}]",
+        );
+        write_text(
+            &dir.path().join("j/b.jsonl"),
+            "{\"id\":3,\"extra\":true}\n{\"id\":4}\n",
+        );
+        write_text(&dir.path().join("j/c.json"), "{\n  \"id\": 5\n}\n");
+        write_text(&dir.path().join("j/d.json"), "{\"id\":6}\n");
+
+        let client = open(Kind::Json, "j/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(
+            ids(&client, "j").await,
+            strings(&["1", "2", "3", "4", "5", "6"])
+        );
+        let columns = client
+            .execute_query("SELECT * FROM j LIMIT 1")
+            .await
+            .unwrap();
+        for name in ["id", "tag", "extra"] {
+            assert!(
+                columns[0].iter().any(|c| c == name),
+                "{name} in {:?}",
+                columns[0]
+            );
+        }
+        // Duplicates across files are kept
+        write_text(&dir.path().join("k/a.jsonl"), "{\"id\":1}\n");
+        write_text(&dir.path().join("k/b.jsonl"), "{\"id\":1}\n");
+        let client = open(Kind::Json, "k/*", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "k").await, strings(&["1", "1"]));
+    }
+
+    #[tokio::test]
+    async fn malformed_json_and_conflicting_types_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("m/a.json"), "{ not json");
+        let error = open(Kind::Json, "m/*.json", dir.path(), &[])
+            .await
+            .err()
+            .expect("malformed json")
+            .to_string();
+        assert!(error.contains("a.json"), "{error}");
+
+        write_text(&dir.path().join("t/a.jsonl"), "{\"id\":1}\n");
+        write_text(&dir.path().join("t/b.jsonl"), "{\"id\":\"one\"}\n");
+        let error = open(Kind::Json, "t/*.jsonl", dir.path(), &[])
+            .await
+            .err()
+            .expect("conflicting types")
+            .to_string();
+        assert!(error.contains("incompatible"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn two_clients_with_the_same_basename_do_not_interfere() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("one/data.jsonl"), "{\"id\":1}\n");
+        write_text(&dir.path().join("two/data.jsonl"), "{\"id\":2}\n");
+        let first = open(Kind::Json, "one/data.jsonl", dir.path(), &[])
+            .await
+            .unwrap();
+        let second = open(Kind::Json, "two/data.jsonl", dir.path(), &[])
+            .await
+            .unwrap();
+        assert_eq!(ids(&first, "data").await, strings(&["1"]));
+        assert_eq!(ids(&second, "data").await, strings(&["2"]));
+    }
+
+    #[tokio::test]
+    async fn temporary_files_are_removed_with_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        write_text(&dir.path().join("t/a.json"), "[{\"id\":1}]");
+        std::fs::write(dir.path().join("t/b.csv.gz"), gzip(b"id\n1\n")).unwrap();
+        let client = open(Kind::Json, "t/a.json", dir.path(), &[]).await.unwrap();
+        let temps: Vec<PathBuf> = client
+            .temp_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect();
+        assert_eq!(temps.len(), 1);
+        assert!(temps[0].exists());
+        drop(client);
+        assert!(!temps[0].exists());
+        // The user's own files are untouched
+        assert!(dir.path().join("t/a.json").exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_directories_and_single_files_keep_working() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(Kind::Csv, dir.path(), "d/a.csv", &[1]).await;
+        fixture(Kind::Csv, dir.path(), "d/b.csv", &[2]).await;
+        write_text(&dir.path().join("d/notes.txt"), "ignored");
+        let client = open(Kind::Csv, "d", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "d").await, strings(&["1", "2"]));
+        assert_eq!(client.get_current_database(), "d");
+
+        // A single file with a name that is not one of the engine's suffixes
+        write_text(&dir.path().join("odd.data"), "id\n7\n");
+        let client = open(Kind::Csv, "odd.data", dir.path(), &[]).await.unwrap();
+        assert_eq!(ids(&client, "odd").await, strings(&["7"]));
+        assert_eq!(client.get_current_database(), "odd");
+    }
+
+    #[tokio::test]
+    async fn symlinked_files_are_named_after_the_link() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            write_text(&dir.path().join("real_name.csv"), "id\n1\n");
+            std::os::unix::fs::symlink(
+                dir.path().join("real_name.csv"),
+                dir.path().join("alias.csv"),
+            )
+            .unwrap();
+            let client = open(Kind::Csv, "alias.csv", dir.path(), &[]).await.unwrap();
+            assert_eq!(client.get_current_database(), "alias");
+            assert_eq!(ids(&client, "alias").await, strings(&["1"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = open(Kind::Csv, "missing.csv", dir.path(), &[])
+            .await
+            .err()
+            .expect("missing file")
+            .to_string();
+        assert!(error.contains("File not found"), "{error}");
     }
 }

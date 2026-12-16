@@ -6,8 +6,9 @@
 use super::{Failure, Outcome, Output, QueryTab, RunKind, Running};
 use crate::app::App;
 use crate::tabs::TabKind;
+use dbcrust_gui_core::calls::{self, Expanded, Refused};
 use dbcrust_gui_core::history::{HistoryEntry, HistoryOutcome};
-use dbcrust_gui_core::{ConnectionId, GuiError, RequestId, TabId};
+use dbcrust_gui_core::{ConnectionId, DatabaseType, GuiError, RequestId, TabId};
 use rune::Tx;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +20,7 @@ pub fn run_current(s: &mut App, tab: TabId, tx: &mut Tx) {
         return;
     }
     let Some(q) = s.query(tab) else { return };
-    let config = super::split_config(s, q);
-    let index = q.index(config);
+    let index = super::index_of(s, q);
     let sel = q.selection();
     let statements: Vec<String> = if !sel.is_empty() && index.count_in(sel.clone()) > 1 {
         index.all(sel).into_iter().map(|e| e.sql).collect()
@@ -36,8 +36,7 @@ pub fn run_all(s: &mut App, tab: TabId, tx: &mut Tx) {
         return;
     }
     let Some(q) = s.query(tab) else { return };
-    let config = super::split_config(s, q);
-    let index = q.index(config);
+    let index = super::index_of(s, q);
     let statements: Vec<String> = index
         .all(q.selection())
         .into_iter()
@@ -67,8 +66,7 @@ pub fn explain(s: &mut App, tab: TabId, analyze: bool, tx: &mut Tx) {
         );
         return;
     }
-    let config = super::split_config(s, q);
-    let index = q.index(config);
+    let index = super::index_of(s, q);
     let sel = q.selection();
     if !sel.is_empty() && index.count_in(sel.clone()) > 1 {
         s.notices.warning(
@@ -81,14 +79,7 @@ pub fn explain(s: &mut App, tab: TabId, analyze: bool, tx: &mut Tx) {
         s.notices.info("Write a statement to explain", None);
         return;
     };
-    // Already an EXPLAIN: run it as written.
-    let leading = dbcrust_gui_core::completion::leading_keyword(&exec.sql);
-    let kind = if leading.as_deref() == Some("EXPLAIN") {
-        RunKind::Statements
-    } else {
-        RunKind::Explain { analyze }
-    };
-    start(s, tab, vec![exec.sql], kind, tx);
+    start(s, tab, vec![exec.sql], RunKind::Explain { analyze }, tx);
 }
 
 /// On the Connections page ⌘↵ connects and ⌘E edits: not query commands.
@@ -105,6 +96,59 @@ fn forward_to_page(s: &mut App, tab: TabId, tx: &mut Tx, explain: bool) -> bool 
         Some(TabKind::Query(_)) => false,
         _ => true,
     }
+}
+
+/// One statement to send, and the saved query it was filled in from.
+struct Planned {
+    sql: String,
+    saved: Option<String>,
+}
+
+/// What the editor's statements send: a call of a saved query is replaced by
+/// its text filled in, so the read-only guard, the history and the results
+/// all see the SQL that runs. One call that cannot run refuses the whole
+/// batch, before anything is sent.
+fn expand(s: &App, q: &QueryTab, statements: Vec<String>) -> Result<Vec<Planned>, Failure> {
+    let callable = super::callable(s, q);
+    // Without saved queries nothing is a call: the SQL goes as written, not
+    // lexed or parsed once more here.
+    if callable.is_empty() {
+        return Ok(statements
+            .into_iter()
+            .map(|sql| Planned { sql, saved: None })
+            .collect());
+    }
+    let config = super::split_config(s, q);
+    // No connection cannot happen here; an engine we cannot name is judged
+    // by the strictest classifier.
+    let db_type = super::db_type(s, q).unwrap_or(DatabaseType::PostgreSQL);
+    let mut plans = Vec::new();
+    for text in statements {
+        match calls::expand_statement(&text, config, &callable, &db_type) {
+            Ok(Expanded::Sql) => plans.push(Planned {
+                sql: text,
+                saved: None,
+            }),
+            Ok(Expanded::Calls(steps)) => plans.extend(steps.into_iter().map(|step| Planned {
+                sql: step.sql,
+                saved: Some(step.name),
+            })),
+            Err(refused) => {
+                let message = match refused {
+                    Refused::Arguments { message, sql } => format!("{message}\n\n{sql}"),
+                    Refused::NotAlone { name } => {
+                        dbcrust_gui_core::dbcrust_core::named_query::glued_call_message(&name)
+                    }
+                };
+                return Err(Failure {
+                    error: GuiError::SavedQuery(message),
+                    sql: text,
+                    saved: None,
+                });
+            }
+        }
+    }
+    Ok(plans)
 }
 
 fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &mut Tx) {
@@ -128,6 +172,41 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
             .info("Nothing to run", Some("Write a statement first.".into()));
         return;
     }
+    let plans = match expand(s, q, statements) {
+        Ok(plans) => plans,
+        Err(failure) => {
+            let ran = (q.text().to_string(), Some(conn));
+            if let Some(q) = s.query_mut(tab) {
+                q.completion.close();
+                fail(q, failure, ran);
+            }
+            return;
+        }
+    };
+    // A saved query that is only comments, or `$*` with nothing to put in
+    // it, stands for no statement: nothing runs and nothing is cleared.
+    if plans.is_empty() {
+        s.notices.info(
+            "Nothing to run",
+            Some("The saved query holds no statement (only comments or blank text).".into()),
+        );
+        return;
+    }
+    let mut kind = kind;
+    if matches!(kind, RunKind::Explain { .. }) {
+        if plans.len() > 1 {
+            s.notices.warning(
+                "Can't explain several statements",
+                "This saved query runs several statements: explain one of them by writing it out.",
+            );
+            return;
+        }
+        // Already an EXPLAIN: run it as written.
+        let leading = dbcrust_gui_core::completion::leading_keyword(&plans[0].sql);
+        if leading.as_deref() == Some("EXPLAIN") {
+            kind = RunKind::Statements;
+        }
+    }
     let Some(live) = s.conn(conn) else { return };
     let Some(handle) = live.handle.clone() else {
         s.notices.info(
@@ -138,7 +217,7 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
     };
     let label = live.summary.label.clone();
     let text = q.text().to_string();
-    let requests: Vec<RequestId> = statements.iter().map(|_| RequestId::next()).collect();
+    let requests: Vec<RequestId> = plans.iter().map(|_| RequestId::next()).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let Some(q) = s.query_mut(tab) else { return };
     q.generation += 1;
@@ -150,7 +229,7 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
         started: Instant::now(),
         requests: requests.clone(),
         done: 0,
-        total: statements.len(),
+        total: plans.len(),
         cancel_requested: false,
         stop: stop.clone(),
         conn,
@@ -158,7 +237,8 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
 
     match kind {
         RunKind::Explain { analyze } => {
-            let sql = statements[0].clone();
+            let sql = plans[0].sql.clone();
+            let saved = plans[0].saved.clone();
             let request = requests[0];
             s.tasks.spawn(
                 handle.explain(request, sql.clone(), analyze),
@@ -182,6 +262,7 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                             let failure = Failure {
                                 error,
                                 sql: sql.clone(),
+                                saved,
                             };
                             fail(q, failure, (text, Some(conn)));
                         }
@@ -203,11 +284,14 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                 let mut outcomes = Vec::new();
                 let mut failure = None;
                 let mut history = Vec::new();
-                for (i, (sql, request)) in statements.into_iter().zip(requests).enumerate() {
+                for (i, (Planned { sql, saved }, request)) in
+                    plans.into_iter().zip(requests).enumerate()
+                {
                     if stop.load(Ordering::SeqCst) {
                         failure = Some(Failure {
                             error: GuiError::Cancelled { abandoned: false },
                             sql,
+                            saved,
                         });
                         break;
                     }
@@ -255,7 +339,7 @@ fn start(s: &mut App, tab: TabId, statements: Vec<String>, kind: RunKind, _tx: &
                                 None,
                                 outcome,
                             ));
-                            failure = Some(Failure { error, sql });
+                            failure = Some(Failure { error, sql, saved });
                             break;
                         }
                     }
@@ -376,7 +460,7 @@ pub fn target(s: &App, q: &QueryTab) -> RunTarget {
     use dbcrust_gui_core::statements::TargetKind;
     let config = super::split_config(s, q);
     let unsplit = config.unsplit;
-    let index = q.index(config);
+    let index = super::index_of(s, q);
     let sel = q.selection();
     let blank = q.text().trim().is_empty();
     let Some((range, kind)) = index.target(sel.clone()) else {
@@ -415,6 +499,20 @@ pub fn target(s: &App, q: &QueryTab) -> RunTarget {
         }
         TargetKind::Statement { .. } => ("Run", None),
         TargetKind::Document => ("Run query", None),
+    };
+    // The statement about to run is a call of a saved query: say so.
+    let callable = super::callable(s, q);
+    let known = |name: &str| callable.iter().any(|c| c.name == name);
+    let body = q.text().get(range).unwrap_or("");
+    let is_call = dbcrust_gui_core::dbcrust_core::named_query::parse_call_block(
+        dbcrust_gui_core::statements::strip_leading_comments(body).trim(),
+        &known,
+    )
+    .is_some();
+    let detail = match (detail, is_call) {
+        (Some(d), true) => Some(format!("{d} · saved query")),
+        (None, true) => Some("saved query".to_string()),
+        (d, false) => d,
     };
     RunTarget {
         label,

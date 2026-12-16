@@ -18,7 +18,7 @@ use rune::{Env, Runtime};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn runtime() -> Runtime<App> {
+pub(crate) fn runtime() -> Runtime<App> {
     let mut rt = Runtime::new(
         App::demo(),
         crate::shell::view,
@@ -35,7 +35,7 @@ fn runtime() -> Runtime<App> {
 }
 
 /// Step frames until `done` holds (background work is real: give it time).
-fn wait(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+pub(crate) fn wait(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done(&rt.state) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -45,7 +45,7 @@ fn wait(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
     rt.frame(1.0 / 60.0);
 }
 
-fn sqlite_url(dir: &tempfile::TempDir) -> String {
+pub(crate) fn sqlite_url(dir: &tempfile::TempDir) -> String {
     let path = dir.path().join("shop.db");
     std::fs::File::create(&path).expect("create the database file");
     format!("sqlite://{}", path.display())
@@ -61,7 +61,7 @@ fn state_file() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn connect(rt: &mut Runtime<App>, url: String) -> TabId {
+pub(crate) fn connect(rt: &mut Runtime<App>, url: String) -> TabId {
     rt.update(move |s, _| crate::conns::connect(s, ConnectRequest::url(url), "shop.db".into()));
     wait(rt, "the connection", |s| {
         s.conns.len() == 1 && s.conns[0].tables().is_some()
@@ -69,7 +69,7 @@ fn connect(rt: &mut Runtime<App>, url: String) -> TabId {
     rt.state.active_tab
 }
 
-fn run_all(rt: &mut Runtime<App>, tab: TabId, sql: &str) {
+pub(crate) fn run_all(rt: &mut Runtime<App>, tab: TabId, sql: &str) {
     let sql = sql.to_string();
     rt.update(move |s, tx| {
         s.query_mut(tab).expect("a query tab").set_text(sql);
@@ -515,6 +515,7 @@ fn a_docker_session_finds_its_open_connection() {
             label: "pg".into(),
             session_name: None,
             read_only: false,
+            query_scope: None,
         };
         crate::conns::register(s, None, summary, Some(identity), None);
         crate::tabs::show_home(s);
@@ -1909,6 +1910,7 @@ fn docker_connection(rt: &mut Runtime<App>, pin: &str) -> dbcrust_gui_core::Conn
             label: "pg".into(),
             session_name: None,
             read_only: false,
+            query_scope: None,
         };
         crate::conns::register(s, None, summary, Some(identity), None);
     });
@@ -2170,6 +2172,7 @@ fn vault_connection(rt: &mut Runtime<App>, server: Option<&str>) -> dbcrust_gui_
             label: "app".into(),
             session_name: None,
             read_only: false,
+            query_scope: None,
         };
         crate::conns::register(s, None, summary, Some(identity), None);
     });

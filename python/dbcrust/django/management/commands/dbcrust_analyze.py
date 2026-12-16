@@ -5,23 +5,49 @@ This command allows you to see complete analysis results without truncation.
 """
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
-import logging
+
+
+class _AmbiguousModel:
+    """Stands in for a class name that two installed apps both define."""
+
+    def __init__(self, name, labels):
+        self._name = name
+        self._labels = labels
+
+    def _refuse(self):
+        raise CommandError(
+            f"'{self._name}' is ambiguous: it is defined by {', '.join(self._labels)}. "
+            f"Use get_model('{self._labels[0]}') (app_label.ModelName)."
+        )
+
+    def __getattr__(self, attribute):
+        self._refuse()
+
+    def __call__(self, *args, **kwargs):
+        self._refuse()
 
 
 class Command(BaseCommand):
-    help = 'Run DBCrust performance analysis on a code block'
+    help = (
+        'Run DBCrust performance analysis on a query. --query and --model-query '
+        'really EXECUTE what they are given (writes included, nothing is rolled '
+        'back): point them at a development database. Failures exit non-zero.'
+    )
 
     def add_arguments(self, parser):
         parser.add_argument(
             '--query',
             type=str,
-            help='Raw SQL query to analyze'
+            help='Raw SQL statement to run and analyze (it is executed, writes included)'
         )
         parser.add_argument(
             '--model-query',
             type=str,
-            help='Django ORM query code to analyze (e.g., "User.objects.all()")'
+            help=(
+                'Django ORM expression to run and analyze (e.g., "User.objects.all()"); '
+                'it is evaluated as Python and executed. Models are available by class '
+                'name; when two apps define the same name use get_model("app.Name")'
+            )
         )
         parser.add_argument(
             '--code-file',
@@ -31,7 +57,7 @@ class Command(BaseCommand):
         parser.add_argument(
             '--all-issues',
             action='store_true',
-            help='Show all detected issues without limit'
+            help='Show every detected issue instead of the first 10'
         )
         parser.add_argument(
             '--verbose',
@@ -48,34 +74,116 @@ class Command(BaseCommand):
         self.stdout.write('🔍 DBCrust Performance Analysis')
         self.stdout.write('=' * 50)
 
-        if options['model_query']:
+        if options['query']:
+            self._analyze_raw_query(options['query'], options)
+        elif options['model_query']:
             self._analyze_model_query(options['model_query'], options)
         elif options['code_file']:
             self._analyze_code_file(options['code_file'], options)
         else:
             self._show_usage_examples()
 
+    @staticmethod
+    def _model_namespace():
+        """Names an ORM expression can use: every installed model by its class
+        name, and the usual query helpers (``Q``, ``F``, ``Count``, ...)."""
+        from django.apps import apps
+        from django.db import models
+
+        namespace = {
+            name: getattr(models, name)
+            for name in (
+                'Q', 'F', 'Count', 'Sum', 'Avg', 'Max', 'Min', 'Prefetch', 'Value',
+                'Case', 'When', 'Exists', 'OuterRef', 'Subquery',
+            )
+            if hasattr(models, name)
+        }
+        namespace['get_model'] = apps.get_model
+        by_name = {}
+        for model in apps.get_models():
+            by_name.setdefault(model.__name__, []).append(model)
+        for name, models_with_name in by_name.items():
+            if len(models_with_name) == 1:
+                namespace[name] = models_with_name[0]
+            else:
+                # Never let the first one win silently
+                labels = sorted(m._meta.label for m in models_with_name)
+                namespace[name] = _AmbiguousModel(name, labels)
+        return namespace
+
     def _analyze_model_query(self, query_code, options):
-        """Analyze a Django ORM query string."""
+        """Analyze a Django ORM expression such as ``User.objects.all()``."""
         self.stdout.write(f'\n📊 Analyzing query: {query_code}')
         self.stdout.write('-' * 30)
 
         try:
+            from django.db.models import QuerySet
+
             from dbcrust.django import analyzer
 
+            from django.db.models.query import RawQuerySet
+
+            # One namespace as globals: names stay visible inside
+            # comprehensions, generator expressions and lambdas
+            namespace = self._model_namespace()
+            namespace['__builtins__'] = __builtins__
+            failure = None
             with analyzer.analyze() as analysis:
-                # Execute the query code safely
                 try:
-                    exec(f"result = {query_code}")
+                    value = eval(query_code, namespace)
+                    if isinstance(value, (QuerySet, RawQuerySet)):
+                        # Querysets are lazy: nothing runs until they are read
+                        list(value)
+                except CommandError:
+                    raise
                 except Exception as e:
-                    self.stdout.write(f'❌ Query execution failed: {e}')
-                    return
+                    failure = e
+
+            if failure is not None:
+                raise CommandError(
+                    f'Query execution failed: {type(failure).__name__}: {failure}'
+                ) from failure
 
             results = analysis.get_results()
             self._display_results(results, options)
 
+        except CommandError:
+            raise
         except Exception as e:
-            self.stdout.write(f'❌ Analysis failed: {e}')
+            raise CommandError(f'Analysis failed: {e}') from e
+
+    def _analyze_raw_query(self, sql, options):
+        """Analyze one raw SQL statement run through Django's connection."""
+        self.stdout.write(f'\n📊 Analyzing SQL: {sql}')
+        self.stdout.write('-' * 30)
+
+        try:
+            from django.db import connection
+
+            from dbcrust.django import analyzer
+
+            failure = None
+            with analyzer.analyze() as analysis:
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute(sql)
+                        if cursor.description:
+                            cursor.fetchall()
+                except Exception as e:
+                    failure = e
+
+            if failure is not None:
+                raise CommandError(
+                    f'Query execution failed: {type(failure).__name__}: {failure}'
+                ) from failure
+
+            results = analysis.get_results()
+            self._display_results(results, options)
+
+        except CommandError:
+            raise
+        except Exception as e:
+            raise CommandError(f'Analysis failed: {e}') from e
 
     def _analyze_code_file(self, file_path, options):
         """Analyze a Python file for Django ORM patterns."""
@@ -85,6 +193,19 @@ class Command(BaseCommand):
         try:
             from dbcrust.django.code_analyzer import DjangoCodeAnalyzer
 
+            # The analyzer answers "no issues" for a file it cannot read or
+            # parse; that is a failure here, not a clean bill of health
+            import ast
+            from pathlib import Path
+
+            path = Path(file_path)
+            if not path.is_file():
+                raise CommandError(f'No such file: {file_path}')
+            try:
+                ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+            except (SyntaxError, UnicodeDecodeError, OSError) as e:
+                raise CommandError(f'Cannot analyze {file_path}: {e}') from e
+
             code_analyzer = DjangoCodeAnalyzer('.')
             issues = code_analyzer.analyze_file(file_path)
 
@@ -93,16 +214,25 @@ class Command(BaseCommand):
                 return
 
             self.stdout.write(f'🔍 Found {len(issues)} potential issues:')
-            for i, issue in enumerate(issues, 1):
+            max_issues = len(issues) if options['all_issues'] else 10
+            for i, issue in enumerate(issues[:max_issues], 1):
                 self.stdout.write(f'\n{i}. {issue.issue_type}')
                 self.stdout.write(f'   Line {issue.line_number}: {issue.description}')
                 if options['verbose'] and hasattr(issue, 'recommendation'):
                     self.stdout.write(f'   💡 {issue.recommendation}')
 
-        except ImportError:
-            self.stdout.write('❌ Code analysis not available (requires ENABLE_CODE_ANALYSIS=True)')
+            remaining = len(issues) - max_issues
+            if remaining > 0:
+                self.stdout.write(f'\n... and {remaining} more issues (use --all-issues to see all)')
+
+        except CommandError:
+            raise
+        except ImportError as e:
+            raise CommandError(
+                'Code analysis not available (requires ENABLE_CODE_ANALYSIS=True)'
+            ) from e
         except Exception as e:
-            self.stdout.write(f'❌ File analysis failed: {e}')
+            raise CommandError(f'File analysis failed: {e}') from e
 
     def _display_results(self, results, options):
         """Display analysis results."""
@@ -188,6 +318,8 @@ class Command(BaseCommand):
         examples = [
             ('Analyze a simple query:',
              'python manage.py dbcrust_analyze --model-query "User.objects.all()"'),
+            ('Analyze a raw SQL statement:',
+             'python manage.py dbcrust_analyze --query "SELECT * FROM auth_user"'),
             ('Analyze with joins:',
              'python manage.py dbcrust_analyze --model-query "Book.objects.select_related(\'author\')"'),
             ('Show all issues:',

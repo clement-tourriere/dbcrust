@@ -19,6 +19,7 @@ pub mod inspector;
 pub mod lifecycle;
 pub mod menubar;
 pub mod menus;
+pub mod motion;
 pub mod notices;
 pub mod palette;
 pub mod prefs;
@@ -32,6 +33,16 @@ pub mod tray;
 pub mod widgets;
 pub mod writes;
 
+#[cfg(test)]
+mod editor_tests;
+#[cfg(test)]
+mod motion_tests;
+#[cfg(test)]
+mod saved_review_tests;
+#[cfg(test)]
+mod saved_tests;
+#[cfg(test)]
+mod test_util;
 #[cfg(test)]
 mod tests;
 

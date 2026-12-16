@@ -489,7 +489,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "metadata_timeout_seconds",
         label: "Metadata timeout (seconds)",
-        help: "Timeout for metadata/autocomplete queries (default: 10)",
+        help: "Time limit for each schema lookup made by autocomplete (default: 10); \\d, \\dt, the schema browser and the desktop app wait at least 60 seconds. Applies to the next connection",
         kind: FieldKind::UInt {
             min: 1,
             max: 86_400,
@@ -519,7 +519,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "vault_cache_renewal_threshold",
         label: "Vault renewal threshold",
-        help: "Renew credentials when this fraction of TTL remains (default: 0.25)",
+        help: "Fetch fresh credentials at the next connection once less than this fraction of a renewable lease remains (default: 0.25)",
         kind: FieldKind::Float { min: 0.0, max: 1.0 },
         section: ConfigSection::Vault,
         sensitive: false,
@@ -532,7 +532,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "vault_cache_min_ttl_seconds",
         label: "Vault minimum TTL (seconds)",
-        help: "Don't cache credentials with TTL below this (default: 300)",
+        help: "Don't cache or reuse a lease with fewer seconds left than this (default: 300)",
         kind: FieldKind::UInt {
             min: 0,
             max: 31_536_000,
@@ -1257,6 +1257,37 @@ pub fn get_value(config: &Config, key: Option<&str>) -> Result<String, String> {
             None => Err(unknown_key_message(k)),
         },
     }
+}
+
+/// What `\config show` / `\config get [key]` list, as rows (`key`, `value`,
+/// header first) for `-o json|jsonl|csv`: the same keys and masking as
+/// [`get_value`] / [`render_summary`], one row per setting.
+pub fn listing_rows(config: &Config, key: Option<&str>) -> Result<Vec<Vec<String>>, String> {
+    let header = vec!["key".to_string(), "value".to_string()];
+    let mut rows = vec![header];
+    let tunnel_rows = |rows: &mut Vec<Vec<String>>| {
+        for (pattern, target) in sorted_tunnel_patterns(config) {
+            rows.push(vec![
+                format!("ssh_tunnel_patterns.\"{pattern}\""),
+                sanitize_ssh_tunnel_string(&target),
+            ]);
+        }
+    };
+    match key {
+        None => {
+            for spec in SCHEMA {
+                rows.push(vec![spec.path.to_string(), masked_value(spec, config)]);
+            }
+            tunnel_rows(&mut rows);
+        }
+        Some("ssh_tunnel_patterns") => tunnel_rows(&mut rows),
+        Some(k) => match find_spec(k) {
+            // Explicit single-key get shows the real value, even for sensitive fields.
+            Some(spec) => rows.push(vec![spec.path.to_string(), (spec.get)(config)]),
+            None => return Err(unknown_key_message(k)),
+        },
+    }
+    Ok(rows)
 }
 
 /// Schema-driven read-only summary (`\config show`, non-TTY fallback).

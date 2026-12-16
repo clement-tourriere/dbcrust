@@ -58,6 +58,34 @@ fn prompt_blocked_error(what: &str, hint: &str) -> CliError {
     ))
 }
 
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '@' | ':')
+}
+
+/// Whether `msg[at..]` ends a token: the next character is not part of a
+/// hostname, path or identifier. A `.` or `:` only closes it when whitespace
+/// or the end follows (`NOAUTH.`), so `noauth.example.com` does not match.
+fn token_ends_at(msg: &str, at: usize) -> bool {
+    let mut rest = msg[at..].chars();
+    match rest.next() {
+        None => true,
+        Some('.' | ':') => rest.next().is_none_or(char::is_whitespace),
+        Some(c) => !is_token_char(c),
+    }
+}
+
+/// Whether `token` occurs in `msg` as a whole token (not inside a hostname,
+/// path or longer word).
+fn contains_token(msg: &str, token: &str) -> bool {
+    msg.match_indices(token).any(|(at, _)| {
+        let before_ok = msg[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_token_char(c));
+        before_ok && token_ends_at(msg, at + token.len())
+    })
+}
+
 /// Per-run overrides from CLI flags, distinct from the persisted Config.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOverrides {
@@ -74,6 +102,10 @@ pub struct RunOverrides {
     pub one_shot: bool,
 }
 
+/// Exit code of a one-shot run whose statement ran past `--timeout`: the one
+/// `timeout(1)` and `dbcrust-agent` use.
+const EXIT_TIMEOUT: i32 = 124;
+
 /// Outcome of one pure-SQL batch in one-shot mode.
 #[derive(Debug, PartialEq, Eq)]
 enum SqlBatchOutcome {
@@ -82,6 +114,9 @@ enum SqlBatchOutcome {
     Failed,
     /// A statement was blocked by `--read-only` (exit code 4).
     ReadOnlyViolation,
+    /// A statement ran past `--timeout` (exit code 124, error code `timeout`);
+    /// the rest of the batch was skipped.
+    Timeout,
     /// User-initiated stop (column-selection abort) — not an error.
     Aborted,
 }
@@ -106,6 +141,10 @@ pub struct CliCore {
     /// (see `build_schema_context`'s `cacheable` flag). Invalidated on DB switch.
     #[cfg(feature = "ai")]
     pub ai_schema_cache: Option<(String, String)>,
+    /// Test hook: when set, one-shot stdout/stderr lines are collected here
+    /// instead of printed, so tests can check the exact bytes a script emits.
+    #[cfg(test)]
+    captured: std::sync::Mutex<Option<CapturedOutput>>,
 }
 
 #[derive(Debug)]
@@ -237,65 +276,19 @@ impl Default for CliCore {
             agentic_conversation: crate::ai::conversation::AiConversation::new(ai_history_len),
             #[cfg(feature = "ai")]
             ai_schema_cache: None,
+            #[cfg(test)]
+            captured: std::sync::Mutex::new(None),
         }
     }
 }
 
-/// SQL keywords that should never be intercepted as named query invocations.
-const SQL_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "CREATE",
-    "ALTER",
-    "DROP",
-    "EXPLAIN",
-    "WITH",
-    "SHOW",
-    "SET",
-    "BEGIN",
-    "COMMIT",
-    "ROLLBACK",
-    "GRANT",
-    "REVOKE",
-    "TRUNCATE",
-    "COPY",
-    "VACUUM",
-    "ANALYZE",
-    "DO",
-    "CALL",
-    "EXECUTE",
-    "PREPARE",
-    "DEALLOCATE",
-    "DECLARE",
-    "FETCH",
-    "CLOSE",
-    "LISTEN",
-    "NOTIFY",
-    "UNLISTEN",
-    "LOAD",
-    "REINDEX",
-    "CLUSTER",
-    "COMMENT",
-    "LOCK",
-    "RESET",
-    "DISCARD",
-    "REFRESH",
-    "IMPORT",
-    "EXPORT",
-    "MERGE",
-    "REPLACE",
-    "UPSERT",
-    "DESCRIBE",
-    "USE",
-    "KILL",
-    "PRAGMA",
-    "ATTACH",
-    "DETACH",
-    "VALUES",
-    "TABLE",
-];
+/// What a test run of the one-shot paths wrote, line by line.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedOutput {
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
+}
 
 /// Expand a leading `~` or `~user` to the matching home directory.
 ///
@@ -343,30 +336,37 @@ fn resolve_named_query(
     db_type: Option<&DatabaseType>,
     session_id: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
-    let first_word = input.split_whitespace().next()?;
+    let (name, args) = dbcrust_core::named_query::parse_call(input)?;
+    config
+        .get_available_named_query(name, db_type, session_id)
+        .map(|_| (name.to_string(), args))
+}
 
-    // Reject SQL keywords to avoid false positives
-    if SQL_KEYWORDS
-        .iter()
-        .any(|kw| kw.eq_ignore_ascii_case(first_word))
+/// The saved query a statement of an interactive buffer would be glued to, if
+/// any: see [`dbcrust_core::named_query::glued_call`], which judges each
+/// statement as it is about to be sent. `None` at once when no saved query is
+/// available here. An unknown engine is judged as PostgreSQL (default-deny).
+fn glued_saved_call(
+    statements: &[String],
+    config: &DbCrustConfig,
+    db_type: Option<&DatabaseType>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    if config
+        .list_available_named_queries(db_type, session_id)
+        .is_empty()
     {
         return None;
     }
-
-    // Check if first word matches a named query
-    if config
-        .get_available_named_query(first_word, db_type, session_id)
-        .is_some()
-    {
-        let args: Vec<String> = input
-            .split_whitespace()
-            .skip(1)
-            .map(|s| s.to_string())
-            .collect();
-        return Some((first_word.to_string(), args));
-    }
-
-    None
+    let known = |name: &str| {
+        config
+            .get_available_named_query(name, db_type, session_id)
+            .is_some()
+    };
+    let engine = db_type.cloned().unwrap_or(DatabaseType::PostgreSQL);
+    statements
+        .iter()
+        .find_map(|statement| dbcrust_core::named_query::glued_call(statement, &engine, &known))
 }
 
 impl CliCore {
@@ -386,13 +386,69 @@ impl CliCore {
     /// (`{"error":{"code":…,"message":…}}`) when the output format is
     /// json/jsonl, plain text otherwise.
     fn emit_one_shot_error(&self, code: &str, message: &str) {
+        self.emit_stderr(&self.one_shot_error_text(code, message));
+    }
+
+    /// One line (or block) on standard output, the way a result is printed.
+    fn emit_stdout(&self, text: &str) {
+        #[cfg(test)]
+        if let Some(captured) = self.captured.lock().unwrap().as_mut() {
+            captured.stdout.push(text.to_string());
+            return;
+        }
+        println!("{text}");
+    }
+
+    /// Informational text (a status sentence, a listing nobody can parse as
+    /// rows): standard output normally, standard error under `-o json|jsonl`
+    /// so stdout holds nothing but JSON there.
+    fn emit_info(&self, text: &str) {
+        match self.run_overrides.format {
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
+                self.emit_stderr(text)
+            }
+            _ => self.emit_stdout(text),
+        }
+    }
+
+    /// What a one-shot backslash command printed: data goes to standard
+    /// output, anything else (a status sentence) through [`Self::emit_info`].
+    /// Nothing at all is not a blank line under `-o json|jsonl`.
+    fn emit_command_output(&self, output: &str, is_data: bool) {
+        if output.is_empty()
+            && matches!(
+                self.run_overrides.format,
+                crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl
+            )
+        {
+            return;
+        }
+        if is_data {
+            self.emit_stdout(output);
+        } else {
+            self.emit_info(output);
+        }
+    }
+
+    /// One line (or block) on standard error.
+    fn emit_stderr(&self, text: &str) {
+        #[cfg(test)]
+        if let Some(captured) = self.captured.lock().unwrap().as_mut() {
+            captured.stderr.push(text.to_string());
+            return;
+        }
+        eprintln!("{text}");
+    }
+
+    /// What [`Self::emit_one_shot_error`] prints: a `{"error": …}` object under
+    /// `-o json|jsonl`, the plain (redacted) message otherwise.
+    fn one_shot_error_text(&self, code: &str, message: &str) -> String {
         let message = &redact_text(message);
         match self.run_overrides.format {
             crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl => {
-                let error = serde_json::json!({"error": {"code": code, "message": message}});
-                eprintln!("{error}");
+                serde_json::json!({"error": {"code": code, "message": message}}).to_string()
             }
-            _ => eprintln!("{message}"),
+            _ => message.to_string(),
         }
     }
 
@@ -516,9 +572,15 @@ impl CliCore {
             && args.file.is_empty()
             && cli_core.can_handle_commands_without_connection(&args.command)
         {
-            cli_core
-                .handle_command_mode_standalone(&args.command)
-                .await?;
+            if let Err(e) = cli_core.handle_command_mode_standalone(&args.command).await {
+                // One-shot: the documented error object under -o json|jsonl
+                // and a non-zero exit, like every other failing command
+                if cli_core.run_overrides.one_shot {
+                    cli_core.emit_one_shot_error("command_error", &e.to_string());
+                    return Ok(1);
+                }
+                return Err(e);
+            }
             return Ok(0);
         }
 
@@ -543,6 +605,7 @@ impl CliCore {
             // Handle -c/-f sources if provided (execute and exit)
             if !args.one_shot_sources().is_empty() {
                 let exit_code = cli_core.handle_command_mode(&args).await?;
+                cli_core.finish_one_shot().await;
                 return Ok(exit_code);
             }
 
@@ -552,6 +615,7 @@ impl CliCore {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut script)
                     .map_err(|e| CliError::CommandError(format!("Failed to read stdin: {e}")))?;
                 let exit_code = cli_core.run_sql_script(&script).await?;
+                cli_core.finish_one_shot().await;
                 return Ok(exit_code);
             }
 
@@ -560,9 +624,13 @@ impl CliCore {
         } else {
             // No connection URL provided
             if !args.one_shot_sources().is_empty() {
-                return Err(CliError::ArgumentError(
-                    "Database connection required for SQL commands. Use backslash commands like \\h for help without connection.".to_string()
-                ));
+                let message = "Database connection required for SQL commands. Use backslash commands like \\h for help without connection.";
+                // One-shot: the documented usage error (JSON under -o json|jsonl)
+                if cli_core.run_overrides.one_shot {
+                    cli_core.emit_one_shot_error("usage_error", message);
+                    return Ok(2);
+                }
+                return Err(CliError::ArgumentError(message.to_string()));
             }
 
             // No URL and nothing to execute: print help instead of opening an
@@ -616,25 +684,27 @@ impl CliCore {
 
             match command_trimmed {
                 "\\h" | "\\help" | "\\?" => {
-                    println!("{}", Self::get_categorized_help());
+                    self.emit_info(&Self::get_categorized_help());
                 }
                 "\\s" => {
                     // List saved sessions
                     let sessions = self.config.list_sessions();
                     if sessions.is_empty() {
-                        println!("No saved sessions found. Use \\ss <name> to save a session.");
+                        self.emit_info(
+                            "No saved sessions found. Use \\ss <name> to save a session.",
+                        );
                     } else {
-                        println!("Saved sessions:");
+                        let mut lines = vec!["Saved sessions:".to_string()];
                         for (name, session) in sessions {
                             let db_type = session.database_type.display_name();
                             if session.database_type.is_file_based() {
                                 if let Some(ref file_path) = session.file_path {
-                                    println!("  {name} - {file_path} ({db_type})");
+                                    lines.push(format!("  {name} - {file_path} ({db_type})"));
                                 } else {
-                                    println!("  {name} - SQLite (no path)");
+                                    lines.push(format!("  {name} - SQLite (no path)"));
                                 }
                             } else {
-                                println!(
+                                lines.push(format!(
                                     "  {} - {}@{}:{}/{} ({})",
                                     name,
                                     session.user,
@@ -642,29 +712,31 @@ impl CliCore {
                                     session.port,
                                     session.dbname,
                                     db_type
-                                );
+                                ));
                             }
                         }
+                        self.emit_info(&lines.join("\n"));
                     }
                 }
                 "\\r" => {
                     // List recent connections
                     let recent = self.config.get_recent_connections();
                     if recent.is_empty() {
-                        println!("No recent connections found.");
+                        self.emit_info("No recent connections found.");
                     } else {
-                        println!("Recent connections:");
+                        let mut lines = vec!["Recent connections:".to_string()];
                         for (i, conn) in recent.iter().take(10).enumerate() {
                             let status = if conn.success { "✅" } else { "❌" };
                             let timestamp = conn.timestamp.format("%Y-%m-%d %H:%M");
-                            println!(
+                            lines.push(format!(
                                 "  {} {} {} - {}",
                                 i + 1,
                                 status,
                                 conn.display_name,
                                 timestamp
-                            );
+                            ));
                         }
+                        self.emit_info(&lines.join("\n"));
                     }
                 }
                 cmd if cmd.starts_with("\\config") => {
@@ -681,6 +753,40 @@ impl CliCore {
         Ok(())
     }
 
+    /// The settings as rows when the run asked for `-o json|jsonl|csv`
+    /// (`key`, `value`), else `None`: the text listing is for people.
+    fn config_rows_text(&self, key: Option<&str>) -> Option<Result<String, String>> {
+        use crate::cli::OutputFormat;
+        let format = self.run_overrides.format;
+        if !matches!(
+            format,
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv
+        ) {
+            return None;
+        }
+        Some(
+            crate::config_editor::listing_rows(&self.config, key).map(|rows| {
+                crate::format::render_query_results(
+                    &rows,
+                    None,
+                    format,
+                    false,
+                    &crate::database::NullMask::default(),
+                )
+            }),
+        )
+    }
+
+    fn config_summary(&self) -> Result<String, String> {
+        self.config_rows_text(None)
+            .unwrap_or_else(|| Ok(crate::config_editor::render_summary(&self.config)))
+    }
+
+    fn config_value(&self, key: Option<&str>) -> Result<String, String> {
+        self.config_rows_text(key)
+            .unwrap_or_else(|| crate::config_editor::get_value(&self.config, key))
+    }
+
     /// Handle a `\config ...` string without a database connection
     /// (`dbcrust -c '\config ...'`). Command mode never opens the interactive
     /// menu — a bare `\config` falls back to the read-only summary.
@@ -688,12 +794,8 @@ impl CliCore {
         let command = CommandParser::parse(command_str)
             .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
         let result = match command {
-            Command::ConfigMenu | Command::ShowConfig => {
-                Ok(crate::config_editor::render_summary(&self.config))
-            }
-            Command::ConfigGet { key } => {
-                crate::config_editor::get_value(&self.config, key.as_deref())
-            }
+            Command::ConfigMenu | Command::ShowConfig => self.config_summary(),
+            Command::ConfigGet { key } => self.config_value(key.as_deref()),
             Command::ConfigSet { key, value } => {
                 crate::config_editor::set_value(&mut self.config, &key, &value)
             }
@@ -726,13 +828,11 @@ impl CliCore {
                 if crate::config_editor::can_run_interactive() {
                     crate::config_editor::run_menu(&mut self.config)
                 } else {
-                    Ok(crate::config_editor::render_summary(&self.config))
+                    self.config_summary()
                 }
             }
-            Some(ConfigAction::Show) => Ok(crate::config_editor::render_summary(&self.config)),
-            Some(ConfigAction::Get { key }) => {
-                crate::config_editor::get_value(&self.config, key.as_deref())
-            }
+            Some(ConfigAction::Show) => self.config_summary(),
+            Some(ConfigAction::Get { key }) => self.config_value(key.as_deref()),
             Some(ConfigAction::Set { key, value }) => {
                 crate::config_editor::set_value(&mut self.config, key, value)
             }
@@ -918,7 +1018,7 @@ impl CliCore {
                 return Ok((database, None));
             }
             Err(e) => {
-                let error_msg = e.to_string().to_lowercase();
+                let error_msg = e.to_string();
 
                 // AWS connectors (S3, DynamoDB) with ambient credentials (profile,
                 // SSO, role, environment) have no password to look up or to
@@ -1122,31 +1222,66 @@ impl CliCore {
         }
     }
 
-    /// Check if an error message indicates an authentication failure
+    /// Whether a connection error means the server rejected the *credentials*,
+    /// the only failure a password lookup or prompt can fix.
+    ///
+    /// Matches on ASCII-lowercased text, so callers pass the error as written.
+    /// Network and authorization failures (`connection refused`, SSH publickey,
+    /// table or database privileges, timeouts, DNS/TLS, a bare 403) are not
+    /// credential failures and never reach the retry/prompt logic.
     fn is_authentication_error(error_msg: &str) -> bool {
-        let auth_indicators = [
+        let msg = error_msg.to_ascii_lowercase();
+
+        // Wording the drivers and servers use for a rejected login.
+        const AUTH_PHRASES: &[&str] = &[
             "authentication failed",
+            "authentication error",
+            "authentication required",
             "auth failed",
             "invalid credentials",
-            "password authentication failed",
-            "login failed",
-            "access denied",
-            "permission denied",
-            "unauthorized",
             "invalid username or password",
-            "authentication error",
             "wrong password",
             "invalid password",
             "login incorrect",
-            "noauth",
-            "authentication required",
-            "login failed for user",
-            "connection refused", // Some databases return this for bad auth
+            "login failed",
         ];
+        if AUTH_PHRASES.iter().any(|phrase| msg.contains(phrase)) {
+            return true;
+        }
 
-        auth_indicators
+        // Redis reply codes and the PostgreSQL SQLSTATE for a bad password.
+        if ["noauth", "wrongpass", "28p01"]
             .iter()
-            .any(|indicator| error_msg.contains(indicator))
+            .any(|code| contains_token(&msg, code))
+        {
+            return true;
+        }
+
+        // MySQL/MariaDB: `1045 (28000): Access denied for user 'u'@'h' (using
+        // password: YES)`. The same words with `to database` (1044) are an
+        // authorization failure after a successful login.
+        if msg.contains("access denied for user")
+            && !msg.contains(" to database")
+            && !contains_token(&msg, "1044")
+            && (msg.contains("using password") || contains_token(&msg, "1045"))
+        {
+            return true;
+        }
+
+        // HTTP: only an explicit 401, never 403 or a bare `unauthorized`.
+        msg.contains("401 unauthorized")
+            || [
+                "http 401",
+                "http status 401",
+                "status code 401",
+                "status: 401",
+                "status 401",
+            ]
+            .iter()
+            .any(|prefix| {
+                msg.match_indices(prefix)
+                    .any(|(at, _)| token_ends_at(&msg, at + prefix.len()))
+            })
     }
 
     /// Inject password into a connection URL
@@ -1475,22 +1610,57 @@ impl CliCore {
         let connection_url = args.connection_url.clone().ok_or_else(|| {
             CliError::ArgumentError("No database connection specified".to_string())
         })?;
-
-        // Normalize bare targets: known local file extensions open as file-backed
-        // connections, everything else keeps the historical PostgreSQL default.
-        let mut full_url_str = Self::normalize_connection_target(&connection_url);
-
-        // Handle different URL schemes
-        full_url_str = self.handle_special_url_schemes(full_url_str).await?;
-
         let explicit_ssh_tunnel_config =
             self.parse_explicit_ssh_tunnel(args.ssh_tunnel.as_deref())?;
 
+        let (database, connection_info) =
+            Box::pin(self.open_connection(&connection_url, explicit_ssh_tunnel_config.as_ref()))
+                .await?;
+
+        // A Vault connection reports its own success
+        let vault = connection_info
+            .as_ref()
+            .is_some_and(|info| info.options.contains_key("vault_role"));
+        self.database = Some(database);
+        self.connection_info = connection_info;
+
+        // Show success message — but keep one-shot stdout results-only
+        if !vault && !self.run_overrides.one_shot {
+            println!("✓ Successfully connected to database");
+        }
+        Ok(())
+    }
+
+    /// Resolve `connection_url` (special schemes, saved sessions, Vault, Docker,
+    /// password management) and connect, without touching the active
+    /// connection: startup stores the result, `\s <name>` swaps it in only
+    /// once this succeeded. The run overrides (`--read-only`, output format,
+    /// `\x`) are applied to every kind of connection, and exactly one
+    /// sanitized recent connection is recorded after the connection validated.
+    ///
+    /// An explicit `--ssh-tunnel` wins over the tunnel saved with a session;
+    /// host patterns apply when neither is given.
+    async fn open_connection(
+        &mut self,
+        connection_url: &str,
+        explicit_ssh_tunnel_config: Option<&crate::config::SSHTunnelConfig>,
+    ) -> Result<(Database, Option<ConnectionInfo>), CliError> {
+        // Normalize bare targets: known local file extensions open as file-backed
+        // connections, everything else keeps the historical PostgreSQL default.
+        let full_url_str = Self::normalize_connection_target(connection_url);
+
+        // Handle different URL schemes
+        let (full_url_str, saved_ssh_tunnel) =
+            self.handle_special_url_schemes(full_url_str).await?;
+        let ssh_tunnel_config = explicit_ssh_tunnel_config.or(saved_ssh_tunnel.as_ref());
+
         // Handle vault URLs
         if full_url_str.starts_with("vault://") {
-            let (database, connection_info) = self
-                .handle_vault_connection(&full_url_str, explicit_ssh_tunnel_config.as_ref())
+            let (mut database, connection_info) = self
+                .handle_vault_connection(&full_url_str, ssh_tunnel_config)
                 .await?;
+            database.set_ssh_tunnel_settings(ssh_tunnel_config);
+            self.apply_run_overrides(&mut database);
 
             // Track vault connection in history with vault metadata
             // Reconstruct the complete vault URL from metadata (like saved sessions do)
@@ -1527,13 +1697,11 @@ impl CliCore {
                 debug!("Failed to add vault connection to history: {}", e);
             }
 
-            self.database = Some(database);
-            self.connection_info = connection_info;
-            return Ok(());
+            return Ok((database, connection_info));
         }
 
         // Create database connection with password management
-        let (database, connection_info) = if full_url_str.starts_with("docker://") {
+        let (mut database, connection_info) = if full_url_str.starts_with("docker://") {
             #[cfg(not(feature = "docker"))]
             return Err(CliError::ConnectionError(
                 crate::features::FeatureNotCompiled::Docker.to_string(),
@@ -1564,11 +1732,8 @@ impl CliCore {
             }
         } else {
             // Try connection with password management and retry logic
-            self.connect_with_password_management(
-                &full_url_str,
-                explicit_ssh_tunnel_config.as_ref(),
-            )
-            .await?
+            self.connect_with_password_management(&full_url_str, ssh_tunnel_config)
+                .await?
         };
 
         // Track connection in history
@@ -1600,21 +1765,32 @@ impl CliCore {
             debug!("Failed to add connection to history: {}", e);
         }
 
-        self.database = Some(database);
-        self.connection_info = connection_info;
-
-        if let Some(db) = self.database.as_mut() {
-            db.set_output_format(self.run_overrides.format);
-            if self.run_overrides.force_expanded {
-                db.set_expanded_display(true);
-            }
+        if !full_url_str.starts_with("docker://") {
+            database.set_ssh_tunnel_settings(ssh_tunnel_config);
         }
+        self.apply_run_overrides(&mut database);
 
-        // Show success message — but keep one-shot stdout results-only
-        if !self.run_overrides.one_shot {
-            println!("✓ Successfully connected to database");
+        Ok((database, connection_info))
+    }
+
+    /// Apply the per-run settings (`--read-only`, `-o`, expanded display) to a
+    /// freshly connected database.
+    fn apply_run_overrides(&self, database: &mut Database) {
+        database.set_output_format(self.run_overrides.format);
+        if self.run_overrides.force_expanded {
+            database.set_expanded_display(true);
         }
-        Ok(())
+        if self.run_overrides.read_only {
+            database.set_read_only(true);
+        }
+    }
+
+    /// The one-shot run is over: an engine that sent `KILL QUERY` for a
+    /// cancelled statement waits for it before the process exits.
+    async fn finish_one_shot(&mut self) {
+        if let Some(database) = self.database.as_mut() {
+            database.close_client().await;
+        }
     }
 
     /// Handle -c/-f command mode (execute sources in command-line order and
@@ -1624,71 +1800,90 @@ impl CliCore {
     async fn handle_command_mode(&mut self, args: &Args) -> Result<i32, CliError> {
         let mut exit_code = 0;
         'sources: for source in args.one_shot_sources() {
-            match source {
+            // The run stops at the first failure (with exactly one error
+            // object, whichever source failed): a later -c/-f must not run
+            // after an earlier one failed, on a session that may be in doubt
+            let code = match source {
                 crate::cli::OneShotSource::Command(command) => {
                     let command_trimmed = command.trim();
 
                     if command_trimmed.starts_with('\\') {
                         // Handle backslash commands
                         match self.execute_backslash_command(command_trimmed).await? {
-                            CommandModeOutcome::Success => {}
-                            CommandModeOutcome::Failed => exit_code = exit_code.max(1),
+                            CommandModeOutcome::Success => 0,
+                            CommandModeOutcome::Failed => 1,
+                            CommandModeOutcome::Timeout => EXIT_TIMEOUT,
+                            CommandModeOutcome::ReadOnlyViolation => 4,
                             // \q is a clean stop, not an error
                             CommandModeOutcome::Exit => break 'sources,
+                            // A failed `\s <name>`: exit code 3 (connection),
+                            // nothing may run on the wrong database
+                            CommandModeOutcome::Stop => 3,
                         }
                     } else if let Some((name, query_args)) =
                         self.resolve_named_query_for_command_mode(command_trimmed)
                     {
                         // Execute named query
-                        if self
+                        match self
                             .execute_named_query_command_mode(name, query_args)
                             .await?
-                            == CommandModeOutcome::Failed
                         {
-                            exit_code = exit_code.max(1);
+                            CommandModeOutcome::Success => 0,
+                            CommandModeOutcome::Failed => 1,
+                            CommandModeOutcome::Timeout => EXIT_TIMEOUT,
+                            CommandModeOutcome::ReadOnlyViolation => 4,
+                            CommandModeOutcome::Exit => break 'sources,
+                            CommandModeOutcome::Stop => 3,
                         }
                     } else {
-                        match self.execute_sql_batch(command_trimmed).await? {
-                            SqlBatchOutcome::Completed => {}
-                            SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
-                            SqlBatchOutcome::ReadOnlyViolation => {
-                                exit_code = 4;
-                                break 'sources;
-                            }
-                            // User-initiated abort: stop without an error
-                            SqlBatchOutcome::Aborted => break 'sources,
+                        match self.sql_source_code(command_trimmed).await? {
+                            Some(code) => code,
+                            None => break 'sources,
                         }
                     }
                 }
                 crate::cli::OneShotSource::File(path) => match std::fs::read_to_string(&path) {
-                    Ok(script) => match self.execute_sql_batch(&script).await? {
-                        SqlBatchOutcome::Completed => {}
-                        SqlBatchOutcome::Failed => exit_code = exit_code.max(1),
-                        SqlBatchOutcome::ReadOnlyViolation => {
-                            exit_code = 4;
-                            break 'sources;
-                        }
-                        SqlBatchOutcome::Aborted => break 'sources,
+                    Ok(script) => match self.sql_source_code(&script).await? {
+                        Some(code) => code,
+                        None => break 'sources,
                     },
                     Err(e) => {
                         self.emit_one_shot_error(
                             "file_error",
                             &format!("Error reading SQL file '{path}': {e}"),
                         );
-                        exit_code = exit_code.max(1);
-                        break 'sources;
+                        1
                     }
                 },
+            };
+            if code != 0 {
+                exit_code = code;
+                break 'sources;
             }
         }
 
         Ok(exit_code)
     }
 
+    /// Run a SQL source (`-c` text or a `-f` file) and say how it ended as an
+    /// exit code; `None` is a user-initiated abort (`Column selection aborted`),
+    /// which stops the run without an error.
+    async fn sql_source_code(&mut self, sql: &str) -> Result<Option<i32>, CliError> {
+        Ok(Some(match self.execute_sql_batch(sql).await? {
+            SqlBatchOutcome::Completed => 0,
+            SqlBatchOutcome::Failed => 1,
+            SqlBatchOutcome::Timeout => EXIT_TIMEOUT,
+            SqlBatchOutcome::ReadOnlyViolation => 4,
+            // user-initiated: stop the run, without an error
+            SqlBatchOutcome::Aborted => return Ok(None),
+        }))
+    }
+
     /// Execute a piped-stdin script (psql-style `dbcrust <url> < file.sql`).
     async fn run_sql_script(&mut self, script: &str) -> Result<i32, CliError> {
         match self.execute_sql_batch(script).await? {
             SqlBatchOutcome::Failed => Ok(1),
+            SqlBatchOutcome::Timeout => Ok(EXIT_TIMEOUT),
             SqlBatchOutcome::ReadOnlyViolation => Ok(4),
             SqlBatchOutcome::Completed | SqlBatchOutcome::Aborted => Ok(0),
         }
@@ -1750,13 +1945,22 @@ impl CliCore {
                         // One-shot output is printed plain: the pager must
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
-                        let output = crate::format::render_query_results(
+                        let output = crate::format::render_query_results_with_limit(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
                             database.output_format(),
                             database.is_expanded_display(),
+                            &results_with_info.nulls,
+                            results_with_info.more_rows,
                         );
-                        println!("{output}");
+                        self.emit_stdout(&output);
+                    } else if let Some(output) = crate::format::render_empty_result(
+                        database.output_format(),
+                        &results_with_info.empty_columns,
+                        crate::sql_buffer::statement_may_return_rows(statement),
+                    ) {
+                        // A result set with no row still has its columns
+                        self.emit_stdout(&output);
                     }
                 }
                 Err(e) => {
@@ -1768,6 +1972,17 @@ impl CliCore {
                     if crate::safety::is_read_only_violation_message(&message) {
                         self.emit_one_shot_error("read_only_violation", &message);
                         return Ok(SqlBatchOutcome::ReadOnlyViolation);
+                    }
+                    // A statement that ran past --timeout is its own outcome: the
+                    // `timeout` error code and exit 124, whatever the engine
+                    if let Some(crate::database::DatabaseError::Timeout(_)) =
+                        e.downcast_ref::<crate::database::DatabaseError>()
+                    {
+                        self.emit_one_shot_error(
+                            "timeout",
+                            &format!("Error executing query: {message}"),
+                        );
+                        return Ok(SqlBatchOutcome::Timeout);
                     }
                     self.emit_one_shot_error(
                         "query_error",
@@ -1834,18 +2049,38 @@ impl CliCore {
         {
             Ok(CommandResult::Output(output)) => {
                 // Plain print: no pager in one-shot mode
-                println!("{output}");
+                self.emit_command_output(&output, true);
                 CommandModeOutcome::Success
             }
             Ok(CommandResult::Error(error)) => {
-                eprintln!("Named query error: {error}");
+                self.emit_one_shot_error("command_error", &format!("Named query error: {error}"));
                 CommandModeOutcome::Failed
+            }
+            Ok(CommandResult::Timeout(error)) => {
+                self.emit_one_shot_error("timeout", &error);
+                CommandModeOutcome::Timeout
+            }
+            Ok(CommandResult::ReadOnlyViolation(error)) => {
+                self.emit_one_shot_error("read_only_violation", &error);
+                CommandModeOutcome::ReadOnlyViolation
             }
             Err(e) => {
-                eprintln!("Error executing named query: {e}");
+                self.emit_one_shot_error(
+                    "command_error",
+                    &format!("Error executing named query: {e}"),
+                );
                 CommandModeOutcome::Failed
             }
-            _ => CommandModeOutcome::Success,
+            Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
+            Ok(CommandResult::Continue) => CommandModeOutcome::Success,
+            // A named query never switches connection
+            Ok(CommandResult::ConnectSession(_)) => {
+                self.emit_one_shot_error(
+                    "command_error",
+                    "Named query error: unexpected session switch",
+                );
+                CommandModeOutcome::Failed
+            }
         };
 
         // Restore database reference
@@ -1858,14 +2093,111 @@ impl CliCore {
         Ok(outcome)
     }
 
+    /// Switch the live connection to the saved session `name` (`\s <name>`),
+    /// for one-shot and interactive mode alike.
+    ///
+    /// The candidate is opened first, through the same path as startup, with the
+    /// current `self.config` (interactive callers synchronise it with their
+    /// shared config around this call). Only when it is connected and validated
+    /// is it swapped into `db_arc`; on any error the old connection, prompt,
+    /// pending script and AI state are untouched. `--read-only` keeps applying,
+    /// also when it was turned on at runtime. The old database (and its SSH
+    /// tunnel) is dropped outside the lock.
+    async fn switch_session(
+        &mut self,
+        name: &str,
+        db_arc: &Arc<Mutex<Database>>,
+        last_script: &mut String,
+        prompt: &mut DbPrompt,
+    ) -> Result<SwitchOutcome, CliError> {
+        // A Ctrl-C'd query leaves the process-wide flag set; connecting to
+        // libSQL or Redis polls it and would fail at once. A Ctrl-C during the
+        // switch itself sets it again and is still honoured.
+        crate::database::interrupt_flag().store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // The candidate is opened before the old connection is dropped (so a
+        // failed switch keeps it), which would open an embedded DuckDB file
+        // twice in one process: two engine instances on one file, which the
+        // engine refuses (or, worse, shares unlocked). Staying put is the
+        // switch the user asked for.
+        if self.names_the_open_duckdb_file(name, db_arc) {
+            return Ok(SwitchOutcome::AlreadyConnected);
+        }
+
+        // `--read-only` is published process-wide at startup, before any driver
+        // is built, so the candidate is hardened while connecting; a stricter
+        // state of the live connection is carried over on top of it
+        let was_read_only = db_arc.lock().unwrap().is_read_only();
+
+        // Never inherit the previous connection's tunnel: the session brings its
+        // own (or none)
+        let (mut candidate, connection_info) =
+            Box::pin(self.open_connection(&format!("session://{name}"), None)).await?;
+        if was_read_only {
+            candidate.set_read_only(true);
+        }
+        // The user's display toggles (`\x`, `\e`, `\ev`, `\cs`, …) belong to the
+        // session at the keyboard, not to one connection
+        candidate.carry_display_state_from(&db_arc.lock().unwrap());
+
+        let username = candidate.get_username().to_string();
+        let db_name = candidate.get_current_db();
+        let previous = {
+            let mut guard = db_arc.lock().unwrap();
+            std::mem::replace(&mut *guard, candidate)
+        };
+        drop(previous);
+
+        self.connection_info = connection_info;
+        *prompt = DbPrompt::with_config(
+            username,
+            db_name,
+            self.config.multiline_prompt_indicator.clone(),
+        );
+        last_script.clear();
+        #[cfg(feature = "ai")]
+        {
+            self.ai_conversation.clear();
+            self.agentic_conversation.clear();
+            // Same database name on another server must not reuse the schema
+            self.ai_schema_cache = None;
+        }
+        Ok(SwitchOutcome::Switched)
+    }
+
+    /// Whether saved session `name` is the DuckDB file the live connection
+    /// already has open (see [`opens_the_same_duckdb_file`]).
+    fn names_the_open_duckdb_file(&self, name: &str, db_arc: &Arc<Mutex<Database>>) -> bool {
+        let Some(candidate) = self
+            .config
+            .get_session(name)
+            .and_then(|session| session.reconstruct_connection_url().ok())
+            .and_then(|url| ConnectionInfo::parse_url(&url).ok())
+        else {
+            return false;
+        };
+        db_arc
+            .lock()
+            .unwrap()
+            .get_connection_info()
+            .is_some_and(|current| opens_the_same_duckdb_file(current, &candidate))
+    }
+
     /// Execute a backslash command using the new type-safe command system
     async fn execute_backslash_command(
         &mut self,
         command_str: &str,
     ) -> Result<CommandModeOutcome, CliError> {
-        // Parse string command into typed Command enum
-        let command = CommandParser::parse(command_str)
-            .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
+        // Parse string command into typed Command enum. A command that does
+        // not parse is a failed command like any other: the error object under
+        // -o json|jsonl, exit 1, and stdout untouched.
+        let command = match CommandParser::parse(command_str) {
+            Ok(command) => command,
+            Err(e) => {
+                self.emit_one_shot_error("command_error", &format!("Command parsing failed: {e}"));
+                return Ok(CommandModeOutcome::Failed);
+            }
+        };
 
         // Command mode (-c) must never open the interactive menu: a bare
         // \config falls back to the read-only summary.
@@ -1874,6 +2206,9 @@ impl CliCore {
         } else {
             command
         };
+
+        let is_session_switch = matches!(command, Command::ConnectSession { .. });
+        let prints_data = command.prints_data();
 
         let database = self
             .database
@@ -1914,15 +2249,58 @@ impl CliCore {
             Ok(CommandResult::Exit) => CommandModeOutcome::Exit,
             Ok(CommandResult::Continue) => CommandModeOutcome::Success,
             Ok(CommandResult::Output(output)) => {
-                println!("{output}");
+                self.emit_command_output(&output, prints_data);
                 CommandModeOutcome::Success
             }
+            Ok(CommandResult::Timeout(error)) => {
+                self.emit_one_shot_error("timeout", &error);
+                CommandModeOutcome::Timeout
+            }
+            Ok(CommandResult::ReadOnlyViolation(error)) => {
+                self.emit_one_shot_error("read_only_violation", &error);
+                CommandModeOutcome::ReadOnlyViolation
+            }
             Ok(CommandResult::Error(error)) => {
-                eprintln!("Command error: {error}");
-                CommandModeOutcome::Failed
+                // A switch that did not happen (unknown session) must stop the
+                // run like one that failed: the next source would otherwise
+                // run on the wrong database, and a JSON consumer gets the same
+                // connection_error object
+                if is_session_switch {
+                    self.emit_one_shot_error("connection_error", &error);
+                    CommandModeOutcome::Stop
+                } else {
+                    self.emit_one_shot_error("command_error", &error);
+                    CommandModeOutcome::Failed
+                }
+            }
+            Ok(CommandResult::ConnectSession(name)) => {
+                // The old database stays in `db_arc` until the candidate is
+                // connected; it is restored below whatever happens here
+                // Boxed: connecting is a very large future, and a debug build
+                // would otherwise keep it in this frame (stack overflow)
+                match Box::pin(self.switch_session(&name, &db_arc, &mut last_script, &mut prompt))
+                    .await
+                {
+                    Ok(SwitchOutcome::Switched) => {
+                        // stderr: stdout carries results only
+                        eprintln!("Connected to session '{name}'.");
+                        CommandModeOutcome::Success
+                    }
+                    Ok(SwitchOutcome::AlreadyConnected) => {
+                        eprintln!("{}", already_connected_text(&name));
+                        CommandModeOutcome::Success
+                    }
+                    Err(e) => {
+                        self.emit_one_shot_error(
+                            "connection_error",
+                            &format!("Failed to switch to session '{name}': {e}"),
+                        );
+                        CommandModeOutcome::Stop
+                    }
+                }
             }
             Err(e) => {
-                eprintln!("Error executing command: {e}");
+                self.emit_one_shot_error("command_error", &e.to_string());
                 CommandModeOutcome::Failed
             }
         };
@@ -1935,6 +2313,92 @@ impl CliCore {
 
         self.database = Some(updated_db);
         Ok(outcome)
+    }
+
+    /// The history for the database `db_arc` currently holds: per-connection
+    /// when enabled, so it follows `\s <name>` switches.
+    fn build_history(&self, db_arc: &Arc<Mutex<Database>>) -> Box<dyn reedline::History> {
+        use reedline::FileBackedHistory;
+        match SessionHistoryManager::new(&self.config) {
+            Ok(mut history_manager) => {
+                // Try to generate session ID from database connection
+                let session_id = {
+                    let db_guard = db_arc.lock().unwrap();
+                    SessionId::from_database(&db_guard)
+                };
+
+                if let Some(session_id) = session_id {
+                    debug!(
+                        "Using session-based history for: {}",
+                        session_id.display_name
+                    );
+                    history_manager.get_session_history(&session_id)
+                } else {
+                    debug!("No session info available, using default history");
+                    history_manager.get_default_history()
+                }
+            }
+            Err(e) => {
+                debug!(
+                    "Failed to create session history manager: {}, using fallback history",
+                    e
+                );
+                // Fallback to default history creation
+                let history_path = crate::config::Config::get_config_dir()
+                    .map(|dir| dir.join("history"))
+                    .unwrap_or_else(|_| {
+                        dirs::home_dir()
+                            .expect("Could not determine home directory")
+                            .join(".dbcrust_history")
+                    });
+                Box::new(
+                    FileBackedHistory::with_file(
+                        crate::history_manager::HISTORY_CAPACITY,
+                        history_path,
+                    )
+                    .unwrap_or_else(|_| FileBackedHistory::default()),
+                )
+            }
+        }
+    }
+
+    /// After `\s <name>`: history and completion belong to the connection, so
+    /// reopen them for the new one. This run's commands are flushed to the old
+    /// history file first; otherwise they would be missing when the new history
+    /// is the same file (switching to the same connection again) and
+    /// reachable only after the next sync.
+    fn reopen_for_switched_connection(
+        &self,
+        mut line_editor: reedline::Reedline,
+        db_arc: &Arc<Mutex<Database>>,
+        config_arc: &Arc<Mutex<DbCrustConfig>>,
+        full_line_buffer: &Arc<Mutex<Option<String>>>,
+    ) -> reedline::Reedline {
+        if let Err(e) = line_editor.sync_history() {
+            debug!("Could not flush the history before switching: {e}");
+        }
+        line_editor
+            .with_history(self.build_history(db_arc))
+            .with_completer(self.build_completer(db_arc, config_arc, full_line_buffer))
+    }
+
+    /// The SQL completer over the database `db_arc` currently holds (a fresh
+    /// metadata cache), or none when autocomplete is off.
+    fn build_completer(
+        &self,
+        db_arc: &Arc<Mutex<Database>>,
+        config_arc: &Arc<Mutex<DbCrustConfig>>,
+        full_line_buffer: &Arc<Mutex<Option<String>>>,
+    ) -> Box<dyn reedline::Completer> {
+        if self.config.autocomplete_enabled {
+            Box::new(SqlCompleter::new_with_line_buffer(
+                db_arc.clone(),
+                config_arc.clone(),
+                full_line_buffer.clone(),
+            ))
+        } else {
+            Box::new(NoopCompleter {})
+        }
     }
 
     /// Run interactive mode - core interactive logic
@@ -2010,8 +2474,8 @@ impl CliCore {
 
         // Set up reedline components exactly as in the working version
         use reedline::{
-            ColumnarMenu, DefaultHinter, Emacs, FileBackedHistory, KeyCode, KeyModifiers,
-            MenuBuilder, ReedlineEvent, ReedlineMenu, default_emacs_keybindings,
+            ColumnarMenu, DefaultHinter, Emacs, KeyCode, KeyModifiers, MenuBuilder, ReedlineEvent,
+            ReedlineMenu, default_emacs_keybindings,
         };
 
         // Set up completion menu
@@ -2043,55 +2507,10 @@ impl CliCore {
         );
 
         // Set up session-based history
-        let history = match SessionHistoryManager::new(&self.config) {
-            Ok(mut history_manager) => {
-                // Try to generate session ID from database connection
-                let session_id = {
-                    let db_guard = db_arc.lock().unwrap();
-                    SessionId::from_database(&db_guard)
-                };
-
-                if let Some(session_id) = session_id {
-                    debug!(
-                        "Using session-based history for: {}",
-                        session_id.display_name
-                    );
-                    history_manager.get_session_history(&session_id)
-                } else {
-                    debug!("No session info available, using default history");
-                    history_manager.get_default_history()
-                }
-            }
-            Err(e) => {
-                debug!(
-                    "Failed to create session history manager: {}, using fallback history",
-                    e
-                );
-                // Fallback to default history creation
-                let history_path = crate::config::Config::get_config_dir()
-                    .map(|dir| dir.join("history"))
-                    .unwrap_or_else(|_| {
-                        dirs::home_dir()
-                            .expect("Could not determine home directory")
-                            .join(".dbcrust_history")
-                    });
-                Box::new(
-                    FileBackedHistory::with_file(50, history_path)
-                        .unwrap_or_else(|_| FileBackedHistory::default()),
-                )
-            }
-        };
+        let history = self.build_history(&db_arc);
 
         // Create completer and editor with full configuration
-        let completer = if self.config.autocomplete_enabled {
-            Box::new(SqlCompleter::new_with_line_buffer(
-                db_arc.clone(),
-                config_arc.clone(),
-                full_line_buffer.clone(),
-            )) as Box<dyn reedline::Completer>
-        } else {
-            Box::new(NoopCompleter {}) as Box<dyn reedline::Completer>
-        };
+        let completer = self.build_completer(&db_arc, &config_arc, &full_line_buffer);
 
         let mut line_editor = Reedline::create()
             .use_bracketed_paste(true) // Enable bracketed paste for multi-line pasted content
@@ -2113,6 +2532,12 @@ impl CliCore {
                 .read_line(&prompt)
                 .map_err(|e| CliError::CommandError(format!("Read line error: {e}")))?;
 
+            // A completion lookup that timed out while typing: say so now that
+            // the line editor has given the terminal back
+            if let Some(hint) = crate::completion::take_slow_catalog_hint() {
+                eprintln!("{hint}");
+            }
+
             match sig {
                 Signal::Success(buffer) => {
                     let line = buffer.trim();
@@ -2129,7 +2554,12 @@ impl CliCore {
                             );
                             let script = std::mem::take(&mut last_script);
                             match self
-                                .execute_sql_interactive(&script, &db_arc, &interrupt_flag)
+                                .execute_sql_interactive(
+                                    &script,
+                                    &db_arc,
+                                    &config_arc,
+                                    &interrupt_flag,
+                                )
                                 .await
                             {
                                 Ok(_) => {}
@@ -2199,11 +2629,16 @@ impl CliCore {
                             )
                             .await
                         {
-                            Ok(should_exit) => {
-                                if should_exit {
-                                    break;
-                                }
+                            Ok(InteractiveOutcome::Exit) => break,
+                            Ok(InteractiveOutcome::Switched) => {
+                                line_editor = self.reopen_for_switched_connection(
+                                    line_editor,
+                                    &db_arc,
+                                    &config_arc,
+                                    &full_line_buffer,
+                                );
                             }
+                            Ok(InteractiveOutcome::Continue) => {}
                             Err(e) => {
                                 eprintln!("Command error: {e}");
                             }
@@ -2247,13 +2682,23 @@ impl CliCore {
                                 Ok(CommandResult::Output(output)) => {
                                     println!("{output}");
                                 }
-                                Ok(CommandResult::Error(error)) => {
+                                Ok(
+                                    CommandResult::Error(error)
+                                    | CommandResult::Timeout(error)
+                                    | CommandResult::ReadOnlyViolation(error),
+                                ) => {
                                     eprintln!("Named query error: {error}");
                                 }
                                 Err(e) => {
                                     eprintln!("Error executing named query: {e}");
                                 }
-                                _ => {}
+                                Ok(CommandResult::Exit | CommandResult::Continue) => {}
+                                // A named query only runs SQL and never answers
+                                // with a switch; if that ever changes it must
+                                // not be dropped silently
+                                Ok(CommandResult::ConnectSession(_)) => {
+                                    eprintln!("Named query error: unexpected session switch");
+                                }
                             }
                             continue;
                         }
@@ -2261,7 +2706,7 @@ impl CliCore {
 
                     // Handle SQL queries (reedline handles multiline with Alt+Enter automatically)
                     match self
-                        .execute_sql_interactive(line, &db_arc, &interrupt_flag)
+                        .execute_sql_interactive(line, &db_arc, &config_arc, &interrupt_flag)
                         .await
                     {
                         Ok(_) => {}
@@ -2330,7 +2775,7 @@ impl CliCore {
         last_script: &mut String,
         interrupt_flag: &Arc<AtomicBool>,
         prompt: &mut DbPrompt,
-    ) -> Result<bool, CliError> {
+    ) -> Result<InteractiveOutcome, CliError> {
         // Parse string command into typed Command enum
         let command = CommandParser::parse(command_str)
             .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
@@ -2357,15 +2802,44 @@ impl CliCore {
         };
 
         match result {
-            Ok(CommandResult::Exit) => Ok(true),      // Signal exit
-            Ok(CommandResult::Continue) => Ok(false), // Continue interactive loop
+            Ok(CommandResult::Exit) => Ok(InteractiveOutcome::Exit),
+            Ok(CommandResult::Continue) => Ok(InteractiveOutcome::Continue),
+            Ok(CommandResult::ConnectSession(name)) => {
+                // No config guard is held here: connecting authenticates,
+                // prompts and opens tunnels. The shared config is lent to the
+                // switch (it is the live one, with sessions saved in this run)
+                // and written back with the recent connection it recorded.
+                self.config = config_arc.lock().unwrap().clone();
+                let switched = self
+                    .switch_session(&name, db_arc, last_script, prompt)
+                    .await;
+                *config_arc.lock().unwrap() = self.config.clone();
+                match switched {
+                    Ok(SwitchOutcome::Switched) => {
+                        println!("Connected to session '{name}'.");
+                        Ok(InteractiveOutcome::Switched)
+                    }
+                    Ok(SwitchOutcome::AlreadyConnected) => {
+                        println!("{}", already_connected_text(&name));
+                        Ok(InteractiveOutcome::Continue)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Failed to switch to session '{name}': {}",
+                            redact_text(&e.to_string())
+                        );
+                        eprintln!("Staying on the current connection.");
+                        Ok(InteractiveOutcome::Continue)
+                    }
+                }
+            }
             Ok(CommandResult::Output(output)) => {
                 // Handle AI interactive commands that need special handling
                 // (a build without the `ai` feature never produces these)
                 #[cfg(feature = "ai")]
                 if output == "__AI_SETUP__" {
                     self.handle_ai_setup(config_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if output == "__AI_CLEAR_HISTORY__" {
                     self.ai_conversation.clear();
                     self.agentic_conversation.clear();
@@ -2373,27 +2847,31 @@ impl CliCore {
                     // (e.g. after a DDL change the user wants reflected).
                     self.ai_schema_cache = None;
                     println!("AI conversation history cleared.");
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if output == "__AI_LOGIN__" {
                     self.handle_ai_login(config_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if let Some(arg) = output.strip_prefix("__AI_PROVIDER__") {
                     self.handle_ai_select_provider(arg, config_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 } else if let Some(arg) = output.strip_prefix("__AI_MODEL__") {
                     self.handle_ai_select_model(arg, config_arc, db_arc).await;
-                    return Ok(false);
+                    return Ok(InteractiveOutcome::Continue);
                 }
                 println!("{output}");
-                Ok(false)
+                Ok(InteractiveOutcome::Continue)
             }
-            Ok(CommandResult::Error(error)) => {
+            Ok(
+                CommandResult::Error(error)
+                | CommandResult::Timeout(error)
+                | CommandResult::ReadOnlyViolation(error),
+            ) => {
                 eprintln!("Command error: {error}");
-                Ok(false)
+                Ok(InteractiveOutcome::Continue)
             }
             Err(e) => {
                 eprintln!("Error executing command: {e}");
-                Ok(false)
+                Ok(InteractiveOutcome::Continue)
             }
         }
     }
@@ -2408,6 +2886,7 @@ impl CliCore {
         &mut self,
         sql: &str,
         db_arc: &Arc<Mutex<Database>>,
+        config_arc: &Arc<Mutex<DbCrustConfig>>,
         interrupt_flag: &Arc<AtomicBool>,
     ) -> Result<(), CliError> {
         // Mongo/ES/White Dragon input is not necessarily SQL — never split it
@@ -2447,6 +2926,25 @@ impl CliCore {
         } else {
             vec![sql.to_string()]
         };
+
+        // The one write check of saved-query calls, before anything is sent:
+        // interactive input only (`-c`/`-f` never read saved queries, so a
+        // script does not change meaning with the queries on this machine).
+        if let Some(name) = {
+            let session_id =
+                SessionId::from_database(&db_arc.lock().unwrap()).map(|sid| sid.identifier);
+            let config = config_arc.lock().unwrap();
+            glued_saved_call(
+                &statements,
+                &config,
+                database_type.as_ref(),
+                session_id.as_deref(),
+            )
+        } {
+            return Err(CliError::CommandError(
+                dbcrust_core::named_query::glued_call_message(&name),
+            ));
+        }
 
         let total = statements.len();
         for (idx, statement) in statements.iter().enumerate() {
@@ -2533,7 +3031,15 @@ impl CliCore {
     }
 
     /// Handle special URL schemes like file://, session:// and recent://
-    async fn handle_special_url_schemes(&mut self, mut url: String) -> Result<String, CliError> {
+    ///
+    /// Returns the effective URL and, for a `session://` target, the enabled SSH
+    /// tunnel saved with that session.
+    async fn handle_special_url_schemes(
+        &mut self,
+        mut url: String,
+    ) -> Result<(String, Option<crate::config::SSHTunnelConfig>), CliError> {
+        let mut saved_ssh_tunnel = None;
+
         // Handle file picker / generic file URLs before database URL parsing
         if url.starts_with("file://") {
             url = self.handle_file_url(&url).await?;
@@ -2541,7 +3047,9 @@ impl CliCore {
 
         // Handle session URLs
         if url.starts_with("session://") {
-            url = self.handle_session_url(&url).await?;
+            let (session_url, tunnel) = self.handle_session_url(&url).await?;
+            url = session_url;
+            saved_ssh_tunnel = tunnel;
         }
 
         // Handle recent URLs
@@ -2549,11 +3057,16 @@ impl CliCore {
             url = self.handle_recent_url().await?;
         }
 
-        Ok(url)
+        Ok((url, saved_ssh_tunnel))
     }
 
-    /// Handle session:// URLs
-    async fn handle_session_url(&mut self, url: &str) -> Result<String, CliError> {
+    /// Handle session:// URLs: the reconstructed URL plus the enabled SSH tunnel
+    /// saved with the session. History is recorded by the caller once the
+    /// connection validated, never here.
+    async fn handle_session_url(
+        &mut self,
+        url: &str,
+    ) -> Result<(String, Option<crate::config::SSHTunnelConfig>), CliError> {
         let session_name = url.strip_prefix("session://").unwrap_or("");
 
         let final_session_name = if session_name.is_empty() {
@@ -2632,20 +3145,7 @@ impl CliCore {
                     .reconstruct_connection_url()
                     .map_err(CliError::ConnectionError)?;
 
-                eprintln!("✓ Successfully retrieved session '{final_session_name}'");
-
-                // Track this connection in history
-                let sanitized_url =
-                    crate::password_sanitizer::sanitize_connection_url(&session_url);
-                if let Err(e) = self.config.add_recent_connection_auto_display(
-                    sanitized_url,
-                    session.database_type.clone(),
-                    true,
-                ) {
-                    debug!("Failed to add connection to history: {}", e);
-                }
-
-                Ok(session_url)
+                Ok((session_url, session.enabled_ssh_tunnel().cloned()))
             }
             None => Err(CliError::ConnectionError(format!(
                 "Session '{final_session_name}' not found. Use \\s to list available sessions."
@@ -3012,6 +3512,84 @@ mod tests {
     use super::*;
     use crate::config::NamedQueryScope;
 
+    #[rstest::rstest]
+    #[case::postgres(
+        "error returned from database: password authentication failed for user \"app\""
+    )]
+    #[case::postgres_sqlstate("db error: FATAL: 28P01 invalid_password")]
+    #[case::mysql_login(
+        "error returned from database: 1045 (28000): Access denied for user 'root'@'10.0.0.5' (using password: YES)"
+    )]
+    #[case::mysql_login_no_code("ERROR: Access denied for user 'root'@'h' (using password: NO)")]
+    #[case::mssql("Could not connect to SQL Server: Login failed for user 'sa'.")]
+    #[case::redis_wrongpass(
+        "Could not connect to Redis: authentication failed: wrong user or password (WRONGPASS)"
+    )]
+    #[case::redis_noauth("NOAUTH Authentication required.")]
+    #[case::redis_code_only("redis reply: wrongpass invalid username-password pair")]
+    #[case::libsql("authentication failed: host rejected the auth token (HTTP 403)")]
+    #[case::http_401("request failed: 401 Unauthorized")]
+    #[case::http_401_status("HTTP status 401 for url")]
+    #[case::mixed_case("Invalid Username Or Password")]
+    #[case::wrapped("Failed to connect: Connection error: Login Incorrect")]
+    fn authentication_errors_are_retried(#[case] message: &str) {
+        assert!(CliCore::is_authentication_error(message), "{message}");
+    }
+
+    #[rstest::rstest]
+    #[case::refused("error communicating with database: Connection refused (os error 111)")]
+    #[case::refused_mixed("Could not connect: CONNECTION REFUSED")]
+    #[case::mysql_database(
+        "error returned from database: 1044 (42000): Access denied for user 'app'@'%' to database 'orders'"
+    )]
+    #[case::mysql_database_with_password(
+        "Access denied for user 'app'@'%' (using password: YES) to database 'orders'"
+    )]
+    #[case::pg_schema("permission denied for schema private")]
+    #[case::pg_table("ERROR: permission denied for table users")]
+    #[case::file("failed to open /var/run/db.sock: Permission denied (os error 13)")]
+    #[case::ssh("SSH tunnel failed: Permission denied (publickey).")]
+    #[case::redis_noperm("NOPERM this user has no permissions to run the 'flushall' command")]
+    #[case::http_403("request failed: 403 Forbidden")]
+    #[case::bare_unauthorized("operation unauthorized by policy")]
+    #[case::timeout("connection timed out after 10s")]
+    #[case::dns("failed to lookup address information: Name or service not known")]
+    #[case::tls("invalid peer certificate: UnknownIssuer")]
+    #[case::hostname_noauth("could not connect to noauth.example.com:5432: no route to host")]
+    #[case::hostname_wrongpass("lookup wrongpass.internal: timeout")]
+    #[case::hostname_401("could not connect to 10.0.0.401:5432")]
+    #[case::port_28p01("host db-28p01.internal unreachable")]
+    fn network_and_authorization_failures_are_not_retried(#[case] message: &str) {
+        assert!(!CliCore::is_authentication_error(message), "{message}");
+    }
+
+    /// A refused connection must not reach the password lookup/prompt: the
+    /// failure is reported as is, never as a prompt (blocked or attempted).
+    #[tokio::test]
+    async fn refused_connection_does_not_enter_password_retry() {
+        if !crate::drivers::is_compiled(&crate::database::DatabaseType::Redis) {
+            return;
+        }
+        // Port 1 on loopback refuses immediately; Redis reports it verbatim
+        // (the SQL pools wrap it in a pool timeout instead).
+        let mut core = CliCore::new();
+        let error = core
+            .connect_with_password_management("redis://app@127.0.0.1:1/0", None)
+            .await
+            .map(|_| ())
+            .expect_err("nothing listens on port 1")
+            .to_string();
+        assert!(
+            error.to_lowercase().contains("refused"),
+            "test must really hit a refused connection: {error}"
+        );
+        assert!(
+            !error.contains("requires an interactive prompt")
+                && !error.contains("Password input error"),
+            "{error}"
+        );
+    }
+
     fn one_shot_args(url: &str, commands: Vec<String>) -> Args {
         Args {
             connection_url: Some(url.to_string()),
@@ -3072,6 +3650,380 @@ mod tests {
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
     }
 
+    /// Run `commands` against a fresh SQLite file holding `t` (NULL, an empty
+    /// string, the text `NULL` and the text `\N`) in the given output format;
+    /// returns what the run wrote.
+    async fn one_shot_output(
+        format: crate::cli::OutputFormat,
+        commands: &[&str],
+    ) -> (i32, CapturedOutput) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nulls.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        let setup = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE t(a int, b text); INSERT INTO t VALUES (1,NULL),(2,''),(3,'NULL'),(4,'\\N');"
+                    .into(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, commands.iter().map(|c| c.to_string()).collect());
+        let code = core.handle_command_mode(&args).await.unwrap();
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        (code, captured)
+    }
+
+    /// Tests that change the process-wide query timeout take turns.
+    static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// `--timeout` ends a CPU-bound SQLite statement: error code `timeout`
+    /// (JSON on stderr) and exit 124, with nothing on stdout.
+    #[tokio::test]
+    async fn test_timeout_is_exit_124_with_the_timeout_code() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        crate::database::set_query_timeout_seconds(1);
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &[
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+               SELECT count(*) FROM r WHERE n < 0",
+            ],
+        )
+        .await;
+        crate::database::set_query_timeout_seconds(30);
+        assert_eq!(code, 124, "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], "timeout", "{out:?}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timed out after 1s"),
+            "{out:?}"
+        );
+    }
+
+    /// A SELECT with no row prints its columns in json (`"rows":[]`) and csv
+    /// (the header), nothing in jsonl and table; a statement without a result
+    /// set prints nothing in any format.
+    #[rstest::rstest]
+    #[case::json(
+        crate::cli::OutputFormat::Json,
+        "SELECT a, b AS label FROM t WHERE a > 100",
+        Some(r#"{"columns":["a","label"],"rows":[],"row_count":0,"truncated":false}"#)
+    )]
+    #[case::csv(
+        crate::cli::OutputFormat::Csv,
+        "SELECT a, b AS label FROM t WHERE a > 100",
+        Some("a,label")
+    )]
+    #[case::jsonl(crate::cli::OutputFormat::Jsonl, "SELECT a FROM t WHERE a > 100", None)]
+    #[case::table(crate::cli::OutputFormat::Table, "SELECT a FROM t WHERE a > 100", None)]
+    #[case::expanded(
+        crate::cli::OutputFormat::Expanded,
+        "SELECT a FROM t WHERE a > 100",
+        None
+    )]
+    #[case::json_ddl(crate::cli::OutputFormat::Json, "CREATE TABLE v1_other (x int)", None)]
+    #[case::json_insert(crate::cli::OutputFormat::Json, "INSERT INTO t VALUES (9, 'z')", None)]
+    #[case::csv_update(
+        crate::cli::OutputFormat::Csv,
+        "UPDATE t SET b = 'q' WHERE a > 100",
+        None
+    )]
+    #[tokio::test]
+    async fn test_an_empty_result_set_prints_its_columns(
+        #[case] format: crate::cli::OutputFormat,
+        #[case] statement: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (code, out) = one_shot_output(format, &[statement]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(out.stdout, expected, "{out:?}");
+    }
+
+    /// `\config` and `\er` are listings: under `-o json` stdout is one JSON
+    /// envelope, not prose or a text table.
+    #[rstest::rstest]
+    #[case::config_show("\\config show")]
+    #[case::config_get("\\config get")]
+    #[case::config_get_key("\\config get query_timeout_seconds")]
+    #[case::explain_raw("\\er SELECT a FROM t")]
+    #[tokio::test]
+    async fn test_listing_commands_are_json_under_o_json(#[case] command: &str) {
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &[command]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(out.stdout.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stdout[0])
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"));
+        assert!(
+            value["columns"].is_array() && value["rows"].is_array(),
+            "{out:?}"
+        );
+        assert!(
+            !value["rows"].as_array().unwrap().is_empty(),
+            "a listing has rows: {out:?}"
+        );
+    }
+
+    /// A saved query that runs past `--timeout` or is refused by `--read-only`
+    /// keeps its class through the named-query path: exit 124 / 4 with the
+    /// `timeout` / `read_only_violation` error code, not a plain exit 1.
+    #[rstest::rstest]
+    #[case::timeout(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+         SELECT count(*) FROM r WHERE n < 0",
+        false,
+        124,
+        "timeout"
+    )]
+    #[case::read_only("DELETE FROM t", true, 4, "read_only_violation")]
+    #[tokio::test]
+    async fn test_a_named_query_keeps_its_failure_class(
+        #[case] query: &str,
+        #[case] read_only: bool,
+        #[case] expected_exit: i32,
+        #[case] expected_code: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("named.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        core.run_overrides.format = crate::cli::OutputFormat::Json;
+        let setup = one_shot_args(&url, vec!["CREATE TABLE t(a int);".into()]);
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        core.config
+            .add_named_query_with_scope("v1_slow_or_write", query, NamedQueryScope::Global)
+            .unwrap();
+        if read_only {
+            core.database.as_mut().unwrap().set_read_only(true);
+        }
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        crate::database::set_query_timeout_seconds(1);
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, vec!["v1_slow_or_write".into()]);
+        let code = core.handle_command_mode(&args).await.unwrap();
+        crate::database::set_query_timeout_seconds(30);
+        let out = core.captured.lock().unwrap().take().unwrap();
+        assert_eq!(code, expected_exit, "{out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], expected_code, "{out:?}");
+    }
+
+    /// The run stops at the first failing `-c`: the second source never
+    /// runs and exactly one error object is printed.
+    #[tokio::test]
+    async fn test_the_run_stops_at_the_first_failing_source() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &["SELEC nonsense", "SELECT 1 AS later"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "the second -c must not run: {out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Json,
+            &["\\ddl nosuch_table", "SELECT 1 AS later"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(
+            !out.stdout.iter().any(|line| line.contains("later")),
+            "{out:?}"
+        );
+    }
+
+    /// With `--max-rows` reached and more rows behind it, json says
+    /// `truncated: true` and still returns exactly `max-rows` rows; a result
+    /// with exactly that many rows, or the user's own LIMIT, is not truncated.
+    #[tokio::test]
+    async fn test_max_rows_marks_the_result_truncated_only_when_rows_were_cut() {
+        let run = |query: &'static str, limit: usize| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("rows.db");
+            std::fs::File::create(&db_path).unwrap();
+            let url = format!("sqlite://{}", db_path.display());
+            let mut core = CliCore::new();
+            core.run_overrides.format = crate::cli::OutputFormat::Json;
+            core.run_overrides.max_rows = Some(limit);
+            let setup = one_shot_args(
+                &url,
+                vec!["CREATE TABLE n(i int); INSERT INTO n VALUES (1),(2),(3),(4),(5);".into()],
+            );
+            core.handle_database_connection(&setup).await.unwrap();
+            assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec![query.to_string()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            serde_json::from_str::<serde_json::Value>(&out.stdout[0]).unwrap()
+        };
+
+        // 5 rows, limit 3: cut
+        let v = run("SELECT i FROM n ORDER BY i", 3).await;
+        assert_eq!(v["rows"], serde_json::json!([["1"], ["2"], ["3"]]));
+        assert_eq!(v["row_count"], 3);
+        assert_eq!(v["truncated"], true);
+        // exactly the limit: nothing behind it
+        let v = run("SELECT i FROM n ORDER BY i", 5).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+        // under the limit
+        let v = run("SELECT i FROM n ORDER BY i", 100).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+        // the user's own LIMIT is not the automatic one
+        let v = run("SELECT i FROM n ORDER BY i LIMIT 2", 100).await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], false);
+        let v = run("SELECT i FROM n ORDER BY i LIMIT 4", 3).await;
+        assert_eq!(v["row_count"], 4);
+        assert_eq!(v["truncated"], false);
+        // the limit disabled
+        let v = run("SELECT i FROM n ORDER BY i", 0).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
+    }
+
+    /// A failing backslash command under `-o json|jsonl` is the documented
+    /// error object on stderr (one line), exit 1, and nothing on stdout.
+    #[rstest::rstest]
+    #[case::unknown_command("\\timing", "Unknown command")]
+    #[case::wrong_engine("\\collections", "only available for MongoDB")]
+    #[case::wrong_engine_find("\\find t", "only available for MongoDB")]
+    #[case::wrong_engine_users("\\du", "no user accounts")]
+    #[case::missing_argument("\\dc", "collection name")]
+    #[tokio::test]
+    async fn test_failing_backslash_command_is_a_json_error(
+        #[values(crate::cli::OutputFormat::Json, crate::cli::OutputFormat::Jsonl)]
+        format: crate::cli::OutputFormat,
+        #[case] command: &str,
+        #[case] needle: &str,
+    ) {
+        let (code, out) = one_shot_output(format, &[command]).await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "stdout must stay empty: {out:?}");
+        assert_eq!(out.stderr.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stderr[0]).unwrap();
+        assert_eq!(value["error"]["code"], "command_error", "{out:?}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains(needle), "{message}");
+    }
+
+    /// In the other formats a failing command is also an error (exit 1, plain
+    /// text on stderr), never a row on stdout.
+    #[tokio::test]
+    async fn test_wrong_engine_command_is_an_error_not_a_row() {
+        let (code, out) =
+            one_shot_output(crate::cli::OutputFormat::Table, &["\\collections"]).await;
+        assert_eq!(code, 1, "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.len(), 1);
+        assert!(
+            out.stderr[0].contains("only available for MongoDB"),
+            "{out:?}"
+        );
+    }
+
+    /// Informational text never reaches stdout under `-o json|jsonl`, but
+    /// still does in the interactive formats; data commands stay on stdout.
+    #[tokio::test]
+    async fn test_informational_output_stays_off_stdout_under_json() {
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &["\\x"]).await;
+        assert_eq!(code, 0);
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            out.stderr.iter().any(|l| l.contains("Expanded display")),
+            "{out:?}"
+        );
+
+        let (_, out) = one_shot_output(crate::cli::OutputFormat::Table, &["\\x"]).await;
+        assert!(
+            out.stdout.iter().any(|l| l.contains("Expanded display")),
+            "{out:?}"
+        );
+        assert!(out.stderr.is_empty(), "{out:?}");
+
+        // the table list is data: one JSON envelope on stdout
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &["\\dt"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(out.stdout.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert!(value["rows"].as_array().unwrap().len() == 1, "{value}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+
+    /// `-o json` and `-o jsonl` write a SQL NULL as `null`, for every
+    /// statement of a script, while an empty string and the text `NULL` or
+    /// `\N` stay strings.
+    #[tokio::test]
+    async fn test_json_formats_carry_sql_null_through_scripts() {
+        let script =
+            "SELECT a, b FROM t ORDER BY a; SELECT NULL AS n, '' AS e; SELECT b FROM t WHERE a = 1";
+
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &[script]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(
+            out.stdout,
+            vec![
+                r#"{"columns":["a","b"],"rows":[["1",null],["2",""],["3","NULL"],["4","\\N"]],"row_count":4,"truncated":false}"#,
+                r#"{"columns":["n","e"],"rows":[[null,""]],"row_count":1,"truncated":false}"#,
+                r#"{"columns":["b"],"rows":[[null]],"row_count":1,"truncated":false}"#,
+            ]
+        );
+
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Jsonl, &[script]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(
+            out.stdout,
+            vec![
+                "{\"a\":\"1\",\"b\":null}\n{\"a\":\"2\",\"b\":\"\"}\n{\"a\":\"3\",\"b\":\"NULL\"}\n{\"a\":\"4\",\"b\":\"\\\\N\"}",
+                "{\"n\":null,\"e\":\"\"}",
+                "{\"b\":null}",
+            ]
+        );
+    }
+
+    /// Table, expanded and CSV output are untouched by the NULL mask: SQLite
+    /// still shows NULL as an empty cell.
+    #[tokio::test]
+    async fn test_table_expanded_and_csv_output_are_unchanged() {
+        let query = "SELECT a, b FROM t ORDER BY a";
+
+        let (code, csv) = one_shot_output(crate::cli::OutputFormat::Csv, &[query]).await;
+        assert_eq!(code, 0);
+        assert_eq!(csv.stdout, vec!["a,b\n1,\n2,\n3,NULL\n4,\\N"]);
+
+        let (_, table) = one_shot_output(crate::cli::OutputFormat::Table, &[query]).await;
+        assert_eq!(
+            table.stdout,
+            vec!["a | b   \n--+-----\n1 |     \n2 |     \n3 | NULL\n4 | \\N  \n(4 rows)\n"]
+        );
+
+        let (_, expanded) = one_shot_output(crate::cli::OutputFormat::Expanded, &[query]).await;
+        assert_eq!(expanded.stdout.len(), 1);
+        assert!(expanded.stdout[0].contains("Record 1"), "{expanded:?}");
+        assert!(!expanded.stdout[0].contains("null"), "{expanded:?}");
+    }
+
     /// -f files execute as pure SQL and missing files fail with exit 1.
     #[tokio::test]
     async fn test_one_shot_file_sources_over_sqlite() {
@@ -3093,6 +4045,218 @@ mod tests {
         let mut args = one_shot_args(&url, vec![]);
         args.file = vec![dir.path().join("missing.sql").display().to_string()];
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 1);
+    }
+
+    /// A SQLite file holding one `marker` row, plus a saved session for it.
+    async fn sqlite_marker_db(
+        core: &mut CliCore,
+        dir: &Path,
+        name: &str,
+        session: Option<&str>,
+    ) -> String {
+        let path = dir.join(format!("{name}.db"));
+        std::fs::File::create(&path).unwrap();
+        let url = format!("sqlite://{}", path.display());
+        let mut setup = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec![format!(
+                "CREATE TABLE marker(v text); INSERT INTO marker VALUES ('{name}');"
+            )],
+        );
+        setup.handle_database_connection(&args).await.unwrap();
+        assert_eq!(setup.handle_command_mode(&args).await.unwrap(), 0);
+        if let Some(session) = session {
+            core.config
+                .save_session_from_connection_info(
+                    session,
+                    &ConnectionInfo::parse_url(&url).unwrap(),
+                )
+                .unwrap();
+        }
+        url
+    }
+
+    /// The `marker` row of the database the core is connected to.
+    async fn marker_of(core: &mut CliCore) -> String {
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT v FROM marker")
+            .await
+            .unwrap();
+        rows.last().unwrap()[0].clone()
+    }
+
+    fn unique_session(prefix: &str, dir: &Path) -> String {
+        format!(
+            "{prefix}-{}",
+            dir.file_name().unwrap().to_string_lossy().replace('.', "")
+        )
+    }
+
+    /// `\s <name>` really connects to the saved session and the commands after
+    /// it run there; the switch records one recent connection.
+    #[tokio::test]
+    async fn test_session_switch_in_one_shot_runs_next_commands_on_new_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-ok", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+
+        let args = one_shot_args(
+            &url_a,
+            vec![
+                format!("\\s {session}"),
+                "INSERT INTO marker VALUES ('written-after-switch')".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(marker_of(&mut core).await, "a");
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        // Connected to b: the INSERT landed there, and a was never touched
+        assert_eq!(marker_of(&mut core).await, "written-after-switch");
+        let b_path = dir.path().join("b.db").display().to_string();
+        let recents = core
+            .config
+            .get_recent_connections()
+            .iter()
+            .filter(|recent| recent.connection_url.contains(&b_path))
+            .count();
+        assert_eq!(recents, 1, "exactly one recent connection for the switch");
+        // a was never touched
+        let args_a = one_shot_args(&url_a, vec![]);
+        let mut check = CliCore::new();
+        check.handle_database_connection(&args_a).await.unwrap();
+        assert_eq!(marker_of(&mut check).await, "a");
+    }
+
+    /// A failed switch (unknown session, unreachable target) keeps the old
+    /// connection usable and stops the remaining sources with exit code 3.
+    #[rstest::rstest]
+    #[case::unknown_session(false)]
+    #[case::unreachable_target(true)]
+    #[tokio::test]
+    async fn test_failed_session_switch_keeps_connection_and_stops(#[case] saved: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-bad", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        if saved {
+            // A saved session whose directory does not exist
+            let missing = dir.path().join("missing-dir").join("x.db");
+            core.config
+                .save_session_from_connection_info(
+                    &session,
+                    &ConnectionInfo::parse_url(&format!("sqlite://{}", missing.display())).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let args = one_shot_args(
+            &url_a,
+            vec![
+                format!("\\s {session}"),
+                "INSERT INTO marker VALUES ('must-not-run')".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 3);
+
+        // The old connection still works and the second source never ran
+        assert_eq!(marker_of(&mut core).await, "a");
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM marker")
+            .await
+            .unwrap();
+        assert_eq!(rows.last().unwrap()[0], "1");
+    }
+
+    /// `--read-only` (and a stricter state of the live connection) still
+    /// applies after the switch.
+    #[rstest::rstest]
+    #[case::from_the_flag(true, false)]
+    #[case::from_the_live_connection(false, true)]
+    #[tokio::test]
+    async fn test_session_switch_keeps_read_only(
+        #[case] flag: bool,
+        #[case] live_connection: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-ro", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+        core.run_overrides.read_only = flag;
+
+        let args = one_shot_args(&url_a, vec![format!("\\s {session}")]);
+        core.handle_database_connection(&args).await.unwrap();
+        core.database
+            .as_mut()
+            .unwrap()
+            .set_read_only(live_connection);
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        assert_eq!(marker_of(&mut core).await, "b");
+        assert!(core.database.as_ref().unwrap().is_read_only());
+        let args = one_shot_args(&url_a, vec!["INSERT INTO marker VALUES ('x')".into()]);
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4);
+    }
+
+    /// A tunnel saved with a session is carried to the connection (SQLite has
+    /// no tunnel support, which makes the switch fail visibly) and the live
+    /// connection survives. A session without one switches normally.
+    #[tokio::test]
+    async fn test_session_switch_uses_the_saved_tunnel_and_survives_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let tunneled = unique_session("switch-tunnel", dir.path());
+        let plain = unique_session("switch-plain", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        let url_b = sqlite_marker_db(&mut core, dir.path(), "b", Some(&plain)).await;
+        let tunnel = crate::config::SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "jump.example.com".to_string(),
+            ssh_password: Some("hunter2".to_string()),
+            ..Default::default()
+        };
+        core.config
+            .save_session_with_ssh_tunnel(
+                &tunneled,
+                &ConnectionInfo::parse_url(&url_b).unwrap(),
+                None,
+                Some(&tunnel),
+            )
+            .unwrap();
+        let saved = core.config.get_session(&tunneled).unwrap();
+        assert_eq!(
+            saved.ssh_tunnel.as_ref().unwrap().ssh_host,
+            "jump.example.com"
+        );
+        assert!(saved.ssh_tunnel.as_ref().unwrap().ssh_password.is_none());
+
+        let (resolved, resolved_tunnel) = core
+            .handle_special_url_schemes(format!("session://{tunneled}"))
+            .await
+            .unwrap();
+        assert!(resolved.starts_with("sqlite://"));
+        assert_eq!(resolved_tunnel.unwrap().ssh_host, "jump.example.com");
+
+        let args = one_shot_args(&url_a, vec![format!("\\s {tunneled}")]);
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 3);
+        assert_eq!(marker_of(&mut core).await, "a");
+
+        // The next session has no tunnel: nothing is inherited from the last
+        let args = one_shot_args(&url_a, vec![format!("\\s {plain}")]);
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+        assert_eq!(marker_of(&mut core).await, "b");
     }
 
     fn make_test_config_with_query(
@@ -3323,6 +4487,38 @@ mod tests {
         }
     }
 
+    /// A glob keeps its wildcards through the file URL round trip, and a bare
+    /// `?` in a command-line path still starts the options (so a wildcard `?`
+    /// must be written `%3F` in a URL), decoded exactly once.
+    #[test]
+    fn test_file_url_round_trips_globs_and_encoded_question_marks() {
+        // `?header=…` after a pattern is the option query, not part of the path
+        let url = CliCore::build_file_url_from_path("/data/logs/app-*.csv?header=false").unwrap();
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some("/data/logs/app-*.csv"));
+        assert_eq!(
+            info.options.get("header").map(String::as_str),
+            Some("false")
+        );
+
+        // `**` and character classes survive; the class brackets are encoded in
+        // the URL and decoded once
+        let url = CliCore::build_file_url_from_path("/data/logs/**/part-[0-9].csv").unwrap();
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        assert_eq!(
+            info.file_path.as_deref(),
+            Some("/data/logs/**/part-[0-9].csv")
+        );
+
+        // An explicit URL spells a wildcard `?` as %3F
+        let info = ConnectionInfo::parse_url("csv:///data/logs/app-%3F.csv?header=false").unwrap();
+        assert_eq!(info.file_path.as_deref(), Some("/data/logs/app-?.csv"));
+        assert_eq!(
+            info.options.get("header").map(String::as_str),
+            Some("false")
+        );
+    }
+
     #[test]
     fn test_resolve_named_query_match_with_args() {
         let config = make_test_config_with_query(
@@ -3356,6 +4552,36 @@ mod tests {
                 "is_migration_applied".to_string(),
                 vec!["frontend_tools".to_string(), "0002_delete".to_string()]
             ))
+        );
+    }
+
+    #[test]
+    fn test_resolve_named_query_quoted_arguments_stay_whole() {
+        let config = make_test_config_with_query(
+            "is_applied",
+            "SELECT applied FROM m WHERE app = '$1' AND name = '$2'",
+            NamedQueryScope::Global,
+        );
+        let result = resolve_named_query(r#"is_applied "accounts core" 001"#, &config, None, None);
+        assert_eq!(
+            result,
+            Some((
+                "is_applied".to_string(),
+                vec![r#""accounts core""#.to_string(), "001".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn test_resolve_named_query_trailing_semicolon() {
+        let config = make_test_config_with_query("show_users", "SELECT 1", NamedQueryScope::Global);
+        assert_eq!(
+            resolve_named_query("show_users;", &config, None, None),
+            Some(("show_users".to_string(), vec![]))
+        );
+        assert_eq!(
+            resolve_named_query("show_users 5;", &config, None, None),
+            Some(("show_users".to_string(), vec!["5".to_string()]))
         );
     }
 
@@ -3409,7 +4635,7 @@ mod tests {
     fn test_resolve_named_query_sql_keywords_all_rejected() {
         let config =
             make_test_config_with_query("placeholder", "SELECT 1", NamedQueryScope::Global);
-        for keyword in SQL_KEYWORDS {
+        for keyword in dbcrust_core::named_query::RESERVED_FIRST_WORDS {
             let input = format!("{keyword} something");
             let result = resolve_named_query(&input, &config, None, None);
             assert_eq!(result, None, "SQL keyword '{keyword}' should be rejected");
@@ -3528,9 +4754,433 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    /// A blank line ends a call: `search x` and `select 2` are two paragraphs,
+    /// as the desktop app reads them; the command line never takes the second
+    /// as arguments of the first.
+    #[test]
+    fn test_resolve_named_query_stops_at_a_blank_line() {
+        let config = make_test_config_with_query("search", "SELECT $*", NamedQueryScope::Global);
+        assert_eq!(
+            resolve_named_query("search x\n\nselect 2", &config, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_named_query("search x\nselect 2", &config, None, None),
+            Some((
+                "search".to_string(),
+                vec!["x".to_string(), "select".to_string(), "2".to_string()]
+            ))
+        );
+    }
+
+    /// A SQLite file with `people` (3 rows), connected, as the interactive
+    /// loop holds it.
+    async fn interactive_over_people(
+        dir: &tempfile::TempDir,
+    ) -> (CliCore, Arc<Mutex<Database>>, String) {
+        let db_path = dir.path().join("glued.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec!["CREATE TABLE people(id int); INSERT INTO people VALUES (1),(2),(3);".into()],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+        let db = Arc::new(Mutex::new(core.database.take().unwrap()));
+        (core, db, url)
+    }
+
+    // The test is single-task: the lock is held across the query on purpose.
+    #[allow(clippy::await_holding_lock)]
+    async fn people_left(db: &Arc<Mutex<Database>>) -> String {
+        let rows = db
+            .lock()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM people")
+            .await
+            .unwrap();
+        format!("{rows:?}")
+    }
+
+    /// The typed line is sent as one statement: `returning id count_people`
+    /// is a DELETE with an alias. With a saved query of that name, it does not
+    /// run: nothing is sent and every row is still there.
+    #[tokio::test]
+    async fn test_interactive_refuses_a_delete_glued_to_a_saved_call_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, db, _) = interactive_over_people(&dir).await;
+        let config = Arc::new(Mutex::new(make_test_config_with_query(
+            "count_people",
+            "select count(*) from people",
+            NamedQueryScope::Global,
+        )));
+        let flag = Arc::new(AtomicBool::new(false));
+        for text in [
+            "delete from people returning id\n\ncount_people",
+            "delete from people returning id\n\n/* note */\n\ncount_people",
+            "delete from people returning id\n\n/*! note */\n\ncount_people",
+            "delete from people returning id\n\ncount_people; -- note",
+            &format!(
+                "delete from people returning id\n{}\ncount_people",
+                " ".repeat(262_144)
+            ),
+        ] {
+            let result = core
+                .execute_sql_interactive(text, &db, &config, &flag)
+                .await;
+            let error = result.expect_err(text).to_string();
+            assert!(error.contains("count_people is a saved query"), "{error}");
+            assert!(people_left(&db).await.contains('3'), "rows of {text:?}");
+        }
+        // A read next to a call is still allowed through the same door, and
+        // so is the delete once it is on its own (no saved query is involved).
+        core.execute_sql_interactive("select 1\n\ncount_people", &db, &config, &flag)
+            .await
+            .ok();
+        core.execute_sql_interactive("delete from people where id = 1", &db, &config, &flag)
+            .await
+            .unwrap();
+        assert!(people_left(&db).await.contains('2'));
+    }
+
+    /// Without a saved query by that name nothing changes: the same text runs
+    /// as it always did.
+    #[tokio::test]
+    async fn test_interactive_text_runs_as_before_without_the_saved_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, db, _) = interactive_over_people(&dir).await;
+        let config = Arc::new(Mutex::new(DbCrustConfig::default()));
+        let flag = Arc::new(AtomicBool::new(false));
+        core.execute_sql_interactive(
+            "delete from people returning id\n\ncount_people",
+            &db,
+            &config,
+            &flag,
+        )
+        .await
+        .unwrap();
+        assert!(people_left(&db).await.contains('0'));
+    }
+
+    /// `-c`/`-f` never read saved queries for the text between statements: a
+    /// script means the same with or without queries on this machine.
+    #[tokio::test]
+    async fn test_one_shot_text_is_not_judged_by_saved_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, db, url) = interactive_over_people(&dir).await;
+        core.database = Arc::try_unwrap(db).ok().map(|m| m.into_inner().unwrap());
+        core.config = make_test_config_with_query(
+            "count_people",
+            "select count(*) from people",
+            NamedQueryScope::Global,
+        );
+        let args = one_shot_args(
+            &url,
+            vec!["delete from people returning id\n\ncount_people".into()],
+        );
+        // The same as without the saved query (an alias after a blank line
+        // is whatever SQL makes of it): exit code 0 and the rows gone.
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT count(*) FROM people")
+            .await
+            .unwrap();
+        assert!(format!("{rows:?}").contains('0'), "{rows:?}");
+    }
+
+    /// Words v0.40.0 refused as a command name stay refused: a saved query
+    /// called `vacuum` is not what `VACUUM users` runs.
+    #[test]
+    fn test_resolve_named_query_refuses_the_words_of_v0_40_0() {
+        for word in [
+            "vacuum", "copy", "use", "table", "pragma", "attach", "values",
+        ] {
+            let config = make_test_config_with_query(word, "SELECT 1", NamedQueryScope::Global);
+            assert_eq!(
+                resolve_named_query(&format!("{word} users"), &config, None, None),
+                None,
+                "{word}"
+            );
+        }
+    }
+
+    // -- session switch: display state, interrupt flag, interactive outcome --
+
+    use reedline::Prompt as _;
+
+    fn rendered(prompt: &DbPrompt) -> String {
+        prompt.render_prompt_left().into_owned()
+    }
+
+    /// The user's runtime toggles survive a switch; a Ctrl-C'd query's leftover
+    /// interrupt flag does not make the switch fail.
+    #[tokio::test]
+    async fn test_switch_keeps_display_toggles_and_clears_a_stale_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-toggles", dir.path());
+        let mut core = CliCore::new();
+        sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+        let url_a = format!("sqlite://{}", dir.path().join("a.db").display());
+        core.handle_database_connection(&one_shot_args(&url_a, vec![]))
+            .await
+            .unwrap();
+        {
+            let db = core.database.as_mut().unwrap();
+            db.toggle_expanded_display();
+            db.toggle_explain_mode();
+            db.toggle_column_select_mode();
+            db.set_output_format(crate::cli::OutputFormat::Json);
+        }
+        // The flag of this thread (the process-wide one is shared by the
+        // parallel tests): a Ctrl-C'd query leaves it set
+        let flag = Arc::new(AtomicBool::new(true));
+        crate::database::set_thread_interrupt_flag(Some(flag.clone()));
+
+        let db_arc = Arc::new(Mutex::new(core.database.take().unwrap()));
+        let mut script = String::from("SELECT 1");
+        let mut prompt = DbPrompt::new("u".into(), "a".into());
+        let switched = core
+            .switch_session(&session, &db_arc, &mut script, &mut prompt)
+            .await;
+        crate::database::set_thread_interrupt_flag(None);
+        switched.unwrap();
+
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        let db = db_arc.lock().unwrap();
+        assert!(db.is_expanded_display());
+        assert!(db.is_explain_mode());
+        assert!(db.is_column_select_mode());
+        assert_eq!(db.output_format(), crate::cli::OutputFormat::Json);
+        assert!(db.get_current_db().ends_with("b.db") || db.get_current_db().contains('b'));
+    }
+
+    /// The interactive `\s <name>` end to end as far as no terminal is needed:
+    /// the outcome is `Switched`, the pending script and AI state are gone, the
+    /// prompt names the new database, the shared config carries the recent
+    /// connection, and the rebuilt history/completer belong to the new
+    /// connection and still hold this run's commands.
+    #[tokio::test]
+    async fn test_interactive_switch_rebuilds_everything_tied_to_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-repl", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", None).await;
+        let url_b = sqlite_marker_db(&mut core, dir.path(), "b", Some(&session)).await;
+        core.handle_database_connection(&one_shot_args(&url_a, vec![]))
+            .await
+            .unwrap();
+        let db_arc = Arc::new(Mutex::new(core.database.take().unwrap()));
+        let config_arc = Arc::new(Mutex::new(core.config.clone()));
+        let full_line_buffer = Arc::new(Mutex::new(None::<String>));
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let (user, db_name) = {
+            let db = db_arc.lock().unwrap();
+            (db.get_username().to_string(), db.get_current_db())
+        };
+        let mut prompt = DbPrompt::new(user, db_name);
+        let before = rendered(&prompt);
+        let mut script = String::from("SELECT pending");
+        #[cfg(feature = "ai")]
+        {
+            core.ai_conversation
+                .add_exchange("how many orders", "SELECT count(*) FROM orders");
+            core.agentic_conversation
+                .add_exchange("why slow", "because");
+        }
+
+        // The history of a, with a command typed in this run
+        let history_a = core.build_history(&db_arc);
+        let mut editor = reedline::Reedline::create().with_history(history_a);
+        editor
+            .history_mut()
+            .save(reedline::HistoryItem::from_command_line(
+                "SELECT typed_before_the_switch",
+            ))
+            .unwrap();
+
+        let outcome = core
+            .execute_backslash_command_interactive(
+                &format!("\\s {session}"),
+                &db_arc,
+                &config_arc,
+                &mut script,
+                &interrupt,
+                &mut prompt,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, InteractiveOutcome::Switched);
+        assert!(
+            script.is_empty(),
+            "the pending script belongs to the old connection"
+        );
+        assert_ne!(rendered(&prompt), before);
+        #[cfg(feature = "ai")]
+        assert!(core.ai_conversation.is_empty() && core.agentic_conversation.is_empty());
+        let b_path = dir.path().join("b.db").display().to_string();
+        assert!(
+            config_arc
+                .lock()
+                .unwrap()
+                .get_recent_connections()
+                .iter()
+                .any(|r| r.connection_url.contains(&b_path)),
+            "the shared config got the recent connection back"
+        );
+        assert!(url_b.contains(&b_path));
+
+        // Rebuild: the new history is the new connection's, the completer is a
+        // fresh one, and nothing typed so far is lost
+        let mut editor =
+            core.reopen_for_switched_connection(editor, &db_arc, &config_arc, &full_line_buffer);
+        let _ = &mut editor;
+        // a's history file kept the command typed before the switch
+        let mut again = reedline::Reedline::create().with_history({
+            let a_core_db = {
+                let mut other = CliCore::new();
+                other
+                    .handle_database_connection(&one_shot_args(&url_a, vec![]))
+                    .await
+                    .unwrap();
+                Arc::new(Mutex::new(other.database.take().unwrap()))
+            };
+            core.build_history(&a_core_db)
+        });
+        let items = again
+            .history_mut()
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Backward,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.command_line == "SELECT typed_before_the_switch"),
+            "the old connection's history was flushed before it was replaced"
+        );
+        // ...and the new editor serves b's own (empty) history
+        let b_items = editor
+            .history_mut()
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Backward,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            !b_items
+                .iter()
+                .any(|i| i.command_line == "SELECT typed_before_the_switch")
+        );
+    }
+
+    /// Switching to the connection that is already open reopens the same
+    /// history file: this run's commands must still be there afterwards.
+    #[tokio::test]
+    async fn test_switch_to_the_same_connection_keeps_this_runs_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unique_session("switch-same", dir.path());
+        let mut core = CliCore::new();
+        let url_a = sqlite_marker_db(&mut core, dir.path(), "a", Some(&session)).await;
+        core.handle_database_connection(&one_shot_args(&url_a, vec![]))
+            .await
+            .unwrap();
+        let db_arc = Arc::new(Mutex::new(core.database.take().unwrap()));
+        let config_arc = Arc::new(Mutex::new(core.config.clone()));
+        let full_line_buffer = Arc::new(Mutex::new(None::<String>));
+
+        let mut editor = reedline::Reedline::create().with_history(core.build_history(&db_arc));
+        editor
+            .history_mut()
+            .save(reedline::HistoryItem::from_command_line(
+                "SELECT still_reachable_after_the_switch",
+            ))
+            .unwrap();
+        let mut editor =
+            core.reopen_for_switched_connection(editor, &db_arc, &config_arc, &full_line_buffer);
+        let items = editor
+            .history_mut()
+            .search(reedline::SearchQuery::everything(
+                reedline::SearchDirection::Backward,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.command_line == "SELECT still_reachable_after_the_switch"),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn test_one_shot_error_is_a_json_object_under_json_formats() {
+        let mut core = CliCore::new();
+        core.run_overrides.format = crate::cli::OutputFormat::Jsonl;
+        let text = core.one_shot_error_text("connection_error", "Session 'x' not found.");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["error"]["code"], "connection_error");
+        assert_eq!(value["error"]["message"], "Session 'x' not found.");
+        core.run_overrides.format = crate::cli::OutputFormat::Table;
+        assert_eq!(
+            core.one_shot_error_text("connection_error", "Session 'x' not found."),
+            "Session 'x' not found."
+        );
+    }
+
+    /// Switching to the DuckDB file that is already open does nothing instead of
+    /// opening it twice; a different file, memory databases, other engines and
+    /// two read-only openings are not "the same".
+    #[rstest::rstest]
+    #[case::same_file("a.duckdb", "a.duckdb", true)]
+    #[case::same_file_other_spelling("a.duckdb", "sub/../a.duckdb", true)]
+    #[case::other_file("a.duckdb", "b.duckdb", false)]
+    #[case::both_read_only(
+        "a.duckdb?access_mode=read_only",
+        "a.duckdb?access_mode=read_only",
+        false
+    )]
+    #[case::one_read_only("a.duckdb", "a.duckdb?access_mode=read_only", true)]
+    #[case::memory(":memory:", ":memory:", false)]
+    fn test_the_open_duckdb_file_is_recognised(
+        #[case] current: &str,
+        #[case] candidate: &str,
+        #[case] same: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for name in ["a.duckdb", "b.duckdb"] {
+            std::fs::File::create(dir.path().join(name)).unwrap();
+        }
+        let url = |spec: &str| {
+            if spec.starts_with(':') {
+                format!("duckdb://{spec}")
+            } else {
+                format!("duckdb://{}/{spec}", dir.path().display())
+            }
+        };
+        let (a, b) = (
+            ConnectionInfo::parse_url(&url(current)).unwrap(),
+            ConnectionInfo::parse_url(&url(candidate)).unwrap(),
+        );
+        assert_eq!(opens_the_same_duckdb_file(&a, &b), same);
+    }
+
+    #[test]
+    fn test_other_engines_are_never_the_open_duckdb_file() {
+        let sqlite = ConnectionInfo::parse_url("sqlite:///tmp/x.db").unwrap();
+        assert!(!opens_the_same_duckdb_file(&sqlite, &sqlite));
+    }
+
     #[test]
     fn test_sql_keywords_constant_is_uppercase() {
-        for keyword in SQL_KEYWORDS {
+        for keyword in dbcrust_core::named_query::RESERVED_FIRST_WORDS {
             assert_eq!(
                 *keyword,
                 keyword.to_uppercase(),
@@ -3545,8 +5195,77 @@ mod tests {
 enum CommandModeOutcome {
     /// Command succeeded — keep processing remaining commands.
     Success,
-    /// Command failed — keep processing, but exit non-zero at the end.
+    /// Command failed — the run stops at the first failure (exit 1).
     Failed,
+    /// A statement the command ran went past `--timeout` (exit 124, stop).
+    Timeout,
+    /// `--read-only` refused a statement the command ran (exit 4, stop).
+    ReadOnlyViolation,
     /// \q or equivalent — stop processing and exit cleanly.
     Exit,
+    /// A failure after which later sources must not run (a failed `\s <name>`
+    /// switch: they would hit the wrong database) — stop, exit non-zero.
+    Stop,
+}
+
+/// What a [`CliCore::switch_session`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchOutcome {
+    /// The connection was replaced.
+    Switched,
+    /// The session is the DuckDB file already open: nothing changed.
+    AlreadyConnected,
+}
+
+fn already_connected_text(name: &str) -> String {
+    format!(
+        "Already connected to session '{name}': its DuckDB file is open for this connection, \
+         and one file cannot be opened twice. Nothing changed."
+    )
+}
+
+/// Would opening `candidate` open, a second time, the embedded DuckDB file that
+/// `current` holds open? Two engine instances on one file in one process is
+/// either refused by the engine or unsafe, unless both are read-only. Memory
+/// databases are never "the same".
+fn opens_the_same_duckdb_file(current: &ConnectionInfo, candidate: &ConnectionInfo) -> bool {
+    use crate::database::DatabaseType;
+    fn read_only(info: &ConnectionInfo) -> bool {
+        crate::database::connection_read_only(&info.options)
+            || ["read_only", "readonly"].iter().any(|key| {
+                info.options
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && !matches!(v.trim(), "0" | "false"))
+            })
+            || info.options.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("access_mode") && v.trim().eq_ignore_ascii_case("read_only")
+            })
+    }
+    fn file(info: &ConnectionInfo) -> Option<std::path::PathBuf> {
+        let path = info.file_path.as_deref()?.trim();
+        if path.is_empty() || path == ":memory:" || path.starts_with("md:") {
+            return None;
+        }
+        Some(std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path)))
+    }
+    if current.database_type != DatabaseType::DuckDB
+        || candidate.database_type != DatabaseType::DuckDB
+        || (read_only(current) && read_only(candidate))
+    {
+        return false;
+    }
+    match (file(current), file(candidate)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// What an interactive backslash command asks of the REPL loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveOutcome {
+    Continue,
+    Exit,
+    /// The connection was replaced: rebuild whatever is tied to it
+    /// (history file, completer).
+    Switched,
 }

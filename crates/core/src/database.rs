@@ -15,9 +15,55 @@ use url::Url;
 /// the global complex-display config).
 static QUERY_TIMEOUT_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30);
 
+/// The longest query timeout that is kept as it is: ten years. A longer one
+/// (`--timeout 18446744073709551615`, Python `timeout=1e20`) is "no practical
+/// limit" and is clamped here, because `Instant + Duration` and the arithmetic
+/// of every driver overflow long before `u64::MAX` seconds.
+pub const MAX_QUERY_TIMEOUT_SECONDS: u64 = 10 * 365 * 24 * 3600;
+
 pub fn set_query_timeout_seconds(seconds: u64) {
-    QUERY_TIMEOUT_SECONDS.store(seconds, std::sync::atomic::Ordering::Relaxed);
+    QUERY_TIMEOUT_SECONDS.store(
+        seconds.min(MAX_QUERY_TIMEOUT_SECONDS),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
+
+/// How a failed statement or command ended, for the exit code and the JSON
+/// error code of a one-shot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The statement ran past the query timeout (exit 124, code `timeout`).
+    Timeout,
+    /// `--read-only` refused it (exit 4, code `read_only_violation`).
+    ReadOnlyViolation,
+    /// Any other failure.
+    Other,
+}
+
+/// Classify an error from what it *is*: a [`DatabaseError::Timeout`] anywhere
+/// in its source chain, or a read-only refusal (which carries its own marker).
+/// Wrapping an error in a message must not change its class.
+pub fn classify_failure(error: &(dyn std::error::Error + 'static)) -> FailureKind {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if matches!(
+            err.downcast_ref::<DatabaseError>(),
+            Some(DatabaseError::Timeout(_))
+        ) {
+            return FailureKind::Timeout;
+        }
+        current = err.source();
+    }
+    if crate::safety::is_read_only_violation_message(&error.to_string()) {
+        FailureKind::ReadOnlyViolation
+    } else {
+        FailureKind::Other
+    }
+}
+
+/// How long past the query timeout a caller waits for an engine that stops
+/// statements itself (see [`DatabaseClient::timeout_grace`]).
+pub const DEFAULT_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The configured query timeout, or None when timeouts are disabled (0).
 pub fn query_timeout() -> Option<std::time::Duration> {
@@ -178,6 +224,33 @@ impl fmt::Display for DatabaseType {
 }
 
 impl DatabaseType {
+    /// The stable, lower-case name of the engine family (its URL scheme),
+    /// frozen for Python's `Connection.database_type` and
+    /// `get_server_info().database_type`: never a Rust `Debug` name.
+    pub fn family_name(&self) -> &'static str {
+        match self {
+            Self::PostgreSQL => "postgres",
+            Self::SQLite => "sqlite",
+            Self::MySQL => "mysql",
+            Self::ClickHouse => "clickhouse",
+            Self::MongoDB => "mongodb",
+            Self::Elasticsearch => "elasticsearch",
+            Self::WhiteDragon => "white-dragon",
+            Self::Redis => "redis",
+            Self::SqlServer => "mssql",
+            Self::Redshift => "redshift",
+            Self::LibSql => "libsql",
+            Self::InfluxDB => "influxdb",
+            Self::S3 => "s3",
+            Self::DynamoDB => "dynamodb",
+            Self::CloudWatchLogs => "cloudwatch",
+            Self::Parquet => "parquet",
+            Self::CSV => "csv",
+            Self::JSON => "json",
+            Self::DuckDB => "duckdb",
+        }
+    }
+
     /// The AWS-SDK connectors: no host unless a custom endpoint is given, no
     /// port, credentials that are often ambient (profile, SSO, role), and a
     /// secret binding that includes the region and the transport.
@@ -1262,16 +1335,20 @@ fn parse_s3_url(url: &Url, mut info: ConnectionInfo) -> Result<ConnectionInfo, D
 /// The in-memory DuckDB database spelled as a path.
 pub const DUCKDB_MEMORY_PATH: &str = ":memory:";
 
-/// `duckdb://:memory:` is not a URL the `url` crate accepts (`:memory:` would
-/// be the port); it is the same URL with the path spelled out.
+/// `duckdb://:memory:` and `sqlite://:memory:` are not URLs the `url` crate
+/// accepts (`:memory:` would be the port); each is the same URL with the path
+/// spelled out (`duckdb:///:memory:`, which is also accepted as typed).
 pub fn escape_duckdb_memory_authority(url: &str) -> std::borrow::Cow<'_, str> {
-    const PREFIX: &str = "duckdb://:memory:";
-    match url.get(..PREFIX.len()) {
-        Some(head) if head.eq_ignore_ascii_case(PREFIX) => {
-            std::borrow::Cow::Owned(format!("duckdb:///:memory:{}", &url[PREFIX.len()..]))
+    for scheme in ["duckdb", "sqlite"] {
+        let prefix_len = scheme.len() + "://:memory:".len();
+        if let Some(head) = url.get(..prefix_len)
+            && head[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && head[scheme.len()..].eq_ignore_ascii_case("://:memory:")
+        {
+            return std::borrow::Cow::Owned(format!("{scheme}:///:memory:{}", &url[prefix_len..]));
         }
-        _ => std::borrow::Cow::Borrowed(url),
     }
+    std::borrow::Cow::Borrowed(url)
 }
 
 /// DuckDB functions offered for completion before the catalog is read (the
@@ -1932,6 +2009,12 @@ pub enum DatabaseError {
     #[error("Query error: {}", crate::password_sanitizer::redact_text(.0))]
     QueryError(String),
 
+    /// A statement stopped because it ran past the query timeout
+    /// (`--timeout`, `query_timeout_seconds`). Reads like a query error; the
+    /// CLI maps it to the `timeout` error code and exit 124.
+    #[error("Query error: {}", crate::password_sanitizer::redact_text(.0))]
+    Timeout(String),
+
     #[error("Metadata error: {}", crate::password_sanitizer::redact_text(.0))]
     MetadataError(String),
 
@@ -2412,6 +2495,48 @@ fn normalize_influxdb_connection(
 }
 
 impl ConnectionInfo {
+    /// The identifier a connection is known by in per-session history and in
+    /// session-scoped saved queries: `sqlite:<file>`, `docker:<container>:<db>`,
+    /// `vault:<mount>:<database>:<role>` or `<Engine>:<host>:<port>:<user>:<db>`.
+    pub fn session_identifier(&self) -> String {
+        if self.database_type.is_file_based() {
+            if let Some(file_path) = &self.file_path {
+                format!("sqlite:{file_path}")
+            } else {
+                "sqlite:memory".to_string()
+            }
+        } else {
+            let host = self.host.as_deref().unwrap_or("localhost");
+            let port = self
+                .port
+                .unwrap_or_else(|| self.database_type.default_port().unwrap_or(0));
+            let username = self.username.as_deref().unwrap_or("unknown");
+            let database = self.database.as_deref().unwrap_or("unknown");
+
+            // Check for special cases
+            if let Some(container) = &self.docker_container {
+                format!("docker:{container}:{database}")
+            } else if let (Some(vault_mount), Some(vault_database), Some(vault_role)) = (
+                self.options.get("vault_mount"),
+                self.options.get("vault_database"),
+                self.options.get("vault_role"),
+            ) {
+                format!("vault:{vault_mount}:{vault_database}:{vault_role}")
+            } else {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    self.database_type.display_name(),
+                    host,
+                    port,
+                    username,
+                    database
+                )
+            }
+        }
+    }
+}
+
+impl ConnectionInfo {
     /// Parse a database URL into connection information
     pub fn parse_url(url_str: &str) -> Result<Self, DatabaseError> {
         debug!(
@@ -2524,8 +2649,9 @@ impl ConnectionInfo {
                 .into_owned();
 
             // `duckdb://:memory:` and `duckdb://` are the in-memory database
-            let file_path = if database_type == DatabaseType::DuckDB
-                && (file_path.is_empty() || file_path == "/:memory:")
+            let file_path = if (database_type == DatabaseType::DuckDB && file_path.is_empty())
+                || (file_path == "/:memory:"
+                    && matches!(database_type, DatabaseType::DuckDB | DatabaseType::SQLite))
             {
                 DUCKDB_MEMORY_PATH.to_string()
             } else {
@@ -3202,6 +3328,41 @@ impl StructuredQueryResult {
     /// Legacy display rows: header first, NULL cells rendered as `null_text`
     /// (each backend's historical encoding, so CLI output stays identical).
     pub fn into_display_rows(self, null_text: &str) -> Vec<Vec<String>> {
+        self.into_display(null_text).rows
+    }
+
+    /// [`StructuredQueryResult::into_display`] for the SQL engines, whose
+    /// empty result has always had no header row at all (`[]`, not `[[]]`).
+    pub fn into_sql_display(self, null_text: &str) -> DisplayRows {
+        if self.columns.is_empty() && self.rows.is_empty() {
+            return DisplayRows::default();
+        }
+        self.into_display(null_text)
+    }
+
+    /// [`StructuredQueryResult::into_sql_display`] for the engines that look
+    /// the columns of an empty result up after the fact (sqlx `describe`): a
+    /// result with no row has no header row either (tables print nothing, as
+    /// they always did), and its columns travel in `empty_columns` for json
+    /// and Python.
+    pub fn into_sql_display_keeping_columns(self, null_text: &str) -> DisplayRows {
+        if self.rows.is_empty() {
+            return DisplayRows {
+                empty_columns: self.columns,
+                ..DisplayRows::default()
+            };
+        }
+        self.into_display(null_text)
+    }
+
+    /// Display rows (header first) **and** the cells that were NULL.
+    ///
+    /// Table, expanded and CSV output use `rows` alone: a NULL cell holds
+    /// `null_text`, as it always did. `-o json`, `-o jsonl` and the Python
+    /// API use `nulls` to tell a real NULL from a string that happens to
+    /// read like `null_text`, without parsing any text.
+    pub fn into_display(self, null_text: &str) -> DisplayRows {
+        let nulls = NullMask::from_cells(&self.rows, self.columns.len());
         let mut display = Vec::with_capacity(self.rows.len() + 1);
         display.push(self.columns);
         display.extend(self.rows.into_iter().map(|row| {
@@ -3209,21 +3370,229 @@ impl StructuredQueryResult {
                 .map(|cell| cell.unwrap_or_else(|| null_text.to_string()))
                 .collect()
         }));
-        display
+        DisplayRows {
+            rows: display,
+            nulls,
+            empty_columns: Vec::new(),
+        }
+    }
+}
+
+/// Which data cells of a display result are SQL NULL.
+///
+/// Rows are indexed from the first **data** row (the header is not counted),
+/// columns as in the header. An empty mask means "no NULL anywhere", which is
+/// also what a result built from legacy display rows carries. Stored as a
+/// bitset so a million-cell result costs a few kilobytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NullMask {
+    columns: usize,
+    bits: Vec<u64>,
+    /// Cells the engine decorates for display (an array as `[a, b] (2)`, a
+    /// document as `JSON (2 elements): …`): their complete undecorated text,
+    /// which `-o json|jsonl|csv` and the Python API print instead. Keyed by
+    /// (data row, column); a cell not listed is its display text.
+    machine: std::collections::BTreeMap<(usize, usize), String>,
+    /// The last N display rows are messages for people (`(0 rows)`, a note
+    /// about excluded fields), not data: json, jsonl, csv and Python leave
+    /// them out.
+    trailing_notes: usize,
+}
+
+impl NullMask {
+    /// The mask with no NULL cell.
+    pub const fn empty() -> Self {
+        Self {
+            columns: 0,
+            bits: Vec::new(),
+            machine: std::collections::BTreeMap::new(),
+            trailing_notes: 0,
+        }
+    }
+
+    /// How many of the last display rows are messages, not data.
+    pub fn trailing_notes(&self) -> usize {
+        self.trailing_notes
+    }
+
+    /// The undecorated text of data row `row`, column `column` when the
+    /// display text of that cell is a decoration of it.
+    pub fn machine(&self, row: usize, column: usize) -> Option<&str> {
+        self.machine.get(&(row, column)).map(String::as_str)
+    }
+
+    /// Record that the cell's machine text is `text` (kept only when it
+    /// differs from what the display shows, which the caller checks).
+    pub fn set_machine(&mut self, row: usize, column: usize, text: String) {
+        self.machine.insert((row, column), text);
+    }
+
+    /// Mark data row `row`, column `column` as SQL NULL in the mask only: its
+    /// display text is left as it is (what tables and CSV show). A column
+    /// beyond the mask's width is ignored unless nothing is marked yet.
+    pub fn set_null(&mut self, row: usize, column: usize) {
+        if column >= self.columns {
+            if !self.bits.is_empty() {
+                return;
+            }
+            self.columns = column + 1;
+        }
+        self.set(row, column);
+    }
+
+    /// True when some cell has a machine text apart from its display text.
+    pub fn has_machine_cells(&self) -> bool {
+        !self.machine.is_empty()
+    }
+
+    /// Mask of `rows` (cells `None` are NULL); `columns` is the header width.
+    /// A short row is padded: the cells it does not have are never NULL.
+    pub fn from_cells(rows: &[Vec<Option<String>>], columns: usize) -> Self {
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(columns);
+        let mut mask = Self {
+            columns: width,
+            bits: Vec::new(),
+            machine: std::collections::BTreeMap::new(),
+            trailing_notes: 0,
+        };
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                if cell.is_none() {
+                    mask.set(r, c);
+                }
+            }
+        }
+        mask
+    }
+
+    fn set(&mut self, row: usize, column: usize) {
+        let index = row * self.columns + column;
+        let word = index / 64;
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= 1 << (index % 64);
+    }
+
+    /// Is the cell at data row `row`, column `column` a SQL NULL?
+    pub fn is_null(&self, row: usize, column: usize) -> bool {
+        if self.bits.is_empty() || column >= self.columns {
+            return false;
+        }
+        let index = row * self.columns + column;
+        self.bits
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    /// True when no cell is NULL.
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|word| *word == 0)
+    }
+}
+
+/// A result as the display path carries it: header row first, NULL cells
+/// holding the engine's historical text, and the mask that says which cells
+/// really were NULL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayRows {
+    pub rows: Vec<Vec<String>>,
+    pub nulls: NullMask,
+    /// The columns of a statement that returned a result set with **no row**,
+    /// when the engine could tell. `rows` stays empty (table output of an
+    /// empty result is unchanged); `-o json` and Python read the columns from
+    /// here. Empty for a statement without a result set (DDL, INSERT) and for
+    /// a result with rows.
+    pub empty_columns: Vec<String>,
+}
+
+impl DisplayRows {
+    /// These rows with the machine text of the cells that are decorated for
+    /// display: `(data row, column, text)`.
+    pub fn with_machine_cells(
+        mut self,
+        cells: impl IntoIterator<Item = (usize, usize, String)>,
+    ) -> Self {
+        for (row, column, text) in cells {
+            self.nulls.set_machine(row, column, text);
+        }
+        self
+    }
+
+    /// These rows with the cells `(data row, column)` that are SQL NULL in the
+    /// mask while their display text stays as it is.
+    pub fn with_null_cells(mut self, cells: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        for (row, column) in cells {
+            self.nulls.set_null(row, column);
+        }
+        self
+    }
+
+    /// These rows with `count` trailing rows that are messages for people, not
+    /// data (see [`NullMask::trailing_notes`]).
+    pub fn with_trailing_notes(mut self, count: usize) -> Self {
+        self.nulls.trailing_notes = count;
+        self
+    }
+
+    /// Legacy display rows: nothing is known to be NULL.
+    pub fn without_nulls(rows: Vec<Vec<String>>) -> Self {
+        Self {
+            rows,
+            ..Self::default()
+        }
     }
 }
 
 /// Trait for executing database queries and managing connections
 #[async_trait]
 pub trait DatabaseClient: Send + Sync {
-    /// Execute a query and return results as Vec<Vec<String>>
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError>;
+    /// Execute a query and return results as Vec<Vec<String>> (header row
+    /// first). The default is [`DatabaseClient::execute_query_display`]
+    /// without its NULL mask, so the two can never disagree. The CLI and the
+    /// Python API run statements through `execute_query_display`: a client
+    /// that overrides this must keep `execute_query_structured` (what the
+    /// display default is built from) consistent with it.
+    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
+        Ok(self.execute_query_display(sql).await?.rows)
+    }
+
+    /// The text this engine's table and CSV output shows for a SQL NULL
+    /// (`NULL` unless the engine historically wrote something else). Only
+    /// display uses it; structured consumers read the mask instead.
+    fn null_display(&self) -> &'static str {
+        "NULL"
+    }
+
+    /// How long past the query timeout the caller waits for this engine's own
+    /// timeout error before it gives up on the statement itself. Most engines
+    /// stop a statement at the limit and answer with a timeout error; the
+    /// grace keeps the caller from racing that answer. An engine that cannot
+    /// stop `sql` itself (no server-side limit for it) returns zero: the limit
+    /// the user asked for is the limit.
+    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
+        DEFAULT_TIMEOUT_GRACE
+    }
+
+    /// Execute a query and return the display rows together with the mask of
+    /// NULL cells. The default builds both from
+    /// [`DatabaseClient::execute_query_structured`] and
+    /// [`DatabaseClient::null_display`]; an engine whose display differs from
+    /// its structured result (ClickHouse's complex values) overrides it.
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self
+            .execute_query_structured(sql)
+            .await?
+            .into_display(self.null_display()))
+    }
 
     /// Execute a query preserving per-cell NULL-ness.
     ///
-    /// The default falls back to [`DatabaseClient::execute_query`] with no
-    /// NULL information (every cell `Some`); backends override it so NULL
-    /// and empty string stay distinguishable for structured consumers (GUI).
+    /// An implementor provides this or [`DatabaseClient::execute_query`]
+    /// (each defaults to the other, so overriding neither recurses forever).
+    /// The default falls back to `execute_query` with no NULL information
+    /// (every cell `Some`); every engine overrides it so NULL and empty
+    /// string stay distinguishable for structured consumers.
     async fn execute_query_structured(
         &self,
         sql: &str,
@@ -3256,6 +3625,30 @@ pub trait DatabaseClient: Send + Sync {
         })
     }
 
+    /// Create an index on one field of a collection and return its name
+    /// (MongoDB `\cmi`). `kind` is `None` (ascending), `"desc"`, `"text"` or
+    /// `"hash"`. Unsupported by default.
+    async fn create_field_index(
+        &self,
+        _collection: &str,
+        _field: &str,
+        _kind: Option<&str>,
+    ) -> Result<String, DatabaseError> {
+        Err(DatabaseError::FeatureNotSupported {
+            database_type: self.get_connection_info().database_type.clone(),
+            feature: "creating indexes".to_string(),
+        })
+    }
+
+    /// Drop one index of a collection by name (MongoDB `\ddmi`). Unsupported
+    /// by default.
+    async fn drop_index(&self, _collection: &str, _index: &str) -> Result<(), DatabaseError> {
+        Err(DatabaseError::FeatureNotSupported {
+            database_type: self.get_connection_info().database_type.clone(),
+            feature: "dropping indexes".to_string(),
+        })
+    }
+
     /// List available databases (where applicable)
     async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError>;
 
@@ -3282,9 +3675,102 @@ pub trait DatabaseClient: Send + Sync {
 }
 
 #[cfg(test)]
+mod family_name_tests {
+    use super::*;
+    use strum::IntoEnumIterator;
+
+    /// The names Python callers compare against: a new engine needs a new
+    /// line here, a changed name is a breaking change.
+    #[test]
+    fn family_names_are_frozen() {
+        let expected = [
+            "postgres",
+            "sqlite",
+            "mysql",
+            "clickhouse",
+            "mongodb",
+            "elasticsearch",
+            "white-dragon",
+            "redis",
+            "mssql",
+            "redshift",
+            "libsql",
+            "influxdb",
+            "s3",
+            "dynamodb",
+            "cloudwatch",
+            "parquet",
+            "csv",
+            "json",
+            "duckdb",
+        ];
+        let actual: Vec<&str> = DatabaseType::iter().map(|t| t.family_name()).collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// A timeout of "forever" is clamped, not stored as `u64::MAX` seconds
+    /// (which overflows `Instant + Duration` in the drivers).
+    #[test]
+    fn an_enormous_timeout_is_clamped() {
+        let before = QUERY_TIMEOUT_SECONDS.load(std::sync::atomic::Ordering::Relaxed);
+        set_query_timeout_seconds(u64::MAX);
+        let kept = query_timeout().expect("a limit that big is still a limit");
+        assert_eq!(kept.as_secs(), MAX_QUERY_TIMEOUT_SECONDS);
+        assert!(std::time::Instant::now().checked_add(kept).is_some());
+        set_query_timeout_seconds(before);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn session_identifier_has_one_shape_per_kind_of_connection() {
+        let host = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            host: Some("db.example.com".into()),
+            username: Some("ann".into()),
+            database: Some("shop".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            host.session_identifier(),
+            "PostgreSQL:db.example.com:5432:ann:shop"
+        );
+        let bare = ConnectionInfo::default();
+        assert_eq!(
+            bare.session_identifier(),
+            "PostgreSQL:localhost:5432:unknown:unknown"
+        );
+        let docker = ConnectionInfo {
+            docker_container: Some("pg".into()),
+            database: Some("shop".into()),
+            ..Default::default()
+        };
+        assert_eq!(docker.session_identifier(), "docker:pg:shop");
+        let mut vault = ConnectionInfo::default();
+        for (k, v) in [
+            ("vault_mount", "database"),
+            ("vault_database", "shop"),
+            ("vault_role", "reader"),
+        ] {
+            vault.options.insert(k.into(), v.into());
+        }
+        assert_eq!(vault.session_identifier(), "vault:database:shop:reader");
+        let file = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some("/tmp/a.db".into()),
+            ..Default::default()
+        };
+        assert_eq!(file.session_identifier(), "sqlite:/tmp/a.db");
+        let memory = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            ..Default::default()
+        };
+        assert_eq!(memory.session_identifier(), "sqlite:memory");
+    }
 
     #[test]
     fn test_connector_not_built_names_the_engine() {
@@ -4996,6 +5482,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case::authority("sqlite://:memory:")]
+    #[case::path("sqlite:///:memory:")]
+    #[case::upper("SQLITE://:MEMORY:")]
+    fn test_sqlite_memory_urls_name_the_in_memory_database(#[case] url: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.database_type, DatabaseType::SQLite);
+        assert_eq!(info.file_path.as_deref(), Some(":memory:"));
+        assert!(info.host.is_none());
+        // and the URL it prints parses back to the same thing
+        let again = ConnectionInfo::parse_url(&info.to_url()).unwrap();
+        assert_eq!(again.file_path.as_deref(), Some(":memory:"));
+    }
+
+    #[rstest]
+    #[case("sqlite:///tmp/data.db", "/tmp/data.db")]
+    #[case("sqlite:///var/memory.db", "/var/memory.db")]
+    #[case("sqlite:///tmp/:memory:", "/tmp/:memory:")]
+    fn test_sqlite_file_urls_are_not_memory(#[case] url: &str, #[case] path: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some(path));
+    }
+
+    #[rstest]
     #[case::absolute("duckdb:///tmp/warehouse.duckdb", "/tmp/warehouse.duckdb")]
     #[case::memory("duckdb://:memory:", ":memory:")]
     #[case::memory_upper("DUCKDB://:MEMORY:", ":memory:")]
@@ -5100,5 +5609,35 @@ mod tests {
 
         let url = conn_info.to_url();
         assert_eq!(url, "clickhouse://user@host:8443/mydb?ssl=true");
+    }
+
+    #[test]
+    fn a_failure_keeps_its_class_through_wrapping() {
+        let timeout: Box<dyn std::error::Error> = Box::new(DatabaseError::Timeout(
+            "query timed out after 2s".to_string(),
+        ));
+        assert_eq!(classify_failure(&*timeout), FailureKind::Timeout);
+
+        #[derive(Debug)]
+        struct Wrapper(Box<dyn std::error::Error>);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "Error executing named query 'q': {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+        assert_eq!(classify_failure(&Wrapper(timeout)), FailureKind::Timeout);
+
+        let query: Box<dyn std::error::Error> =
+            Box::new(DatabaseError::QueryError("syntax error".to_string()));
+        assert_eq!(classify_failure(&*query), FailureKind::Other);
+
+        let violation =
+            crate::safety::check_read_only("DELETE FROM t", &DatabaseType::SQLite).unwrap_err();
+        assert_eq!(classify_failure(&violation), FailureKind::ReadOnlyViolation);
     }
 }

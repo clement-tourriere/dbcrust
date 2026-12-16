@@ -1,7 +1,14 @@
 use crate::config::SSHTunnelConfig;
+use crate::metadata_timeout::{
+    Bounded, TimedMetadata, effective_metadata_timeout, explicit_metadata_timeout,
+};
 use crate::pgpass;
 use crate::terminal_ui::{self, TerminalUi};
-use dbcrust_core::database::{ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt};
+use dbcrust_core::database::{
+    ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt, DisplayRows, MetadataProvider,
+    NullMask,
+};
+use dbcrust_core::sql_buffer::words_outside_quotes_and_comments;
 #[cfg(feature = "docker")]
 use dbcrust_docker::docker::DockerPhase;
 #[cfg(feature = "docker")]
@@ -41,26 +48,70 @@ pub struct PoolStats {
     pub acquire_timeout_seconds: u64,
 }
 
+/// The error of a command that belongs to another engine (`\collections` on
+/// SQLite): a failure, never a one-row result.
+fn only_for(needs: &str, connected: &dbcrust_core::database::DatabaseType) -> Box<dyn StdError> {
+    format!("This command is only available for {needs} databases (connected to {connected})")
+        .into()
+}
+
+/// The error of a command this engine has no implementation of.
+fn unsupported_for(
+    command: &str,
+    connected: &dbcrust_core::database::DatabaseType,
+) -> Box<dyn StdError> {
+    format!("{command} is not supported for {connected} databases").into()
+}
+
 /// Query results with optional column filtering information
 #[derive(Debug)]
 pub struct QueryResultsWithInfo {
     pub data: Vec<Vec<String>>,
     pub column_info: Option<ColumnFilteringInfo>,
+    /// Which data cells are SQL NULL (row 0 = first row after the header).
+    /// Only `-o json|jsonl` and the Python API read it; tables and CSV show
+    /// the engine's NULL text already in `data`. Empty when the result went
+    /// through column selection or EXPLAIN, which only tables display.
+    pub nulls: NullMask,
+    /// The automatic row limit (`--max-rows`) cut this result: the engine had
+    /// at least one more row. Known, not guessed: the statement is run with
+    /// one row of headroom. A statement with its own `LIMIT` never sets it.
+    pub more_rows: bool,
+    /// The columns of a result set that came back with no row, when the engine
+    /// knows them (`data` is empty then). See `DisplayRows::empty_columns`.
+    pub empty_columns: Vec<String>,
+}
+
+impl QueryResultsWithInfo {
+    /// A result with no NULL information that nothing cut.
+    pub fn plain(data: Vec<Vec<String>>) -> Self {
+        Self {
+            data,
+            column_info: None,
+            nulls: NullMask::default(),
+            more_rows: false,
+            empty_columns: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontendMode {
     Cli,
     Gui,
+    /// An embedding program (the Python API): no prompts or viewers, and
+    /// nothing written to standard output on its own — not the server-info
+    /// banner on connect, not status lines.
+    Library,
 }
 
 impl FrontendMode {
     /// The prompts and viewers the CLI installed ([`terminal_ui::install`]);
-    /// `None` in GUI mode, or when no front end installed any.
+    /// `None` in GUI and library mode, or when no front end installed any.
     fn terminal_ui(self) -> Option<&'static dyn TerminalUi> {
         match self {
             Self::Cli => terminal_ui::installed(),
-            Self::Gui => None,
+            Self::Gui | Self::Library => None,
         }
     }
 
@@ -89,6 +140,10 @@ pub struct Database {
 
     // SSH tunnel management
     ssh_tunnel: Option<crate::ssh_tunnel::SSHTunnel>,
+    // The tunnel the caller asked for (`--ssh-tunnel` or a saved session), minus
+    // any password, so `\ss` can save it again. Never set for tunnels derived
+    // from host patterns: their settings are not ours to persist.
+    ssh_tunnel_settings: Option<SSHTunnelConfig>,
 
     // `docker exec` relay for Docker connections the host cannot route to.
     // Owned here so it lives (and dies) with the connection: dropping the
@@ -118,6 +173,13 @@ pub struct Database {
     last_view_key: Option<String>,
     last_json_plan: Option<String>, // Store the last EXPLAIN JSON plan for copying
     frontend_mode: FrontendMode,
+    // Limits for each catalog request, read when the connection is created (a
+    // changed setting applies to the next connection): completion runs on the
+    // configured `metadata_timeout_seconds`; everything the user asked for
+    // explicitly (`\d`, `\dt`, the schema browser, the desktop app) on
+    // `explicit_metadata_timeout`, never below `EXPLICIT_METADATA_TIMEOUT`.
+    metadata_timeout: std::time::Duration,
+    explicit_metadata_timeout: std::time::Duration,
 }
 
 impl Database {
@@ -700,6 +762,7 @@ impl Database {
             database_client: Some(database_client),
             connection_info_override,
             ssh_tunnel,
+            ssh_tunnel_settings: None,
             #[cfg(feature = "docker")]
             docker_tunnel: None,
             #[cfg(feature = "docker")]
@@ -723,6 +786,8 @@ impl Database {
             last_view_key: None,
             last_json_plan: None,
             frontend_mode,
+            metadata_timeout: effective_metadata_timeout(config.metadata_timeout_seconds),
+            explicit_metadata_timeout: explicit_metadata_timeout(config.metadata_timeout_seconds),
         };
 
         // Validate the connection before returning
@@ -817,14 +882,11 @@ impl Database {
 
             if connection_info.database_type.is_file_based() {
                 // File-based engines have no users concept
-                Ok(vec![
-                    vec!["Note".to_string()],
-                    vec![format!(
-                        "{} is file-based and doesn't have user accounts",
-                        connection_info.database_type
-                    )],
-                    vec!["Access control is handled at the file system level".to_string()],
-                ])
+                Err(format!(
+                    "{} is file-based and has no user accounts (access control is the file system's)",
+                    connection_info.database_type
+                )
+                .into())
             } else {
                 match connection_info.database_type {
                     dbcrust_core::database::DatabaseType::MySQL => self
@@ -848,10 +910,7 @@ impl Database {
                         )
                         .await
                         .map_err(|e| format!("Error listing SQL Server logins: {e}").into()),
-                    _ => Ok(vec![
-                        vec!["Error".to_string()],
-                        vec!["Unsupported database type".to_string()],
-                    ]),
+                    _ => Err(unsupported_for("\\du", &connection_info.database_type)),
                 }
             }
         } else {
@@ -936,10 +995,7 @@ impl Database {
                             .map_err(|e| format!("Error listing SQL Server indexes: {e}").into());
                     }
                     _ => {
-                        return Ok(vec![
-                            vec!["Error".to_string()],
-                            vec!["Unsupported database type".to_string()],
-                        ]);
+                        return Err(unsupported_for("\\di", &connection_info.database_type));
                     }
                 }
             }
@@ -1001,11 +1057,7 @@ impl Database {
                     return Ok(results);
                 }
                 _ => {
-                    return Ok(vec![
-                        vec!["Note".to_string()],
-                        vec!["Pragmas are specific to SQLite".to_string()],
-                        vec!["This command is only available for SQLite databases".to_string()],
-                    ]);
+                    return Err(only_for("SQLite", &connection_info.database_type));
                 }
             }
         }
@@ -1025,35 +1077,56 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Use MongoDB-specific query to list collections
-                    let query = r#"
-                        SELECT
-                            name as "Collection Name",
-                            type as "Type",
-                            options as "Options"
-                        FROM (
-                            SELECT
-                                name,
-                                'collection' as type,
-                                '{}' as options
-                            FROM system.namespaces
-                            WHERE name NOT LIKE 'system.%'
-                        ) collections
-                        ORDER BY name
-                    "#;
-
-                    self.execute_query(query)
+                    mongo_collection_rows(database_client.get_metadata_provider())
                         .await
                         .map_err(|e| format!("Error listing MongoDB collections: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
         }
+    }
+
+    /// The limit of each completion lookup (`metadata_timeout_seconds`).
+    pub fn completion_metadata_limit(&self) -> std::time::Duration {
+        self.metadata_timeout
+    }
+
+    /// Put a fake client with short metadata limits into a database built by
+    /// [`Database::new_for_test`]. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_client_for_test(
+        &mut self,
+        client: Box<dyn DatabaseClient>,
+        completion_limit: std::time::Duration,
+        explicit_limit: std::time::Duration,
+    ) {
+        self.database_client = Some(client);
+        self.metadata_timeout = completion_limit;
+        self.explicit_metadata_timeout = explicit_limit;
+    }
+
+    /// The connection's metadata provider for what the user asked for
+    /// explicitly (`\d`, `\dt`, the schema browser): each request gets
+    /// `max(metadata_timeout_seconds, 60 s)`. Prefer it over
+    /// `get_database_client().get_metadata_provider()`, which waits forever.
+    pub fn metadata_provider(&self) -> Option<TimedMetadata<'_>> {
+        self.database_client.as_ref().map(|client| {
+            TimedMetadata::new(
+                client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            )
+        })
+    }
+
+    /// Like [`Database::metadata_provider`], for background lookups that must
+    /// not hold up typing (completion): each request gets exactly the
+    /// configured `metadata_timeout_seconds`.
+    pub fn completion_metadata_provider(&self) -> Option<TimedMetadata<'_>> {
+        self.database_client
+            .as_ref()
+            .map(|client| TimedMetadata::new(client.get_metadata_provider(), self.metadata_timeout))
     }
 
     /// Describe MongoDB collection
@@ -1072,13 +1145,15 @@ impl Database {
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
                     // Get collection metadata from MongoDB
-                    database_client
-                        .get_metadata_provider()
-                        .get_table_details(collection_name, None)
-                        .await
-                        .map_err(|e| format!("Error describing MongoDB collection: {e}").into())
+                    TimedMetadata::new(
+                        database_client.get_metadata_provider(),
+                        self.explicit_metadata_timeout,
+                    )
+                    .get_table_details(collection_name, None)
+                    .await
+                    .map_err(|e| format!("Error describing MongoDB collection: {e}").into())
                 }
-                _ => Err("This command is only available for MongoDB databases".into()),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1096,74 +1171,50 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Query MongoDB system.indexes collection
-                    let query = r#"
-                        SELECT
-                            name as "Index Name",
-                            ns as "Namespace",
-                            key as "Keys"
-                        FROM system.indexes
-                        WHERE name NOT LIKE '_id_'
-                        ORDER BY ns, name
-                    "#;
-
-                    self.execute_query(query)
+                    mongo_index_rows(database_client.get_metadata_provider())
                         .await
                         .map_err(|e| format!("Error listing MongoDB indexes: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
         }
     }
 
-    /// Create MongoDB index
+    /// Create a MongoDB index on one field (`\cmi <collection> <field>
+    /// [desc|text|hash]`) and return its name. Refused in read-only mode.
     pub async fn create_mongo_index(
         &mut self,
         collection: &str,
         field: &str,
         index_type: Option<&str>,
-    ) -> std::result::Result<(), Box<dyn StdError>> {
+    ) -> std::result::Result<String, Box<dyn StdError>> {
         debug!(
             "[Database::create_mongo_index] Creating MongoDB index on {}.{}",
             collection, field
         );
-
-        if let Some(ref database_client) = self.database_client {
-            let connection_info = database_client.get_connection_info();
-
-            match connection_info.database_type {
-                dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Create index using MongoDB command
-                    let index_spec = match index_type {
-                        Some("text") => format!("{{ \"{field}\": \"text\" }}"),
-                        Some("hash") => format!("{{ \"{field}\": \"hashed\" }}"),
-                        Some("desc") => format!("{{ \"{field}\": -1 }}"),
-                        _ => format!("{{ \"{field}\": 1 }}"), // default ascending
-                    };
-
-                    let query = format!(
-                        "db.runCommand({{ createIndexes: \"{collection}\", indexes: [{{ key: {index_spec}, name: \"{collection}_{field}_idx\" }}] }})"
-                    );
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error creating MongoDB index: {e}"))?;
-
-                    Ok(())
-                }
-                _ => Err("This command is only available for MongoDB databases".into()),
-            }
-        } else {
-            Err("No database client available".into())
+        if self.is_read_only() {
+            return Err("read-only mode: index creation is disabled".into());
         }
+        let Some(ref database_client) = self.database_client else {
+            return Err("No database client available".into());
+        };
+        if database_client.get_connection_info().database_type
+            != dbcrust_core::database::DatabaseType::MongoDB
+        {
+            return Err(only_for(
+                "MongoDB",
+                &database_client.get_connection_info().database_type,
+            ));
+        }
+        Ok(database_client
+            .create_field_index(collection, field, index_type)
+            .await?)
     }
 
-    /// Drop MongoDB index
+    /// Drop a MongoDB index by name (`\ddmi <collection> <index>`). Refused
+    /// in read-only mode.
     pub async fn drop_mongo_index(
         &mut self,
         collection: &str,
@@ -1173,28 +1224,21 @@ impl Database {
             "[Database::drop_mongo_index] Dropping MongoDB index {} from {}",
             index_name, collection
         );
-
-        if let Some(ref database_client) = self.database_client {
-            let connection_info = database_client.get_connection_info();
-
-            match connection_info.database_type {
-                dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Drop index using MongoDB command
-                    let query = format!(
-                        "db.runCommand({{ dropIndexes: \"{collection}\", index: \"{index_name}\" }})"
-                    );
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error dropping MongoDB index: {e}"))?;
-
-                    Ok(())
-                }
-                _ => Err("This command is only available for MongoDB databases".into()),
-            }
-        } else {
-            Err("No database client available".into())
+        if self.is_read_only() {
+            return Err("read-only mode: index removal is disabled".into());
         }
+        let Some(ref database_client) = self.database_client else {
+            return Err("No database client available".into());
+        };
+        if database_client.get_connection_info().database_type
+            != dbcrust_core::database::DatabaseType::MongoDB
+        {
+            return Err(only_for(
+                "MongoDB",
+                &database_client.get_connection_info().database_type,
+            ));
+        }
+        Ok(database_client.drop_index(collection, index_name).await?)
     }
 
     /// Get MongoDB database statistics
@@ -1215,10 +1259,7 @@ impl Database {
                         .await
                         .map_err(|e| format!("Error getting MongoDB stats: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1232,7 +1273,7 @@ impl Database {
         filter: Option<&str>,
         projection: Option<&str>,
         limit: Option<i64>,
-    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         debug!(
             "[Database::mongo_find] Executing MongoDB find on collection: {}",
             collection
@@ -1243,22 +1284,16 @@ impl Database {
 
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
-                    // Build MongoDB find query
-                    let filter_str = filter.unwrap_or("{}");
-                    let projection_str = projection.map(|p| format!(", {p}")).unwrap_or_default();
-                    let limit_str = limit.map(|l| format!(", limit: {l}")).unwrap_or_default();
+                    let query = mongo_find_command(collection, filter, projection, limit)?;
 
-                    let query =
-                        format!("db.{collection}.find({filter_str}{projection_str}){limit_str}");
-
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error executing MongoDB find: {e}").into())
+                    // With the NULL mask: a BSON null stays `null` in -o json
+                    self.execute_query_with_interrupt_and_info(
+                        &query,
+                        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                    .await
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1270,7 +1305,7 @@ impl Database {
         &mut self,
         collection: &str,
         pipeline: &str,
-    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         debug!(
             "[Database::mongo_aggregate] Executing MongoDB aggregation on collection: {}",
             collection
@@ -1284,14 +1319,13 @@ impl Database {
                     // Execute aggregation pipeline
                     let query = format!("db.{collection}.aggregate({pipeline})");
 
-                    self.execute_query(&query)
-                        .await
-                        .map_err(|e| format!("Error executing MongoDB aggregation: {e}").into())
+                    self.execute_query_with_interrupt_and_info(
+                        &query,
+                        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                    .await
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1303,7 +1337,7 @@ impl Database {
         &mut self,
         collection: &str,
         search_term: &str,
-    ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         debug!(
             "[Database::mongo_text_search] Executing text search on collection: {}",
             collection
@@ -1313,15 +1347,14 @@ impl Database {
             match connection_info.database_type {
                 dbcrust_core::database::DatabaseType::MongoDB => {
                     // Execute MongoDB text search using $text operator
-                    let filter = format!(r#"{{"$text": {{"$search": "{search_term}"}}}}"#);
-                    self.mongo_find(collection, Some(&filter), None, Some(10))
+                    // The term goes through a JSON serializer: quotes and
+                    // backslashes in it must not change the filter.
+                    let filter = serde_json::json!({ "$text": { "$search": search_term } });
+                    self.mongo_find(collection, Some(&filter.to_string()), None, Some(10))
                         .await
                         .map_err(|e| format!("Error executing text search: {e}").into())
                 }
-                _ => Ok(vec![
-                    vec!["Error".to_string()],
-                    vec!["This command is only available for MongoDB databases".to_string()],
-                ]),
+                _ => Err(only_for("MongoDB", &connection_info.database_type)),
             }
         } else {
             Err("No database client available".into())
@@ -1446,10 +1479,11 @@ impl Database {
     ) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
         // Use the new database abstraction layer
         if let Some(ref database_client) = self.database_client {
-            let tables = database_client
-                .get_metadata_provider()
-                .get_tables(None)
-                .await?;
+            let provider = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            );
+            let tables = provider.get_tables(None).await?;
 
             let mut results = Vec::new();
             // Add header row
@@ -1465,11 +1499,7 @@ impl Database {
             // Engines whose objects are not all tables (Redis key types)
             // name each one's kind; an engine that says nothing keeps the
             // "table"/"collection" labels below
-            let kinds = database_client
-                .get_metadata_provider()
-                .get_table_kinds(&tables)
-                .await
-                .unwrap_or_default();
+            let kinds = provider.get_table_kinds(&tables).await.unwrap_or_default();
 
             for table_reference in tables {
                 let conn_info = database_client.get_connection_info();
@@ -1497,8 +1527,7 @@ impl Database {
                         "".to_string() // MongoDB doesn't have schemas
                     } else {
                         explicit_schema.unwrap_or_else(|| {
-                            database_client
-                                .get_metadata_provider()
+                            provider
                                 .default_schema()
                                 .unwrap_or_else(|| "main".to_string())
                         })
@@ -1686,10 +1715,7 @@ impl Database {
             }
 
             let results = self.execute_explain_query(query).await?;
-            return Ok(QueryResultsWithInfo {
-                data: results,
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(results));
         }
 
         // Use new database abstraction layer
@@ -1698,8 +1724,72 @@ impl Database {
             let query_with_limit = self.maybe_add_limit(query);
             debug!("[database_client] Original query: {}", query);
             debug!("[database_client] Query with limit: {}", query_with_limit);
-            let results = database_client.execute_query(&query_with_limit).await?;
-            self.apply_column_selection_if_needed_with_info(results, interrupt_flag)
+            // When the automatic limit applied, ask for one row more: seeing
+            // it is how we know the result was cut. The extra row is dropped
+            // below, so the rows returned are exactly the limit's. A limit too
+            // large to add one to (or for the engine to take) is no limit.
+            let auto_limit = probe_limit(self.default_limit, query_with_limit != query);
+            let query_to_run = match auto_limit {
+                Some(limit) => {
+                    add_engine_default_limit(&self.get_database_type(), query, limit + 1)
+                }
+                None => query_with_limit,
+            };
+            // A trailing clause the text cannot take a LIMIT after (FETCH FIRST,
+            // FOR UPDATE, ClickHouse FORMAT/SETTINGS) is not rewritten; the cut
+            // is made on the rows instead, with the same one-row probe
+            let client_cut = (auto_limit.is_none()
+                && self.default_limit > 0
+                && self.default_limit < PROBE_LIMIT_CEILING
+                && cut_on_the_rows(&self.get_database_type(), query))
+            .then_some(self.default_limit);
+            let run = database_client.execute_query_display(&query_to_run);
+            let grace = database_client.timeout_grace(&query_to_run);
+            let DisplayRows {
+                rows: mut results,
+                nulls,
+                empty_columns,
+            } = match dbcrust_core::database::query_timeout()
+                .and_then(|limit| backstop(limit, grace).map(|total| (limit, total)))
+            {
+                Some((limit, total)) => match tokio::time::timeout(total, run).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(Box::new(dbcrust_core::database::DatabaseError::Timeout(
+                            format!(
+                                "query timed out after {}s; the server may still be running it, \
+                                 and a write may still commit",
+                                limit.as_secs()
+                            ),
+                        )));
+                    }
+                },
+                // no timeout, or one too long to count (saturated: never fires)
+                None => run.await?,
+            };
+            let mut more_rows = false;
+            if let Some(limit) = auto_limit
+                && results.len() > limit + 1
+            {
+                results.truncate(limit + 1);
+                more_rows = true;
+            }
+            if let Some(limit) = client_cut
+                && results.len() > limit + 1
+            {
+                results.truncate(limit + 1);
+                more_rows = true;
+            }
+            let mut with_info =
+                self.apply_column_selection_if_needed_with_info(results, interrupt_flag)?;
+            with_info.more_rows = more_rows;
+            with_info.empty_columns = empty_columns;
+            // Column selection rewrites the columns the mask indexes: only
+            // an untouched result keeps its NULL information
+            if with_info.column_info.is_none() {
+                with_info.nulls = nulls;
+            }
+            Ok(with_info)
         } else {
             Err("No database client available".into())
         }
@@ -1711,10 +1801,7 @@ impl Database {
         interrupt_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> std::result::Result<QueryResultsWithInfo, Box<dyn StdError>> {
         if results.is_empty() {
-            return Ok(QueryResultsWithInfo {
-                data: results,
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(results));
         }
 
         let column_count = results[0].len();
@@ -1737,17 +1824,11 @@ impl Database {
                 Err(e) => {
                     // For other errors, log and return original results
                     debug!("Column selection error: {e}");
-                    Ok(QueryResultsWithInfo {
-                        data: results,
-                        column_info: None,
-                    })
+                    Ok(QueryResultsWithInfo::plain(results))
                 }
             }
         } else {
-            Ok(QueryResultsWithInfo {
-                data: results,
-                column_info: None,
-            })
+            Ok(QueryResultsWithInfo::plain(results))
         }
     }
 
@@ -1778,19 +1859,15 @@ impl Database {
                 match ui.show_plan(&plan_json) {
                     Ok(_) => {
                         // TUI exited normally, return empty result to indicate success
-                        Ok(QueryResultsWithInfo {
-                            data: vec![vec!["Plan visualizer closed.".to_string()]],
-                            column_info: None,
-                        })
+                        Ok(QueryResultsWithInfo::plain(vec![vec![
+                            "Plan visualizer closed.".to_string(),
+                        ]]))
                     }
                     Err(e) => {
                         // TUI failed, fall back to formatted output
                         eprintln!("TUI error: {e}. Falling back to text output.");
                         let results = database_client.explain_query(query).await?;
-                        Ok(QueryResultsWithInfo {
-                            data: results,
-                            column_info: None,
-                        })
+                        Ok(QueryResultsWithInfo::plain(results))
                     }
                 }
             } else {
@@ -1957,6 +2034,15 @@ impl Database {
         }
     }
 
+    /// End of a one-shot run: let the engine finish what it has in flight (a
+    /// `KILL QUERY` for a statement that was cancelled) and close its
+    /// connection, never for more than a few seconds.
+    pub async fn close_client(&mut self) {
+        if let Some(client) = self.database_client.as_mut() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), client.close()).await;
+        }
+    }
+
     pub fn maybe_add_limit(&self, query: &str) -> String {
         add_engine_default_limit(&self.get_database_type(), query, self.default_limit)
     }
@@ -1988,6 +2074,40 @@ impl Database {
 
     pub fn set_output_format(&mut self, format: dbcrust_core::output_format::OutputFormat) {
         self.output_format = format;
+    }
+
+    /// The explicit or saved SSH tunnel this connection was opened through
+    /// (never its password), for saving the connection as a session again.
+    pub fn ssh_tunnel_settings(&self) -> Option<&SSHTunnelConfig> {
+        self.ssh_tunnel_settings.as_ref()
+    }
+
+    /// Record the explicit or saved SSH tunnel used to open this connection.
+    /// Only enabled tunnels are kept, always without their password.
+    pub fn set_ssh_tunnel_settings(&mut self, settings: Option<&SSHTunnelConfig>) {
+        self.ssh_tunnel_settings = settings.filter(|tunnel| tunnel.enabled).map(|tunnel| {
+            let mut tunnel = tunnel.clone();
+            tunnel.ssh_password = None;
+            tunnel
+        });
+    }
+
+    /// Take over the display toggles of the connection this one replaces
+    /// (`\x`, `\e`, `\ev`, `\cs`, the output format, the row limit, autocomplete
+    /// and the column views): they are the user's, not the connection's.
+    /// `--read-only` is handled by the caller.
+    pub fn carry_display_state_from(&mut self, previous: &Database) {
+        self.expanded_display = previous.expanded_display;
+        self.output_format = previous.output_format;
+        self.explain_mode = previous.explain_mode;
+        self.explain_tui_mode = previous.explain_tui_mode;
+        self.column_select_mode = previous.column_select_mode;
+        self.column_selection_threshold = previous.column_selection_threshold;
+        self.column_selection_default_all = previous.column_selection_default_all;
+        self.column_views = previous.column_views.clone();
+        self.last_view_key = previous.last_view_key.clone();
+        self.default_limit = previous.default_limit;
+        self.autocomplete_enabled = previous.autocomplete_enabled;
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -2081,18 +2201,28 @@ impl Database {
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             let database_type = &database_client.get_connection_info().database_type;
-            let provider = database_client.get_metadata_provider();
+            let provider = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            );
             let (schema, table) = metadata_table_parts(table_name, database_type);
-            let mut result = provider.get_table_details(&table, schema.as_deref()).await;
+            let mut result = provider
+                .table_details_bounded(&table, schema.as_deref())
+                .await;
 
             // A dot inside a bare table name parses as `schema.table` above.
             // When that lookup fails (SQLite errors on the phantom schema) or
             // comes back empty (PostgreSQL returns zero columns), retry the
             // name verbatim in the default schema.
-            if schema.is_some() && !matches!(result, Ok(ref details) if !details.columns.is_empty())
+            //
+            // A request that timed out is not retried: the second try would
+            // wait just as long for the same stalled catalog.
+            if schema.is_some()
+                && !matches!(result, Ok(ref details) if !details.columns.is_empty())
+                && !matches!(result, Err(ref e) if e.timed_out())
             {
                 let verbatim = unquote_metadata_identifier(table_name);
-                if let Ok(details) = provider.get_table_details(&verbatim, None).await {
+                if let Ok(details) = provider.table_details_bounded(&verbatim, None).await {
                     if !details.columns.is_empty() {
                         result = Ok(details);
                     }
@@ -2102,6 +2232,7 @@ impl Database {
             match result {
                 Ok(table_details) => Ok(table_details),
                 Err(e) => {
+                    let e = e.into_error();
                     debug!("Error using database client for get_table_details: {e}");
                     Err(Box::new(e))
                 }
@@ -2120,11 +2251,13 @@ impl Database {
         schema: Option<&str>,
     ) -> std::result::Result<TableDetails, Box<dyn StdError>> {
         if let Some(ref database_client) = self.database_client {
-            database_client
-                .get_metadata_provider()
-                .get_table_details(table_name, schema)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn StdError>)
+            TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            )
+            .get_table_details(table_name, schema)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn StdError>)
         } else {
             Err("No database client available".into())
         }
@@ -2151,7 +2284,13 @@ impl Database {
                 .collect();
         };
 
-        let provider = database_client.get_metadata_provider();
+        // One wrapper shared by reference across the concurrent futures; the
+        // limit applies to each request, not to the whole fan-out.
+        let provider = TimedMetadata::new(
+            database_client.get_metadata_provider(),
+            self.explicit_metadata_timeout,
+        );
+        let provider = &provider;
         let database_type = &database_client.get_connection_info().database_type;
         // Bounded concurrency: stay within the pool's connection budget.
         const MAX_CONCURRENT: usize = 8;
@@ -2161,15 +2300,19 @@ impl Database {
                     // Accept schema-qualified and quoted names while preserving
                     // dots that are intrinsic to schemaless backend objects.
                     let (schema, table) = metadata_table_parts(name, database_type);
-                    let mut details = provider
-                        .get_table_details(&table, schema.as_deref())
-                        .await
-                        .ok();
+                    let first = provider
+                        .table_details_bounded(&table, schema.as_deref())
+                        .await;
+                    let timed_out = matches!(first, Err(Bounded::TimedOut(_)));
+                    let mut details = first.ok();
                     // Dotted bare names parse as schema.table; retry verbatim
-                    // when that lookup finds nothing.
-                    if schema.is_some() && details.as_ref().is_none_or(|d| d.columns.is_empty()) {
+                    // when that lookup finds nothing (never after a timeout).
+                    if schema.is_some()
+                        && !timed_out
+                        && details.as_ref().is_none_or(|d| d.columns.is_empty())
+                    {
                         if let Ok(fallback) = provider
-                            .get_table_details(&unquote_metadata_identifier(name), None)
+                            .table_details_bounded(&unquote_metadata_identifier(name), None)
                             .await
                         {
                             if !fallback.columns.is_empty() {
@@ -2193,11 +2336,16 @@ impl Database {
     }
 
     pub fn new_for_test() -> Self {
-        let config = crate::config::Config::load();
+        Self::new_for_test_with_config(&crate::config::Config::load())
+    }
+
+    /// [`Database::new_for_test`] over a given config.
+    pub fn new_for_test_with_config(config: &crate::config::Config) -> Self {
         Self {
             database_client: None, // No database client in test mode
             connection_info_override: None,
             ssh_tunnel: None, // No SSH tunnel in test mode
+            ssh_tunnel_settings: None,
             #[cfg(feature = "docker")]
             docker_tunnel: None,
             #[cfg(feature = "docker")]
@@ -2219,6 +2367,8 @@ impl Database {
             last_view_key: None,
             last_json_plan: None,
             frontend_mode: FrontendMode::Cli,
+            metadata_timeout: effective_metadata_timeout(config.metadata_timeout_seconds),
+            explicit_metadata_timeout: explicit_metadata_timeout(config.metadata_timeout_seconds),
         }
     }
 
@@ -2244,6 +2394,24 @@ impl Database {
         &mut self,
         schema_filter: Option<&str>,
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.explicit_metadata_timeout;
+        self.get_tables_and_views_within(limit, schema_filter).await
+    }
+
+    /// Completion's table lookup: the configured metadata limit.
+    pub async fn get_tables_and_views_for_completion(
+        &mut self,
+        schema_filter: Option<&str>,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.metadata_timeout;
+        self.get_tables_and_views_within(limit, schema_filter).await
+    }
+
+    async fn get_tables_and_views_within(
+        &mut self,
+        limit: std::time::Duration,
+        schema_filter: Option<&str>,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let start_time = std::time::Instant::now();
         debug!(
             "[get_tables_and_views] Starting query for schema_filter: {:?}",
@@ -2253,8 +2421,7 @@ impl Database {
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             debug!("[get_tables_and_views] Using new database abstraction layer");
-            match database_client
-                .get_metadata_provider()
+            match TimedMetadata::new(database_client.get_metadata_provider(), limit)
                 .get_tables(schema_filter)
                 .await
             {
@@ -2281,13 +2448,32 @@ impl Database {
     }
 
     pub async fn get_schemas(&mut self) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.explicit_metadata_timeout;
+        self.get_schemas_within(limit).await
+    }
+
+    /// Completion's schema lookup: the configured metadata limit.
+    pub async fn get_schemas_for_completion(
+        &mut self,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.metadata_timeout;
+        self.get_schemas_within(limit).await
+    }
+
+    async fn get_schemas_within(
+        &mut self,
+        limit: std::time::Duration,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let start_time = std::time::Instant::now();
         debug!("[get_schemas] Starting query");
 
         // Use the new database abstraction layer if available
         if let Some(ref database_client) = self.database_client {
             debug!("[get_schemas] Using new database abstraction layer");
-            match database_client.get_metadata_provider().get_schemas().await {
+            match TimedMetadata::new(database_client.get_metadata_provider(), limit)
+                .get_schemas()
+                .await
+            {
                 Ok(schemas) => {
                     let duration = start_time.elapsed();
                     debug!(
@@ -2313,10 +2499,12 @@ impl Database {
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         // Use new database abstraction layer
         if let Some(ref database_client) = self.database_client {
-            let functions = database_client
-                .get_metadata_provider()
-                .get_functions(schema_filter)
-                .await?;
+            let functions = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            )
+            .get_functions(schema_filter)
+            .await?;
             Ok(functions)
         } else {
             Err("No database client available".into())
@@ -2330,37 +2518,83 @@ impl Database {
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         // Use new database abstraction layer
         if let Some(ref database_client) = self.database_client {
-            let columns = database_client
-                .get_metadata_provider()
-                .get_columns(table_name, schema)
-                .await?;
+            let columns = TimedMetadata::new(
+                database_client.get_metadata_provider(),
+                self.explicit_metadata_timeout,
+            )
+            .get_columns(table_name, schema)
+            .await?;
             Ok(columns)
         } else {
             Err("No database client available".into())
         }
     }
 
-    /// Simplified column getter for the new completion system
+    /// [`Database::get_columns_for_table`] that says whether the request ran
+    /// out of time.
+    async fn columns_bounded(
+        &self,
+        limit: std::time::Duration,
+        table_name: &str,
+        schema: Option<&str>,
+    ) -> Result<Vec<String>, Bounded> {
+        match self
+            .database_client
+            .as_ref()
+            .map(|client| TimedMetadata::new(client.get_metadata_provider(), limit))
+        {
+            Some(provider) => provider.columns_bounded(table_name, schema).await,
+            None => Err(Bounded::Failed(
+                dbcrust_core::database::DatabaseError::ConnectionError(
+                    "No database client available".to_string(),
+                ),
+            )),
+        }
+    }
+
+    /// Column names of `table_name`, which may be schema-qualified.
     pub async fn get_columns(
         &mut self,
         table_name: &str,
     ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.explicit_metadata_timeout;
+        self.get_columns_within(limit, table_name).await
+    }
+
+    /// Completion's column lookup: the configured metadata limit.
+    pub async fn get_columns_for_completion(
+        &mut self,
+        table_name: &str,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
+        let limit = self.metadata_timeout;
+        self.get_columns_within(limit, table_name).await
+    }
+
+    async fn get_columns_within(
+        &mut self,
+        limit: std::time::Duration,
+        table_name: &str,
+    ) -> std::result::Result<Vec<String>, Box<dyn StdError>> {
         let database_type = self.get_database_type();
         let (schema, table) = metadata_table_parts(table_name, &database_type);
-        let primary = self.get_columns_for_table(&table, schema.as_deref()).await;
-        match primary {
+        let primary = self.columns_bounded(limit, &table, schema.as_deref()).await;
+        let result = match primary {
             Ok(columns) if !columns.is_empty() => Ok(columns),
-            primary_result if schema.is_some() => {
+            // A request that timed out is not retried under another spelling
+            primary_result
+                if schema.is_some() && !matches!(primary_result, Err(ref e) if e.timed_out()) =>
+            {
                 // A dot inside a bare table name parses as `schema.table`;
                 // retry the name verbatim in the default schema.
                 let verbatim = unquote_metadata_identifier(table_name);
-                match self.get_columns_for_table(&verbatim, None).await {
+                match self.columns_bounded(limit, &verbatim, None).await {
                     Ok(columns) if !columns.is_empty() => Ok(columns),
                     _ => primary_result,
                 }
             }
             primary_result => primary_result,
-        }
+        };
+        result.map_err(|e| Box::new(e.into_error()) as Box<dyn StdError>)
     }
 
     pub fn is_column_select_mode(&self) -> bool {
@@ -2428,10 +2662,7 @@ impl Database {
         interrupt_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<QueryResultsWithInfo, Box<dyn StdError>> {
         if data.is_empty() {
-            return Ok(QueryResultsWithInfo {
-                data: data.to_vec(),
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(data.to_vec()));
         }
 
         // Get the headers from the first row
@@ -2444,10 +2675,7 @@ impl Database {
         } else {
             // Without a terminal front end there is nobody to ask: show all
             let Some(ui) = self.frontend_mode.terminal_ui() else {
-                return Ok(QueryResultsWithInfo {
-                    data: data.to_vec(),
-                    column_info: None,
-                });
+                return Ok(QueryResultsWithInfo::plain(data.to_vec()));
             };
 
             // Build the prompt
@@ -2497,10 +2725,7 @@ impl Database {
 
         if column_indices.is_empty() {
             // If no valid columns found, return all data
-            return Ok(QueryResultsWithInfo {
-                data: data.to_vec(),
-                column_info: None,
-            });
+            return Ok(QueryResultsWithInfo::plain(data.to_vec()));
         }
 
         // Filter the data to include only selected columns
@@ -2524,6 +2749,9 @@ impl Database {
         Ok(QueryResultsWithInfo {
             data: filtered_data,
             column_info,
+            nulls: NullMask::default(),
+            more_rows: false,
+            empty_columns: Vec::new(),
         })
     }
 }
@@ -2563,11 +2791,37 @@ fn leading_sql_keyword(query: &str) -> Option<String> {
 }
 
 /// The auto-LIMIT of an engine's dialect.
+/// When the client gives up on a statement: the limit plus the engine's
+/// grace. A limit so long that the sum does not fit is no limit at all (it
+/// would never fire), never an overflow.
+fn backstop(limit: std::time::Duration, grace: std::time::Duration) -> Option<std::time::Duration> {
+    limit.checked_add(grace)
+}
+
+/// The automatic limit to probe with one extra row, when there is one: the
+/// limit is on, the statement actually got it, and `limit + 1` is a number
+/// the engine takes.
+fn probe_limit(default_limit: usize, limit_applied: bool) -> Option<usize> {
+    (default_limit > 0 && limit_applied && default_limit < PROBE_LIMIT_CEILING)
+        .then_some(default_limit)
+}
+
+/// The automatic limit is probed with one extra row (`limit + 1`): a limit at
+/// or past this ceiling (the largest `bigint`) cannot be, and a limit that big
+/// cuts nothing anyway.
+const PROBE_LIMIT_CEILING: usize = i64::MAX as usize;
+
 fn add_engine_default_limit(
     db_type: &dbcrust_core::database::DatabaseType,
     query: &str,
     default_limit: usize,
 ) -> String {
+    // A limit past the largest bigint cuts nothing and is a syntax error or an
+    // overflow for several engines (`LIMIT 18446744073709551615`): the limit
+    // is clamped to "no limit". `--max-rows` takes any usize.
+    if default_limit > PROBE_LIMIT_CEILING || limit_blocked_by_trailing_clause(db_type, query) {
+        return query.to_string();
+    }
     match db_type {
         dbcrust_core::database::DatabaseType::SqlServer => add_default_top(query, default_limit),
         dbcrust_core::database::DatabaseType::InfluxDB => {
@@ -2579,8 +2833,109 @@ fn add_engine_default_limit(
         // Logs Insights queries are not SQL: they carry their own `limit` command
         // and the driver passes `max_rows` as the query's result limit
         dbcrust_core::database::DatabaseType::CloudWatchLogs => query.to_string(),
+        // Shell text takes `.limit(n)`; SQL goes through the SELECT path
+        dbcrust_core::database::DatabaseType::MongoDB => {
+            add_default_limit_mongodb(query, default_limit)
+        }
         _ => add_default_limit(query, default_limit),
     }
+}
+
+/// Statements whose automatic limit is applied to the rows the engine sends
+/// back instead of to the text.
+fn cut_on_the_rows(db_type: &dbcrust_core::database::DatabaseType, query: &str) -> bool {
+    limit_blocked_by_trailing_clause(db_type, query)
+        || (*db_type == dbcrust_core::database::DatabaseType::MongoDB
+            && bare_mongodb_collection(query))
+}
+
+/// Whether a `SELECT` ends in a clause that must come after `LIMIT` (or that a
+/// text `LIMIT` cannot sit before): `FETCH FIRST n ROWS`, `FOR UPDATE` / `FOR
+/// SHARE` / `LOCK IN SHARE MODE`, and on ClickHouse `FORMAT` / `SETTINGS`.
+/// Appending ` LIMIT n` to such a statement is a syntax error, so the limit is
+/// applied to the rows instead (see `client_cut`). Tokens inside quotes or
+/// comments do not count.
+fn limit_blocked_by_trailing_clause(
+    db_type: &dbcrust_core::database::DatabaseType,
+    query: &str,
+) -> bool {
+    if leading_sql_keyword(query).as_deref() != Some("select") {
+        return false;
+    }
+    let tokens = words_outside_quotes_and_comments(query);
+    let has = |word: &str| tokens.iter().any(|t| t == word);
+    if has("limit") {
+        return false;
+    }
+    let clickhouse = matches!(db_type, dbcrust_core::database::DatabaseType::ClickHouse);
+    has("fetch")
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "for" && matches!(w[1].as_str(), "update" | "share" | "no" | "key"))
+        || tokens
+            .windows(3)
+            .any(|w| w[0] == "lock" && w[1] == "in" && w[2] == "share")
+        || (clickhouse && (has("format") || has("settings")))
+}
+
+/// MongoDB shell text without a `.limit()` of its own gets `.limit(n)` (a bare
+/// `db.<collection>`, or a bare collection name, becomes a find); an
+/// aggregation gets a final `{"$limit": n}` stage unless it writes (`$out`,
+/// `$merge`: a limit would cut what is written); stats and anything the shell
+/// grammar does not read are left alone. Anything that is not shell text is
+/// SQL for the `SELECT` translation.
+fn add_default_limit_mongodb(query: &str, default_limit: usize) -> String {
+    use dbcrust_core::mongodb_command::{MongoCommand, is_shell_input, parse};
+    if default_limit == 0 {
+        return query.to_string();
+    }
+    if !is_shell_input(query) {
+        return add_default_limit(query, default_limit);
+    }
+    let trimmed = query.trim_end().trim_end_matches(';').trim_end();
+    match parse(query) {
+        Ok(MongoCommand::Find(find)) if find.limit.is_none() => {
+            format!("{trimmed}.limit({default_limit})")
+        }
+        Ok(MongoCommand::Collection(collection)) => {
+            format!("db.{collection}.find({{}}).limit({default_limit})")
+        }
+        Ok(MongoCommand::Aggregate(aggregate)) if !aggregate.writes => {
+            // the pipeline text stays as typed (key order matters in `$sort`):
+            // the stage is added before its closing bracket
+            let pipeline = aggregate.pipeline.trim_end();
+            match pipeline.strip_suffix(']') {
+                Some(body) => {
+                    let stage = format!("{{\"$limit\": {default_limit}}}");
+                    let separator = if body.trim_start().trim_start_matches('[').trim().is_empty() {
+                        ""
+                    } else {
+                        ", "
+                    };
+                    format!(
+                        "db.{}.aggregate({}{separator}{stage}])",
+                        aggregate.collection,
+                        body.trim_end()
+                    )
+                }
+                None => query.to_string(),
+            }
+        }
+        _ => query.to_string(),
+    }
+}
+
+/// A bare collection name (`orders`): no whitespace, no call or document, not
+/// shell text. The driver reads it as "every document, and say so if there is
+/// no such collection", which no `.limit()` can be added to without losing the
+/// second half: the cut is made on the rows (see `client_cut`).
+fn bare_mongodb_collection(query: &str) -> bool {
+    let name = query.trim().trim_end_matches(';').trim_end();
+    !name.is_empty()
+        && !dbcrust_core::mongodb_command::is_shell_input(query)
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || "(){}[]\"'".contains(c))
 }
 
 /// Append `LIMIT n` only to statements whose leading keyword is SELECT.
@@ -2713,13 +3068,482 @@ impl Drop for Database {
     }
 }
 
+/// `\collections`: the collection names from the metadata provider, without
+/// the `system.*` ones, sorted.
+async fn mongo_collection_rows(
+    provider: &dyn dbcrust_core::database::MetadataProvider,
+) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    let mut names = provider.get_tables(None).await?;
+    names.retain(|name| !name.starts_with("system."));
+    names.sort();
+    let mut rows = vec![vec!["Collection Name".to_string()]];
+    rows.extend(names.into_iter().map(|name| vec![name]));
+    Ok(rows)
+}
+
+/// `\dmi`: every index except the default `_id_` one, per collection. A
+/// collection whose indexes cannot be read fails the whole listing: leaving
+/// it out would read as "it has no indexes".
+async fn mongo_index_rows(
+    provider: &dyn dbcrust_core::database::MetadataProvider,
+) -> std::result::Result<Vec<Vec<String>>, Box<dyn StdError>> {
+    let mut names = provider.get_tables(None).await?;
+    names.sort();
+    let mut rows = vec![vec![
+        "Collection".to_string(),
+        "Index Name".to_string(),
+        "Keys".to_string(),
+    ]];
+    for name in names {
+        if name.starts_with("system.") {
+            continue;
+        }
+        let details = provider.get_table_details(&name, None).await?;
+        for index in details.indexes.iter().filter(|index| index.name != "_id_") {
+            rows.push(vec![
+                name.clone(),
+                index.name.clone(),
+                index.definition.clone(),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
+/// The shell text for a `\find`: `db.<collection>.find(filter, projection)`
+/// with `.limit(n)`. The text is checked with the shared MongoDB grammar
+/// before it is sent, so a bad collection, JSON or limit is an error here and
+/// not a different query on the server.
+fn mongo_find_command(
+    collection: &str,
+    filter: Option<&str>,
+    projection: Option<&str>,
+    limit: Option<i64>,
+) -> std::result::Result<String, Box<dyn StdError>> {
+    if let Some(limit) = limit
+        && limit <= 0
+    {
+        return Err(format!(
+            "limit must be a positive integer, got {limit} (MongoDB treats a limit of 0 as no limit)"
+        )
+        .into());
+    }
+    let mut arguments = filter.unwrap_or("{}").trim().to_string();
+    if let Some(projection) = projection {
+        arguments.push_str(", ");
+        arguments.push_str(projection.trim());
+    }
+    let mut query = format!("db.{collection}.find({arguments})");
+    if let Some(limit) = limit {
+        query.push_str(&format!(".limit({limit})"));
+    }
+    dbcrust_core::mongodb_command::parse(&query)
+        .map_err(|e| format!("Invalid MongoDB find: {e}"))?;
+    Ok(query)
+}
+
+#[cfg(test)]
+mod limit_and_timeout_tests {
+    use super::*;
+    use dbcrust_core::database::DatabaseType;
+    use rstest::rstest;
+    use std::time::Duration;
+
+    #[rstest]
+    #[case::shell_find("db.big.find({})", "db.big.find({}).limit(5)")]
+    #[case::shell_find_terminated("db.big.find({\"a\": 1});", "db.big.find({\"a\": 1}).limit(5)")]
+    #[case::bare_collection("db.big", "db.big.find({}).limit(5)")]
+    #[case::own_limit("db.big.find({}).limit(2)", "db.big.find({}).limit(2)")]
+    #[case::aggregate(
+        "db.big.aggregate([{\"$match\": {}}])",
+        "db.big.aggregate([{\"$match\": {}}, {\"$limit\": 5}])"
+    )]
+    #[case::aggregate_empty("db.big.aggregate([])", "db.big.aggregate([{\"$limit\": 5}])")]
+    #[case::aggregate_keeps_key_order(
+        "db.big.aggregate([{\"$sort\": {\"b\": 1, \"a\": -1}}]);",
+        "db.big.aggregate([{\"$sort\": {\"b\": 1, \"a\": -1}}, {\"$limit\": 5}])"
+    )]
+    #[case::aggregate_out_is_left_alone(
+        "db.big.aggregate([{\"$match\": {}}, {\"$out\": \"copy\"}])",
+        "db.big.aggregate([{\"$match\": {}}, {\"$out\": \"copy\"}])"
+    )]
+    #[case::aggregate_merge_is_left_alone(
+        "db.big.aggregate([{\"$merge\": {\"into\": \"copy\"}}])",
+        "db.big.aggregate([{\"$merge\": {\"into\": \"copy\"}}])"
+    )]
+    #[case::stats("db.stats()", "db.stats()")]
+    #[case::sql("SELECT * FROM big", "SELECT * FROM big LIMIT 5")]
+    #[case::sql_own_limit("SELECT * FROM big LIMIT 2", "SELECT * FROM big LIMIT 2")]
+    fn the_automatic_limit_reaches_mongodb_shell_text_and_sql(
+        #[case] query: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(add_default_limit_mongodb(query, 5), expected);
+        assert_eq!(add_default_limit_mongodb(query, 0), query, "0 = no limit");
+    }
+
+    /// A bare collection name is cut on the rows (the driver says when the
+    /// collection does not exist, which a rewritten find would not).
+    #[rstest]
+    #[case::bare("big", true)]
+    #[case::bare_terminated("big;", true)]
+    #[case::dotted("system.views", true)]
+    #[case::shell("db.big", false)]
+    #[case::find("db.big.find({})", false)]
+    #[case::aggregate("db.big.aggregate([])", false)]
+    #[case::sql("SELECT * FROM big", false)]
+    #[case::ddl("DROP COLLECTION big", false)]
+    fn a_bare_mongodb_collection_is_cut_on_the_rows(#[case] query: &str, #[case] cut: bool) {
+        assert_eq!(
+            cut_on_the_rows(&DatabaseType::MongoDB, query),
+            cut,
+            "{query}"
+        );
+        assert!(!cut_on_the_rows(&DatabaseType::PostgreSQL, query));
+    }
+
+    /// `--max-rows` past the largest bigint is "no limit" on every engine: the
+    /// statement is sent as typed, never with a `LIMIT` the engine rejects.
+    #[rstest]
+    #[case::sqlite(DatabaseType::SQLite)]
+    #[case::postgres(DatabaseType::PostgreSQL)]
+    #[case::mysql(DatabaseType::MySQL)]
+    #[case::mongodb(DatabaseType::MongoDB)]
+    #[case::clickhouse(DatabaseType::ClickHouse)]
+    #[case::sql_server(DatabaseType::SqlServer)]
+    fn a_limit_past_the_largest_bigint_adds_no_limit(#[case] db_type: DatabaseType) {
+        let sql = "SELECT * FROM t";
+        for limit in [usize::MAX, i64::MAX as usize + 1] {
+            assert_eq!(add_engine_default_limit(&db_type, sql, limit), sql);
+        }
+        assert!(add_engine_default_limit(&db_type, sql, 100) != sql);
+    }
+
+    /// Extreme values never overflow: no probe past the largest bigint, and a
+    /// timeout too long to count is no backstop.
+    #[rstest]
+    #[case::normal(100, true, Some(100))]
+    #[case::off(0, true, None)]
+    #[case::not_applied(100, false, None)]
+    #[case::bigint_max(i64::MAX as usize, true, None)]
+    #[case::usize_max(usize::MAX, true, None)]
+    #[case::just_below(i64::MAX as usize - 1, true, Some(i64::MAX as usize - 1))]
+    fn the_probe_limit_has_a_ceiling(
+        #[case] limit: usize,
+        #[case] applied: bool,
+        #[case] expected: Option<usize>,
+    ) {
+        assert_eq!(probe_limit(limit, applied), expected);
+        if let Some(limit) = probe_limit(limit, applied) {
+            assert!(limit.checked_add(1).is_some_and(|n| n <= i64::MAX as usize));
+        }
+    }
+
+    #[rstest]
+    #[case::fetch_first(
+        DatabaseType::PostgreSQL,
+        "SELECT * FROM t ORDER BY a FETCH FIRST 3 ROWS ONLY",
+        true
+    )]
+    #[case::for_update(DatabaseType::MySQL, "SELECT * FROM t WHERE id = 1 FOR UPDATE", true)]
+    #[case::for_share(DatabaseType::PostgreSQL, "select * from t for share", true)]
+    #[case::lock_in_share(DatabaseType::MySQL, "SELECT * FROM t LOCK IN SHARE MODE", true)]
+    #[case::clickhouse_format(DatabaseType::ClickHouse, "SELECT * FROM t FORMAT JSON", true)]
+    #[case::clickhouse_settings(
+        DatabaseType::ClickHouse,
+        "SELECT * FROM t SETTINGS max_threads = 1",
+        true
+    )]
+    #[case::format_elsewhere(DatabaseType::PostgreSQL, "SELECT format('%s', a) FROM t", false)]
+    #[case::plain(DatabaseType::PostgreSQL, "SELECT * FROM t", false)]
+    #[case::own_limit(DatabaseType::PostgreSQL, "SELECT * FROM t LIMIT 3", false)]
+    #[case::in_a_string(
+        DatabaseType::PostgreSQL,
+        "SELECT 'for update', \"fetch\" FROM t -- fetch first",
+        false
+    )]
+    #[case::not_a_select(DatabaseType::PostgreSQL, "UPDATE t SET a = 1 -- for update", false)]
+    fn a_trailing_clause_blocks_the_text_limit(
+        #[case] db_type: DatabaseType,
+        #[case] query: &str,
+        #[case] blocked: bool,
+    ) {
+        assert_eq!(
+            limit_blocked_by_trailing_clause(&db_type, query),
+            blocked,
+            "{query}"
+        );
+        if blocked {
+            // and the text is left alone
+            assert_eq!(add_engine_default_limit(&db_type, query, 5), query);
+        }
+    }
+
+    #[test]
+    fn a_huge_timeout_is_no_backstop_instead_of_an_overflow() {
+        let grace = Duration::from_secs(3);
+        assert_eq!(
+            backstop(Duration::from_secs(2), grace),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(backstop(Duration::from_secs(u64::MAX), grace), None);
+        assert_eq!(
+            backstop(Duration::from_secs(2), Duration::ZERO),
+            Some(Duration::from_secs(2))
+        );
+    }
+}
+
+#[cfg(test)]
+mod mongo_command_tests {
+    use super::*;
+    use dbcrust_core::database::DatabaseError;
+    use rstest::rstest;
+
+    // -- MongoDB metadata commands ----------------------------------------
+
+    type FakeIndexes = std::result::Result<Vec<&'static str>, &'static str>;
+
+    struct FakeCatalog {
+        /// collection -> its indexes, or the failure listIndexes gives
+        collections: Vec<(&'static str, FakeIndexes)>,
+    }
+
+    #[async_trait::async_trait]
+    impl dbcrust_core::database::MetadataProvider for FakeCatalog {
+        async fn get_schemas(&self) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_tables(
+            &self,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(self
+                .collections
+                .iter()
+                .map(|(n, _)| n.to_string())
+                .collect())
+        }
+        async fn get_columns(
+            &self,
+            _table: &str,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_functions(
+            &self,
+            _schema: Option<&str>,
+        ) -> std::result::Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn get_table_details(
+            &self,
+            table: &str,
+            _schema: Option<&str>,
+        ) -> std::result::Result<TableDetails, DatabaseError> {
+            let (_, indexes) = self
+                .collections
+                .iter()
+                .find(|(name, _)| *name == table)
+                .unwrap();
+            let indexes = indexes.clone().map_err(|message| {
+                DatabaseError::MetadataError(format!(
+                    "Failed to list indexes of '{table}': {message}"
+                ))
+            })?;
+            Ok(TableDetails {
+                name: table.to_string(),
+                schema: String::new(),
+                columns: Vec::new(),
+                indexes: indexes
+                    .into_iter()
+                    .map(|name| dbcrust_core::model::IndexInfo {
+                        name: name.to_string(),
+                        index_type: "INDEX".to_string(),
+                        is_primary: name == "_id_",
+                        is_unique: name == "_id_",
+                        predicate: None,
+                        definition: format!("{{ \"{name}\": 1 }}"),
+                        constraint_def: None,
+                    })
+                    .collect(),
+                full_name: table.to_string(),
+                check_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+                referenced_by: Vec::new(),
+                nested_field_details: std::collections::HashMap::new(),
+            })
+        }
+        fn supports_explain(&self) -> bool {
+            false
+        }
+        fn default_schema(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn mongo_collections_come_from_the_provider_sorted_without_system_ones() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_"])),
+                ("system.views", Ok(vec![])),
+                ("accounts", Ok(vec![])),
+            ],
+        };
+        let rows = mongo_collection_rows(&catalog).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["Collection Name".to_string()],
+                vec!["accounts".to_string()],
+                vec!["orders".to_string()],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mongo_indexes_span_collections_and_skip_the_id_index() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_", "status_1", "user_1"])),
+                ("accounts", Ok(vec!["_id_", "email_1"])),
+                ("empty", Ok(vec!["_id_"])),
+            ],
+        };
+        let rows = mongo_index_rows(&catalog).await.unwrap();
+        let names: Vec<(&str, &str)> = rows
+            .iter()
+            .skip(1)
+            .map(|row| (row[0].as_str(), row[1].as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("accounts", "email_1"),
+                ("orders", "status_1"),
+                ("orders", "user_1")
+            ]
+        );
+        assert_eq!(rows[0], ["Collection", "Index Name", "Keys"]);
+        assert_eq!(rows[1][2], r#"{ "email_1": 1 }"#);
+    }
+
+    #[tokio::test]
+    async fn a_failing_index_lookup_fails_the_listing_instead_of_hiding_the_collection() {
+        let catalog = FakeCatalog {
+            collections: vec![
+                ("orders", Ok(vec!["_id_", "status_1"])),
+                ("locked", Err("not authorized")),
+            ],
+        };
+        let error = mongo_index_rows(&catalog).await.unwrap_err().to_string();
+        assert!(error.contains("locked"), "{error}");
+        assert!(error.contains("not authorized"), "{error}");
+    }
+
+    // -- MongoDB command text --------------------------------------------
+
+    #[rstest]
+    #[case("orders", None, None, None, "db.orders.find({})")]
+    #[case(
+        "orders",
+        Some(r#"{"a": 1}"#),
+        None,
+        Some(5),
+        r#"db.orders.find({"a": 1}).limit(5)"#
+    )]
+    #[case(
+        "orders",
+        Some(r#"{"a": 1}"#),
+        Some(r#"{"b": 1}"#),
+        Some(2),
+        r#"db.orders.find({"a": 1}, {"b": 1}).limit(2)"#
+    )]
+    fn mongo_find_text_limits_with_a_method_call(
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+        #[case] expected: &str,
+    ) {
+        let query = mongo_find_command(collection, filter, projection, limit).unwrap();
+        assert_eq!(query, expected);
+        // …and the driver's grammar reads it back as the same find
+        let dbcrust_core::mongodb_command::MongoCommand::Find(find) =
+            dbcrust_core::mongodb_command::parse(&query).unwrap()
+        else {
+            panic!("not a find: {query}");
+        };
+        assert_eq!(find.collection, collection);
+        assert_eq!(find.limit, limit);
+    }
+
+    #[rstest]
+    #[case("orders", None, None, Some(0))]
+    #[case("orders", None, None, Some(-1))]
+    #[case("orders", Some("{"), None, None)]
+    #[case("orders", None, Some("[1]"), None)]
+    #[case("orders.find({}).limit(1); db.other", None, None, None)]
+    fn mongo_find_text_rejects_input_the_driver_would_misread(
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+    ) {
+        assert!(mongo_find_command(collection, filter, projection, limit).is_err());
+    }
+
+    #[rstest]
+    #[case(r#"db.runCommand({ createIndexes: "orders", indexes: [] })"#)]
+    #[case(r#"db.runCommand({ dropIndexes: "orders", index: "x" })"#)]
+    fn index_commands_are_not_silently_accepted(#[case] query: &str) {
+        // The driver answers these with an error (they used to come back as a
+        // successful table whose only cell said "Unsupported").
+        assert!(dbcrust_core::mongodb_command::parse(query).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
 
+    /// A library (the Python API) never prompts and never writes to stdout by
+    /// itself; the CLI does both.
+    #[test]
+    fn library_mode_has_no_prompts_and_no_stdout_status() {
+        assert!(!FrontendMode::Library.allows_stdout_status());
+        assert!(FrontendMode::Library.terminal_ui().is_none());
+        assert!(!FrontendMode::Gui.allows_stdout_status());
+        assert!(FrontendMode::Cli.allows_stdout_status());
+    }
+
     // -- docker:// pinning (the connect flow lives here, the daemon code in
     // `dbcrust-docker`) ---------------------------------------------------
+
+    #[test]
+    fn ssh_tunnel_settings_drop_the_password_and_disabled_tunnels() {
+        let mut db = Database::new_for_test();
+        let tunnel = SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "jump.example.com".to_string(),
+            ssh_password: Some("hunter2".to_string()),
+            ..Default::default()
+        };
+        db.set_ssh_tunnel_settings(Some(&tunnel));
+        let kept = db.ssh_tunnel_settings().expect("enabled tunnel is kept");
+        assert_eq!(kept.ssh_host, "jump.example.com");
+        assert!(kept.ssh_password.is_none());
+
+        let disabled = SSHTunnelConfig {
+            enabled: false,
+            ..tunnel
+        };
+        db.set_ssh_tunnel_settings(Some(&disabled));
+        assert!(db.ssh_tunnel_settings().is_none());
+    }
 
     // -- builds without an add-on or a connector ---------------------------
 
@@ -2985,5 +3809,211 @@ mod tests {
         ] {
             assert_eq!(add_default_limit(q, 100), q, "must not rewrite: {q}");
         }
+    }
+
+    // -- metadata_timeout_seconds ------------------------------------------
+
+    use crate::metadata_timeout::testing::{FakeClient, FakeMeta};
+
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(60);
+
+    /// A database over a fake client whose catalog requests for the tables in
+    /// `stall` never answer, with a short injected limit.
+    fn database_over(meta: &FakeMeta) -> Database {
+        let mut db = Database::new_for_test();
+        db.database_client = Some(Box::new(FakeClient::new(meta.clone())));
+        db.metadata_timeout = SHORT;
+        db.explicit_metadata_timeout = SHORT;
+        db
+    }
+
+    async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .expect("a stalled catalog request was not stopped by the metadata limit")
+    }
+
+    /// The setting is read from the config the database is built with, and
+    /// only completion uses it as it is: explicit commands never get less than
+    /// a minute.
+    #[rstest::rstest]
+    #[case(3, 3, 60)]
+    #[case(10, 10, 60)]
+    #[case(120, 120, 120)]
+    #[case(0, 10, 60)] // handwritten zero: the default, then the floor
+    fn the_limits_come_from_the_config_the_database_was_built_with(
+        #[case] configured: u64,
+        #[case] completion: u64,
+        #[case] explicit: u64,
+    ) {
+        let mut config = crate::config::Config::default();
+        config.metadata_timeout_seconds = configured;
+        let db = Database::new_for_test_with_config(&config);
+        assert_eq!(
+            db.metadata_timeout,
+            std::time::Duration::from_secs(completion)
+        );
+        assert_eq!(
+            db.explicit_metadata_timeout,
+            std::time::Duration::from_secs(explicit)
+        );
+    }
+
+    /// A catalog that is slow but works: completion (short limit) gives up,
+    /// everything asked for explicitly waits for the answer.
+    #[tokio::test]
+    async fn a_slow_catalog_fails_completion_but_not_explicit_commands() {
+        let meta = FakeMeta {
+            delay: Some(std::time::Duration::from_millis(250)),
+            ..FakeMeta::default()
+        };
+        let mut db = database_over(&meta);
+        db.metadata_timeout = SHORT;
+        db.explicit_metadata_timeout = std::time::Duration::from_secs(5);
+
+        assert!(
+            bounded(db.get_tables_and_views_for_completion(None))
+                .await
+                .is_err()
+        );
+        assert!(bounded(db.get_schemas_for_completion()).await.is_err());
+        assert!(
+            bounded(db.get_columns_for_completion("orders"))
+                .await
+                .is_err()
+        );
+        assert!(
+            bounded(
+                db.completion_metadata_provider()
+                    .unwrap()
+                    .get_search_qualifiers()
+            )
+            .await
+            .is_err()
+        );
+
+        assert_eq!(
+            bounded(db.get_tables_and_views(None)).await.unwrap(),
+            ["orders"]
+        );
+        assert_eq!(bounded(db.get_schemas()).await.unwrap(), ["public"]);
+        assert_eq!(bounded(db.get_columns("orders")).await.unwrap(), ["id"]);
+        assert_eq!(bounded(db.list_tables()).await.unwrap().len(), 2);
+        assert!(bounded(db.get_table_details("orders")).await.is_ok());
+        let schema_browser = db.metadata_provider().unwrap();
+        assert_eq!(
+            bounded(schema_browser.get_tables(None)).await.unwrap(),
+            ["orders"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_catalog_reads_fail_instead_of_waiting_forever() {
+        let meta = FakeMeta::stalling(&["*"]);
+        let mut db = database_over(&meta);
+
+        for error in [
+            bounded(db.list_tables()).await.err().map(|e| e.to_string()),
+            bounded(db.get_schemas()).await.err().map(|e| e.to_string()),
+            bounded(db.get_tables_and_views(None))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_functions(None))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_columns_for_table("orders", None))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_table_details("orders"))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            bounded(db.get_table_details_in_schema("orders", Some("public")))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+        ] {
+            let text = error.expect("a stalled request must fail");
+            assert!(
+                text.contains("timed out") && text.contains("0.06 seconds"),
+                "{text}"
+            );
+        }
+    }
+
+    /// The dotted-name retry is for "that table does not exist under the
+    /// schema reading", not for a catalog that stopped answering.
+    #[tokio::test]
+    async fn a_timeout_is_not_retried_under_another_spelling() {
+        // Control: the retry still happens when the first reading just misses
+        let healthy = FakeMeta::default();
+        let mut db = database_over(&healthy);
+        let found = bounded(db.get_table_details("dotted.name")).await.unwrap();
+        assert!(!found.columns.is_empty());
+        assert_eq!(
+            healthy.calls(),
+            ["details:dotted.name", "details:-.dotted.name"]
+        );
+        let columns = bounded(db.get_columns("dotted.name")).await.unwrap();
+        assert_eq!(columns, ["id"]);
+
+        // The first reading stalls: one attempt, then the error
+        let stalled = FakeMeta::stalling(&["name"]);
+        let mut db = database_over(&stalled);
+        assert!(bounded(db.get_table_details("dotted.name")).await.is_err());
+        assert!(bounded(db.get_columns("dotted.name")).await.is_err());
+        assert_eq!(
+            stalled.calls(),
+            ["details:dotted.name", "columns:dotted.name"]
+        );
+    }
+
+    /// One stalled table costs one limit and comes back `None`; the others are
+    /// answered and the order of the input is kept.
+    #[tokio::test]
+    async fn bulk_details_degrade_per_table_and_keep_order() {
+        let meta = FakeMeta::stalling(&["stuck"]);
+        let db = database_over(&meta);
+        let names: Vec<String> = ["alpha", "stuck", "beta", "gamma"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let started = std::time::Instant::now();
+        let out = bounded(db.get_table_details_bulk(&names)).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let summary: Vec<(&str, bool)> =
+            out.iter().map(|(n, d)| (n.as_str(), d.is_some())).collect();
+        assert_eq!(
+            summary,
+            [
+                ("alpha", true),
+                ("stuck", false),
+                ("beta", true),
+                ("gamma", true)
+            ]
+        );
+        assert_eq!(meta.dropped.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Statements are not metadata requests: they run at the same time as a
+    /// catalog that never answers, and the limit never touches them.
+    #[tokio::test]
+    async fn the_metadata_limit_does_not_apply_to_queries() {
+        let meta = FakeMeta::stalling(&["*"]);
+        let mut db = database_over(&meta);
+        db.metadata_timeout = std::time::Duration::from_millis(1);
+        db.explicit_metadata_timeout = std::time::Duration::from_millis(1);
+        let rows = bounded(db.execute_query("SELECT 1 AS one")).await.unwrap();
+        assert_eq!(rows[0], ["one"]);
+        assert!(meta.calls().is_empty(), "a query never reads the catalog");
+    }
+
+    #[test]
+    fn the_accessor_is_none_without_a_connection() {
+        assert!(Database::new_for_test().metadata_provider().is_none());
     }
 }

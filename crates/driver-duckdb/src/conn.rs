@@ -323,6 +323,25 @@ pub(crate) struct Session {
     spec: OpenSpec,
 }
 
+/// Interrupts the engine when the future waiting for a request is dropped
+/// before the answer arrived (the app layer puts a time limit around every
+/// catalog read and drops what is still pending). Without it the abandoned
+/// statement would keep the one worker thread busy and the next statement
+/// would queue behind it. DuckDB resets the interrupt at the start of the next
+/// query, so an interrupt that arrives after the job finished is harmless.
+struct AbandonGuard<'a> {
+    interrupt: &'a InterruptHandle,
+    armed: bool,
+}
+
+impl Drop for AbandonGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.interrupt.interrupt();
+        }
+    }
+}
+
 /// Why a statement stopped before it finished.
 enum Stop {
     Interrupted,
@@ -447,6 +466,11 @@ impl Session {
             reply,
         }))?;
 
+        // Armed while we wait: a dropped future interrupts the abandoned job
+        let mut abandon = AbandonGuard {
+            interrupt: &self.interrupt,
+            armed: true,
+        };
         let interrupt = interrupt_flag();
         let started = tokio::time::Instant::now();
         let mut stop: Option<Stop> = None;
@@ -468,6 +492,8 @@ impl Session {
             }
         };
 
+        // Answered, or stopped on purpose below: nothing left to abandon
+        abandon.armed = false;
         match (outcome, stop) {
             (Some(Ok(result)), _) => result.map_err(|m| query_error(&m)),
             (Some(Err(_)), _) => Err(DatabaseError::QueryError(
@@ -478,13 +504,13 @@ impl Session {
                 // The engine unwinds at its next checkpoint; wait for it so the
                 // next statement does not queue behind a still-running one
                 let _ = tokio::time::timeout(INTERRUPT_GRACE, &mut answer).await;
-                Err(DatabaseError::QueryError(match reason {
-                    Stop::Interrupted => "query interrupted".to_string(),
-                    Stop::TimedOut(limit) => format!(
+                Err(match reason {
+                    Stop::Interrupted => DatabaseError::QueryError("query interrupted".to_string()),
+                    Stop::TimedOut(limit) => DatabaseError::Timeout(format!(
                         "query timed out after {}s and was cancelled",
                         limit.as_secs()
-                    ),
-                }))
+                    )),
+                })
             }
             (None, None) => Err(DatabaseError::QueryError("query aborted".to_string())),
         }

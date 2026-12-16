@@ -394,7 +394,7 @@ impl HranaClient {
     fn transport_error(&self, error: reqwest::Error, timeout: Duration) -> DatabaseError {
         let host = self.host_label();
         let message = if error.is_timeout() {
-            return DatabaseError::QueryError(format!(
+            return DatabaseError::Timeout(format!(
                 "Query timed out after {} seconds (query_timeout_seconds)",
                 timeout.as_secs()
             ));

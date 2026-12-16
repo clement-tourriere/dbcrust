@@ -75,7 +75,7 @@ impl GatewayError {
 fn error_message(id: Option<u64>, error: &GatewayError) -> ServerMessage {
     ServerMessage::Error {
         id,
-        code: error.code,
+        code: error.code.clone(),
         message: error.message.clone(),
     }
 }
@@ -242,7 +242,8 @@ fn map_db_error(error: &DatabaseError) -> GatewayError {
         || lower.contains("query_only")
     {
         ErrorCode::ReadOnlyViolation
-    } else if lower.contains("statement timeout")
+    } else if matches!(error, DatabaseError::Timeout(_))
+        || lower.contains("statement timeout")
         || lower.contains("canceling statement due to")
         || lower.contains("max_execution_time")
         || lower.contains("maximum statement execution time")
@@ -744,7 +745,7 @@ impl Gateway {
         let resolved = match self.resolve(&alias).await {
             Ok(resolved) => resolved,
             Err(e) => {
-                trail.refused(e.code);
+                trail.refused(e.code.clone());
                 return error_message(Some(id), &e);
             }
         };
@@ -759,7 +760,7 @@ impl Gateway {
             None => Work::Tables,
             Some(name) => {
                 if let Err(e) = validate_table_name(name) {
-                    trail.refused(e.code);
+                    trail.refused(e.code.clone());
                     return error_message(Some(id), &e);
                 }
                 let (schema, table) = dbcrust_core::model::metadata_table_parts(name, &db_type);
@@ -830,7 +831,7 @@ impl Gateway {
                 )
             }
             Err(e) => {
-                trail.end(Decision::Error, Some(e.code), None, None, None);
+                trail.end(Decision::Error, Some(e.code.clone()), None, None, None);
                 error_message(Some(id), &e)
             }
         }
@@ -851,7 +852,7 @@ impl Gateway {
         macro_rules! refuse {
             ($error:expr) => {{
                 let error: GatewayError = $error;
-                trail.refused(error.code);
+                trail.refused(error.code.clone());
                 return error_message(Some(id), &error);
             }};
         }
@@ -940,7 +941,7 @@ impl Gateway {
                 )
             }
             Err(e) => {
-                trail.end(Decision::Error, Some(e.code), None, None, None);
+                trail.end(Decision::Error, Some(e.code.clone()), None, None, None);
                 error_message(Some(id), &e)
             }
         }

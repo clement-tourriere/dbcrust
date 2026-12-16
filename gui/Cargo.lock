@@ -2310,11 +2310,14 @@ dependencies = [
  "async-trait",
  "datafusion",
  "dbcrust-core",
+ "flate2",
  "futures-util",
+ "glob",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2379,10 +2382,12 @@ dependencies = [
  "async-trait",
  "chrono",
  "dbcrust-core",
+ "futures-util",
  "hex",
  "percent-encoding",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 
@@ -2433,6 +2438,7 @@ dependencies = [
  "dbcrust-core",
  "hex",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 

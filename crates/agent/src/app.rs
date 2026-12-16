@@ -352,7 +352,7 @@ mod tests {
     #[case(ErrorCode::Internal, 1)]
     #[tokio::test]
     async fn every_error_code_maps_to_its_exit_status(#[case] code: ErrorCode, #[case] exit: u8) {
-        let broker = FakeBroker::start(Script::default().failing_with(code, "nope"));
+        let broker = FakeBroker::start(Script::default().failing_with(code.clone(), "nope"));
         let run = run_with(
             &broker,
             &["query", "prod", "-c", "DROP TABLE x", "-o", "json"],

@@ -16,9 +16,19 @@ from dbcrust._internal import (  # ty: ignore[unresolved-import]
     PyResultSet,
     DbcrustConnectionError,
     DbcrustCommandError,
+    DbcrustTimeoutError,
     DbcrustConfigError,
     DbcrustArgumentError
 )
+
+
+class DbcrustNotSupportedError(DbcrustCommandError, NotImplementedError):
+    """
+    The operation does not exist on a DBCrust connection (``rollback()``).
+
+    A ``DbcrustCommandError``, so ``except DbcrustError`` catches it; also a
+    ``NotImplementedError``, which callers of earlier releases caught.
+    """
 
 
 def connect(
@@ -53,8 +63,10 @@ def connect(
         user: Database username (or use 'username')
         password: Database password
         database: Database name (or use 'db')
-        timeout: Connection timeout in seconds
-        auto_commit: Enable auto-commit mode (default: True)
+        timeout: Seconds each statement may run before it is stopped with a
+            timeout error (0 disables; default: the configured query timeout)
+        auto_commit: Only ``True`` (the default) is accepted: every statement
+            is committed as it runs. ``False`` raises DbcrustArgumentError.
         **kwargs: Additional database-specific options
 
     Returns:
@@ -206,13 +218,16 @@ class Connection:
 
         Raises instead of silently doing nothing — callers invoking
         rollback() expect their writes to be undone, and pretending to
-        comply would corrupt data. Use your framework's transaction
-        management (e.g. django.db.transaction.atomic) for atomicity.
+        comply would corrupt data. To group statements, send ``BEGIN`` and
+        then ``COMMIT`` or ``ROLLBACK`` as statements on this connection (it
+        is one session), or use your framework's transaction management
+        (e.g. django.db.transaction.atomic).
         """
-        raise NotImplementedError(
-            "DBCrust connections are autocommit-only; rollback cannot undo "
-            "already-committed statements. Use django.db.transaction.atomic "
-            "(or your framework's equivalent) for transactional behavior."
+        raise DbcrustNotSupportedError(
+            "rollback() cannot undo already-committed statements: connections "
+            "commit every statement as it runs. Send BEGIN and then COMMIT or "
+            "ROLLBACK as statements on this connection to group them, or use "
+            "django.db.transaction.atomic (or your framework's equivalent)."
         )
 
     def close(self):
@@ -237,8 +252,8 @@ class Connection:
 
     @auto_commit.setter
     def auto_commit(self, value: bool):
-        """Set auto-commit setting"""
-        self._connection.set_auto_commit(value)
+        """Auto-commit cannot be turned off: ``False`` raises DbcrustArgumentError"""
+        self._connection.auto_commit = value
 
     @property
     def is_closed(self) -> bool:

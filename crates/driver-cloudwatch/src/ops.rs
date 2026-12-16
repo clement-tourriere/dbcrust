@@ -121,7 +121,7 @@ impl Shared {
                         return Err(DatabaseError::QueryError("query interrupted".to_string()));
                     }
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        return Err(DatabaseError::QueryError(format!(
+                        return Err(DatabaseError::Timeout(format!(
                             "request timed out after {}s",
                             self.limits.timeout_secs()
                         )));
@@ -666,7 +666,7 @@ impl Shared {
                 }
                 Some(QueryStatus::Timeout) => {
                     return Err(PollFailure {
-                        error: DatabaseError::QueryError(
+                        error: DatabaseError::Timeout(
                             "the Logs Insights query timed out on the server".to_string(),
                         ),
                         running: false,

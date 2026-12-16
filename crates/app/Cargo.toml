@@ -43,6 +43,9 @@ default = []
 docker = ["dep:dbcrust-docker"]
 # `impl AiSession for Database` and the AI provider check of `\config set`
 ai = ["dep:dbcrust-ai"]
+# A fake catalog (`metadata_timeout::testing`) and the hooks to put it into a
+# `Database`, for the root crate's completion tests. Never enabled in a build.
+test-support = []
 
 [dev-dependencies]
 # Enables the secrets crate's `test-mode` switch for this crate's tests: the

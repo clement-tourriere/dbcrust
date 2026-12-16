@@ -222,9 +222,8 @@ class Command(BaseCommand):
         """Build the command arguments for launching DBCrust."""
         cmd_args = [dbcrust_binary]
 
-        if options.get('debug'):
-            cmd_args.append('--debug')
-
+        # `--debug` is this command's own switch (it prints the connection
+        # info); the dbcrust binary has no such flag and would refuse it.
         if options.get('dbcrust_args'):
             cmd_args.extend(options['dbcrust_args'])
 

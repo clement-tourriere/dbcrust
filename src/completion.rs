@@ -8,7 +8,7 @@ use crate::command_completion::CommandCompletionManager;
 use crate::commands::CommandShortcut;
 use crate::completion_provider::TableInfo;
 use crate::config::Config;
-use crate::database::DatabaseType;
+use crate::database::{DatabaseType, MetadataProvider};
 use crate::db::Database;
 use crate::sql_parser::{ExpectedElement, SqlClause, SqlContext};
 use crate::sql_parser_trait::{
@@ -19,8 +19,9 @@ use reedline::{Completer, Span, Suggestion};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
-use tracing::{debug, error};
+use tracing::debug;
 
 /// No-op completer when autocomplete is disabled
 pub struct NoopCompleter {}
@@ -46,6 +47,60 @@ pub struct SqlCompleter {
     last_db_name: Option<String>,
     /// Shared state to access full line buffer content
     full_line_buffer: Arc<Mutex<Option<String>>>,
+    /// Lookups that failed or came back empty, left alone for a while
+    backoff: LookupBackoff,
+}
+
+/// How long a lookup that timed out, failed or found nothing is not repeated.
+const LOOKUP_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Lookups completion skips for a short time: a slow catalog is not asked
+/// again on every keypress, and a typo'd table does not cost a round trip per
+/// Tab. Never a permanent answer: the entry expires and the lookup is retried.
+#[derive(Default)]
+struct LookupBackoff {
+    until: Mutex<HashMap<String, Instant>>,
+}
+
+impl LookupBackoff {
+    fn is_skipped(&self, key: &str, now: Instant) -> bool {
+        self.until
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|until| now < *until)
+    }
+
+    fn skip(&self, key: &str, now: Instant) {
+        self.until
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), now + LOOKUP_BACKOFF);
+    }
+
+    fn clear(&self) {
+        self.until.lock().unwrap().clear();
+    }
+}
+
+/// The hint for the lookup that timed out last, printed by the REPL between
+/// prompts (printing while the line editor owns the terminal would garble the
+/// prompt).
+static SLOW_CATALOG_HINT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The pending "autocomplete gave up on a slow catalog" hint, once.
+pub fn take_slow_catalog_hint() -> Option<String> {
+    SLOW_CATALOG_HINT.lock().unwrap().take()
+}
+
+fn note_slow_catalog(what: &str, limit: Duration) {
+    *SLOW_CATALOG_HINT.lock().unwrap() = Some(format!(
+        "Autocomplete gave up on {what} after {} s and skips it for {} s. If your catalog is \
+         just slow, raise metadata_timeout_seconds (\\config set metadata_timeout_seconds 30; \
+         applies to the next connection).",
+        limit.as_secs_f64(),
+        LOOKUP_BACKOFF.as_secs()
+    ));
 }
 
 /// Command completion types for smart classification
@@ -89,6 +144,7 @@ impl SqlCompleter {
             column_cache: HashMap::new(),
             last_db_name: None,
             full_line_buffer: Arc::new(Mutex::new(None)),
+            backoff: LookupBackoff::default(),
         }
     }
 
@@ -109,6 +165,7 @@ impl SqlCompleter {
             column_cache: HashMap::new(),
             last_db_name: None,
             full_line_buffer,
+            backoff: LookupBackoff::default(),
         }
     }
 
@@ -117,6 +174,7 @@ impl SqlCompleter {
         self.schema_cache = None;
         self.table_cache.clear();
         self.column_cache.clear();
+        self.backoff.clear();
     }
 
     /// Classify command completion type for smart handling
@@ -185,84 +243,126 @@ impl SqlCompleter {
         }
     }
 
+    /// The limit of one completion lookup, for the hint.
+    fn lookup_limit(&self) -> Duration {
+        self.database.lock().unwrap().completion_metadata_limit()
+    }
+
+    /// What a finished lookup means for the next ones: `Some(answer)` for a
+    /// real, non-empty answer; `None` otherwise, with the lookup left alone for
+    /// [`LOOKUP_BACKOFF`]. A timeout also queues the hint naming
+    /// `metadata_timeout_seconds`. Nothing is ever remembered as a permanent
+    /// empty answer.
+    fn settle<T>(
+        &self,
+        key: &str,
+        what: &str,
+        now: Instant,
+        result: Result<Vec<T>, Box<dyn std::error::Error>>,
+    ) -> Option<Vec<T>> {
+        match result {
+            Ok(answer) if !answer.is_empty() => Some(answer),
+            Ok(_) => {
+                // Nothing there (a typo, a table not created yet): ask again
+                // after a while, not on every Tab
+                self.backoff.skip(key, now);
+                None
+            }
+            Err(error) => {
+                if dbcrust_app::metadata_timeout::is_timeout_error(&*error) {
+                    note_slow_catalog(what, self.lookup_limit());
+                }
+                debug!("[SqlCompleter] {what} failed: {error}");
+                self.backoff.skip(key, now);
+                None
+            }
+        }
+    }
+
+    /// Run one completion lookup against the database, blocking the prompt for
+    /// at most the metadata limit. `Err` also when there is no runtime or
+    /// connection.
+    fn blocking_lookup<T>(
+        &self,
+        fetch: impl for<'a> FnOnce(
+            &'a mut Database,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, Box<dyn std::error::Error>>> + 'a>,
+        >,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err("no tokio runtime for the completion lookup".into());
+        }
+        let database = Arc::clone(&self.database);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut guard = database.lock().unwrap();
+                fetch(&mut guard).await
+            })
+        })
+    }
+
     /// Get schemas (with caching)
     #[allow(dead_code)]
     fn get_schemas(&mut self) -> Vec<String> {
+        self.get_schemas_at(Instant::now())
+    }
+
+    fn get_schemas_at(&mut self, now: Instant) -> Vec<String> {
         if let Some(ref schemas) = self.schema_cache {
             return schemas.clone();
         }
-
-        let db_clone = Arc::clone(&self.database);
-        let schemas = match tokio::runtime::Handle::try_current() {
-            Ok(_) => tokio::task::block_in_place(|| {
-                let handle = tokio::runtime::Handle::current();
-                handle.block_on(async {
-                    let mut db_guard = db_clone.lock().unwrap();
-                    db_guard.get_schemas().await.unwrap_or_default()
-                })
-            }),
-            Err(_) => {
-                error!("No tokio runtime for schema fetch");
-                vec![]
+        if self.backoff.is_skipped("schemas", now) {
+            return vec![];
+        }
+        let result = self.blocking_lookup(|db| Box::pin(db.get_schemas_for_completion()));
+        match self.settle("schemas", "the schema lookup", now, result) {
+            Some(schemas) => {
+                self.schema_cache = Some(schemas.clone());
+                schemas
             }
-        };
-
-        self.schema_cache = Some(schemas.clone());
-        schemas
+            None => vec![],
+        }
     }
 
     /// Get tables for a schema (with caching)
     fn get_tables(&mut self, schema: Option<&str>) -> Vec<TableInfo> {
-        let cache_key = schema.unwrap_or("").to_string();
+        self.get_tables_at(schema, Instant::now())
+    }
 
+    fn get_tables_at(&mut self, schema: Option<&str>, now: Instant) -> Vec<TableInfo> {
+        let cache_key = schema.unwrap_or("").to_string();
         if let Some(tables) = self.table_cache.get(&cache_key) {
             return tables.clone();
         }
+        let backoff_key = format!("tables:{cache_key}");
+        if self.backoff.is_skipped(&backoff_key, now) {
+            return vec![];
+        }
 
-        let db_clone = Arc::clone(&self.database);
         let schema_owned = schema.map(|s| s.to_string());
-
-        let tables = match tokio::runtime::Handle::try_current() {
-            Ok(_) => {
-                tokio::task::block_in_place(|| {
-                    let handle = tokio::runtime::Handle::current();
-                    handle.block_on(async {
-                        let mut db_guard = db_clone.lock().unwrap();
-
-                        // Get table names
-                        let table_names = if let Some(client) = db_guard.get_database_client() {
-                            client
-                                .get_metadata_provider()
-                                .get_tables(schema_owned.as_deref())
-                                .await
-                                .unwrap_or_default()
-                        } else {
-                            db_guard
-                                .get_tables_and_views(schema_owned.as_deref())
-                                .await
-                                .unwrap_or_default()
-                        };
-
-                        // Convert to TableInfo
-                        table_names
-                            .into_iter()
-                            .map(|name| TableInfo {
-                                schema: schema_owned.clone(),
-                                name,
-                                table_type: crate::completion_provider::TableType::Table,
-                            })
-                            .collect()
+        let lookup_schema = schema_owned.clone();
+        let result = self.blocking_lookup(|db| {
+            Box::pin(async move {
+                db.get_tables_and_views_for_completion(lookup_schema.as_deref())
+                    .await
+            })
+        });
+        match self.settle(&backoff_key, "the table lookup", now, result) {
+            Some(names) => {
+                let tables: Vec<TableInfo> = names
+                    .into_iter()
+                    .map(|name| TableInfo {
+                        schema: schema_owned.clone(),
+                        name,
+                        table_type: crate::completion_provider::TableType::Table,
                     })
-                })
+                    .collect();
+                self.table_cache.insert(cache_key, tables.clone());
+                tables
             }
-            Err(_) => {
-                error!("No tokio runtime for table fetch");
-                vec![]
-            }
-        };
-
-        self.table_cache.insert(cache_key, tables.clone());
-        tables
+            None => vec![],
+        }
     }
 
     /// Get the database type from the connection info
@@ -475,111 +575,52 @@ impl SqlCompleter {
 
     /// Get columns for a table (with caching)
     fn get_columns(&mut self, table: &str) -> Vec<String> {
+        self.get_columns_at(table, Instant::now())
+    }
+
+    fn get_columns_at(&mut self, table: &str, now: Instant) -> Vec<String> {
         if let Some(columns) = self.column_cache.get(table) {
             return columns.clone();
         }
-
-        let db_clone = Arc::clone(&self.database);
-        let table_owned = table.to_string();
-
-        // Check database connection first with detailed debugging
-        let has_connection = {
-            let db_guard = db_clone.lock().unwrap();
-            let has_conn = db_guard.has_database_connection();
-            let conn_info = db_guard.get_connection_info();
-            debug!(
-                "[SqlCompleter] Database connection check: has_connection={}, connection_info={:?}",
-                has_conn, conn_info
-            );
-            has_conn
-        };
-
-        let columns = if !has_connection {
-            vec![]
-        } else {
-            debug!(
-                "[SqlCompleter] ✅ Database connection available! Attempting to fetch columns for '{}'",
-                table
-            );
-            match tokio::runtime::Handle::try_current() {
-                Ok(_) => {
-                    debug!(
-                        "[SqlCompleter] Tokio runtime available, proceeding with async column fetch"
-                    );
-                    tokio::task::block_in_place(|| {
-                        let handle = tokio::runtime::Handle::current();
-                        handle.block_on(async {
-                            let mut db_guard = db_clone.lock().unwrap();
-                            debug!(
-                                "[SqlCompleter] Calling db_guard.get_columns('{}') ...",
-                                table_owned
-                            );
-                            match db_guard.get_columns(&table_owned).await {
-                                Ok(cols) => cols,
-                                Err(e) => {
-                                    error!(
-                                        "[SqlCompleter] ❌ Failed to fetch columns for '{}': {}",
-                                        table_owned, e
-                                    );
-                                    debug!("[SqlCompleter] Column fetch error details: {:?}", e);
-                                    // Return empty list on error, don't crash
-                                    vec![]
-                                }
-                            }
-                        })
-                    })
-                }
-                Err(e) => {
-                    error!(
-                        "[SqlCompleter] ❌ No tokio runtime for column fetch: {:?}",
-                        e
-                    );
-                    debug!("[SqlCompleter] This might be why column fetching is failing");
-                    vec![]
-                }
-            }
-        };
-
-        debug!(
-            "[SqlCompleter] Caching {} columns for table '{}'",
-            columns.len(),
-            table
-        );
-        if columns.is_empty() {
-            debug!(
-                "[SqlCompleter] ⚠️  WARNING: No columns found for table '{}' - this will cause empty completion!",
-                table
-            );
-        } else {
-            debug!(
-                "[SqlCompleter] ✅ Successfully cached {} columns for table '{}'",
-                columns.len(),
-                table
-            );
+        let backoff_key = format!("columns:{table}");
+        if self.backoff.is_skipped(&backoff_key, now) {
+            return vec![];
         }
-        self.column_cache.insert(table.to_string(), columns.clone());
-        debug!("[SqlCompleter] =================== get_columns END ===================");
-        columns
+        if !self.database.lock().unwrap().has_database_connection() {
+            return vec![];
+        }
+
+        let table_owned = table.to_string();
+        let result = self.blocking_lookup(|db| {
+            Box::pin(async move { db.get_columns_for_completion(&table_owned).await })
+        });
+        match self.settle(&backoff_key, "a column lookup", now, result) {
+            Some(columns) => {
+                self.column_cache.insert(table.to_string(), columns.clone());
+                columns
+            }
+            None => vec![],
+        }
     }
 
     fn get_search_qualifiers(&self) -> Vec<String> {
-        let database = Arc::clone(&self.database);
-        match tokio::runtime::Handle::try_current() {
-            Ok(_) => tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    let database = database.lock().unwrap();
-                    match database.get_database_client() {
-                        Some(client) => client
-                            .get_metadata_provider()
-                            .get_search_qualifiers()
-                            .await
-                            .unwrap_or_default(),
-                        None => Vec::new(),
-                    }
-                })
-            }),
-            Err(_) => Vec::new(),
+        let now = Instant::now();
+        if self.backoff.is_skipped("qualifiers", now) {
+            return Vec::new();
         }
+        let result = self.blocking_lookup(|db| {
+            Box::pin(async move {
+                match db.completion_metadata_provider() {
+                    Some(provider) => provider
+                        .get_search_qualifiers()
+                        .await
+                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
+                    None => Ok(Vec::new()),
+                }
+            })
+        });
+        self.settle("qualifiers", "the qualifier lookup", now, result)
+            .unwrap_or_default()
     }
 
     fn complete_white_dragon_qualifier(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
@@ -2816,6 +2857,161 @@ mod tests {
     use super::*;
     use crate::db::Database;
     use rstest::rstest;
+
+    // -- slow or failing catalogs ------------------------------------------
+
+    use dbcrust_app::metadata_timeout::testing::{FakeClient, FakeMeta};
+
+    /// The pending hint is process-wide: the tests that stall a catalog or read
+    /// the hint run one at a time.
+    static HINT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn completer_over(meta: &FakeMeta) -> SqlCompleter {
+        let mut database = Database::new_for_test();
+        database.install_client_for_test(
+            Box::new(FakeClient::new(meta.clone())),
+            Duration::from_millis(60),
+            Duration::from_secs(5),
+        );
+        SqlCompleter::new(
+            Arc::new(Mutex::new(database)),
+            Arc::new(Mutex::new(Config::default())),
+        )
+    }
+
+    #[test]
+    fn a_skipped_lookup_comes_back_after_the_backoff() {
+        let backoff = LookupBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.is_skipped("columns:t", t0));
+        backoff.skip("columns:t", t0);
+        assert!(backoff.is_skipped("columns:t", t0 + Duration::from_secs(29)));
+        assert!(!backoff.is_skipped("columns:t", t0 + LOOKUP_BACKOFF));
+        assert!(!backoff.is_skipped("columns:other", t0), "per lookup");
+        backoff.skip("columns:t", t0);
+        backoff.clear();
+        assert!(!backoff.is_skipped("columns:t", t0));
+    }
+
+    /// A stalled catalog costs one limit, then the lookup is skipped for 30 s
+    /// (no request at all), one hint names the setting, and the lookup is asked
+    /// again afterwards: the failure is never remembered as "no columns".
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_out_lookup_is_skipped_for_a_while_and_hinted_once() {
+        let _serial = HINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = FakeMeta::stalling(&["*"]);
+        let mut completer = completer_over(&meta);
+        let t0 = Instant::now();
+        let _ = take_slow_catalog_hint(); // drop any stale hint
+
+        assert!(completer.get_columns_at("orders", t0).is_empty());
+        assert_eq!(meta.calls().len(), 1);
+        let hint = take_slow_catalog_hint().expect("a hint after a timeout");
+        assert!(hint.contains("metadata_timeout_seconds"), "{hint}");
+        assert!(!hint.to_lowercase().contains("select"), "{hint}");
+
+        // Typing on: no request, no second hint
+        for second in [1, 5, 29] {
+            let again = completer.get_columns_at("orders", t0 + Duration::from_secs(second));
+            assert!(again.is_empty());
+        }
+        assert_eq!(meta.calls().len(), 1, "skipped while the backoff lasts");
+        assert!(take_slow_catalog_hint().is_none());
+
+        // After the backoff it asks again (and gives up again)
+        assert!(
+            completer
+                .get_columns_at("orders", t0 + Duration::from_secs(31))
+                .is_empty()
+        );
+        assert_eq!(meta.calls().len(), 2);
+        let _ = take_slow_catalog_hint();
+
+        // Tables and schemas have their own backoff
+        assert!(completer.get_tables_at(None, t0).is_empty());
+        assert!(completer.get_schemas_at(t0).is_empty());
+        let calls = meta.calls().len();
+        assert!(
+            completer
+                .get_tables_at(None, t0 + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert!(
+            completer
+                .get_schemas_at(t0 + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert_eq!(meta.calls().len(), calls);
+        let _ = take_slow_catalog_hint();
+    }
+
+    /// An answer is cached; "no such table" is remembered only briefly, so a
+    /// typo does not cost a round trip per Tab and a table created later is
+    /// found again.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_are_cached_and_nothing_is_cached_forever_as_empty() {
+        let _serial = HINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = FakeMeta {
+            empty: vec!["ghost"],
+            ..FakeMeta::default()
+        };
+        let mut completer = completer_over(&meta);
+        let t0 = Instant::now();
+
+        assert_eq!(completer.get_columns_at("orders", t0), ["id"]);
+        let hour = t0 + Duration::from_secs(3600);
+        assert_eq!(completer.get_columns_at("orders", hour), ["id"]);
+        assert_eq!(meta.calls().len(), 1, "a real answer is cached");
+
+        assert!(completer.get_columns_at("ghost", t0).is_empty());
+        assert!(
+            completer
+                .get_columns_at("ghost", t0 + Duration::from_secs(3))
+                .is_empty()
+        );
+        assert_eq!(
+            meta.calls().len(),
+            2,
+            "one round trip for the typo, not one per Tab"
+        );
+        assert!(
+            completer
+                .get_columns_at("ghost", t0 + Duration::from_secs(40))
+                .is_empty()
+        );
+        assert_eq!(
+            meta.calls().len(),
+            3,
+            "asked again once the backoff is over"
+        );
+        assert!(
+            take_slow_catalog_hint().is_none(),
+            "an empty answer is not a slowness"
+        );
+    }
+
+    /// A provider error (not a timeout) is skipped briefly and says nothing.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_lookup_is_skipped_briefly_without_a_hint() {
+        let _serial = HINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = FakeMeta {
+            fail_with: Some("catalog exploded".into()),
+            ..FakeMeta::default()
+        };
+        let mut completer = completer_over(&meta);
+        let t0 = Instant::now();
+        assert!(completer.get_tables_at(None, t0).is_empty());
+        assert!(
+            completer
+                .get_tables_at(None, t0 + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert_eq!(meta.calls().len(), 1);
+        assert!(take_slow_catalog_hint().is_none());
+    }
 
     #[rstest]
     // Flat DataFusion column with a literal dot must be quoted whole:

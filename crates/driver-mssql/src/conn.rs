@@ -266,11 +266,41 @@ enum Stop {
     TimedOut(Duration),
 }
 
+/// Whether a metadata request may still be running on the connection.
+///
+/// The caller can drop the future of [`Shared::query_params`] (the app layer
+/// puts a time limit around every catalog read). The request is then still in
+/// flight on the one pinned session, and the next user statement would wait
+/// for it, or read its leftovers. The mark is set while a request runs and
+/// cleared when it finishes; a mark found set at the next use means the
+/// request was abandoned, and the session is cancelled (a TDS attention, or a
+/// reconnect when the server does not acknowledge it) before anything else is
+/// sent. Redshift's `clean` flag does the same.
+#[derive(Default)]
+pub(crate) struct InFlight(std::sync::atomic::AtomicBool);
+
+impl InFlight {
+    pub(crate) fn begin(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finish(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    /// `true` once for a request that began and never finished.
+    pub(crate) fn take_abandoned(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+}
+
 /// The session: the connection (absent until first use and after a failure)
 /// plus what is needed to open another.
 pub(crate) struct Shared {
     pub(crate) info: StdMutex<ConnectionInfo>,
     pub(crate) conn: Mutex<Option<Conn>>,
+    /// Set while a metadata request runs (see [`InFlight`]).
+    pub(crate) metadata_in_flight: InFlight,
     /// The database of the session (`DB_NAME()`), kept in step with `USE`.
     pub(crate) current_database: StdMutex<String>,
 }
@@ -280,6 +310,7 @@ impl Shared {
         Self {
             info: StdMutex::new(info),
             conn: Mutex::new(Some(conn)),
+            metadata_in_flight: InFlight::default(),
             current_database: StdMutex::new(database),
         }
     }
@@ -323,6 +354,12 @@ impl Shared {
 
     /// Make sure `slot` holds a live connection (reconnecting after a drop).
     async fn ensure<'a>(&self, slot: &'a mut Option<Conn>) -> Result<&'a mut Conn, DatabaseError> {
+        // A metadata request whose future was dropped is still running on this
+        // session: stop it before anything else is sent
+        if self.metadata_in_flight.take_abandoned() {
+            debug!("[SQL Server] cancelling an abandoned metadata request");
+            cancel(slot).await;
+        }
         if slot.is_none() {
             let info = self.info();
             debug!("[SQL Server] reconnecting to {}", describe_target(&info));
@@ -394,13 +431,13 @@ impl Shared {
             }
             (None, Some(reason)) => {
                 cancel(&mut slot).await;
-                Err(DatabaseError::QueryError(match reason {
-                    Stop::Interrupted => "query interrupted".to_string(),
-                    Stop::TimedOut(limit) => format!(
+                Err(match reason {
+                    Stop::Interrupted => DatabaseError::QueryError("query interrupted".to_string()),
+                    Stop::TimedOut(limit) => DatabaseError::Timeout(format!(
                         "query timed out after {}s and was cancelled",
                         limit.as_secs()
-                    ),
-                }))
+                    )),
+                })
             }
             (None, None) => Err(DatabaseError::QueryError("query aborted".to_string())),
         }
@@ -417,6 +454,8 @@ impl Shared {
         const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
         let mut slot = self.conn.lock().await;
         let client = self.ensure(&mut slot).await?;
+        // Marked until the request is over: a dropped future leaves it set
+        self.metadata_in_flight.begin();
         let owned: Vec<String> = params.iter().map(|p| (*p).to_string()).collect();
         let refs: Vec<&dyn tiberius::ToSql> =
             owned.iter().map(|p| p as &dyn tiberius::ToSql).collect();
@@ -426,6 +465,7 @@ impl Shared {
             Ok::<_, TdsError>(rows)
         })
         .await;
+        self.metadata_in_flight.finish();
         match fetched {
             Ok(Ok(rows)) => Ok(rows
                 .iter()
@@ -724,4 +764,33 @@ pub(crate) fn blank_literals(sql: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    /// A metadata request whose future is dropped leaves the mark set exactly
+    /// once; one that finishes does not.
+    #[tokio::test]
+    async fn an_abandoned_metadata_request_is_noticed_once() {
+        let mark = InFlight::default();
+        assert!(!mark.take_abandoned());
+
+        // Finished: nothing to clean up
+        mark.begin();
+        mark.finish();
+        assert!(!mark.take_abandoned());
+
+        // Dropped by an outer time limit while still pending
+        let outcome = tokio::time::timeout(Duration::from_millis(20), async {
+            mark.begin();
+            std::future::pending::<()>().await;
+            mark.finish();
+        })
+        .await;
+        assert!(outcome.is_err());
+        assert!(mark.take_abandoned(), "the abandoned request is noticed");
+        assert!(!mark.take_abandoned(), "...and only once");
+    }
 }

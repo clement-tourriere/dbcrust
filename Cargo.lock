@@ -2621,6 +2621,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rstest",
  "serde",
+ "tokio",
  "tracing",
 ]
 
@@ -2689,11 +2690,15 @@ dependencies = [
  "async-trait",
  "datafusion",
  "dbcrust-core",
+ "flate2",
  "futures-util",
+ "glob",
+ "rstest",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2737,6 +2742,7 @@ dependencies = [
  "percent-encoding",
  "rstest",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -2762,6 +2768,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dbcrust-core",
+ "futures-util",
  "hex",
  "percent-encoding",
  "rstest",
@@ -2780,6 +2787,7 @@ dependencies = [
  "dbcrust-core",
  "hex",
  "pgvector",
+ "rstest",
  "serde_json",
  "sqlx",
  "tokio",

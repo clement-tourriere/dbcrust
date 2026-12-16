@@ -18,10 +18,11 @@ async-trait = { workspace = true }
 hex = { workspace = true, features = ["std"] }
 # `runtime-tokio` without TLS: an embedded engine needs no rustls
 sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "regexp", "chrono"] }
+tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 
 [lints]

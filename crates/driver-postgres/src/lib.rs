@@ -5,9 +5,9 @@ use dbcrust_core::complex_display::{
     GenericComplexTypeDetector, get_global_complex_config,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    StructuredQueryResult, connection_read_only, connection_timeout_secs, interrupt_flag,
-    is_hardened_connection, query_timeout,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, connection_read_only, connection_timeout_secs,
+    interrupt_flag, is_hardened_connection, query_timeout,
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
@@ -16,9 +16,10 @@ use dbcrust_core::model::{
 };
 use dbcrust_core::performance_analyzer::PerformanceAnalyzer;
 use dbcrust_core::vector_display::{VectorFormatter, get_global_vector_config};
-use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow, PgValueFormat};
+use sqlx::types::ipnetwork::IpNetwork;
 use sqlx::{Column, Row, TypeInfo};
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// PostgreSQL's sqlx errors as a [`DatabaseError`] (`SQLx error: …`, secrets redacted).
 fn db_err(error: sqlx::Error) -> DatabaseError {
@@ -672,6 +673,50 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
     }
 }
 
+/// The undecorated text of a cell whose `display` text is a decoration of it,
+/// read from the value itself (never from the display text): `json`/`jsonb`
+/// as compact JSON, `vector`/`halfvec` as a JSON array of numbers, `sparsevec`
+/// as pgvector's own text (`{1:0.5,3:2}/5`), PostGIS output as the GeoJSON (or
+/// the hex WKB) the server sent. `None` when the display text is the value.
+fn postgresql_machine_value(row: &PgRow, column_index: usize, display: &str) -> Option<String> {
+    use sqlx::TypeInfo;
+
+    let type_name = row.column(column_index).type_info().name().to_uppercase();
+    let machine = match type_name.as_str() {
+        "JSON" | "JSONB" => row
+            .try_get::<serde_json::Value, _>(column_index)
+            .ok()?
+            .to_string(),
+        "VECTOR" => {
+            let vector = row.try_get::<pgvector::Vector, _>(column_index).ok()?;
+            serde_json::to_string(vector.as_slice()).ok()?
+        }
+        "HALFVEC" => {
+            let vector = row.try_get::<pgvector::HalfVector, _>(column_index).ok()?;
+            let values: Vec<f32> = vector.as_slice().iter().map(|x| x.to_f32()).collect();
+            serde_json::to_string(&values).ok()?
+        }
+        "SPARSEVEC" => {
+            let vector = row
+                .try_get::<pgvector::SparseVector, _>(column_index)
+                .ok()?;
+            let pairs: Vec<String> = vector
+                .indices()
+                .iter()
+                .zip(vector.values())
+                // pgvector's text form counts from 1
+                .map(|(index, value)| format!("{}:{}", index + 1, value))
+                .collect();
+            format!("{{{}}}/{}", pairs.join(","), vector.dimensions())
+        }
+        "GEOMETRY" | "GEOGRAPHY" | "BOX2D" | "BOX3D" => {
+            row.try_get::<String, _>(column_index).ok()?
+        }
+        _ => return None,
+    };
+    (machine != display).then_some(machine)
+}
+
 /// Format PostgreSQL complex values using appropriate display adapters
 fn format_complex_postgresql_value(
     value: &str,
@@ -820,14 +865,31 @@ struct SessionState {
     /// this is still false, the previous future was dropped mid-protocol and
     /// the connection must be discarded.
     clean: bool,
+    /// A `BEGIN`/`START TRANSACTION`/`SAVEPOINT` was sent and no
+    /// `COMMIT`/`ROLLBACK` since (by the statement's words)
+    in_transaction: bool,
+    /// The connection was discarded with a transaction open: the next
+    /// statement is refused once, since running it on the new connection
+    /// would silently autocommit
+    lost_transaction: bool,
 }
 
 impl SessionState {
     fn discard(&mut self) {
         self.conn = None;
         self.backend_pid = None;
+        if self.in_transaction {
+            self.in_transaction = false;
+            self.lost_transaction = true;
+        }
     }
 }
+
+/// What the user is told when the session's connection was replaced with a
+/// transaction open.
+const LOST_TRANSACTION: &str = "the connection was replaced (a statement was interrupted or the \
+server closed it), so the open transaction was rolled back and session settings were lost; \
+the statement was not run. Start again with BEGIN";
 
 enum CancelReason {
     Interrupted,
@@ -951,6 +1013,8 @@ impl PostgreSQLClient {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         })
     }
@@ -971,6 +1035,9 @@ impl PostgreSQLClient {
         if !session.clean {
             debug!("[PostgreSQLClient] Discarding dirty session connection");
             session.discard();
+        }
+        if std::mem::take(&mut session.lost_transaction) {
+            return Err(DatabaseError::QueryError(LOST_TRANSACTION.to_string()));
         }
 
         if session.conn.is_none() {
@@ -1057,16 +1124,25 @@ impl PostgreSQLClient {
         if cancel_expired {
             // conn is dropped here in unknown protocol state; the next
             // statement pins a fresh one
-            return Err(DatabaseError::QueryError(
-                "Query did not respond to cancellation; the session connection was discarded"
-                    .to_string(),
-            ));
+            let had_transaction = session.in_transaction;
+            session.discard();
+            return Err(DatabaseError::QueryError(format!(
+                "Query did not respond to cancellation; the session connection was discarded{}",
+                if had_transaction {
+                    " and its open transaction was rolled back"
+                } else {
+                    ""
+                }
+            )));
         }
 
         match result {
             Ok(rows) => {
                 session.clean = true;
                 session.conn = Some(conn);
+                if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(sql) {
+                    session.in_transaction = open;
+                }
                 Ok(rows)
             }
             Err(e) => {
@@ -1089,7 +1165,7 @@ impl PostgreSQLClient {
                         Err(DatabaseError::QueryError("Query cancelled".to_string()))
                     }
                     (true, Some(CancelReason::TimedOut(t))) => {
-                        Err(DatabaseError::QueryError(format!(
+                        Err(DatabaseError::Timeout(format!(
                             "Query timed out after {} seconds (query_timeout_seconds)",
                             t.as_secs()
                         )))
@@ -1239,10 +1315,53 @@ impl PostgreSQLClient {
 
     /// Shared row building for `execute_query`/`execute_query_structured`:
     /// a data cell is `None` exactly when the database value is SQL NULL.
+    /// The columns `sql` would return, from a Parse/Describe on the pinned
+    /// session connection (the statement is not run; the session's own
+    /// temp tables and search_path apply). Empty when it has none or the
+    /// server cannot say.
+    async fn described_columns(&self, sql: &str) -> Vec<String> {
+        use sqlx::Executor;
+        // An error would abort an open transaction: only a statement that can
+        // answer with rows is described (DDL and plain DML never are)
+        if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
+            return Vec::new();
+        }
+        let mut session = self.session.lock().await;
+        if !session.clean {
+            return Vec::new();
+        }
+        let Some(conn) = session.conn.as_mut() else {
+            return Vec::new();
+        };
+        match (&mut **conn).describe(sql).await {
+            Ok(description) => description
+                .columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect(),
+            Err(error) => {
+                debug!(
+                    "[PostgreSQLClient] describe failed, no columns for the empty result: {error}"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     async fn execute_query_structured_impl(
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(self.execute_query_cells(sql).await?.0)
+    }
+
+    /// The rows, and the cells (data row, column, text) whose display text is
+    /// a decoration of a value (JSON, vectors, GeoJSON): the text is that
+    /// value undecorated and complete.
+    async fn execute_query_cells(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, Vec<(usize, usize, String)>), DatabaseError> {
         debug!("[PostgreSQLClient::execute_query] Executing query");
 
         // Pinned session connection (transactions/SET/temp tables persist
@@ -1250,7 +1369,13 @@ impl PostgreSQLClient {
         let rows = self.fetch_all_session(sql).await?;
 
         if rows.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            // No row: the columns of a SELECT still exist, a statement without
+            // a result set (DDL, INSERT) has none
+            let empty = StructuredQueryResult {
+                columns: self.described_columns(sql).await,
+                rows: Vec::new(),
+            };
+            return Ok((empty, Vec::new()));
         }
 
         // Get column names from the first row
@@ -1263,25 +1388,26 @@ impl PostgreSQLClient {
         // NULL-ness is decided from the raw value, never from the formatted
         // string (JSON/GeoJSON adapters and friends only see non-NULL cells)
         let mut structured_rows = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut machine_cells = Vec::new();
+        for (row_index, row) in rows.into_iter().enumerate() {
             let mut structured_row = Vec::with_capacity(row.len());
             for i in 0..row.len() {
                 if postgresql_value_is_null(&row, i) {
                     structured_row.push(None);
                     continue;
                 }
-                let value = match format_postgresql_value(&row, i) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(
-                            "[PostgreSQL] Failed to decode column '{}' (type: {}): {}",
-                            row.column(i).name(),
-                            row.column(i).type_info().name(),
-                            e
-                        );
-                        "?error?".to_string()
-                    }
-                };
+                // A cell that cannot be decoded is an error that names the
+                // column and its type; no placeholder is ever returned as data
+                let value = format_postgresql_value(&row, i).map_err(|e| {
+                    DatabaseError::QueryError(undecodable_cell_message(
+                        row.column(i).name(),
+                        row.column(i).type_info().name(),
+                        &e.to_string(),
+                    ))
+                })?;
+                if let Some(machine) = postgresql_machine_value(&row, i, &value) {
+                    machine_cells.push((row_index, i, machine));
+                }
                 structured_row.push(Some(value));
             }
             structured_rows.push(structured_row);
@@ -1291,23 +1417,28 @@ impl PostgreSQLClient {
             "[PostgreSQLClient::execute_query] Query completed with {} rows",
             structured_rows.len()
         );
-        Ok(StructuredQueryResult {
-            columns,
-            rows: structured_rows,
-        })
+        Ok((
+            StructuredQueryResult {
+                columns,
+                rows: structured_rows,
+            },
+            machine_cells,
+        ))
     }
 }
 
 #[async_trait]
 impl DatabaseClient for PostgreSQLClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_query_structured_impl(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            // Legacy shape for empty results: no header row at all
-            return Ok(vec![]);
-        }
-        // Legacy NULL sentinel: SQL NULL has always rendered as ""
-        Ok(structured.into_display_rows(""))
+    fn null_display(&self) -> &'static str {
+        // SQL NULL has always rendered as "" in tables and CSV
+        ""
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        let (result, machine_cells) = self.execute_query_cells(sql).await?;
+        Ok(result
+            .into_sql_display_keeping_columns(self.null_display())
+            .with_machine_cells(machine_cells))
     }
 
     async fn execute_query_structured(
@@ -1670,6 +1801,191 @@ fn postgresql_value_is_null(row: &PgRow, column_index: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// The message for a cell the driver cannot decode.
+fn undecodable_cell_message(column: &str, type_name: &str, cause: &str) -> String {
+    format!("Cannot decode column '{column}' (type {type_name}): {cause}")
+}
+
+/// An `INET`/`CIDR` value as PostgreSQL prints it: a `cidr` always shows its
+/// prefix, an `inet` leaves out the prefix of a single host (`/32`, `/128`).
+fn format_network(network: IpNetwork, is_cidr: bool) -> String {
+    let host_prefix = match network {
+        IpNetwork::V4(_) => 32,
+        IpNetwork::V6(_) => 128,
+    };
+    if !is_cidr && network.prefix() == host_prefix {
+        network.ip().to_string()
+    } else {
+        network.to_string()
+    }
+}
+
+/// A `TIMETZ[]` cell: PostgreSQL's own text form, or the binary array
+/// decoded element by element.
+fn format_timetz_array_cell(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
+    use sqlx::ValueRef;
+
+    let raw = row
+        .try_get_raw(column_index)
+        .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+    if raw.is_null() {
+        return Ok(String::new());
+    }
+    match raw.format() {
+        PgValueFormat::Text => raw
+            .as_str()
+            .map(str::to_string)
+            .map_err(|e| DatabaseError::QueryError(e.to_string())),
+        PgValueFormat::Binary => {
+            let bytes = raw
+                .as_bytes()
+                .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+            format_timetz_array_binary(bytes).map_err(DatabaseError::QueryError)
+        }
+    }
+}
+
+/// Binary array: `ndim`, a has-null flag, the element type, `(length,
+/// lower bound)` per dimension, then each element as a length (`-1` = NULL)
+/// and its bytes. Printed the way PostgreSQL prints it: `{a,NULL,b}`,
+/// nested braces for more than one dimension.
+fn format_timetz_array_binary(bytes: &[u8]) -> Result<String, String> {
+    fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], String> {
+        let end = at
+            .checked_add(n)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("TIMETZ[] value is truncated")?;
+        let slice = &bytes[*at..end];
+        *at = end;
+        Ok(slice)
+    }
+    fn int(bytes: &[u8], at: &mut usize) -> Result<i32, String> {
+        let raw = take(bytes, at, 4)?;
+        Ok(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+    fn render(
+        bytes: &[u8],
+        at: &mut usize,
+        dims: &[usize],
+        out: &mut String,
+    ) -> Result<(), String> {
+        out.push('{');
+        for index in 0..dims[0] {
+            if index > 0 {
+                out.push(',');
+            }
+            if dims.len() > 1 {
+                render(bytes, at, &dims[1..], out)?;
+                continue;
+            }
+            match int(bytes, at)? {
+                -1 => out.push_str("NULL"),
+                length if length >= 0 => {
+                    out.push_str(&format_timetz_binary(take(bytes, at, length as usize)?)?)
+                }
+                length => return Err(format!("TIMETZ[] element length {length} is invalid")),
+            }
+        }
+        out.push('}');
+        Ok(())
+    }
+
+    let mut at = 0;
+    let dimensions = int(bytes, &mut at)?;
+    let _has_null = int(bytes, &mut at)?;
+    let _element_type = int(bytes, &mut at)?;
+    if dimensions == 0 {
+        return Ok("{}".to_string());
+    }
+    let dimensions = usize::try_from(dimensions)
+        .ok()
+        .filter(|n| (1..=6).contains(n))
+        .ok_or_else(|| format!("TIMETZ[] has {dimensions} dimensions"))?;
+    let mut dims = Vec::with_capacity(dimensions);
+    for _ in 0..dimensions {
+        let length = int(bytes, &mut at)?;
+        let _lower_bound = int(bytes, &mut at)?;
+        dims.push(
+            usize::try_from(length)
+                .map_err(|_| format!("TIMETZ[] dimension {length} is invalid"))?,
+        );
+    }
+    if dims.contains(&0) {
+        return Ok("{}".to_string());
+    }
+    let mut out = String::new();
+    render(bytes, &mut at, &dims, &mut out)?;
+    Ok(out)
+}
+
+/// A `TIMETZ` cell, shown the way PostgreSQL prints it (`12:34:56.5+02`,
+/// `08:00:00-03:30`). NULL is the empty string like every other type.
+fn format_timetz_cell(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
+    use sqlx::{Row, ValueRef};
+
+    let raw = row
+        .try_get_raw(column_index)
+        .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+    if raw.is_null() {
+        return Ok(String::new());
+    }
+    match raw.format() {
+        // The server's own text form is already the display form
+        PgValueFormat::Text => raw
+            .as_str()
+            .map(str::to_string)
+            .map_err(|e| DatabaseError::QueryError(e.to_string())),
+        PgValueFormat::Binary => {
+            let bytes = raw
+                .as_bytes()
+                .map_err(|e| DatabaseError::QueryError(e.to_string()))?;
+            format_timetz_binary(bytes).map_err(DatabaseError::QueryError)
+        }
+    }
+}
+
+/// Binary `TIMETZ`: microseconds since midnight (`i64`, up to and including
+/// `24:00:00`) then the zone as seconds **west** of UTC (`i32`).
+fn format_timetz_binary(bytes: &[u8]) -> Result<String, String> {
+    let [a, b, c, d, e, f, g, h, i, j, k, l] = bytes else {
+        return Err(format!(
+            "TIMETZ value is {} bytes, expected 12",
+            bytes.len()
+        ));
+    };
+    let micros = i64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]);
+    let west = i32::from_be_bytes([*i, *j, *k, *l]);
+    render_timetz(micros, west)
+}
+
+fn render_timetz(micros: i64, west_seconds: i32) -> Result<String, String> {
+    if !(0..=86_400_000_000).contains(&micros) {
+        return Err(format!("TIMETZ time {micros} microseconds is out of range"));
+    }
+    let mut text = format!(
+        "{:02}:{:02}:{:02}",
+        micros / 3_600_000_000,
+        (micros / 60_000_000) % 60,
+        (micros / 1_000_000) % 60
+    );
+    let fraction = micros % 1_000_000;
+    if fraction != 0 {
+        text.push_str(format!(".{fraction:06}").trim_end_matches('0'));
+    }
+    let east = -i64::from(west_seconds);
+    let magnitude = east.abs();
+    let (hours, minutes, seconds) = (magnitude / 3600, (magnitude / 60) % 60, magnitude % 60);
+    text.push(if east < 0 { '-' } else { '+' });
+    text.push_str(&format!("{hours:02}"));
+    if minutes != 0 || seconds != 0 {
+        text.push_str(&format!(":{minutes:02}"));
+    }
+    if seconds != 0 {
+        text.push_str(&format!(":{seconds:02}"));
+    }
+    Ok(text)
+}
+
 /// Format a PostgreSQL value to string representation
 fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
     use sqlx::TypeInfo;
@@ -1764,16 +2080,10 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
             .try_get::<chrono::NaiveTime, _>(column_index)
             .map(|v| v.to_string())
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-        "TIMETZ" => {
-            // PostgreSQL TIMETZ - for now treat as string since chrono doesn't have a direct equivalent
-            row.try_get::<String, _>(column_index)
-                .or_else(|_| {
-                    // If string doesn't work, try as time and convert
-                    row.try_get::<chrono::NaiveTime, _>(column_index)
-                        .map(|v| v.to_string())
-                })
-                .map_err(|e| DatabaseError::QueryError(e.to_string()))
-        }
+        // `chrono` has no time-with-offset type, and sqlx cannot read TIMETZ as
+        // text or `NaiveTime` (both used to fail, so the cell was an error).
+        "TIMETZ" => format_timetz_cell(row, column_index)
+            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "INTERVAL" => {
             // PostgreSQL intervals - SQLx doesn't have built-in support for INTERVAL type
             // PostgreSQL sends INTERVAL as 16 bytes: 8 bytes microseconds, 4 bytes days, 4 bytes months
@@ -1809,15 +2119,10 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
 
         // Network address types
-        "INET" | "CIDR" => {
-            row.try_get::<std::net::IpAddr, _>(column_index)
-                .map(|v| v.to_string())
-                .or_else(|_| {
-                    // Fallback to string if IP parsing fails
-                    row.try_get::<String, _>(column_index)
-                })
-                .map_err(|e| DatabaseError::QueryError(e.to_string()))
-        }
+        "INET" | "CIDR" => row
+            .try_get::<IpNetwork, _>(column_index)
+            .map(|network| format_network(network, type_name == "CIDR"))
+            .map_err(|e| DatabaseError::QueryError(e.to_string())),
         "MACADDR" | "MACADDR8" => {
             // Try MAC address type if available, otherwise fallback to string
             row.try_get::<String, _>(column_index)
@@ -1980,8 +2285,11 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
                     }
                 }
+                // Read from the raw value: chrono cannot hold 24:00:00, which
+                // PostgreSQL accepts, and a failed decode must not turn into bytes
+                "TIMETZ" => format_timetz_array_cell(row, column_index),
                 // Time array types
-                "TIME" | "TIMETZ" => {
+                "TIME" => {
                     match row.try_get::<Option<Vec<Option<chrono::NaiveTime>>>, _>(column_index) {
                         Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
                         Ok(None) => Ok("".to_string()),
@@ -1996,10 +2304,17 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         }
                     }
                 }
-                // Network types array - use string fallback since IpAddr array isn't directly supported
+                // Network types array: INET prints a host address without its /32 (/128)
                 "INET" | "CIDR" => {
-                    match row.try_get::<Option<Vec<Option<String>>>, _>(column_index) {
-                        Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
+                    let is_cidr = base_type_upper == "CIDR";
+                    match row.try_get::<Option<Vec<Option<IpNetwork>>>, _>(column_index) {
+                        Ok(Some(arr)) => {
+                            let cells: Vec<Option<String>> = arr
+                                .into_iter()
+                                .map(|network| network.map(|n| format_network(n, is_cidr)))
+                                .collect();
+                            Ok(format_option_array_as_postgres(&cells))
+                        }
                         Ok(None) => Ok("".to_string()),
                         Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
                     }
@@ -2287,6 +2602,34 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Discarding the pinned connection with a transaction open is remembered:
+    /// the next statement is refused once instead of silently autocommitting
+    /// on a fresh connection.
+    #[test]
+    fn discarding_the_session_in_a_transaction_is_remembered() {
+        let mut session = SessionState {
+            conn: None,
+            backend_pid: Some(7),
+            clean: true,
+            in_transaction: true,
+            lost_transaction: false,
+        };
+        session.discard();
+        assert!(session.lost_transaction && !session.in_transaction);
+        assert_eq!(session.backend_pid, None);
+
+        // no transaction, nothing lost
+        let mut idle = SessionState {
+            conn: None,
+            backend_pid: Some(8),
+            clean: true,
+            in_transaction: false,
+            lost_transaction: false,
+        };
+        idle.discard();
+        assert!(!idle.lost_transaction);
+    }
 
     /// `DatabaseError::SqlxError` used to render `SQLx error: <redacted text>`;
     /// the boxed `Driver` variant must keep that text byte for byte.
@@ -2688,6 +3031,226 @@ mod tests {
         );
     }
 
+    fn timetz_bytes(micros: i64, west_seconds: i32) -> Vec<u8> {
+        let mut bytes = micros.to_be_bytes().to_vec();
+        bytes.extend(west_seconds.to_be_bytes());
+        bytes
+    }
+
+    #[rstest::rstest]
+    // `12:34:56+02` is stored as 2 hours *west* of UTC = -7200
+    #[case(45_296_000_000, -7_200, "12:34:56+02")]
+    #[case(45_296_000_000, 7_200, "12:34:56-02")]
+    // half-hour zones, both signs
+    #[case(28_800_000_000, 12_600, "08:00:00-03:30")]
+    #[case(28_800_000_000, -19_800, "08:00:00+05:30")]
+    // UTC and midnight
+    #[case(0, 0, "00:00:00+00")]
+    // fractions keep their precision and drop trailing zeros
+    #[case(45_296_500_000, -3_600, "12:34:56.5+01")]
+    #[case(45_296_000_001, -3_600, "12:34:56.000001+01")]
+    #[case(45_296_123_450, 0, "12:34:56.12345+00")]
+    // a zone with seconds
+    #[case(3_600_000_000, -19_815, "01:00:00+05:30:15")]
+    // PostgreSQL allows 24:00:00
+    #[case(86_400_000_000, 0, "24:00:00+00")]
+    // the extremes PostgreSQL accepts
+    #[case(0, 57_599, "00:00:00-15:59:59")]
+    #[case(0, -57_599, "00:00:00+15:59:59")]
+    fn timetz_binary_is_shown_like_postgresql(
+        #[case] micros: i64,
+        #[case] west_seconds: i32,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            format_timetz_binary(&timetz_bytes(micros, west_seconds)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn timetz_binary_rejects_malformed_values() {
+        assert!(format_timetz_binary(&[0; 8]).is_err());
+        assert!(format_timetz_binary(&timetz_bytes(-1, 0)).is_err());
+        assert!(format_timetz_binary(&timetz_bytes(86_400_000_001, 0)).is_err());
+    }
+
+    fn array_header(dims: &[(i32, i32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend((dims.len() as i32).to_be_bytes());
+        bytes.extend(1_i32.to_be_bytes());
+        bytes.extend(1266_u32.to_be_bytes());
+        for (length, lower) in dims {
+            bytes.extend(length.to_be_bytes());
+            bytes.extend(lower.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn array_element(bytes: &mut Vec<u8>, element: Option<Vec<u8>>) {
+        match element {
+            Some(value) => {
+                bytes.extend((value.len() as i32).to_be_bytes());
+                bytes.extend(value);
+            }
+            None => bytes.extend((-1_i32).to_be_bytes()),
+        }
+    }
+
+    #[test]
+    fn timetz_array_binary_is_shown_like_postgresql() {
+        let mut one = array_header(&[(3, 1)]);
+        array_element(&mut one, Some(timetz_bytes(3_600_000_000, -3600)));
+        array_element(&mut one, None);
+        array_element(&mut one, Some(timetz_bytes(86_400_000_000, 0)));
+        assert_eq!(
+            format_timetz_array_binary(&one).unwrap(),
+            "{01:00:00+01,NULL,24:00:00+00}"
+        );
+
+        let mut two = array_header(&[(2, 1), (1, 1)]);
+        array_element(&mut two, Some(timetz_bytes(0, 0)));
+        array_element(&mut two, Some(timetz_bytes(1_000_000, 7200)));
+        assert_eq!(
+            format_timetz_array_binary(&two).unwrap(),
+            "{{00:00:00+00},{00:00:01-02}}"
+        );
+        assert_eq!(
+            format_timetz_array_binary(&array_header(&[])).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn timetz_array_binary_rejects_malformed_values() {
+        assert!(format_timetz_array_binary(&[0, 0]).is_err());
+        let mut truncated = array_header(&[(2, 1)]);
+        array_element(&mut truncated, Some(timetz_bytes(0, 0)));
+        assert!(format_timetz_array_binary(&truncated).is_err());
+        let mut bad_element = array_header(&[(1, 1)]);
+        array_element(&mut bad_element, Some(vec![0; 5]));
+        assert!(format_timetz_array_binary(&bad_element).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("192.168.1.1", false, "192.168.1.1")]
+    #[case("192.168.1.5/24", false, "192.168.1.5/24")]
+    #[case("::1", false, "::1")]
+    #[case("10.0.0.1/32", false, "10.0.0.1")]
+    #[case("192.168.1.0/24", true, "192.168.1.0/24")]
+    #[case("10.0.0.1/32", true, "10.0.0.1/32")]
+    #[case("2001:db8::/32", true, "2001:db8::/32")]
+    fn networks_are_shown_like_postgresql(
+        #[case] input: &str,
+        #[case] is_cidr: bool,
+        #[case] expected: &str,
+    ) {
+        let network: IpNetwork = input.parse().unwrap();
+        assert_eq!(format_network(network, is_cidr), expected);
+    }
+
+    #[test]
+    fn an_undecodable_cell_names_its_column_and_type() {
+        let message = undecodable_cell_message("addr", "CIDR", "boom");
+        assert_eq!(message, "Cannot decode column 'addr' (type CIDR): boom");
+        assert!(!message.contains("?error?"));
+    }
+
+    /// `INET`/`CIDR` scalars and arrays, and `TIMETZ[]` holding 24:00:00,
+    /// against a real server.
+    #[tokio::test]
+    async fn network_and_timetz_array_cells_against_a_server() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!(
+                "Skipping network_and_timetz_array_cells_against_a_server: DATABASE_URL not set"
+            );
+            return;
+        };
+        let Ok(pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+        else {
+            eprintln!("Skipping: could not connect to database");
+            return;
+        };
+        let rows = sqlx::query(
+            "SELECT '192.168.1.1'::inet AS a, '192.168.1.5/24'::inet AS b, \
+             '192.168.1.0/24'::cidr AS c, '10.0.0.1/32'::cidr AS d, '::1'::inet AS e, \
+             '2001:db8::/32'::cidr AS f, NULL::cidr AS g, \
+             ARRAY['10.0.0.1'::inet, NULL, '10.0.0.0/8'::inet] AS h, \
+             ARRAY['10.0.0.0/8'::cidr, NULL] AS i, \
+             ARRAY['24:00:00+00'::timetz, NULL, '01:30:00-05'::timetz] AS j, \
+             '{}'::timetz[] AS k, NULL::timetz[] AS l",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let row = &rows[0];
+        let cells: Vec<String> = (0..12)
+            .map(|i| format_postgresql_value(row, i).unwrap())
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "192.168.1.1",
+                "192.168.1.5/24",
+                "192.168.1.0/24",
+                "10.0.0.1/32",
+                "::1",
+                "2001:db8::/32",
+                "",
+                "{10.0.0.1,NULL,10.0.0.0/8}",
+                "{10.0.0.0/8,NULL}",
+                "{24:00:00+00,NULL,01:30:00-05}",
+                "{}",
+                "",
+            ]
+        );
+    }
+
+    /// `TIMETZ` values, a NULL and an array, against a real server.
+    #[tokio::test]
+    async fn timetz_round_trip_against_a_server() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping timetz_round_trip_against_a_server: DATABASE_URL not set");
+            return;
+        };
+        let Ok(pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+        else {
+            eprintln!("Skipping: could not connect to database");
+            return;
+        };
+        let rows = sqlx::query(
+            "SELECT '12:34:56+02'::timetz AS a, '08:00:00-03:30'::timetz AS b, \
+             '12:34:56.5+05:30'::timetz AS c, NULL::timetz AS d, '24:00:00+00'::timetz AS e, \
+             ARRAY['01:00:00+01'::timetz, NULL, '02:00:00-04'::timetz] AS f",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let row = &rows[0];
+        let cells: Vec<String> = (0..6)
+            .map(|i| format_postgresql_value(row, i).unwrap())
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "12:34:56+02",
+                "08:00:00-03:30",
+                "12:34:56.5+05:30",
+                "",
+                "24:00:00+00",
+                "{01:00:00+01,NULL,02:00:00-04}",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_all_postgresql_types_decode_gracefully() {
         // Skip if no database available
@@ -2731,6 +3294,8 @@ mod tests {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         };
 
@@ -2914,6 +3479,8 @@ mod tests {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         };
 
@@ -2998,6 +3565,8 @@ mod tests {
                 conn: None,
                 backend_pid: None,
                 clean: true,
+                in_transaction: false,
+                lost_transaction: false,
             }),
         };
 

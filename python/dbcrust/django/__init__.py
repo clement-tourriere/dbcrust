@@ -22,7 +22,6 @@ from .slow_query_analyzer import SlowQueryAnalyzer
 from .database_helper import (
     connect,
     connect_all_databases,
-    transaction,
     get_database_info,
     list_django_databases,
     clear_connection_cache,
@@ -53,7 +52,6 @@ __all__ = [
     # Database Connection Helper
     "connect",
     "connect_all_databases",
-    "transaction",
     "get_database_info",
     "list_django_databases",
     "clear_connection_cache",

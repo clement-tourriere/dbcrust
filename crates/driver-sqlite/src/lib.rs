@@ -1,9 +1,9 @@
 //! SQLite implementation of the database abstraction layer
 use async_trait::async_trait;
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, MetadataProvider, ServerInfo,
-    StructuredQueryResult, connection_read_only, connection_timeout_secs, is_hardened_connection,
-    quote_sql_ident,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, connection_read_only, connection_timeout_secs,
+    is_hardened_connection, quote_sql_ident,
 };
 use dbcrust_core::model::{ColumnInfo, ForeignKeyInfo, IndexInfo, ReferencedByInfo, TableDetails};
 use dbcrust_core::password_sanitizer::redact_url;
@@ -17,6 +17,163 @@ use tracing::debug;
 /// SQLite's sqlx errors as a [`DatabaseError`] (`SQLx error: …`, secrets redacted).
 fn db_err(error: sqlx::Error) -> DatabaseError {
     DatabaseError::driver(DatabaseType::SQLite, error)
+}
+
+/// The pool settings: **one connection**, the session. Everything a user
+/// sends in a session (an open transaction, `PRAGMA`s, `ATTACH`, temporary
+/// tables, `last_insert_rowid()`) lives on a SQLite connection, so every
+/// statement — and every metadata query, which then sees the session's own
+/// uncommitted state — runs on that one connection; a second one would not
+/// share the transaction and would wait on its locks. Callers queue on the
+/// pool. That connection is never retired (sqlx closes an idle one past
+/// `idle_timeout` and one older than `max_lifetime`: the session state, an
+/// open transaction, and an in-memory database would be gone without a word).
+fn pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        // a statement may legitimately run for minutes; a metadata query
+        // queued behind it waits rather than failing
+        .acquire_timeout(std::time::Duration::from_secs(3600))
+        .idle_timeout(None)
+        .max_lifetime(None)
+}
+
+/// The note added to a timeout when the session had an open transaction:
+/// SQLite rolls back the whole transaction when an interrupted statement was
+/// a write inside it.
+const TRANSACTION_NOTE: &str = "; the open transaction may have been rolled back by SQLite \
+(check with a new BEGIN or by reading the data back before relying on a COMMIT)";
+
+/// When the statement being timed started, shared with the progress handler
+/// of every connection. Zero means "no statement is being timed". The same
+/// handler watches `abort`: a statement whose future was dropped (Ctrl-C, the
+/// app's own backstop) keeps running on the connection's worker thread, so
+/// the guard sets it and the handler stops that statement at its next tick,
+/// with or without a time limit.
+#[derive(Clone)]
+struct StatementClock {
+    epoch: std::time::Instant,
+    started: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StatementClock {
+    fn new() -> Self {
+        Self {
+            epoch: std::time::Instant::now(),
+            started: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        // +1: zero is the "not armed" value
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    /// Start timing a statement; the clock stops when the guard is dropped.
+    /// A guard dropped without [`ArmedClock::finish`] means the statement's
+    /// future was cancelled: the statement is interrupted and the connection
+    /// is cleared of the interrupt once the statement is gone.
+    fn arm(&self, pool: &SqlitePool) -> ArmedClock<'_> {
+        self.started
+            .store(self.now_ms(), std::sync::atomic::Ordering::Relaxed);
+        ArmedClock {
+            clock: self,
+            pool: pool.clone(),
+            finished: false,
+        }
+    }
+
+    /// Milliseconds since the armed start, `None` when nothing is timed.
+    fn elapsed_ms(&self) -> Option<u64> {
+        match self.started.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            start => Some(self.now_ms().saturating_sub(start)),
+        }
+    }
+
+    /// Should the running statement stop now? (`false` keeps it running: the
+    /// progress handler's convention.)
+    fn keep_running(&self, limit_ms: Option<u64>) -> bool {
+        if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let Some(elapsed) = self.elapsed_ms() else {
+            return true;
+        };
+        limit_ms.is_none_or(|limit| elapsed < limit)
+    }
+}
+
+struct ArmedClock<'a> {
+    clock: &'a StatementClock,
+    pool: SqlitePool,
+    finished: bool,
+}
+
+impl ArmedClock<'_> {
+    /// The statement ended (with rows or an error): nothing to interrupt.
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for ArmedClock<'_> {
+    fn drop(&mut self) {
+        self.clock
+            .started
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if self.finished {
+            return;
+        }
+        // Cancelled mid-statement. The statement is still running on the
+        // connection's worker thread: tell it to stop, and clear the flag
+        // again once the connection is free (the connection returns to the
+        // pool only after the worker finished the statement, and the first
+        // acquirer in line is this task, ahead of the next statement).
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let abort = self.clock.abort.clone();
+        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pool = self.pool.clone();
+        runtime.spawn(async move {
+            let _connection = pool.acquire().await;
+            abort.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}
+
+/// The statement deadline in milliseconds: the broker's per-connection limit,
+/// else the process-wide query timeout; `None` means no deadline.
+fn statement_limit_ms(broker_limit_ms: Option<u64>) -> Option<u64> {
+    broker_limit_ms.or_else(|| {
+        dbcrust_core::database::query_timeout()
+            .map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX))
+    })
+}
+
+/// SQLITE_INTERRUPT (code 9): what a statement stopped by the progress
+/// handler (or `sqlite3_interrupt`) fails with.
+fn is_interrupt(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("9")
+    )
+}
+
+/// A statement error: an interrupt is the query timeout firing (nothing else
+/// interrupts these connections), anything else is the engine's own error.
+fn statement_err(error: sqlx::Error, broker_limit_ms: Option<u64>) -> DatabaseError {
+    if is_interrupt(&error) {
+        let secs = statement_limit_ms(broker_limit_ms).map_or(0, |ms| ms.div_ceil(1000));
+        return DatabaseError::Timeout(format!(
+            "query timed out after {secs}s and was interrupted"
+        ));
+    }
+    db_err(error)
 }
 
 /// SQLite metadata provider implementation
@@ -391,6 +548,11 @@ pub struct SqliteClient {
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: SqliteMetadataProvider,
+    /// Start of the statement being timed (see `StatementClock`)
+    clock: StatementClock,
+    /// A `BEGIN`/`SAVEPOINT` was sent and no `COMMIT`/`ROLLBACK` since: only
+    /// used to word the timeout error
+    in_transaction: std::sync::atomic::AtomicBool,
 }
 
 impl SqliteClient {
@@ -404,8 +566,14 @@ impl SqliteClient {
             )
         })?;
 
+        // `sqlite://:memory:` / `sqlite:///:memory:` name SQLite's in-memory
+        // database, not a file called ":memory:" in the working directory
+        let in_memory = file_path == ":memory:";
+
         // Ensure the file path is properly formatted for SQLite URL
-        let database_url = if file_path.starts_with("sqlite://") {
+        let database_url = if in_memory {
+            "sqlite::memory:".to_string()
+        } else if file_path.starts_with("sqlite://") {
             file_path.clone()
         } else {
             // Resolve the path properly
@@ -455,44 +623,33 @@ impl SqliteClient {
         }
 
         // Configure connection pool with SQLite-specific optimizations
-        let mut pool_options = SqlitePoolOptions::new()
-            .max_connections(5) // SQLite doesn't need as many connections as network databases
-            .min_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .idle_timeout(std::time::Duration::from_secs(600)); // Keep connections alive longer
+        let mut pool_options = pool_options();
 
-        // Statement deadline (credential broker): SQLite has no server-side
-        // timeout, so a progress handler interrupts the statement once the
-        // time since the connection was acquired exceeds the limit
-        if let Some(secs) = connection_timeout_secs(&connection_info.options) {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicU64, Ordering};
-            let epoch = std::time::Instant::now();
-            let limit_ms = secs.saturating_mul(1000);
-            let started = Arc::new(AtomicU64::new(0));
-            let on_acquire = started.clone();
-            pool_options = pool_options
-                .before_acquire(move |_conn, _meta| {
-                    let started = on_acquire.clone();
-                    Box::pin(async move {
-                        started.store(epoch.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
-                        Ok(true)
-                    })
+        // Statement deadline: SQLite has no server-side timeout, so a
+        // progress handler interrupts the statement once the time since it
+        // was armed exceeds the limit. The limit is the broker's per-connection
+        // one when it set one, else the process-wide query timeout
+        // (`--timeout`, `query_timeout_seconds`), read at every tick so a
+        // change applies to connections that are already open. The clock is
+        // armed by `StatementClock::arm` just before a user statement runs (a
+        // connection opened a moment ago must not inherit the start of an older
+        // statement) and disarmed after it (metadata queries are never timed).
+        let broker_limit_ms =
+            connection_timeout_secs(&connection_info.options).map(|secs| secs.saturating_mul(1000));
+        let clock = StatementClock::new();
+        {
+            let clock = clock.clone();
+            pool_options = pool_options.after_connect(move |conn, _meta| {
+                let clock = clock.clone();
+                Box::pin(async move {
+                    conn.lock_handle()
+                        .await?
+                        .set_progress_handler(1000, move || {
+                            clock.keep_running(statement_limit_ms(broker_limit_ms))
+                        });
+                    Ok(())
                 })
-                .after_connect(move |conn, _meta| {
-                    let started = started.clone();
-                    Box::pin(async move {
-                        conn.lock_handle()
-                            .await?
-                            .set_progress_handler(1000, move || {
-                                let start = started.load(Ordering::Relaxed);
-                                start == 0
-                                    || (epoch.elapsed().as_millis() as u64).saturating_sub(start)
-                                        < limit_ms
-                            });
-                        Ok(())
-                    })
-                });
+            });
         }
 
         let pool = pool_options
@@ -503,24 +660,30 @@ impl SqliteClient {
         // Apply SQLite-specific optimizations — skipped in read-only mode,
         // where the journal-mode conversion (a write) would fail under
         // query_only
-        if !read_only {
+        if !read_only && !in_memory {
             Self::apply_sqlite_optimizations(&pool).await?;
         }
 
         let metadata_provider = SqliteMetadataProvider::new(pool.clone());
 
         // Extract database name from file path for display purposes
-        let current_database = std::path::Path::new(file_path)
-            .file_stem()
-            .and_then(|os_str| os_str.to_str())
-            .unwrap_or("main")
-            .to_string();
+        let current_database = if in_memory {
+            "memory".to_string()
+        } else {
+            std::path::Path::new(file_path)
+                .file_stem()
+                .and_then(|os_str| os_str.to_str())
+                .unwrap_or("main")
+                .to_string()
+        };
 
         Ok(Self {
             pool,
             connection_info,
             current_database,
             metadata_provider,
+            clock,
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -776,6 +939,26 @@ impl SqliteClient {
 
     /// Shared row building for `execute_query`/`execute_query_structured`:
     /// a data cell is `None` exactly when the database value is SQL NULL.
+    /// The columns `sql` would return, from the prepared statement alone (it
+    /// is not run). Empty when it has none or the engine cannot say.
+    async fn described_columns(&self, sql: &str) -> Vec<String> {
+        use sqlx::Executor;
+        if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
+            return Vec::new();
+        }
+        match (&self.pool).describe(sql).await {
+            Ok(description) => description
+                .columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect(),
+            Err(error) => {
+                debug!("[SqliteClient] describe failed, no columns for the empty result: {error}");
+                Vec::new()
+            }
+        }
+    }
+
     async fn execute_query_structured_impl(
         &self,
         sql: &str,
@@ -783,13 +966,40 @@ impl SqliteClient {
         debug!("[SqliteClient::execute_query] Executing query");
 
         let sql = translate_regex_operators(sql, RegexTarget::Sqlite)?;
-        let rows = sqlx::query(&sql)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let broker_limit_ms =
+            connection_timeout_secs(&self.connection_info.options).map(|s| s.saturating_mul(1000));
+        let armed = self.clock.arm(&self.pool);
+        let fetched = sqlx::query(&sql).fetch_all(&self.pool).await;
+        armed.finish();
+        let rows = match fetched {
+            Ok(rows) => {
+                if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(&sql) {
+                    self.in_transaction
+                        .store(open, std::sync::atomic::Ordering::Relaxed);
+                }
+                rows
+            }
+            Err(error) => {
+                return Err(match statement_err(error, broker_limit_ms) {
+                    DatabaseError::Timeout(message)
+                        if self
+                            .in_transaction
+                            .load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        DatabaseError::Timeout(format!("{message}{TRANSACTION_NOTE}"))
+                    }
+                    other => other,
+                });
+            }
+        };
 
         if rows.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            // No row: the columns of a SELECT still exist, a statement without
+            // a result set (DDL, INSERT) has none
+            return Ok(StructuredQueryResult {
+                columns: self.described_columns(&sql).await,
+                rows: Vec::new(),
+            });
         }
 
         // Get column names from the first row
@@ -825,14 +1035,16 @@ impl SqliteClient {
 
 #[async_trait]
 impl DatabaseClient for SqliteClient {
-    async fn execute_query(&self, sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let structured = self.execute_query_structured_impl(sql).await?;
-        if structured.columns.is_empty() && structured.rows.is_empty() {
-            // Legacy shape for empty results: no header row at all
-            return Ok(vec![]);
-        }
-        // Legacy NULL sentinel: SQL NULL has always rendered as ""
-        Ok(structured.into_display_rows(""))
+    fn null_display(&self) -> &'static str {
+        // SQL NULL has always rendered as "" in tables and CSV
+        ""
+    }
+
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        Ok(self
+            .execute_query_structured_impl(sql)
+            .await?
+            .into_sql_display_keeping_columns(self.null_display()))
     }
 
     async fn execute_query_structured(
@@ -978,15 +1190,21 @@ impl DatabaseClient for SqliteClient {
             database
         );
 
-        // For SQLite, this could mean attaching a different database file
-        // For now, we'll just update the current database name for display purposes
-        self.current_database = database.to_string();
-
-        // In a full implementation, we might:
-        // 1. ATTACH DATABASE 'path/to/database.db' AS database_name
-        // 2. Or create a new connection to a different file
-
-        Ok(())
+        // A SQLite connection is one file. Naming the active database (its
+        // file name without extension, or SQLite's own name `main`) is a
+        // no-op; any other name used to rename the prompt and keep querying
+        // the same file, so it is refused. Nothing is created or attached.
+        if database == self.current_database || database == "main" {
+            return Ok(());
+        }
+        Err(DatabaseError::FeatureNotSupported {
+            database_type: DatabaseType::SQLite,
+            feature: format!(
+                "switching to '{database}': a SQLite connection is a single file ('{}'). \
+                 Open the other file with `dbcrust <path>`, or switch with \\s <session>",
+                self.current_database
+            ),
+        })
     }
 
     fn get_current_database(&self) -> String {
@@ -1169,11 +1387,15 @@ fn format_sqlite_value(row: &SqliteRow, column_index: usize) -> Result<String, D
             }
         }
         _ => {
-            // Final fallback: return a descriptive message for unknown types
-            Ok(format!(
-                "[SQLite {} type - conversion not implemented]",
+            // Every storage class (integer, real, text, blob) decodes above,
+            // so this is not expected to be reached. If it ever is, a cell
+            // must not become descriptive text that looks like data: fail the
+            // query and say which column.
+            Err(DatabaseError::QueryError(format!(
+                "Unable to decode a {} value at column {column_index}; \
+                 select it as text (CAST(<column> AS TEXT)) or as hex (hex(<column>))",
                 type_info.name()
-            ))
+            )))
         }
     }
 }
@@ -1194,6 +1416,165 @@ mod tests {
             "SQLx error: error with configuration: bad url postgres://app:[REDACTED]@db.internal/prod"
         );
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// A fresh, empty database file in its own temp directory.
+    fn temp_database(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "dbcrust_sqlite_switch_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}.db"));
+        std::fs::write(&file, b"").unwrap();
+        (dir, file)
+    }
+
+    async fn client_for(file: &std::path::Path) -> SqliteClient {
+        SqliteClient::new(ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(file.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn switching_to_another_database_is_refused_and_changes_nothing() {
+        let (dir_a, file_a) = temp_database("alpha");
+        let (dir_b, file_b) = temp_database("beta");
+        let mut client = client_for(&file_a).await;
+        client
+            .execute_query("CREATE TABLE only_in_alpha (id INTEGER)")
+            .await
+            .unwrap();
+        client_for(&file_b)
+            .await
+            .execute_query("CREATE TABLE only_in_beta (id INTEGER)")
+            .await
+            .unwrap();
+
+        // Active name (and SQLite's own name for it): a no-op that succeeds
+        client.connect_to_database("alpha").await.unwrap();
+        client.connect_to_database("main").await.unwrap();
+
+        // Anything else: an error, not a renamed prompt
+        for target in ["beta", "gamma", "beta.db"] {
+            let error = client
+                .connect_to_database(target)
+                .await
+                .expect_err("a second database is not reachable from one SQLite connection");
+            let text = error.to_string();
+            assert!(matches!(error, DatabaseError::FeatureNotSupported { .. }));
+            assert!(text.contains(&format!("switching to '{target}'")), "{text}");
+            assert!(text.contains("dbcrust <path>"), "{text}");
+            assert_eq!(client.get_current_database(), "alpha");
+        }
+
+        // Still reading A, never B, and no file appeared for the refused names
+        let tables = client
+            .execute_query("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .await
+            .unwrap();
+        let names: Vec<&str> = tables.iter().skip(1).map(|row| row[0].as_str()).collect();
+        assert_eq!(names, ["only_in_alpha"]);
+        let mut files: Vec<_> = std::fs::read_dir(&dir_a)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| !name.contains("-wal") && !name.contains("-shm"))
+            .collect();
+        files.sort();
+        assert_eq!(files, ["alpha.db"]);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Declared types are only affinity hints in SQLite: whatever a column is
+    /// called, every stored value must come back as itself, never as a
+    /// "conversion not implemented" placeholder.
+    #[tokio::test]
+    async fn every_storage_class_decodes_whatever_the_declared_type() {
+        let (dir, file) = temp_database("types");
+        let client = client_for(&file).await;
+        client
+            .execute_query(
+                "CREATE TABLE t (i INTEGER, r REAL, s TEXT, b BLOB, bo BOOLEAN, d DATE, \
+                 dt DATETIME, ts TIMESTAMP, dec DECIMAL(10,2), num NUMERIC, j JSON, \
+                 u UNSIGNED BIG INT, n VARCHAR(20), anything MYTYPE, bare)",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "INSERT INTO t VALUES (9223372036854775807, 1.5, 'é text', x'00ff10', 1, \
+                 '2024-01-15', '2024-01-15 10:30:00', '2024-01-15T10:30:00Z', 12.34, '7', \
+                 '{\"a\":1}', 18446744073709551615, 'v', 'custom', 'free')",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
+                 NULL, NULL, NULL, NULL, NULL, NULL)",
+            )
+            .await
+            .unwrap();
+        // typed ints stored in text-declared columns and the reverse
+        client
+            .execute_query(
+                "INSERT INTO t (i, s, b, dt, anything) VALUES ('seven', 42, 'text', 20240115, x'')",
+            )
+            .await
+            .unwrap();
+
+        let rows = client
+            .execute_query("SELECT * FROM t ORDER BY rowid")
+            .await
+            .unwrap();
+        let all: Vec<&String> = rows.iter().flatten().collect();
+        assert!(
+            all.iter().all(|cell| !cell.contains("not implemented")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[1],
+            [
+                "9223372036854775807",
+                "1.5",
+                "é text",
+                "\\x00ff10",
+                "1",
+                "2024-01-15",
+                "2024-01-15 10:30:00",
+                "2024-01-15T10:30:00Z",
+                "12.34",
+                "7",
+                "{\"a\":1}",
+                // 2^64-1 does not fit INTEGER: SQLite keeps it as a REAL
+                "18446744073709552000",
+                "v",
+                "custom",
+                "free",
+            ]
+        );
+        assert!(rows[2].iter().all(String::is_empty), "NULLs are empty");
+        assert_eq!(rows[3][0], "seven");
+        assert_eq!(rows[3][2], "42");
+        assert_eq!(rows[3][6], "20240115");
+
+        // expressions have no declared type at all
+        let rows = client
+            .execute_query(
+                "SELECT 1 + 1, 'a' || 'b', 2.5 * 2, x'0a', NULL, typeof(1.0), date('2024-01-15')",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["2", "ab", "5", "\\x0a", "", "real", "2024-01-15"]);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1497,6 +1878,438 @@ mod tests {
         // Legacy display rows: NULL keeps rendering as the historical ""
         let display = client.execute_query(sql).await.unwrap();
         assert_eq!(display, vec![vec!["a", "b", "c"], vec!["", "", "NULL"]]);
+
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    /// `--timeout` (the process-wide query timeout) interrupts a CPU-bound
+    /// statement on a normal connection and reports it as a timeout; the
+    /// connection stays usable afterwards.
+    #[tokio::test]
+    async fn test_query_timeout_interrupts_a_cpu_bound_statement() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let connection_info = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let started = std::time::Instant::now();
+        let result = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0",
+            )
+            .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+
+        let error = result.unwrap_err();
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        // the same connection runs the next statement
+        let rows = client.execute_query("SELECT 7 AS n").await.unwrap();
+        assert_eq!(rows, vec![vec!["n"], vec!["7"]]);
+    }
+
+    /// Tests that change the process-wide query timeout take turns.
+    static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A statement whose future is dropped (Ctrl-C, the app's backstop) is
+    /// stopped on the worker thread, with or without a time limit: the next
+    /// statement starts at once instead of waiting for it to end by itself.
+    #[tokio::test]
+    async fn test_a_cancelled_statement_is_stopped_and_the_next_one_starts_at_once() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        for limit_secs in [0, 600] {
+            cancelled_statement_stops_under(limit_secs).await;
+        }
+    }
+
+    async fn cancelled_statement_stops_under(limit_secs: u64) {
+        let connection_info = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        dbcrust_core::database::set_query_timeout_seconds(limit_secs);
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0",
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the statement was still running");
+
+        let started = std::time::Instant::now();
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            client.execute_query("SELECT 7 AS n"),
+        )
+        .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let rows = next
+            .expect("the next statement must not wait for the cancelled one")
+            .unwrap();
+        assert_eq!(rows, vec![vec!["n"], vec!["7"]]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // the flag is cleared again: a long statement afterwards runs to its end
+        let again = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 300000) \
+                 SELECT count(*) FROM r",
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, vec![vec!["count(*)"], vec!["300000"]]);
+    }
+
+    /// A statement long after the last timed one began still gets its whole
+    /// limit: the clock is armed per statement, never carried over.
+    #[tokio::test]
+    async fn test_a_statement_after_a_pause_gets_its_own_statement_clock() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let path =
+            std::env::temp_dir().join(format!("dbcrust_sqlite_clock_{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let connection_info =
+            ConnectionInfo::parse_url(&format!("sqlite://{}", path.display())).unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        // one statement, so the clock has been armed and disarmed once
+        client.execute_query("SELECT 1").await.unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        let result = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 50000) \
+                 SELECT count(*) FROM r",
+            )
+            .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(result.unwrap(), vec![vec!["count(*)"], vec!["50000"]]);
+    }
+
+    /// The session is one connection that is never retired: an in-memory
+    /// database dies with it and an open transaction or temp table with it.
+    #[test]
+    fn test_the_session_is_one_connection_that_is_never_retired() {
+        let options = pool_options();
+        assert_eq!(options.get_max_connections(), 1);
+        assert_eq!(options.get_idle_timeout(), None);
+        assert_eq!(options.get_max_lifetime(), None);
+    }
+
+    /// A new empty database file of this test run (removed by the caller).
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("dbcrust_sqlite_{}_{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create(&path).unwrap();
+        path
+    }
+
+    /// A client over a file or memory database.
+    async fn session_client(file: Option<&std::path::Path>) -> SqliteClient {
+        let url = match file {
+            Some(path) => format!("sqlite://{}", path.display()),
+            None => "sqlite://:memory:".to_string(),
+        };
+        SqliteClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn count(client: &SqliteClient, sql: &str) -> String {
+        client.execute_query(sql).await.unwrap()[1][0].clone()
+    }
+
+    /// `BEGIN … ROLLBACK` takes the rows back and `BEGIN … COMMIT` keeps them,
+    /// on a file and in memory: every statement of the session runs on the
+    /// same connection.
+    #[tokio::test]
+    async fn test_a_transaction_spans_statements() {
+        let path = temp_db("tx");
+        for file in [Some(path.as_path()), None] {
+            let client = session_client(file).await;
+            client
+                .execute_query("CREATE TABLE t (id INTEGER)")
+                .await
+                .unwrap();
+
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+            assert_eq!(count(&client, "SELECT count(*) FROM t").await, "1");
+            client.execute_query("ROLLBACK").await.unwrap();
+            assert_eq!(
+                count(&client, "SELECT count(*) FROM t").await,
+                "0",
+                "{file:?}"
+            );
+
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .unwrap();
+            client.execute_query("COMMIT").await.unwrap();
+            assert_eq!(
+                count(&client, "SELECT count(*) FROM t").await,
+                "1",
+                "{file:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Temporary tables, `last_insert_rowid()` and a `PRAGMA` are per
+    /// connection: the next statement of the session sees them.
+    #[tokio::test]
+    async fn test_session_state_survives_between_statements() {
+        let client = session_client(None).await;
+        client
+            .execute_query("CREATE TEMP TABLE scratch (v TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO scratch VALUES ('x')")
+            .await
+            .unwrap();
+        assert_eq!(count(&client, "SELECT v FROM scratch").await, "x");
+
+        client
+            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO t (v) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        assert_eq!(count(&client, "SELECT last_insert_rowid()").await, "2");
+
+        client
+            .execute_query("PRAGMA foreign_keys = ON")
+            .await
+            .unwrap();
+        assert_eq!(count(&client, "PRAGMA foreign_keys").await, "1");
+    }
+
+    /// Metadata (completion, `\dt`, `\d`) while a transaction is open does not
+    /// wait on a lock or fail, and sees the transaction's own tables, in
+    /// memory and in a file.
+    #[tokio::test]
+    async fn test_metadata_while_a_transaction_is_open() {
+        let path = temp_db("meta");
+        for file in [Some(path.as_path()), None] {
+            let client = session_client(file).await;
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("CREATE TABLE inside_tx (id INTEGER)")
+                .await
+                .unwrap();
+            client
+                .execute_query("INSERT INTO inside_tx VALUES (1)")
+                .await
+                .unwrap();
+
+            let metadata = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let tables = client
+                    .get_metadata_provider()
+                    .get_tables(None)
+                    .await
+                    .unwrap();
+                let details = client
+                    .get_metadata_provider()
+                    .get_table_details("inside_tx", None)
+                    .await;
+                (tables, details)
+            })
+            .await
+            .expect("metadata must not wait on the transaction");
+            assert!(
+                metadata.0.iter().any(|t| t == "inside_tx"),
+                "{:?}",
+                metadata.0
+            );
+            assert!(metadata.1.is_ok());
+            client.execute_query("ROLLBACK").await.unwrap();
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A statement interrupted by the timeout inside a transaction says that
+    /// the transaction may be gone; the session stays usable.
+    #[tokio::test]
+    async fn test_a_timeout_inside_a_transaction_names_the_transaction() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let client = session_client(None).await;
+        client
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let result = client
+            .execute_query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 INSERT INTO t SELECT n FROM r WHERE n < 0 OR n > 0",
+            )
+            .await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let error = result.unwrap_err();
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        assert!(error.to_string().contains("open transaction"), "{error}");
+
+        // the connection answers, and the table (created before BEGIN) is there
+        assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
+        // once the transaction is closed the note disappears
+        let _ = client.execute_query("ROLLBACK").await;
+        client.execute_query("COMMIT").await.ok();
+    }
+
+    /// `--read-only` (`query_only`) still applies on the one connection.
+    #[tokio::test]
+    async fn test_read_only_session_still_refuses_writes() {
+        let path = temp_db("ro");
+        {
+            let writer = session_client(Some(&path)).await;
+            writer
+                .execute_query("CREATE TABLE t (id INTEGER)")
+                .await
+                .unwrap();
+        }
+        let mut info = ConnectionInfo::parse_url(&format!("sqlite://{}", path.display())).unwrap();
+        info.options.insert(
+            dbcrust_core::options::OPT_HARDEN_READ_ONLY.to_string(),
+            "1".to_string(),
+        );
+        let client = SqliteClient::new(info).await.unwrap();
+        assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
+        assert!(
+            client
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .is_err()
+        );
+        assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
+    }
+
+    /// `sqlite://:memory:` is SQLite's in-memory database: data written by one
+    /// statement is visible to the next (whichever pooled connection runs it)
+    /// and no file named ":memory:" appears in the working directory.
+    #[tokio::test]
+    async fn test_memory_url_opens_an_in_memory_database() {
+        for url in ["sqlite://:memory:", "sqlite:///:memory:"] {
+            check_memory_url(url).await;
+        }
+    }
+
+    async fn check_memory_url(url: &str) {
+        let connection_info = ConnectionInfo::parse_url(url).unwrap();
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        client
+            .execute_query("CREATE TABLE t (id INTEGER, name TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query("INSERT INTO t VALUES (1, 'a'), (2, NULL)")
+            .await
+            .unwrap();
+        let rows = client
+            .execute_query("SELECT count(*) AS n FROM t")
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![vec!["n"], vec!["2"]]);
+        assert!(!std::path::Path::new(":memory:").exists());
+    }
+
+    /// A SELECT with no row still has its columns (they travel beside the empty
+    /// rows, the table shows nothing); a statement without a result set has
+    /// none.
+    #[tokio::test]
+    async fn test_an_empty_select_keeps_its_columns() {
+        let client = SqliteClient::new(ConnectionInfo::parse_url("sqlite://:memory:").unwrap())
+            .await
+            .unwrap();
+        let create = client
+            .execute_query_display("CREATE TABLE t (id INTEGER, name TEXT)")
+            .await
+            .unwrap();
+        assert!(create.rows.is_empty() && create.empty_columns.is_empty());
+        let insert = client
+            .execute_query_display("INSERT INTO t VALUES (1, 'a')")
+            .await
+            .unwrap();
+        assert!(insert.rows.is_empty() && insert.empty_columns.is_empty());
+
+        let empty = client
+            .execute_query_display("SELECT id, name AS label FROM t WHERE id > 100")
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty(), "the table has nothing to show");
+        assert_eq!(empty.empty_columns, ["id", "label"]);
+
+        let structured = client
+            .execute_query_structured("SELECT * FROM t WHERE 0")
+            .await
+            .unwrap();
+        assert_eq!(structured.columns, ["id", "name"]);
+        assert!(structured.rows.is_empty());
+
+        // with rows there is a header row and nothing in empty_columns
+        let rows = client
+            .execute_query_display("SELECT id FROM t")
+            .await
+            .unwrap();
+        assert_eq!(rows.rows, vec![vec!["id"], vec!["1"]]);
+        assert!(rows.empty_columns.is_empty());
+    }
+
+    /// The display result says which cells are NULL and `execute_query` is the
+    /// same rows: tables and CSV keep the historical "" for NULL.
+    #[tokio::test]
+    async fn test_display_result_carries_the_null_mask() {
+        let db_path =
+            std::env::temp_dir().join(format!("dbcrust_mask_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        std::fs::File::create(&db_path).unwrap();
+        let connection_info = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(db_path.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let client = SqliteClient::new(connection_info).await.unwrap();
+        let sql = "SELECT NULL AS a, '' AS b, 'NULL' AS c UNION ALL SELECT 1, NULL, '\\N'";
+
+        let display = client.execute_query_display(sql).await.unwrap();
+        assert_eq!(client.execute_query(sql).await.unwrap(), display.rows);
+        assert_eq!(
+            display.rows,
+            vec![
+                vec!["a", "b", "c"],
+                vec!["", "", "NULL"],
+                vec!["1", "", "\\N"],
+            ]
+        );
+        let null_cells: Vec<(usize, usize)> = (0..2)
+            .flat_map(|r| (0..3).map(move |c| (r, c)))
+            .filter(|&(r, c)| display.nulls.is_null(r, c))
+            .collect();
+        assert_eq!(null_cells, vec![(0, 0), (1, 1)]);
+
+        // An empty result keeps its historical shape: no header at all
+        let empty = client
+            .execute_query_display("SELECT 1 WHERE 0")
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty());
 
         std::fs::remove_file(&db_path).ok();
     }

@@ -103,11 +103,11 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\collections` | List collections in current database | `\collections` |
 | `\dc <collection>` | Describe collection structure | `\dc users` |
 | `\dmi` | List MongoDB indexes | `\dmi` |
-| `\cmi <collection> <field> [type]` | Create MongoDB index | `\cmi users email` |
-| `\ddmi <collection> <index>` | Drop MongoDB index | `\ddmi users email_1` |
+| `\cmi <collection> <field> [type]` | Create a single-field index (`type`: `desc`, `text` or `hash`; default ascending); disabled with `--read-only` | `\cmi users email` |
+| `\ddmi <collection> <index>` | Drop an index by name (`_id_` cannot be dropped); disabled with `--read-only` | `\ddmi users email_1` |
 | `\mstats` | Show MongoDB database statistics | `\mstats` |
-| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query | `\find users {"active":true}` |
-| `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation | `\aggregate users [{"$match": {"active": true}}]` |
+| `\find <collection> [filter] [projection] [limit]` | Execute MongoDB find query: up to two JSON objects, then a positive limit (default 100) | `\find users {"active": true}` |
+| `\aggregate <collection> <pipeline>` | Execute MongoDB aggregation (the pipeline is one JSON array) | `\aggregate users [{"$match": {"active": true}}]` |
 | `\search <collection> <term>` | MongoDB text search | `\search articles "mongodb tutorial"` |
 
 
@@ -251,6 +251,8 @@ Switches to a different database on the same server.
 ```
 You are now connected to database "production_db" as user "postgres".
 ```
+
+**SQLite:** a connection is one file, so `\c` cannot switch databases. `\c <name>` succeeds only for the database you are already on (its file name without extension, or `main`); any other name fails with an error and nothing is created or attached. Open the other file with `dbcrust <path>` or a saved session (`\s`).
 
 ### Configuration Management
 
@@ -723,8 +725,11 @@ active_users
 user_by_id 123
 user_orders 123 completed
 search_users John Doe
+is_django_migration_applied "accounts_core" "001"   -- quotes keep an argument with spaces together
 pg_table_sizes
 ```
+
+Arguments are split on spaces; `"…"` and `'…'` group words, and a trailing `;` is ignored. A parameter inside quotes in the saved SQL (`'$2'`) receives the argument as a value (quotes removed, escaped for the quote around it); a bare parameter (`$1`) receives it as typed. A parameter in a comment or a dollar-quoted body is text. Giving too few or too many arguments is an error and nothing runs, for example `is_applied needs 2 arguments, got 1. Usage: is_applied <$1> <$2>`. The desktop app runs the same calls (see [the desktop app](/dbcrust/user-guide/gui/#saved-queries)).
 
 **Save Confirmation:**
 ```
@@ -846,9 +851,25 @@ Use 'session://<name>' to connect via command line
 
 **Output:**
 ```
-Connecting to saved session 'production'...
-✓ Successfully connected to database
+🔗 Connecting to saved session 'production'...
+Connected to session 'production'.
 ```
+
+`\s <name>` opens the saved session as a new connection, so it can switch to a
+different database engine (a PostgreSQL session to a SQLite file, for example).
+The session's saved SSH tunnel, password command and Vault role are honoured, and
+`--read-only`, the output format and the row limit keep applying, and so do the display toggles you set during the run (`\x`, `\e`, `\ev`, `\cs`, column views). The prompt,
+completion and per-connection history follow the new connection, and any pending
+`\ed`/`\i` script and AI conversation are dropped.
+
+If the session does not exist, is cancelled, needs a feature this build lacks or
+cannot connect, the **current connection stays active and unchanged** and the
+error is printed (without credentials). With `-c '\s name' -c '…'` the status goes
+to stderr, the following commands run on the new database, and a failed switch
+stops the remaining commands with a non-zero exit code (3) so nothing runs on the
+wrong database. Under `-o json`/`-o jsonl` an unknown session or a failed switch prints the same `{"error": {"code": "connection_error", …}}` object (on stderr) as a failed connect.
+
+Switching to the embedded DuckDB file that is already open does nothing (one file cannot be opened twice in a process), and says so; two read-only openings are not affected.
 
 #### `\ss <name> [--password-command <command>]` - Save Session
 
@@ -974,27 +995,33 @@ Cleared all cached vault credentials (2 entries removed)
 This forces all subsequent Vault connections to fetch fresh credentials from Vault, which may impact performance and increase Vault API usage.
 :::
 
-#### `\vcr [role]` - Force Refresh Vault Credentials
+#### `\vcr [role]` - Refresh Vault Credentials
 
-Forces refresh of Vault credentials, either for all cached entries or a specific role.
+With a role, forces **one** fresh issuance for that cached role, even if its cached credentials are still valid. Without an argument, reloads the cache from `vault_credentials.enc` (useful after another DBCrust process updated it); nothing is requested from Vault.
 
 ```sql
--- Refresh all cached credentials
+-- Reload the cache from disk (no Vault request)
 \vcr
 
--- Refresh specific role
-\vcr readonly
+-- Force fresh credentials for one cached role
+\vcr reader
+
+-- The full cache key, when the role name is ambiguous
+\vcr database/orders/reader
 ```
+
+The role must already be in the cache (see `\vc`); the argument is the role name or the full key `mount/database/role` shown by `\vc`. If a role name matches several entries, DBCrust lists the candidates and changes nothing. Only the selected entry is replaced, other entries are left untouched. The command needs Vault authentication like a normal connection and is refused when `vault_credential_cache_enabled` is off. The old entry stays if the request, the lease or the write fails.
 
 **Output:**
 ```
-Refreshed vault credentials for role 'readonly'
-New credentials valid for 1h0m
+Refreshed Vault credentials for database/orders/reader (valid for 1h00m).
 ```
 
+The credentials themselves are never printed. Connections that are already open keep the credentials they were opened with; the refreshed entry is used by the next connection.
+
 **Use cases:**
-- Force credential renewal before long-running operations
-- Refresh credentials that are near expiration
+- Get a fresh lease before a long-running operation
+- Replace credentials that are near expiration without clearing the whole cache
 - Update credentials after Vault policy changes
 
 #### `\vce` - Show Expired Vault Credentials
@@ -1095,7 +1122,7 @@ MongoDB creates databases implicitly when you first create a collection. The `CR
 
 #### `\collections` - List Collections
 
-Lists all collections in the current MongoDB database.
+Lists the collections of the current MongoDB database, sorted, without the `system.*` ones.
 
 ```sql
 \collections
@@ -1103,14 +1130,14 @@ Lists all collections in the current MongoDB database.
 
 **Output:**
 ```
-╭─────────────────┬──────────────╮
-│ Collection      │ Type         │
-├─────────────────┼──────────────┤
-│ users           │ collection   │
-│ orders          │ collection   │
-│ products        │ collection   │
-│ sessions        │ collection   │
-╰─────────────────┴──────────────╯
+╭─────────────────╮
+│ Collection Name │
+├─────────────────┤
+│ orders          │
+│ products        │
+│ sessions        │
+│ users           │
+╰─────────────────╯
 ```
 
 #### `\dc <collection>` - Describe Collection
@@ -1146,17 +1173,25 @@ Field Structure:
 \dmi
 ```
 
-Shows all indexes across collections in the current database.
+Shows the indexes of every collection in the current database (collection, index name, keys), except the default `_id_` index. If the indexes of any collection cannot be read (for example a missing `listIndexes` privilege) the command fails with that collection's name instead of leaving it out of the list.
 
-**`\cmi <collection> <field> [type]` - Create Index:**
+**`\cmi` / `\ddmi` - Create / Drop Index:** `\cmi <collection> <field> [desc|text|hash]`
+creates a single-field index and prints its name (`email_1`, `email_-1`, `bio_text`,
+`email_hashed`); `\ddmi <collection> <index>` drops one by name. Both use the driver's
+index API, refuse a missing collection or index, and are disabled with `--read-only`.
+Other index kinds (compound, unique, TTL) need `mongosh`.
+
+**`\find <collection> [filter] [projection] [limit]` - Find:**
 
 ```sql
--- Create standard index
-\cmi users email
-
--- Create text index for search
-\cmi articles content text
+\find users {"active": true, "age": {"$gte": 18}}
+\find products {"category": "electronics"} {"name": 1, "price": 1} 20
 ```
+
+The filter and projection are JSON objects (spaces allowed), the limit a positive
+integer. A limit of `0`, a third object or leftover text is rejected before anything
+is sent. See the [MongoDB guide](/user-guide/mongodb/#shell-commands) for the
+`db.<collection>.find(…).sort().skip().limit()` form.
 
 **`\search <collection> <term>` - Text Search:**
 
@@ -1170,14 +1205,14 @@ Shows all indexes across collections in the current database.
 
 #### Advanced MongoDB Queries
 
-DBCrust supports advanced SQL-to-MongoDB translation with sophisticated filtering:
+DBCrust translates a defined subset of `SELECT` (fields, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) to a MongoDB `find` and rejects anything else with an error (see the [MongoDB guide](/user-guide/mongodb/#-sql-to-mongodb-query-translation)):
 
 **LIKE Pattern Matching:**
 
 ```sql
 -- SQL LIKE translates to MongoDB $regex
 SELECT * FROM users WHERE name LIKE 'John%';
--- → MongoDB: {"name": {"$regex": "John.*", "$options": "i"}}
+-- → MongoDB: {"name": {"$regex": "^John.*$", "$options": "is"}}
 ```
 
 **IN Operator:**

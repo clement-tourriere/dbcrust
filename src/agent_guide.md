@@ -50,7 +50,7 @@ agent runs as the user and the password path is the user's own.
 | URL | Connects to |
 |---|---|
 | `postgres://user:pass@host:5432/db` | PostgreSQL (`mysql://`, `clickhouse://`, `mongodb://`, `elasticsearch://` likewise) |
-| `sqlite:///path/to.db` or `./file.db` | SQLite |
+| `sqlite:///path/to.db`, `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database) |
 | `./data.csv` `./data.parquet` `./data.json` | SQL over files via DataFusion (globs: `'parquet:///data/*.parquet'`) |
 | `session://name` | saved session — the password comes from the secret store (OS keychain, or a passphrase-encrypted file on Linux; locked = fails fast, never prompts); best option for agents |
 | `docker://container/db` | database running in a Docker container |
@@ -77,15 +77,65 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 
     {"columns":["id","name"],"rows":[["1","Alice"]],"row_count":1,"truncated":false}
 
-- All values arrive as strings; NULL rendering is backend-dependent
-  (`"NULL"` on PostgreSQL, `""` on SQLite).
-- `truncated:true` means the output guards dropped rows (10k rows / 32MB).
+- All values arrive as strings, and a SQL NULL is the JSON `null` on every
+  engine, in `json` and in `jsonl` (a field a MongoDB document does not have is
+  `null` too). An empty string and the text `"NULL"` are
+  strings, never NULL. (`table` and `csv` still show the engine's own NULL text:
+  empty on PostgreSQL, MySQL, SQLite and libSQL, `NULL` elsewhere, `\N` on
+  ClickHouse. Use `json` or `jsonl` when it matters.)
+- A value the table view decorates (JSON, arrays, vectors, GeoJSON,
+  MongoDB documents) arrives whole and undecorated in `json`, `jsonl`, `csv`
+  and Python. An engine with its own array syntax keeps the server's own text
+  form, complete, so the server can read it back: PostgreSQL `{a,"b,c"}`,
+  ClickHouse `['a','b,c']` (a tuple `('a',1)`, a map `{'k':'v'}`), a pgvector
+  `[1,2,3]`. JSON documents and engines without an array syntax give JSON
+  text: MySQL JSON as compact JSON; a MongoDB array or document as MongoDB
+  Extended JSON (`{"$date":"…"}`, `{"$oid":"…"}` and
+  `{"$binary":{"base64":"…","subType":"00"}}` inside a document). A MongoDB
+  value on its own in a cell is plain: a date is RFC 3339
+  (`2024-05-06T07:08:09.123Z`), an ObjectId its hex (`65a1b2c3d4e5f60718293a4b`),
+  a binary Extended JSON. A table never changes.
+- A SELECT that finds no row still prints its columns:
+  `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}` (`csv`: the
+  header line, `jsonl`: nothing). A statement with no result set (DDL, INSERT,
+  ClickHouse included) prints nothing.
+- `truncated:true` means rows were left out: the automatic `--max-rows` limit
+  was reached **and the engine had at least one more row** (the statement runs
+  with one row of headroom to know), or the output guards dropped rows (10k
+  rows / 32MB). A statement with its own `LIMIT` is never marked truncated by
+  `--max-rows`, and a result with exactly `--max-rows` rows and nothing behind
+  them is `truncated:false`. Rows returned are the same either way.
 - `-o jsonl` → one `{"col":"value"}` object per row; on truncation the final
   line is `{"_truncated":true,"_row_count":N}`.
-- SQL and connection errors (under `-o json|jsonl`) are a single JSON line,
-  the last one on stderr (plain-text diagnostics may precede it):
-  `{"error":{"code":"query_error|connection_error|read_only_violation|…","message":"…"}}`
+- Errors (under `-o json|jsonl`) are a single JSON line, the last one on
+  stderr (plain-text diagnostics may precede it):
+  `{"error":{"code":"…","message":"…"}}`, with these codes:
+
+  | `code` | Exit | Meaning |
+  |---|---|---|
+  | `query_error` | 1 | the statement failed (the batch stops there) |
+  | `command_error` | 1 | a backslash command or named query failed, does not parse, or belongs to another engine (`\collections` on SQLite) |
+  | `file_error` | 1 | a `-f` file could not be read |
+  | `error` | 1 | any other failure |
+  | `usage_error` | 2 | bad arguments (also: SQL/`-c` given without a connection) |
+  | `connection_error` | 3 | connection or URL-resolution failure (also a failed `\s <name>`) |
+  | `read_only_violation` | 4 | blocked by `--read-only` |
+  | `timeout` | 124 | the statement ran past `--timeout` (any engine) |
+
+- stdout holds results only. Under `-o json|jsonl` status sentences (`\x`
+  toggles, `\s`, `\h`, "No saved sessions…") go to stderr, and a listing with
+  nothing in it is an empty result, not a sentence. `\ddl` is plain SQL text.
 - Statements with no result set (DDL/DML) print nothing — rely on the exit code.
+- Diagnostics (logs) go to stderr, never stdout. `\er` and `\config show|get`
+  are rows under `-o json|jsonl|csv`.
+- Several `-c`/`-f` are one session on one connection: `-c BEGIN -c "INSERT …"
+  -c ROLLBACK` really rolls back (SQLite, MySQL, PostgreSQL, Redshift, SQL
+  Server). The run stops at the first failing source (exit 1/3/4/124). If
+  the connection is lost while a transaction is open (a timeout or Ctrl-C that
+  costs it, the server dropping it, `SET autocommit=0` counts as open) the next
+  statement is refused instead of being run in autocommit; `COMMIT` on a lost
+  connection is an error, never a success. MySQL gives up connecting or
+  reconnecting after 10 s (exit 3).
 
 ## Exit codes
 
@@ -96,7 +146,12 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 | 2 | usage / bad arguments |
 | 3 | connection or URL-resolution failure |
 | 4 | statement blocked by `--read-only` |
-| 130 | interrupted (Ctrl-C) |
+| 124 | a statement ran past `--timeout` (same code as `dbcrust-agent` and `timeout(1)`) |
+
+Ctrl-C (SIGINT) is not caught in one-shot mode: the process dies from the signal,
+prints no JSON error, and reports no exit status of its own. A shell shows
+`130` (128 + 2); `subprocess.run` shows `-2`. A run that was interrupted has no
+trustworthy output — treat it as failed.
 
 ## Safety flags (recommended defaults for agents)
 
@@ -108,9 +163,22 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   (`default_transaction_read_only`). Best-effort textual guard: for hard
   guarantees connect with a read-only database role. `--read-only=false`
   overrides a `read_only_default = true` config.
-- `--timeout SECS` — per-run query timeout (0 disables).
-- `--max-rows N` — auto-LIMIT appended to top-level SELECTs (0 disables;
-  default 100). A result with exactly N rows may have more behind the limit.
+- `--timeout SECS` — per-run query timeout (0 disables): a statement still
+  running after it fails with `timeout` / exit 124 on every engine. SQLite is
+  interrupted mid-statement (CPU-bound queries included); PostgreSQL, Redshift,
+  ClickHouse, MongoDB (`maxTimeMS`) and MySQL SELECTs (`max_execution_time`,
+  MariaDB `max_statement_time`) stop server-side; for other MySQL statements
+  and Elasticsearch dbcrust gives up exactly at the limit (MySQL then sends
+  `KILL QUERY`; Elasticsearch may keep running it) and a write may still commit.
+- `--max-rows N` — auto-LIMIT appended to top-level SELECTs and applied to
+  MongoDB `find`, `aggregate` (a final `$limit` stage, not on a `$out`/`$merge`
+  pipeline) and a bare collection name (0 disables, as does any value past
+  9223372036854775807; default 100); a statement whose tail takes no LIMIT
+  (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `SETTINGS`) is cut on the rows
+  instead. A ClickHouse statement with its own `FORMAT` is refused: remove it
+  and pick the output with `-o`. `truncated:true` in `-o json|jsonl` says rows were
+  cut. The one extra row it fetches to know can have side effects
+  (`nextval()`).
 - `--no-input` — never open an interactive prompt; fail fast with a hint
   instead (implied when stdin is not a terminal).
 

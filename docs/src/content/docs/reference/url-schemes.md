@@ -666,9 +666,15 @@ dbcrust session://local_dev
 # Delete a session
 \sd old_session
 
-# Connect to specific session
+# Switch to a saved session from inside a running client
+# (any engine; the current connection is kept if the switch fails)
 \s production_db
 ```
+
+A session saved with an SSH tunnel reconnects through it, for both
+`session://name` at startup and `\s name` in a running client. An explicit
+`--ssh-tunnel` applies to the connection given on the command line only and
+wins over the saved tunnel there; it is never carried to a session you switch to.
 
 
 **Recent Connections**

@@ -34,6 +34,9 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("first-close", first_close),
     ("saved-queries", saved_queries),
     ("palette", palette),
+    ("saved-call", saved_call),
+    ("saved-complete", saved_complete),
+    ("saved-edit", saved_edit),
 ];
 
 fn entry(schema: &str, name: &str, kind: TableKind) -> TableEntry {
@@ -77,6 +80,7 @@ fn summary(
         label: label.into(),
         session_name: Some(label.into()),
         read_only: false,
+        query_scope: None,
     }
 }
 
@@ -441,6 +445,7 @@ fn query_error(s: &mut App) {
         q.output = Output::Failed(crate::query::Failure {
             error: dbcrust_gui_core::GuiError::Query("ERROR:  column \"revenu\" does not exist\nLINE 1: select name, revenu from customers;\n                     ^\nHINT:  Perhaps you meant to reference the column \"customers.revenue\".".into()),
             sql: "select name, revenu from customers;".into(),
+            saved: None,
         });
     }
 }
@@ -517,6 +522,15 @@ fn saved_queries(s: &mut App) {
             NamedQueryScope::DatabaseType(DatabaseType::SQLite),
             None,
         ),
+        // A session scope is a long name: it must not crowd out the query's.
+        (
+            "is_django_migration_applied",
+            "select applied from django_migrations where app = '$1' and name like '$2%';",
+            NamedQueryScope::Session(
+                "postgres://app@staging-db.internal.example.com/orders".into(),
+            ),
+            None,
+        ),
     ];
     for (name, sql, scope, desc) in queries {
         let _ = s
@@ -532,6 +546,95 @@ fn saved_queries(s: &mut App) {
         .map(|q| q.key.clone());
     if let Some(key) = key {
         crate::settings::saved_queries::select(s, key);
+    }
+}
+
+/// Saved queries as the screenshots of the report show them.
+fn library(s: &mut App) {
+    use dbcrust_gui_core::dbcrust_app::config::NamedQueryScope;
+    let queries = [
+        (
+            "cancel_query",
+            "select pg_cancel_backend($1);",
+            "Cancel a backend by its pid",
+        ),
+        (
+            "is_django_migration_applied",
+            "select applied from django_migrations where app = '$1' and name like '$2%'",
+            "Was this Django migration applied?",
+        ),
+        (
+            "table_size",
+            "select pg_size_pretty(pg_total_relation_size('$1'));",
+            "Size of a table with its indexes",
+        ),
+    ];
+    for (name, sql, desc) in queries {
+        let _ = s.store.update_named_query(
+            None,
+            name,
+            sql,
+            NamedQueryScope::Global,
+            Some(desc.to_string()),
+        );
+    }
+}
+
+/// A call typed in the editor, the arguments' hint under the caret, and the
+/// result of the saved query it ran.
+fn saved_call(s: &mut App) {
+    seed(s);
+    library(s);
+    let conn = s.active_conn;
+    let text = r#"is_django_migration_applied "accounts_core" "001""#;
+    let tab = crate::tabs::open_query(s, conn, Some("Migrations".into()), text.into());
+    if let Some(q) = s.query_mut(tab) {
+        q.editor.set_caret(text.len() - 1);
+        q.editor.focused = true;
+        let rs = Arc::new(ResultSet {
+            columns: vec!["applied".into()],
+            rows: vec![vec![Some("2026-03-18 09:41:07+00".into())]],
+            elapsed: Duration::from_millis(3),
+            auto_limit: None,
+            sql: "select applied from django_migrations where app = 'accounts_core' and name like '001%'".into(),
+        });
+        q.grid.reset(&rs);
+        q.ran = Some((q.editor.text.clone(), conn));
+        q.output = Output::Results {
+            outcomes: vec![Outcome::Rows(rs)],
+            failure: None,
+            shown: 0,
+            total_elapsed: Duration::from_millis(3),
+        };
+    }
+}
+
+/// The completion list at the start of a statement with a saved query
+/// highlighted, and its card beside the list.
+fn saved_complete(s: &mut App) {
+    seed(s);
+    library(s);
+    let conn = s.active_conn;
+    let tab = crate::tabs::open_query(s, conn, Some("Migrations".into()), "is_d".into());
+    if let Some(q) = s.query_mut(tab) {
+        q.editor.set_caret(4);
+        q.editor.focused = true;
+    }
+    crate::query::completion::open(s, tab);
+}
+
+/// A saved query opened to be changed: the tab says it is editing it.
+fn saved_edit(s: &mut App) {
+    seed(s);
+    library(s);
+    let key = s
+        .store
+        .all_named_queries()
+        .iter()
+        .find(|q| q.name == "table_size")
+        .map(|q| q.key.clone());
+    if let Some(key) = key {
+        crate::settings::saved_queries::edit_saved_query(s, &key);
     }
 }
 

@@ -8,6 +8,7 @@ use crate::settings::Page;
 use crate::tabs::TabKind;
 use crate::writes::Written;
 use dbcrust_gui_core::dbcrust_app::config::{NamedQueriesStorage, NamedQueryScope};
+use dbcrust_gui_core::statements::StatementIndex;
 use dbcrust_gui_core::{ConnectionId, TabId};
 use rune::{FileDialogOptions, Tx};
 use std::path::{Path, PathBuf};
@@ -372,20 +373,256 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
     );
 }
 
-/// A saved query picked from the toolbar: load it into a blank editor (and
-/// bind the tab to it), or insert it at the caret.
-pub fn apply_named_query(s: &mut App, tab: TabId, key: &str, name: &str, sql: &str) {
-    let Some(q) = s.query_mut(tab) else { return };
-    if q.text().trim().is_empty() {
-        q.set_text(sql.to_string());
-        q.title = name.to_string();
-        q.target = Some(SaveTarget::Saved {
-            key: key.to_string(),
-            name: name.to_string(),
-        });
-        q.saved_text = Some(sql.to_string());
+/// Put a saved query in the editor to run it: its call when typing its name
+/// calls it and it has parameters (`name ` with the caret after it), its SQL
+/// otherwise. It goes after the whole statement the caret is in (never into
+/// it and never at the end of the caret's line, which may be the middle of
+/// that statement), on lines of its own: see [`after_statement`]. Never binds
+/// the tab, and never goes into a tab that is bound to a file or a saved query
+/// (⌘S there would write it over what was saved), that has a save on its way
+/// (what that save binds the tab to must stay what it wrote) or that waits for
+/// its file to be found: such a tab gets a new one on its connection for it.
+/// A saved query is edited only by
+/// [`crate::settings::saved_queries::edit_saved_query`].
+pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
+    use dbcrust_gui_core::dbcrust_core::named_query::is_callable_name;
+    let Some(saved) = s.store.saved_query(key) else {
+        s.notices.warning(
+            "That saved query is gone",
+            "It was deleted or renamed since the list was drawn.",
+        );
+        return;
+    };
+    let Some(q) = s.query(tab) else { return };
+    let tab =
+        if q.target.is_some() || q.pending_file.is_some() || q.is_saving() || leaves_open(s, q) {
+            let conn = q.conn;
+            crate::tabs::open_query(s, conn, None, String::new())
+        } else {
+            tab
+        };
+    let Some(q) = s.query(tab) else { return };
+    // Typing the name calls this query, and no other, only when it is the one
+    // the tab's connection resolves the name to and the name reads as a call.
+    let callable = crate::query::callable(s, q);
+    let by_name = is_callable_name(&saved.name) && callable.iter().any(|c| c.key == saved.key);
+    let call = if by_name && q.completion.signature(&saved).has_parameters() {
+        format!("{} ", saved.name)
     } else {
-        q.editor.insert(&format!("{sql}\n"));
+        saved.query.clone()
+    };
+    let index = crate::query::index_of(s, q);
+    let known = crate::query::callable(s, q);
+    let Some(q) = s.query_mut(tab) else { return };
+    let text = q.editor.text.clone();
+    if text.trim().is_empty() {
+        fill(q, call);
+        return;
+    }
+    let caret = q.editor.focus.min(text.len());
+    let end = after_statement(&text, &index, caret);
+    let Some(placed) = place(&text, &index, &known, caret, end, &call) else {
+        // No way of writing it here keeps the statements as they were: it
+        // goes to a tab of its own.
+        let conn = q.conn;
+        let tab = crate::tabs::open_query(s, conn, None, String::new());
+        if let Some(q) = s.query_mut(tab) {
+            fill(q, call);
+        }
+        return;
+    };
+    q.editor.set_selection(placed.from, placed.to);
+    q.editor.insert(&placed.insert);
+    q.editor.set_caret(placed.caret);
+    q.editor.focused = true;
+    q.completion.close();
+    q.completion.hint_hidden_for = None;
+}
+
+/// `call` as the whole text of an empty tab, caret after it.
+fn fill(q: &mut crate::query::QueryTab, call: String) {
+    let end = call.len();
+    q.set_text(call);
+    q.editor.set_caret(end);
+    q.editor.focused = true;
+    q.completion.close();
+    q.completion.hint_hidden_for = None;
+}
+
+/// What goes into the buffer: `insert` replaces `from..to` (whitespace only)
+/// and the caret ends at `caret`.
+struct Placed {
+    from: usize,
+    to: usize,
+    insert: String,
+    caret: usize,
+}
+
+/// The pick `call` on lines of its own after the statement that ends at
+/// `end`. A `;` is added only where the buffer would not otherwise read as
+/// the same statements with the pick as one more after the caret's own: at
+/// the end of that statement (on a line of its own after a `--`), and after
+/// the pick when something follows. Never anywhere else, and the text of no
+/// statement changes. `None` when no way of writing it keeps the statements
+/// as they were (the pick holds a `'` or a `/*` that swallows what follows).
+fn place(
+    text: &str,
+    index: &StatementIndex,
+    known: &[dbcrust_gui_core::store::SavedQuery],
+    caret: usize,
+    end: End,
+    call: &str,
+) -> Option<Placed> {
+    use dbcrust_gui_core::dbcrust_core::sql_buffer::ends_in_line_comment;
+    let (prefix, suffix) = text.split_at(end.at);
+    let content = prefix.trim_end();
+    let nothing_follows = suffix.trim().is_empty();
+    let leading = suffix.len() - suffix.trim_start_matches('\n').len();
+    let splits = !index.config().unsplit;
+    let build = |close: bool, after: bool| {
+        let mut insert = String::new();
+        if !content.is_empty() {
+            if close {
+                insert.push_str(if ends_in_line_comment(content) {
+                    "\n;"
+                } else {
+                    ";"
+                });
+            }
+            insert.push_str("\n\n");
+        }
+        insert.push_str(call);
+        let caret = content.len() + insert.len();
+        if !nothing_follows {
+            if after {
+                insert.push_str(if ends_in_line_comment(call) {
+                    "\n;"
+                } else {
+                    ";"
+                });
+            }
+            insert.push_str(&"\n".repeat(2usize.saturating_sub(leading)));
+        }
+        Placed {
+            from: content.len(),
+            // Trailing blanks at the end of the buffer go with the pick
+            to: if nothing_follows { text.len() } else { end.at },
+            insert,
+            caret,
+        }
+    };
+    if !splits {
+        return Some(build(false, false));
+    }
+    // The statements the buffer must have afterwards: its own, and the
+    // pick's, right after the one the caret is in.
+    let statements_of = |text: &str| -> Vec<String> {
+        let shared: std::sync::Arc<str> = std::sync::Arc::from(text);
+        let found = StatementIndex::with_calls(shared, index.config(), known);
+        found
+            .statements()
+            .iter()
+            .map(|span| found.text()[span.range.clone()].to_string())
+            .collect()
+    };
+    let mut want = statements_of(text);
+    if let Some(owner) = index.owner(caret) {
+        let at = (owner + 1).min(want.len());
+        for (k, statement) in statements_of(call).into_iter().enumerate() {
+            want.insert(at + k, statement);
+        }
+    }
+    let mut variants = vec![(false, false)];
+    if end.close {
+        variants.push((true, false));
+    }
+    if !nothing_follows {
+        variants.push((false, true));
+        if end.close {
+            variants.push((true, true));
+        }
+    }
+    for (close, after) in variants {
+        let placed = build(close, after);
+        let mut result = String::with_capacity(text.len() + placed.insert.len());
+        result.push_str(&text[..placed.from]);
+        result.push_str(&placed.insert);
+        result.push_str(&text[placed.to..]);
+        if statements_of(&result) == want {
+            return Some(placed);
+        }
+    }
+    None
+}
+
+/// The statement the caret is in ends inside a string, a quoted name, a block
+/// comment or a dollar-quoted body: whatever goes after it would be part of
+/// it, and a `;` cannot end it. Nothing goes into such a buffer.
+fn leaves_open(s: &App, q: &crate::query::QueryTab) -> bool {
+    use dbcrust_gui_core::dbcrust_core::sql_buffer::{ends_in_code, ends_in_line_comment};
+    let text = q.editor.text.as_str();
+    if text.trim().is_empty() {
+        return false;
+    }
+    let index = crate::query::index_of(s, q);
+    let caret = q.editor.focus.min(text.len());
+    let End { at, close } = after_statement(text, &index, caret);
+    // Only a statement without its `;` can be left open.
+    close && {
+        let statement = text[..at].trim_end();
+        let from = index
+            .owner(caret)
+            .and_then(|n| index.statements().get(n))
+            .map_or(0, |span| span.range.start);
+        let statement = &statement[from.min(statement.len())..];
+        !ends_in_code(statement) && !ends_in_line_comment(statement)
+    }
+}
+
+/// Where a saved query goes in a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct End {
+    /// Byte index just after the statement the caret is in: its `;` (and a
+    /// comment that finishes its line) or, without one, its last character.
+    at: usize,
+    /// The statement has no `;`: one goes after it.
+    close: bool,
+}
+
+/// The end of the whole statement `caret` belongs to, in the buffer's own
+/// way of splitting (the index the editor runs by), so that the statement is
+/// never cut in two: not at the end of its line, not at a blank line inside
+/// it, not at a `;` that is in a string or a comment. An unsplit buffer is
+/// one statement.
+fn after_statement(text: &str, index: &StatementIndex, caret: usize) -> End {
+    use dbcrust_gui_core::dbcrust_core::sql_buffer::{
+        SplitMode, ends_in_code, ends_in_line_comment, split_statement_spans_with,
+    };
+    let whole = End {
+        at: text.trim_end().len(),
+        close: false,
+    };
+    if index.text() != text {
+        return whole;
+    }
+    let Some(span) = index.owner(caret).and_then(|n| index.statements().get(n)) else {
+        return whole;
+    };
+    let Some(terminator) = span.terminator else {
+        return End {
+            at: span.range.end,
+            close: true,
+        };
+    };
+    // After the `;`, the rest of its line when that is only a comment.
+    let after = terminator + 1;
+    let line_end = text[after..].find('\n').map_or(text.len(), |i| after + i);
+    let rest = &text[after..line_end];
+    let comment_only = (ends_in_code(rest) || ends_in_line_comment(rest))
+        && split_statement_spans_with(rest, SplitMode::Semicolons).is_empty();
+    End {
+        at: if comment_only { line_end } else { after },
+        close: false,
     }
 }
 

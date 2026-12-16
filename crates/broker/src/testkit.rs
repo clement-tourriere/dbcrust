@@ -167,7 +167,7 @@ pub fn rows_of(message: &ServerMessage) -> (Vec<String>, Vec<Vec<Option<String>>
 /// Unwrap an `error` into its code.
 pub fn error_code(message: &ServerMessage) -> dbcrust_agent_protocol::ErrorCode {
     match message {
-        ServerMessage::Error { code, .. } => *code,
+        ServerMessage::Error { code, .. } => code.clone(),
         other => panic!("expected error, got {other:?}"),
     }
 }

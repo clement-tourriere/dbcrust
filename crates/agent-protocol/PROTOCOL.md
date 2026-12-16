@@ -31,7 +31,11 @@ client sends requests one at a time and the broker answers them in order.
 
 ## Handshake and versioning
 
-`PROTOCOL_VERSION = 1`. The first client frame MUST be `hello`; the broker
+`PROTOCOL_VERSION = 1`. Within version 1 the protocol only grows by adding
+**optional fields** to existing messages and **new error codes**. A change
+that adds a message type, removes or renames a field, or makes a field
+required needs version 2. Receivers ignore fields they do not know, so any 1.x
+client works with any 1.x broker. The first client frame MUST be `hello`; the broker
 answers `welcome`. If `protocol` differs from the broker's version the broker
 answers `error` with code `unsupported_version` and closes the connection.
 Any other first message is a `protocol_error`.
@@ -81,6 +85,12 @@ Result cells are strings (the broker renders values); `null` is SQL NULL.
 `multi_statement_refused`, `limit_exceeded`, `timeout`, `query_error`,
 `connection_error`, `broker_locked`, `unsupported_engine`, `protocol_error`,
 `unsupported_version`, `internal`.
+
+A receiver MUST NOT fail on an error code it does not know: it treats the
+reply as an error of unspecified kind, shows `message`, and reports the
+code string it received (for example `rate_limited`) rather than replacing it.
+(In Rust, `ErrorCode::Unknown(String)` holds the received string; a sender
+never produces it.)
 
 ## Example
 

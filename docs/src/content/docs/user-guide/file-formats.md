@@ -213,21 +213,41 @@ FROM orders;
 
 ### Multi-File Queries with Glob Patterns
 
-Query multiple files as if they were a single table:
+A glob reads exactly the files it matches as one table. Quote it, so the shell does not expand it first:
+
+```bash
+dbcrust './logs/app-*.csv'                  # app-1.csv, app-2.csv, … in ./logs
+dbcrust 'parquet:///warehouse/events/**/*.parquet'   # recursive, any depth (including the directory itself)
+dbcrust 'json:///data/day-[0-9].jsonl'      # character classes work too
+```
+
+**Table name.** The table is named after the directory in front of the first wildcard, even when only one file matches: `/logs/app-*.csv` and `/logs/**/*.csv` both give a table named `logs`, and a relative `*.csv` takes the name of the current directory (`data` at the file system root). The prompt shows the same name. A single file keeps its own name (`sales.parquet` → `sales`), and so does an explicit directory.
 
 ```sql
--- Query all CSV files in directory
-SELECT date, level, COUNT(*) as log_count
+SELECT date, level, COUNT(*) AS log_count
 FROM logs
 WHERE level IN ('ERROR', 'CRITICAL')
 GROUP BY date, level
 ORDER BY date DESC;
+```
 
--- Combine multiple Parquet files by pattern
-SELECT
-    EXTRACT(MONTH FROM date) as month,
-    SUM(revenue) as monthly_revenue
-FROM 'sales_*.parquet'
+**Matching rules**
+
+- `*` and `?` stay inside one path component, `**` as a whole component matches zero or more directories (as the last component, every file below), `[a-z]` / `[!0-9]` are classes. Matching is case-sensitive, hidden (dot) files need a literal dot in the pattern, `**` skips hidden directories (a directory whose name starts with a dot) and does not follow directory symlinks. A file reached under two names, for example directly and through a symlink, is read once.
+- An existing file or directory is always taken literally first, so `data[1].csv` or a `logs[1]/` directory work as they are.
+- Only files of the engine you connected with are read, by suffix and ignoring case: CSV `.csv .tsv .tab`, Parquet `.parquet .parq`, JSON `.json .jsonl .ndjson .json-lines`. Other files next to them, and directories, are skipped.
+- A pattern that matches no eligible file is an error (`No CSV files match '/logs/app-*.csv'`); it never falls back to the whole directory.
+- The matching files are listed once, when you connect: files added later are not picked up until you reconnect.
+- In an explicit URL, `?` starts the options, so write a wildcard `?` as `%3F` (`csv:///logs/app-%3F.csv?header=true`).
+
+**One schema.** CSV files read through one pattern must have the same column names in the same order; their column types are widened across the files (an empty column takes the type of the other files, integers and decimals become decimals, any other mix is text). A file of 0 bytes (or only blank lines) is ignored, and a file with only a header row is accepted and contributes no rows. Parquet files are merged by column name: a column missing from some files reads as NULL there, and a column whose types differ between files is an error. JSON files are merged by field name the same way, and an empty file or `[]` is zero rows. If every matched file is empty, connecting fails and says so; otherwise a mismatch names the offending file. A regular JSON array or a pretty-printed document is converted to line-delimited JSON per file; duplicates across files are kept. Files ending in `.tsv`/`.tab` are read tab-separated unless you pass `delimiter=`; a pattern whose files imply different delimiters needs an explicit one.
+
+**Compressed files.** `.gz`/`.gzip` files (CSV, JSON and Parquet files that were gzipped as a whole) are decompressed when you connect into temporary files, which need free disk space as large as the uncompressed data and are removed when the session ends. A corrupt gzip file is an error. `.bz2`, `.xz` and `.zst` files are not supported: a pattern that matches one fails rather than skipping it silently.
+
+```sql
+-- Combine files with a regular query; there is one table per connection
+SELECT EXTRACT(MONTH FROM date) AS month, SUM(revenue) AS monthly_revenue
+FROM sales
 GROUP BY month
 ORDER BY month;
 ```
@@ -348,14 +368,14 @@ FROM (
 Analyze large datasets without database setup:
 
 ```sql
--- Analyze sales trends from Parquet files
+-- Analyze sales trends (connected with: dbcrust 'warehouse/sales_*.parquet' → table `warehouse`)
 SELECT
     DATE_TRUNC('month', order_date) as month,
     product_category,
     COUNT(DISTINCT customer_id) as unique_customers,
     SUM(amount) as total_revenue,
     AVG(amount) as avg_order_value
-FROM 'warehouse/sales_*.parquet'
+FROM warehouse
 WHERE order_date >= '2024-01-01'
 GROUP BY month, product_category
 ORDER BY month, total_revenue DESC;
@@ -366,13 +386,13 @@ ORDER BY month, total_revenue DESC;
 Query log files with SQL:
 
 ```sql
--- Analyze error patterns in CSV logs
+-- Analyze error patterns (connected with: dbcrust 'logs/*.csv' → table `logs`)
 SELECT
     date,
     service,
     error_type,
     COUNT(*) as error_count
-FROM 'logs/*.csv'
+FROM logs
 WHERE level = 'ERROR'
   AND date >= CURRENT_DATE - INTERVAL '7 days'
 GROUP BY date, service, error_type
@@ -385,13 +405,13 @@ LIMIT 20;
 Query data lake structures:
 
 ```sql
--- Query partitioned Parquet files
+-- Query partitioned Parquet files (connected with: dbcrust 'datalake/events/**/*.parquet' → table `events`)
 SELECT
     year,
     month,
     country,
     SUM(revenue) as total_revenue
-FROM 'datalake/events/**/*.parquet'
+FROM events
 WHERE year = 2024
 GROUP BY year, month, country;
 ```
@@ -542,12 +562,12 @@ JOIN '/path/to/products.parquet' p ON s.product_id = p.id;
 Use Common Table Expressions for complex queries:
 
 ```sql
--- CTE with file formats
+-- CTE over a file table (connected with: dbcrust 'sales/sales_*.parquet' → table `sales`)
 WITH monthly_sales AS (
     SELECT
         DATE_TRUNC('month', date) as month,
         SUM(amount) as total
-    FROM 'sales_*.parquet'
+    FROM sales
     GROUP BY month
 )
 SELECT
@@ -655,11 +675,17 @@ Error: No field named 'data.customer.address'
 
 **Glob Pattern No Results:**
 ```
-Table 'logs' not found
+Error: No CSV files match '/path/logs/*.csv'
 ```
-- Verify glob pattern matches files: `ls /path/*.csv`
-- Check directory exists and contains matching files
+- Verify the pattern matches files of the engine's formats (`ls /path/*.csv`); other formats next to them are ignored
+- Check case: the pattern is case-sensitive (`*.CSV` does not match `a.csv`)
 - Ensure proper quoting: `dbcrust './logs/*.csv'` or `dbcrust 'csv:///logs/*.csv'`
+
+**Files Do Not Share One Schema:**
+```
+Error: The matched CSV files do not share one schema: …
+```
+- Narrow the pattern so it only matches files with the same columns, or connect to them one at a time
 
 ### Performance Issues
 

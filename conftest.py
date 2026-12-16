@@ -51,6 +51,10 @@ except ImportError:
         "DbcrustArgumentError",
     ):
         setattr(_stub, _name, type(_name, (Exception,), {}))
+    # Same hierarchy as the native module: a timeout is a command error
+    _stub.DbcrustTimeoutError = type(
+        "DbcrustTimeoutError", (_stub.DbcrustCommandError,), {}
+    )
 
     def _native_unavailable(*args, **kwargs):
         raise RuntimeError("dbcrust._internal is not built in this environment")

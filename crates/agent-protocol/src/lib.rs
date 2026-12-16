@@ -73,8 +73,13 @@ pub enum Access {
 }
 
 /// Stable machine-readable error identifiers (snake_case on the wire).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// 1.x releases may add codes, so a code this build does not know decodes to
+/// [`ErrorCode::Unknown`] instead of failing the whole frame. The variant
+/// keeps the string the peer sent (`rate_limited`), so [`ErrorCode::as_str`]
+/// and the error envelope still say what the broker said; `message` has the
+/// details. A peer never sends `unknown` on purpose.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
     UnknownAlias,
     Denied,
@@ -90,10 +95,15 @@ pub enum ErrorCode {
     ProtocolError,
     UnsupportedVersion,
     Internal,
+    /// A code a newer peer sent that this build does not know, with the
+    /// string as received (decode-only fallback, not part of
+    /// [`ErrorCode::ALL`]).
+    Unknown(String),
 }
 
 impl ErrorCode {
-    /// Every code, in declaration order.
+    /// Every code the protocol defines, in declaration order (not the
+    /// [`ErrorCode::Unknown`] fallback).
     pub const ALL: [ErrorCode; 14] = [
         ErrorCode::UnknownAlias,
         ErrorCode::Denied,
@@ -111,8 +121,9 @@ impl ErrorCode {
         ErrorCode::Internal,
     ];
 
-    /// The snake_case wire string.
-    pub fn as_str(self) -> &'static str {
+    /// The snake_case wire string (for [`ErrorCode::Unknown`], the one the
+    /// peer sent).
+    pub fn as_str(&self) -> &str {
         match self {
             ErrorCode::UnknownAlias => "unknown_alias",
             ErrorCode::Denied => "denied",
@@ -128,7 +139,31 @@ impl ErrorCode {
             ErrorCode::ProtocolError => "protocol_error",
             ErrorCode::UnsupportedVersion => "unsupported_version",
             ErrorCode::Internal => "internal",
+            ErrorCode::Unknown(code) => code,
         }
+    }
+
+    /// The code a wire string names; any string this build does not define is
+    /// [`ErrorCode::Unknown`] holding it.
+    pub fn from_wire(code: &str) -> ErrorCode {
+        ErrorCode::ALL
+            .iter()
+            .find(|known| known.as_str() == code)
+            .cloned()
+            .unwrap_or_else(|| ErrorCode::Unknown(code.to_string()))
+    }
+}
+
+impl Serialize for ErrorCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Ok(ErrorCode::from_wire(&code))
     }
 }
 
@@ -689,12 +724,40 @@ mod tests {
     #[test]
     fn error_codes_use_snake_case_strings() {
         for code in ErrorCode::ALL {
-            let v = serde_json::to_value(code).unwrap();
+            let v = serde_json::to_value(&code).unwrap();
             assert_eq!(v, Value::String(code.as_str().to_string()));
             let back: ErrorCode = serde_json::from_value(v).unwrap();
             assert_eq!(back, code);
         }
         assert_eq!(ErrorCode::ALL.len(), 14);
+    }
+
+    /// 1.x adds error codes: an older build must still read the reply.
+    #[test]
+    fn an_unknown_error_code_decodes_to_the_fallback() {
+        let code: ErrorCode = serde_json::from_value(json!("rate_limited")).unwrap();
+        assert_eq!(code, ErrorCode::Unknown("rate_limited".to_string()));
+        assert_eq!(code.as_str(), "rate_limited");
+
+        let frame = br#"{"type":"error","id":7,"code":"rate_limited","message":"slow down"}"#;
+        let msg: ServerMessage = decode(frame).unwrap();
+        assert_eq!(
+            msg,
+            ServerMessage::Error {
+                id: Some(7),
+                code: ErrorCode::Unknown("rate_limited".to_string()),
+                message: "slow down".to_string()
+            }
+        );
+        // A field a newer peer added is ignored, not an error
+        let frame = br#"{"type":"query_result","id":1,"columns":["a"],"rows":[[null]],"row_count":1,"truncated":false,"elapsed_ms":3}"#;
+        assert!(decode::<ServerMessage>(frame).is_ok());
+        // Known codes are unaffected, and the fallback is not a defined code
+        assert!(!ErrorCode::ALL.contains(&ErrorCode::Unknown("rate_limited".to_string())));
+        // The received string survives a round trip through this build
+        assert_eq!(serde_json::to_value(&code).unwrap(), json!("rate_limited"));
+        let echoed = encode(&msg).unwrap();
+        assert!(String::from_utf8_lossy(&echoed).contains("\"code\":\"rate_limited\""));
     }
 
     #[test]
