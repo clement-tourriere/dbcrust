@@ -1,46 +1,63 @@
-/* ── Accent colors ─────────────────────────────────────────────────── */
+/* Accent colors */
 :root {
-  --sl-color-accent-low:  #2e1065;   /* violet-950 */
-  --sl-color-accent:      #7c3aed;   /* violet-600 */
-  --sl-color-accent-high: #ddd6fe;   /* violet-200 */
+  --sl-color-accent-low:  #2e1065;
+  --sl-color-accent:      #7c3aed;
+  --sl-color-accent-high: #ddd6fe;
   --sl-font-system: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 :root[data-theme='light'] {
-  --sl-color-accent-low:  #ede9fe;   /* violet-100 */
+  --sl-color-accent-low:  #ede9fe;
   --sl-color-accent:      #7c3aed;
-  --sl-color-accent-high: #3b0764;   /* violet-950 */
+  --sl-color-accent-high: #3b0764;
 }
 
-/* ── Hero section polish ──────────────────────────────────────────── */
+/* Links in text: the high-contrast accent, always underlined */
+.sl-markdown-content a:not(:where(.not-content *)) {
+  color: var(--sl-color-accent-high);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sl-color-text-accent);
+  outline-offset: 2px;
+}
+
+.sidebar-content a[aria-current='page'] {
+  font-weight: 600;
+}
+
+/* Tables fill the column. On a narrow screen the table scrolls, not the page. */
+.sl-markdown-content table:not(:where(.not-content *)) {
+  display: table;
+  width: 100%;
+  font-size: var(--sl-text-sm);
+}
+.sl-markdown-content td:first-child code {
+  white-space: nowrap;
+}
+@media (max-width: 48rem) {
+  .sl-markdown-content table:not(:where(.not-content *)) {
+    display: block;
+    overflow-x: auto;
+  }
+}
+
+/* Home */
 .hero {
-  padding-block: 3rem;
+  padding-block: 2.5rem;
 }
 .hero .tagline {
-  font-size: var(--sl-text-xl);
   max-width: 44ch;
 }
 
-/* ── Card grid ────────────────────────────────────────────────────── */
-.sl-card-grid {
-  gap: 1rem;
-}
-.card {
-  border-radius: 0.75rem;
-  transition: box-shadow 0.15s ease;
-}
-.card:hover {
-  box-shadow: 0 4px 24px rgba(124, 58, 237, 0.12);
-}
-:root[data-theme='dark'] .card:hover {
-  box-shadow: 0 4px 24px rgba(124, 58, 237, 0.25);
-}
-
-/* ── Code blocks ──────────────────────────────────────────────────── */
-.expressive-code {
+/* Screenshots, one per theme */
+.sl-markdown-content .shot {
+  height: auto;
+  border: 1px solid var(--sl-color-gray-5);
   border-radius: 0.75rem;
 }
-
-/* ── Sidebar active item ──────────────────────────────────────────── */
-nav .sidebar-content a[aria-current="page"] {
-  font-weight: 600;
+:root[data-theme='light'] .only-dark,
+:root[data-theme='dark'] .only-light {
+  display: none;
 }

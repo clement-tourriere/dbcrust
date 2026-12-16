@@ -49,7 +49,7 @@ DBCrust adds `LIMIT 100` to a `SELECT` without a limit. Write your own `LIMIT`, 
 
 ## A query stops after 30 seconds
 
-That is `query_timeout_seconds`. Use `--timeout 300` for one run, or change the setting. `0` means no limit.
+That is `query_timeout_seconds`. Use `--timeout 300` for one run, or change the setting. `--timeout 0` means no limit.
 
 ## The prompt does something I do not want
 

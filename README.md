@@ -122,4 +122,4 @@ mise run gui:dev      # desktop app
 mise run test
 ```
 
-The [development guide](https://clement-tourriere.github.io/dbcrust/user-guide/development/) covers the rest. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md) to report a vulnerability. MIT licensed, see [LICENSE](LICENSE).
+[Build from source](https://clement-tourriere.github.io/dbcrust/user-guide/development/) lists the build features. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md) to report a vulnerability. MIT licensed, see [LICENSE](LICENSE).

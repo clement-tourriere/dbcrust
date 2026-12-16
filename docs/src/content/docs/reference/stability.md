@@ -92,7 +92,7 @@ These rules hold for `json`, `jsonl`, `csv` and the Python API, on every engine:
 
 ### Connection URLs
 
-Every URL scheme and query parameter in the [URL reference](/dbcrust/reference/url-schemes/) keeps working, for the engines included in the released binaries. A saved `session://name` keeps working after an upgrade.
+Every scheme in the [URL reference](/dbcrust/reference/url-schemes/) and every URL option on the [engine pages](/dbcrust/engines/) keeps working, for the engines included in the released binaries. A saved `session://name` keeps working after an upgrade.
 
 ### Backslash commands
 

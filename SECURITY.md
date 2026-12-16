@@ -63,7 +63,7 @@ These are documented behavior, not vulnerabilities. A report that only restates 
 - **Legacy files.** `~/.dbcrust` and old session files may hold passwords saved by 0.x versions. `dbcrust secrets audit` finds them and `dbcrust secrets migrate` moves them.
 - **Accepted dependency advisories** are listed, with the reason, in [`.cargo/audit.toml`](.cargo/audit.toml).
 
-The full threat model is in [Agent connections](https://clement-tourriere.github.io/dbcrust/user-guide/agent-connections/), [Secret storage](https://clement-tourriere.github.io/dbcrust/user-guide/secret-storage/) and [Safety and guardrails](https://clement-tourriere.github.io/dbcrust/ai-agents/safety/).
+The full threat model is in [Agent connections](https://clement-tourriere.github.io/dbcrust/user-guide/agent-connections/), [Secret storage](https://clement-tourriere.github.io/dbcrust/user-guide/secret-storage/) and [Query from a coding agent](https://clement-tourriere.github.io/dbcrust/ai-agents/quickstart/#read-only-limits).
 
 ## Out of scope
 

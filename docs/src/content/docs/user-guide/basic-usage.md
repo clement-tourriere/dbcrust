@@ -42,7 +42,7 @@ id | total
 DBCrust adds `LIMIT 100` to a `SELECT` that has no limit. Write your own `LIMIT` to see more, or change `default_limit` with `\config set default_limit 500`. `0` turns it off. `--max-rows` does the same for one run. An update, an insert and DDL are never changed.
 :::
 
-A statement stops after `query_timeout_seconds` (30 by default). Change it with `--timeout` or in the [configuration](/dbcrust/reference/configuration-reference/). `0` turns it off.
+A statement stops after `query_timeout_seconds` (30 by default). Change it with `--timeout` or in the [configuration](/dbcrust/reference/configuration-reference/). `--timeout 0` turns it off.
 
 ## Look around
 

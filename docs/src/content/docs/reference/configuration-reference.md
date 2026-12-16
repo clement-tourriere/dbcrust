@@ -1,185 +1,150 @@
 ---
-title: "Configuration Reference"
-description: Every setting in config.toml, and how to read and change it.
+title: Configuration
+description: Every setting, its default, how to change it, and the files DBCrust writes.
 ---
 
-# Configuration Reference
+The settings are in `~/.config/dbcrust/config.toml`. DBCrust writes the file on first run, with a comment for each setting. The command line, the desktop app and the Python package share it.
 
-Every setting lives in `~/.config/dbcrust/config.toml`. You do not have to edit the file by hand:
+## Change a setting
 
-```bash
-dbcrust config show                 # a summary of the settings in use
-dbcrust config get [KEY]            # one value, or all keys
-dbcrust config set KEY VALUE        # set and save a value
-dbcrust config edit                 # open the file in $EDITOR
+In your shell, without a connection:
+
+```sh
+dbcrust config                          # a menu
+dbcrust config get default_limit
+dbcrust config set default_limit 50
+dbcrust config edit                     # open the file in $EDITOR
 ```
 
-Inside the prompt, `\config` opens an interactive menu, with the same `show`, `get`, `set` and `edit`. See [Configuration](/dbcrust/configuration/) for the other files and for `DBCRUST_CONFIG_DIR`.
+In the prompt, use `\config`, `\config get` and `\config set` the same way. The desktop app has a Settings view.
 
-## Keys
+- The value is the rest of the line, spaces included. `""` clears a value that can be empty.
+- A yes-or-no setting accepts `true` or `false`, `on` or `off`, `yes` or `no`, `1` or `0`.
+- A wrong key is refused, with the closest names.
 
-Nested keys are written `table.key`: `logging.level` is `level` in the `[logging]` table.
+A flag such as `--max-rows` or `--timeout` wins over the file for one run.
 
-| Key | What it does |
-|---|---|
-| `default_limit` | Auto-LIMIT applied to SELECT queries; 0 disables (default: 100) |
-| `expanded_display_default` | Use expanded (vertical) display mode by default (default: false) |
-| `show_banner` | Print the DBCrust banner when starting (default: false) |
-| `show_server_info` | Print server version/details after connecting (default: true) |
-| `multiline_prompt_indicator` | Indicator shown on continuation lines (default: empty) |
-| `column_selection_threshold` | Column count that triggers interactive column selection; 0 disables (default: 10) |
-| `column_selection_default_all` | Pre-select all columns in the column picker (default: false) |
-| `test_named_query_before_saving` | Validate named queries with EXPLAIN before saving (default: true) |
-| `pager_enabled` | Page large outputs through an external pager (default: true) |
-| `pager_command` | External pager command (default: \"less -R\") |
-| `pager_threshold_lines` | Lines before the pager kicks in; 0 = terminal height (default: 0) |
-| `autocomplete_enabled` | Enable SQL autocompletion (default: true) |
-| `explain_mode_default` | Start sessions with EXPLAIN mode enabled (default: false) |
-| `read_only_default` | Reject write statements unless --read-only=false is passed (best-effort guard; default: false) |
-| `max_recent_connections` | Number of recent connections to remember (default: 10) |
-| `query_timeout_seconds` | Query execution timeout (default: 30) — applies immediately |
-| `metadata_timeout_seconds` | Time limit for each schema lookup made by autocomplete; range 1–86,400, anything else falls back to 10 (default: 10). `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds whatever it says. The value is read when a connection is made, so a change applies to the next connection |
-| `vault_credential_cache_enabled` | Cache HashiCorp Vault credentials between sessions (default: true) |
-| `vault_cache_renewal_threshold` | Fraction of a renewable lease below which the next connection fetches fresh credentials; no renewal request is sent. Values outside 0–1 use the default (default: 0.25) |
-| `vault_cache_min_ttl_seconds` | Leases with fewer seconds left are neither cached nor reused (default: 300) |
-| `vault_credential_process` | Command run lazily for vault:// targets; prints a token or JSON credentials |
-| `vector_display.display_mode` | How pgvector/embedding values are rendered (default: truncated) |
-| `vector_display.truncation_length` | Elements shown at start/end when truncated (default: 5) |
-| `vector_display.viz_width` | Width of the ASCII visualization (default: 40) |
-| `vector_display.show_statistics` | Show summary statistics alongside other modes (default: false) |
-| `vector_display.dimension_threshold` | Auto-switch to truncated mode above this dimension count (default: 20) |
-| `vector_display.show_dimensions` | Show the dimension count in all modes (default: true) |
-| `vector_display.full_elements_per_row` | Elements per row in full-mode matrix layout (default: 8) |
-| `vector_display.full_show_row_numbers` | Show row numbers in full-mode matrix layout (default: true) |
-| `complex_display.display_mode` | How arrays/JSON/composites are rendered (default: truncated) |
-| `complex_display.truncation_length` | Maximum elements shown in truncated mode (default: 5) |
-| `complex_display.viz_width` | Width for visualization modes (default: 40) |
-| `complex_display.show_metadata` | Show metadata/statistics for complex values (default: false) |
-| `complex_display.size_threshold` | Auto-switch to truncated mode above this element count (default: 20) |
-| `complex_display.show_dimensions` | Show size/dimension information (default: true) |
-| `complex_display.full_elements_per_row` | Elements per row in full mode (default: 8) |
-| `complex_display.max_width` | Maximum display width (default: 80) |
-| `complex_display.full_show_numbers` | Show row/field numbers in full mode (default: true) |
-| `complex_display.json_pretty_print` | Pretty-print JSON values instead of compact (default: false) |
-| `ai.enabled` | Enable ?? text-to-SQL and \\ai commands (default: false) |
-| `ai.provider` | Provider key (anthropic, openai, ...), or \"auto\" to infer from the model |
-| `ai.model` | Model id; provider inferred from the name, or use provider::model |
-| `ai.auth_method` | api_key, or chatgpt_subscription to use a ChatGPT plan (default: api_key) |
-| `ai.endpoint` | Custom endpoint (Ollama, gateways); empty uses the provider default |
-| `ai.max_tokens` | Maximum output tokens per response (default: 4096) |
-| `ai.temperature` | Sampling temperature, 0.0 = deterministic (default: 0.0) |
-| `ai.streaming` | Stream responses as they are generated (default: true) |
-| `ai.max_schema_tables` | Max tables included in schema context (default: 50) |
-| `ai.show_generated_sql` | Display generated SQL before execution (default: true) |
-| `ai.execution_mode` | What happens after SQL generation (default: confirm) |
-| `ai.history_length` | Conversation exchanges to keep, 0 = stateless (default: 5) |
-| `ai.agentic_max_iterations` | Max tool-call turns for ??? agentic mode (default: 8) |
-| `ai.agentic_max_rows_per_tool` | Max rows from one agentic tool query fed to the model (default: 50) |
-| `logging.level` | Logging verbosity (default: info) |
-| `logging.console_output` | Write logs to the console (default: true) |
-| `logging.file_output` | Write logs to a file (default: false) |
-| `logging.file_path` | Path of the log file (default: ~/.config/dbcrust/logs/dbcrust.log) |
-| `logging.max_file_size_mb` | Log size before rotation (default: 10) |
-| `logging.max_files` | Number of rotated log files kept (default: 5) |
-| `history.per_session_enabled` | Keep a separate history per connection (default: true) |
-| `history.max_history_files` | Maximum history files to keep (default: 50) |
-| `history.cleanup_after_days` | Delete unused history files after N days (default: 90) |
-| `secrets.backend` | auto = OS keychain on macOS/Windows, encrypted file on Linux; no silent fallback (default: auto) |
-| `secrets.file_unlock_cache` | Linux file backend: remember the unlocked key in the kernel session keyring (default: true) |
+## Queries
 
-The AI and SSH tunnel settings are described below. The saved sessions and recent connections are not in this file: see [Configuration](/dbcrust/configuration/#other-files).
+| Key | Default | What it does |
+|---|---|---|
+| `default_limit` | `100` | The `LIMIT` added to a `SELECT` that has none. `0` adds none. |
+| `query_timeout_seconds` | `30` | Stops a statement after this many seconds, from 1 to 86,400. For no limit, use `--timeout 0`. |
+| `metadata_timeout_seconds` | `10` | Time limit for each schema lookup made by completion, from 1 to 86,400. `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds. Read when a connection opens. |
+| `read_only_default` | `false` | Starts every run as if you wrote `--read-only` |
+| `explain_mode_default` | `false` | Starts with `\e` on |
+| `test_named_query_before_saving` | `true` | Asks the database to plan a query before `\ns` saves it |
+| `max_recent_connections` | `10` | How many recent connections are kept |
 
-## `[ai]` - AI Assistant Configuration
+## Display
 
-Settings for the natural-language SQL assistant (`??` prefix and `\ai` commands). See the [AI Assistant guide](/dbcrust/user-guide/ai-assistant/) for setup.
+| Key | Default | What it does |
+|---|---|---|
+| `expanded_display_default` | `false` | Starts with `\x` on |
+| `show_banner` | `false` | Shows the start banner |
+| `show_server_info` | `true` | Shows the server version after connecting |
+| `multiline_prompt_indicator` | empty | Text before a continued line |
+| `autocomplete_enabled` | `true` | Completion in the prompt |
+| `column_selection_threshold` | `10` | Offers to choose columns above this number. `0` never offers. |
+| `column_selection_default_all` | `false` | Selects every column at first in that list |
+| `pager_enabled` | `true` | Sends long results to a pager |
+| `pager_command` | `less -R` | The pager |
+| `pager_threshold_lines` | `0` | Lines before the pager opens. `0` is the height of the terminal. |
 
-```toml
-[ai]
-# Opt-in: disabled until \ai setup or \ai on
-enabled = false
+### Arrays, JSON and vectors
 
-# Provider key (anthropic, openai, gemini, ollama, …); "auto" infers it
-# from the model name (claude-* → Anthropic, gpt-* → OpenAI, …)
-provider = "auto"
+`complex_display` is for arrays, JSON and composite values. `vector_display` is for vectors. They apply to tables only: `json`, `jsonl` and `csv` always print whole values.
 
-# Model identifier; provider::model syntax also forces a provider per-model
-model = "claude-sonnet-4-6"
+| Key | Default | What it does |
+|---|---|---|
+| `complex_display.display_mode` | `truncated` | `full`, `truncated`, `summary` or `viz` |
+| `complex_display.truncation_length` | `5` | Elements shown when shortened |
+| `complex_display.size_threshold` | `20` | Shortens a value with more elements than this |
+| `complex_display.max_width` | `80` | Widest display, in characters |
+| `complex_display.viz_width` | `40` | Width of the `viz` mode |
+| `complex_display.show_dimensions` | `true` | Shows the size |
+| `complex_display.show_metadata` | `false` | Shows more facts about the value |
+| `complex_display.full_elements_per_row` | `8` | Elements per line in `full` mode |
+| `complex_display.full_show_numbers` | `true` | Numbers the lines in `full` mode |
+| `complex_display.json_pretty_print` | `false` | Indents JSON |
+| `vector_display.display_mode` | `truncated` | `full`, `truncated`, `summary` or `viz` |
+| `vector_display.truncation_length` | `5` | Elements shown at each end when shortened |
+| `vector_display.dimension_threshold` | `20` | Shortens a vector with more dimensions than this |
+| `vector_display.viz_width` | `40` | Width of the `viz` mode |
+| `vector_display.show_statistics` | `false` | Adds statistics |
+| `vector_display.show_dimensions` | `true` | Shows the number of dimensions |
+| `vector_display.full_elements_per_row` | `8` | Elements per line in `full` mode |
+| `vector_display.full_show_row_numbers` | `true` | Numbers the lines in `full` mode |
 
-# Authentication: api_key, or chatgpt_subscription to ride a ChatGPT plan
-# (OpenAI only — set up with \ai login)
-auth_method = "api_key"
+## Passwords and Vault
 
-# Custom endpoint for self-hosted gateways, Ollama, LM Studio (optional)
-# Ollama's native API takes the server root; an OpenAI-compatible API
-# (provider = "openai") takes the base ending in /v1/
-# endpoint = "http://localhost:11434/"
+| Key | Default | What it does |
+|---|---|---|
+| `secrets.backend` | `auto` | Where secrets are saved. `auto` is the system keychain on macOS and Windows and an encrypted file on Linux. [The other values](/dbcrust/user-guide/secret-storage/) |
+| `secrets.file_unlock_cache` | `true` | On Linux, remembers the unlocked file until you log out |
+| `vault_credential_process` | empty | Command that prints a Vault token or credentials. It runs only for `vault://` connections. |
+| `vault_credential_cache_enabled` | `true` | Keeps Vault credentials for the next connection |
+| `vault_cache_renewal_threshold` | `0.25` | Fetches new credentials when less than this part of their life is left. From 0 to 1. |
+| `vault_cache_min_ttl_seconds` | `300` | Does not keep credentials with less time left than this |
 
-# Generation settings
-max_tokens = 4096
-temperature = 0.0
-streaming = true                    # Stream responses as they arrive
+## SSH tunnels
 
-# Context and display
-max_schema_tables = 50              # Cap on tables sent as schema context
-show_generated_sql = true           # Show SQL before/after generation
-
-# Execution: confirm | auto_select | auto_execute
-execution_mode = "confirm"
-
-# Conversation exchanges kept for follow-up questions
-history_length = 5
-
-# Agentic ??? investigation loop
-agentic_max_iterations = 8          # Max tool-call turns before forcing an answer
-agentic_max_rows_per_tool = 50      # Rows from one tool query fed back to the model
-```
-
-**Settings:**
-
-| Setting | Type | Default | Description |
-|---------|------|---------|-------------|
-| `enabled` | Boolean | `false` | Enable AI features (opt-in) |
-| `provider` | String | `"auto"` | Provider key, or `auto` to infer from the model name |
-| `model` | String | `"claude-sonnet-4-6"` | Model identifier |
-| `auth_method` | String | `"api_key"` | `api_key` / `chatgpt_subscription` (OpenAI, `\ai login`) |
-| `endpoint` | String | unset | Custom endpoint (Ollama, LM Studio, gateways) |
-| `max_tokens` | Integer | `4096` | Max tokens per generation |
-| `temperature` | Float | `0.0` | Sampling temperature |
-| `streaming` | Boolean | `true` | Stream responses to the terminal |
-| `max_schema_tables` | Integer | `50` | Tables included as schema context |
-| `show_generated_sql` | Boolean | `true` | Display generated SQL |
-| `execution_mode` | String | `"confirm"` | `confirm` / `auto_select` / `auto_execute` |
-| `history_length` | Integer | `5` | Conversation exchanges kept |
-| `agentic_max_iterations` | Integer | `8` | Max tool-call turns for `???` investigations |
-| `agentic_max_rows_per_tool` | Integer | `50` | Rows from one `???` tool query fed to the model |
-
-API keys are **not** stored in `config.toml` — they resolve from environment variables, then the [secret store](/dbcrust/user-guide/secret-storage/) (with a read-only fallback to the legacy locations until `dbcrust secrets migrate`).
-
-For Python/Django AI entrypoints, ChatGPT-subscription auth can also be auto-detected from `~/.codex/auth.json`. In Docker, run `codex login` on the host and mount the host `~/.codex` directory read-only to the container user's home to avoid a dbcrust-specific config volume.
-
-## `[ssh_tunnel_patterns]` - SSH Tunnel Configuration
-
-Automatic SSH tunnel patterns based on hostname matching.
+`[ssh_tunnel_patterns]` links host names to an SSH server. The left side is a regular expression:
 
 ```toml
 [ssh_tunnel_patterns]
-# Pattern = "ssh_connection_string"
-"^db\\.internal\\..*\\.com$" = "user@jumphost.example.com:2222"
-"^.*\\.prod\\.company\\.com$" = "deploy@bastion.company.com"
-"^postgres-.*\\.docker\\.local$" = "docker@localhost:2222"
-
-# Multiple patterns can be defined
-"^staging-.*" = "staging-user@staging-jumphost:22"
-"^dev-.*" = "dev-user@dev-jumphost:22"
+"^db\\.internal\\.example\\.com$" = "alice@bastion.example.com"
 ```
 
-**Pattern Format:**
-- **Key**: Regular expression matching hostname
-- **Value**: SSH connection string (`user@host:port`)
+The menu of `dbcrust config` can add a pattern and test a host name against it. See [SSH tunnels](/dbcrust/advanced/ssh-tunneling/).
 
-**Examples:**
-```bash
-# Connecting to db.internal.example.com automatically uses jumphost
-dbcrust postgres://user@db.internal.example.com:5432/mydb
-# → Tunnels through user@jumphost.example.com:2222
-```
+## AI assistant
+
+`\ai setup` fills these in. See [Ask for SQL](/dbcrust/user-guide/ai-assistant/).
+
+| Key | Default | What it does |
+|---|---|---|
+| `ai.enabled` | `false` | Turns on `??` and `???` |
+| `ai.provider` | `auto` | Provider name. `auto` finds it from the model name. |
+| `ai.model` | `claude-sonnet-4-6` | Model. `provider::model` names both. |
+| `ai.auth_method` | `api_key` | `api_key`, or `chatgpt_subscription` to use a ChatGPT plan |
+| `ai.endpoint` | empty | Another address, for a gateway or a local model |
+| `ai.execution_mode` | `confirm` | What happens to the SQL: `confirm`, `auto_select` or `auto_execute` |
+| `ai.show_generated_sql` | `true` | Shows the SQL before it runs |
+| `ai.max_tokens` | `4096` | Longest answer |
+| `ai.temperature` | `0.0` | Randomness of the answer |
+| `ai.streaming` | `true` | Shows the answer as it arrives |
+| `ai.max_schema_tables` | `50` | Most tables described to the model |
+| `ai.history_length` | `5` | Earlier questions sent again. `0` sends none. |
+| `ai.agentic_max_iterations` | `8` | Most steps of a `???` question |
+| `ai.agentic_max_rows_per_tool` | `50` | Most rows of one `???` step sent to the model |
+
+## Logs and history
+
+| Key | Default | What it does |
+|---|---|---|
+| `logging.level` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
+| `logging.console_output` | `true` | Writes logs to standard error |
+| `logging.file_output` | `false` | Writes logs to a file |
+| `logging.file_path` | `~/.config/dbcrust/logs/dbcrust.log` | The log file |
+| `logging.max_file_size_mb` | `10` | Starts a new file above this size |
+| `logging.max_files` | `5` | Old log files kept |
+| `history.per_session_enabled` | `true` | One command history per connection |
+| `history.max_history_files` | `50` | Most history files kept |
+| `history.cleanup_after_days` | `90` | Deletes a history file unused for this long |
+
+## Files
+
+All of these are in `~/.config/dbcrust`. Set `DBCRUST_CONFIG_DIR` to use another directory.
+
+| File | Content |
+|---|---|
+| `config.toml` | The settings above |
+| `sessions.toml` | Saved sessions, without passwords |
+| `recent.toml` | Recent connections, without passwords |
+| `named_queries.toml` | Saved queries |
+| `history`, `history_*` | The last 1,000 commands of each connection |
+| `secrets.enc` | Passwords, keys and tokens, encrypted. Only when the system keychain is not used. |
+| `secrets_index.toml` | Names of the saved secrets, never their values |
+| `vault_credentials.enc` | Cached Vault credentials, encrypted |
+| `gui_state.toml` | Windows, tabs and drafts of the desktop app |
