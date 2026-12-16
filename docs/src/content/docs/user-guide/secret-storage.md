@@ -50,11 +50,13 @@ DBCrust asks for the passphrase the first time it saves a secret. Afterwards it 
 
 Some containers and services have no kernel keyring. Nothing can be remembered there: `dbcrust secrets unlock` says that nothing could be cached (exit code 2), and DBCrust asks each time. For a script, use `.pgpass`, `.my.cnf` or [a password command](/dbcrust/guides/sessions/#get-the-password-from-a-command). It is the same if you choose the encrypted file on macOS or Windows.
 
-Scripts, `--no-input` and the desktop app never ask. They fail with `secret storage is locked`. Run this in a terminal first:
+Scripts and `--no-input` never ask. They fail with `secret storage is locked`. Run this in a terminal first:
 
 ```bash
 dbcrust secrets unlock
 ```
+
+In the desktop app, attempting to save a password or connect to an entry that needs the locked store opens an in-app passphrase dialog (you can also unlock, create a passphrase, or lock the store in **Settings → Connections**). Canceling the dialog continues without saved passwords, and the passphrase is kept in memory for the session only (and cached in the kernel session keyring when available).
 
 `dbcrust secrets lock` forgets the key. To be asked each time, set `secrets.file_unlock_cache` to `false`.
 

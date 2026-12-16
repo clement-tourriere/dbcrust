@@ -62,9 +62,29 @@ On macOS and Linux, `XDG_BIN_HOME` is used when it is set. `curl` and `tar` are 
 
 ## Desktop app
 
-[Download the app for macOS 13 or later](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg), open the file and drag DBCrust to Applications. It is signed and notarized, and runs on Apple Silicon and Intel.
+<Tabs syncKey="os">
+  <TabItem label="macOS">
+    [Download the app for macOS 13 or later](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg), open the file and drag DBCrust to Applications. It is signed and notarized, and runs on Apple Silicon and Intel.
+  </TabItem>
+  <TabItem label="Linux (beta)">
+    Linux builds are **beta and unsigned** (Ubuntu 22.04 / glibc 2.35+):
 
-On Linux and Windows, [build it from source](/dbcrust/user-guide/gui/#build-from-source).
+    - **Debian / Ubuntu:** download [DBCrust-linux-amd64.deb](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-amd64.deb) (or [arm64](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-arm64.deb)), verify its `.sha256` file with `sha256sum -c`, and run `sudo apt install ./DBCrust-linux-amd64.deb`.
+    - **Other distributions:** download [DBCrust-linux-x86_64.tar.gz](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-x86_64.tar.gz) (or [aarch64](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-aarch64.tar.gz)), verify its `.sha256` file, and extract it into `~/.local` with `tar -xzf DBCrust-linux-x86_64.tar.gz -C ~/.local`.
+
+    Requires a Vulkan driver (`mesa-vulkan-drivers` works via `lavapipe` without a GPU). Tray icons on GNOME require the AppIndicator extension.
+  </TabItem>
+  <TabItem label="Windows (beta)">
+    Windows builds are **beta and unsigned** (x86_64, Windows 10+):
+
+    - **Per-user installer:** download [DBCrust-windows-x86_64-setup.exe](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64-setup.exe) (no admin rights required; adds a Start Menu entry and uninstaller).
+    - **Portable zip:** download [DBCrust-windows-x86_64.zip](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip) and extract `DBCrust.exe`.
+
+    Verify the `.sha256` file with `Get-FileHash`. If Windows Defender SmartScreen warns about an unsigned app, choose **More info** → **Run anyway**. Note that Windows 11 **Smart App Control** can block unsigned executables with no override.
+  </TabItem>
+</Tabs>
+
+See [Install the app and connect](/dbcrust/user-guide/gui/) for full setup, driver requirements and building from source.
 
 ## From source
 
@@ -135,14 +155,14 @@ dbcrust --update
 
 This finds out how DBCrust was installed and whether there is a newer release. With uv, pipx and pip it runs the update. For the script and for a source build it prints the command to run.
 
-The desktop app does not update itself. Download the new version and replace the old one.
+The desktop app does not update itself. On macOS, download the new DMG and replace the app; on Linux, install the new `.deb` or extract the new `.tar.gz` over `~/.local`; on Windows, run the new `setup.exe` or replace `DBCrust.exe`.
 
 If you installed the broker as a service, update it too: run `sudo dbcrust broker install-service` again. It keeps your aliases and their passwords.
 
 ## Uninstall
 
 1. If you installed the broker as a service, [remove it first](/dbcrust/user-guide/agent-connections/#uninstall).
-2. Remove the program: delete `dbcrust`, `dbc` and `dbcrust-agent` from the install directory, or run `uv tool uninstall dbcrust`, `pipx uninstall dbcrust`, `pip uninstall dbcrust` or `cargo uninstall dbcrust`.
+2. Remove the program: delete `dbcrust`, `dbc` and `dbcrust-agent` from the install directory, or run `uv tool uninstall dbcrust`, `pipx uninstall dbcrust`, `pip uninstall dbcrust` or `cargo uninstall dbcrust`. For the desktop app: drag `DBCrust.app` to Trash on macOS, run `sudo apt remove dbcrust-gui` (or remove the extracted files under `~/.local`) on Linux, or use **Settings → Apps → Installed apps → DBCrust → Uninstall** on Windows.
 3. To remove your settings, saved sessions and queries too, delete `~/.config/dbcrust`.
 
 :::caution

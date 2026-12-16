@@ -86,7 +86,7 @@ mise run gui:screenshots    # render the images of the documentation again
 - On Linux, the build needs `libxkbcommon-dev` and `libwayland-dev`, and a window needs `libxkbcommon-x11-0` and a Vulkan driver. Without a graphics card, install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
 - When a dependency of the root workspace or of a crate in `crates/` changes, refresh the app's lockfile too: `mise exec -- cargo update --workspace --manifest-path gui/Cargo.toml`. CI builds with `--locked` and fails when it is stale.
 - `gui/Cargo.toml` repeats the package data, lints, profiles and dependencies it shares with the root. A test checks that they match.
-- The signed macOS release is described in [gui/bundle/macos/README.md](gui/bundle/macos/README.md).
+- Release packaging is described in [gui/bundle/macos/README.md](gui/bundle/macos/README.md) (signed macOS DMG), [gui/bundle/linux/README.md](gui/bundle/linux/README.md) (Linux `.tar.gz` and `.deb`), and [gui/bundle/windows/README.md](gui/bundle/windows/README.md) (Windows `.zip` and Inno Setup installer).
 
 ## Add a connector
 
@@ -154,7 +154,7 @@ bash .claude/skills/dbcrust-release/scripts/release.sh                      # ne
 bash .claude/skills/dbcrust-release/scripts/release.sh --increment major
 ```
 
-The script runs the checks, updates the versions and `CHANGELOG.md`, signs the commit and the tag, pushes them and waits. The tag starts `release.yml` (programs, GitHub release, and PyPI for a stable tag) and the macOS app workflow. No workflow changes the version: a tag pushed by a workflow does not start other workflows.
+The script runs the checks, updates the versions and `CHANGELOG.md`, signs the commit and the tag, pushes them and waits. The tag starts `release.yml` (programs, GitHub release, and PyPI for a stable tag), `macos-app.yml`, and `desktop-app.yml` (Linux and Windows beta packages). No workflow changes the version: a tag pushed by a workflow does not start other workflows.
 
 If a release fails, run its failed jobs again. If you must start **Release** by hand, choose the tag as the ref and write the same tag in the `tag` field.
 

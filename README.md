@@ -25,7 +25,10 @@ curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
 irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
 ```
 
-**Desktop app, macOS 13 or later:** [download the signed DMG](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg) (Apple Silicon and Intel). On Linux and Windows, [build it from source](https://clement-tourriere.github.io/dbcrust/user-guide/gui/#build-from-source) for now.
+**Desktop app:**
+- **macOS 13+:** [download the signed DMG](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg) (Apple Silicon and Intel).
+- **Linux (beta, unsigned):** [`.deb`](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-amd64.deb) ([arm64](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-arm64.deb)) or [`.tar.gz`](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-x86_64.tar.gz) ([aarch64](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-aarch64.tar.gz)) — see [Linux install notes](https://clement-tourriere.github.io/dbcrust/user-guide/gui/#install-on-linux-beta) for checksums, Vulkan drivers and GNOME tray setup.
+- **Windows (beta, unsigned):** [per-user installer](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64-setup.exe) or [portable zip](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip) — see [Windows install notes](https://clement-tourriere.github.io/dbcrust/user-guide/gui/#install-on-windows-beta) for SmartScreen, Smart App Control and checksums.
 
 With Python, `uv tool install dbcrust` installs the command line too, without the agent client described below.
 
