@@ -70,7 +70,9 @@ MACOS_GUI_EXACT = frozenset(
 GUI_DOC_PATHS = frozenset(
     {
         "gui/ARCHITECTURE.md",
+        "gui/bundle/linux/README.md",
         "gui/bundle/macos/README.md",
+        "gui/bundle/windows/README.md",
     }
 )
 
@@ -106,6 +108,7 @@ GUARD_ONLY_EXACT = frozenset(
         ".github/scripts/check_docs_drift.py",
         ".github/scripts/test_check_docs_drift.py",
         ".github/workflows/build-binaries.yml",
+        ".github/workflows/desktop-app.yml",
         ".github/workflows/docs.yml",
         ".github/workflows/duckdb.yml",
         ".github/workflows/macos-app.yml",
