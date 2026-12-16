@@ -4,9 +4,9 @@ title: "Django Integration"
 
 # Django Integration
 
-DBCrust provides seamless integration with Django applications through automatic database configuration discovery and enhanced cursor-based operations. This eliminates the need for manual connection URLs and provides a Django-native database interface.
+`dbcrust.django` connects to a database from your Django `DATABASES` setting, without a connection URL, and gives you the same cursor API as `dbcrust.connect()`.
 
-## 🚀 Quick Start
+## Quick start
 
 ### Automatic Django Database Connection
 
@@ -29,7 +29,7 @@ with connect() as connection:
 
 ### Multi-Database Support
 
-Work with multiple Django databases seamlessly:
+Work with several Django databases:
 
 ```python
 from dbcrust.django import connect
@@ -49,7 +49,7 @@ for alias, connection in connections.items():
     print(f"{alias}: {server_info.database_type} {server_info.version}")
 ```
 
-## 🏗️ API Reference
+## API reference
 
 ### Connection Functions
 
@@ -61,7 +61,7 @@ Connect to a Django database using automatic configuration discovery.
 - `database` (str, optional): Database alias from `DATABASES` setting (default: 'default')
 - `alias` (str, optional): Alternative parameter name for database
 - `timeout` (float, optional): Seconds a query may run before it is stopped
-- `auto_commit` (bool, optional): Leave unset. `False` is refused (`DbcrustArgumentError`): there is no transaction mode
+- `auto_commit` (bool, optional): Leave unset. `False` is refused: `DjangoConnectionError`, caused by `DbcrustArgumentError` (there is no transaction mode)
 - `cache_connections` (bool): Cache connections per thread (default: True)
 
 **Returns:** `Connection` object with enhanced cursor API
@@ -155,7 +155,7 @@ Both run the agent in read-only mode (writes, DDL, and known side-effecting stat
 
 When an `EXPLAIN (ANALYZE, FORMAT JSON)` plan contains a slow `Sort` node (over 50 ms), the analyzer reads the plan's `Sort Key` and suggests an index only when the sort is on **plain columns** (`created_at DESC`, `o.id`): the suggestion lists those columns, in order, as `models.Index(fields=[...])` using the *column* names (for a ForeignKey column such as `author_id`, use the field name `author`). When any key is an expression (`lower(name)`, `a + b`, a cast) the advice says so and names no columns — a plain column index would not remove that sort — and when the plan carries no `Sort Key` at all, the advice points at the `ORDER BY` without inventing columns.
 
-## 📊 Real-World Examples
+## Examples
 
 ### Data Analysis with Django Models
 
@@ -235,7 +235,7 @@ def generate_user_analytics_report():
             top_customers = cursor.fetchall()
             for i, row in enumerate(top_customers, 1):
                 username, orders, spent, last_order = row
-                print(f"  {i}. {username}: {orders} orders, ${spent:.2f} spent (last: {last_order})")
+                print(f"  {i}. {username}: {orders} orders, ${float(spent):.2f} spent (last: {last_order})")
 
     return {"summary": summary, "top_customers": top_customers}
 ```
@@ -326,7 +326,7 @@ class Command(BaseCommand):
         self.stdout.write(f"  Tables: {table_count}")
 ```
 
-## 🔧 Configuration
+## Configuration
 
 ### Django Settings Integration
 
@@ -383,7 +383,7 @@ from dbcrust.django import clear_connection_cache
 clear_connection_cache()
 ```
 
-## 🚨 Error Handling
+## Error handling
 
 The Django helper provides specific error types for better error handling:
 
@@ -413,18 +413,18 @@ def safe_database_operation():
     return None
 ```
 
-## 🧪 Testing
+## Testing
 
 ### Test Database Support
 
-The Django helper works seamlessly with Django's test databases:
+DBCrust opens its own connection, so it sees committed rows only. A plain `TestCase` keeps its data in an uncommitted transaction, so use `TransactionTestCase`:
 
 ```python
 # tests.py
-from django.test import TestCase
+from django.test import TransactionTestCase
 from dbcrust.django import connect
 
-class DatabaseIntegrationTestCase(TestCase):
+class DatabaseIntegrationTestCase(TransactionTestCase):
     def test_user_analytics(self):
         """Test analytics queries on test database."""
 
@@ -440,10 +440,10 @@ class DatabaseIntegrationTestCase(TestCase):
                 """)
 
                 user_count = cursor.fetchone()[0]
-                self.assertEqual(user_count, 1)
+                self.assertEqual(user_count, "1")
 ```
 
-## 🔍 Debugging
+## Debugging
 
 ### Connection Information
 
@@ -464,7 +464,7 @@ for alias, db_info in databases.items():
     print(f"{alias}: {db_info['engine_type']} ({'supported' if db_info['supported'] else 'not supported'})")
 ```
 
-## 📚 See Also
+## See also
 
 - **[Python API Overview](/dbcrust/python-api/overview/)** - General Python API patterns
 - **[Django ORM analyzer](/dbcrust/django-analyzer/)** - Find N+1 queries and other ORM problems

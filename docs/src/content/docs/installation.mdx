@@ -16,10 +16,10 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
     ```bash
     # Specific version
-    DBCRUST_VERSION=v1.0.0 curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
+    curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | DBCRUST_VERSION=v1.0.0 sh
 
     # Custom directory
-    DBCRUST_INSTALL_DIR=/usr/local/bin curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
+    curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | DBCRUST_INSTALL_DIR=/usr/local/bin sh
     ```
   </TabItem>
   <TabItem label="Windows">

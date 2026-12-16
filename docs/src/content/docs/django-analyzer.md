@@ -183,7 +183,9 @@ for author in Author.objects.prefetch_related('books'):
 With a `dbcrust_url`, the slowest queries are run through EXPLAIN:
 
 ```python
-with analyzer.analyze(dbcrust_url="postgres://localhost/mydb") as analysis:
+from dbcrust.django import analyze
+
+with analyze(dbcrust_url="postgres://localhost/mydb") as analysis:
     list(Book.objects.select_related('author').order_by('-published_date')[:50])
 
 results = analysis.get_results()

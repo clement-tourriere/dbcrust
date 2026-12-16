@@ -25,9 +25,9 @@ for row in rows:
 
 A row gives its values by position (`row[0]`), by name (`row.get("name")`), or all at once (`row.values()`, `row.columns()`). Values are strings, or `None` for a SQL NULL. A name the row does not have raises `KeyError`; `row.get("name", None)` returns a default instead.
 
-The values are the same whole, undecorated texts that `-o json` prints (see [Stability](/dbcrust/reference/stability/#values)). The Python API returns every row: the automatic `LIMIT` of the command line does not apply, and nothing is printed when you connect.
+The values are the same whole, undecorated texts that `-o json` prints (see [Stability](/dbcrust/reference/stability/#values)). The Python API applies no automatic `LIMIT` (that belongs to the command line), so you get every row the engine returns, up to the engine's own ceiling (see [Stability](/dbcrust/reference/stability/#results-limits-and-errors)). Nothing is printed when you connect.
 
-`quick_script(url, sql)` runs several statements separated by `;` and returns the number of affected rows.
+`quick_script(url, sql)` runs several statements separated by `;` and returns the total number of rows the statements returned (0 for `INSERT`, `UPDATE` and DDL).
 
 ## Keep a connection open
 
@@ -53,6 +53,14 @@ Know the limits:
 
 - **No parameter binding.** `execute()` takes the SQL text only. Never build it from input you do not trust.
 - **No transaction mode.** `connect(auto_commit=False)` raises `DbcrustArgumentError`, `commit()` does nothing and `rollback()` raises `DbcrustNotSupportedError`. A connection is one session, so you can still send `BEGIN` and then `COMMIT` or `ROLLBACK` as statements on SQLite, MySQL, PostgreSQL, Redshift and SQL Server.
+
+## Also there
+
+These exist but are not promised for 1.x (see [Not covered](/dbcrust/reference/stability/#not-covered)):
+
+- `connect(host=…, port=…, user=…, password=…, database=…)` builds a URL from parts. Port 3306 gives MySQL and any other port PostgreSQL, and a `database` ending in `.db` gives SQLite; use a URL for anything else.
+- `connection.execute_immediate(sql)` runs one statement without a cursor and returns the result set.
+- `get_server_info()` also has `version_major`, `version_minor`, `supports_transactions` and `supports_roles`.
 
 ## Credentials are never handed back
 

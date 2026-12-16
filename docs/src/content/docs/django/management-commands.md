@@ -5,27 +5,6 @@ description: The three manage.py commands DBCrust adds to a Django project.
 
 # Django Management Commands
 
-DBCrust provides seamless integration with Django's management command system, allowing you to access your Django databases using DBCrust's advanced features directly through familiar Django workflows. This guide covers all Django-specific commands and integration patterns.
-
-## 🚀 Quick Start
-
-### Basic Django Integration
-
-Connect to your Django databases using the same settings Django uses:
-
-```bash
-# Connect to default database
-cd your_django_project/
-python manage.py dbcrust
-
-# Connect to specific database from DATABASES setting
-python manage.py dbcrust --database analytics
-python manage.py dbcrust --database users
-python manage.py dbcrust --database cache
-```
-
-**That's it!** DBCrust automatically reads your Django database configuration and connects with the same credentials Django uses.
-
 ## Available commands
 
 DBCrust adds three commands. Add `dbcrust.django` to `INSTALLED_APPS` to get them.

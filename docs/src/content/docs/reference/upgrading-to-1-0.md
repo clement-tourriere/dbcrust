@@ -13,6 +13,7 @@ Your config, saved sessions, saved queries and saved passwords are read as they 
 
 | If you… | Read |
 |---|---|
+| run statements that take longer than 30 seconds, from the command line or Python | [The default limit is 30 seconds](#the-default-limit-is-30-seconds-and-it-now-applies-everywhere) |
 | read `-o json`, `-o jsonl`, `-o csv` or Python rows | [Results](#results-in-json-jsonl-csv-and-python) |
 | check exit codes, or run several `-c` or `-f` in one call | [Exit codes and runs](#exit-codes-and-runs) |
 | use the Python package | [Python](#python) |
@@ -62,7 +63,7 @@ dbcrust mysql://root@127.0.0.1:33306/test -o json -c "select v from t"
 - A pgvector value is `[1,2,3]`. GeoJSON is the GeoJSON the server sent.
 - The Elasticsearch "(0 rows)" and "array fields excluded" message rows are not data any more.
 
-Tables, the expanded display and the desktop app look as before.
+Tables, the expanded display and the desktop app look as before, except MongoDB dates (RFC 3339 everywhere) and statements without a result (no placeholder table).
 
 ### MongoDB
 
@@ -90,7 +91,7 @@ dbcrust sqlite:///app.db -o json -c "select id from users where 1=0"
 1.0     {"columns":["id"],"rows":[],"row_count":0,"truncated":false}
 ```
 
-0.x printed nothing for an empty result on SQLite, MySQL and PostgreSQL, because it only learned the column names from a row. `-o csv` now prints the header line, `-o jsonl` still prints nothing. A statement with no result set (DDL, `INSERT`) prints nothing in every format, ClickHouse included.
+0.x printed nothing for an empty result on SQLite, MySQL and PostgreSQL, because it only learned the column names from a row. `-o csv` now prints the header line, `-o jsonl` still prints nothing. A statement with no result set (DDL, `INSERT`, a `WITH … INSERT`, DDL on files) prints nothing in every format, ClickHouse included. `columns` is `[]` when the engine cannot know them: a MongoDB `find` or `SELECT *` that matches nothing.
 
 ### `truncated` means rows were cut
 
@@ -107,16 +108,23 @@ dbcrust sqlite:///app.db -o json --max-rows 100 -c "select n from big"      # 25
 
 With `-o jsonl` the last line is then `{"_truncated":true,"_row_count":100}`. A `LIMIT` you wrote is never truncation, and a result with exactly `--max-rows` rows and nothing behind them is `false`. If you used `row_count == max_rows` as "maybe more", read `truncated` instead.
 
-The limit now reaches MongoDB (`find`, `aggregate`, a bare collection name) and Elasticsearch (which follows its cursor, so `--max-rows 5000` returns 5000 rows). `--max-rows` larger than 9223372036854775807 means no limit.
+The limit now reaches MongoDB (`find`, `aggregate`, a bare collection name) and Elasticsearch (which follows its cursor, so `--max-rows 5000` returns 5000 rows). `--max-rows 0`, or larger than 9223372036854775807, means no limit: every row the engine returns is printed, and `row_count` is the number of rows printed.
+
+Some engines have a ceiling of their own that `--max-rows 0` does not lift, and a result cut there has `truncated` set: SQL over files stops at 10,000 rows and cuts a cell at 2,048 characters (`datafusion_max_result_rows`, `datafusion_max_cell_chars`), SQL Server and DuckDB at 100,000 rows, Redis and InfluxDB at 10,000, S3, DynamoDB and CloudWatch Logs at 1,000 (`max_rows`). `-o csv` has no `truncated` field and prints a warning on standard error when rows were left out.
 
 ### Other output changes
 
 - `\er` and `\config show|get` print rows under `-o json|jsonl|csv`.
-- Under `-o json|jsonl`, status sentences (`\x`, `\s`, `\h`, "No saved sessions") go to standard error, and a listing with nothing in it is an empty result. Standard output holds JSON only.
+- Under `-o json|jsonl`, status sentences (`\x`, `\h`, "No saved sessions") go to standard error, and an empty database listing (`\dt`, `\l`) is an empty result. `\s`, `\n` and `\r` are text for people: under `json` and `jsonl` they go to standard error too. `\ddl` prints SQL text, and `\d table` is JSON only under `json` and `jsonl`. Standard output holds results only.
+- A connection error under `json` or `jsonl` is one JSON line on standard error. A command line that does not parse (unknown flag, bad value) is the exception: plain text, exit 2.
 - Logs go to standard error in every mode, and the slow-statement warning of the SQL driver (which printed your SQL) is off unless you ask for debug logs.
 - A value a driver cannot decode is an error that names the column. SQLite and MySQL used to print `[... conversion not implemented]` in the cell, PostgreSQL `?error?`. Select it as text (`CAST(col AS TEXT)`) to see it.
 
 ## Exit codes and runs
+
+### The default limit is 30 seconds, and it now applies everywhere
+
+`query_timeout_seconds = 30` was already in your config, but 0.x did not enforce it on SQLite, MySQL, MongoDB, ClickHouse, Elasticsearch, files, or in Python. A statement that ran for a minute now fails after 30 seconds without any flag. This is the change most likely to hit a script. For long jobs pass `--timeout 0` (Python: `connect(timeout=0)`), raise `query_timeout_seconds`, or run `dbcrust config set query_timeout_seconds 0`.
 
 ### Exit 124 for a timeout
 
@@ -124,7 +132,7 @@ A statement that runs past `--timeout` (or `query_timeout_seconds`) fails with t
 
 - SQLite is interrupted in the middle of a statement, a CPU-bound one included. With 0.40.0 a runaway query under `--timeout 1` simply kept running.
 - PostgreSQL, Redshift, ClickHouse, MongoDB (`maxTimeMS`) and MySQL `SELECT`s are stopped by the server.
-- For other MySQL statements and for Elasticsearch, DBCrust gives up at the limit and the server may keep going. See [known limits](#known-limits).
+- For other MySQL statements DBCrust stops waiting at the limit and sends `KILL QUERY`; Elasticsearch may keep running. A write may still commit. See [known limits](#known-limits).
 
 ```bash
 dbcrust sqlite:///app.db --timeout 1 -o json -c "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c"
@@ -153,11 +161,11 @@ If you relied on "run the rest anyway", call `dbcrust` once per statement.
 
 ### Failing backslash commands
 
-Under `-o json|jsonl` a backslash command that fails writes `{"error":{"code":"command_error",…}}` on standard error and exits 1. A command that belongs to another engine (`\collections` on SQLite) is an error, not a one-row result. A saved query or `\find` that hits `--timeout` or `--read-only` keeps exit 124 or 4. `\ddl` of a table that does not exist is an error. SQL or `-c` without a connection is `usage_error`, exit 2.
+In every format, a backslash command that fails exits 1 (`\collections` on SQLite was exit 0 before, in table mode too). Under `-o json|jsonl` it writes `{"error":{"code":"command_error",…}}` on standard error and exits 1. A command that belongs to another engine (`\collections` on SQLite) is an error, not a one-row result. A saved query or `\find` that hits `--timeout` or `--read-only` keeps exit 124 or 4. `\ddl` of a table that does not exist is an error. SQL or `-c` without a connection is `usage_error`, exit 2.
 
 ## One connection per run
 
-A session is now one connection, so transactions work.
+On SQLite and MySQL a session is now one connection, so transactions work.
 
 ```bash
 dbcrust sqlite:///app.db -o json -c "create table if not exists tx(a)" -c "BEGIN" -c "insert into tx values (1)" -c "ROLLBACK" -c "select count(*) as n from tx"
@@ -171,6 +179,7 @@ dbcrust sqlite:///app.db -o json -c "create table if not exists tx(a)" -c "BEGIN
 - **SQLite**: one connection for statements and metadata. Statements no longer rotate between pooled connections.
 - **MySQL**: one held connection (`BEGIN` used to fail with error 1295; temporary tables and session variables were lost). `USE db` is remembered across a reconnect. Connecting and reconnecting give up after 10 seconds (exit 3).
 - **PostgreSQL, Redshift, SQL Server**: unchanged, already one connection.
+- **ClickHouse and the other HTTP engines** keep no session between statements: a temporary table or a `SET` is gone for the next statement.
 
 If the connection is lost while a transaction is open, the next statement is refused instead of running in autocommit, and `COMMIT` on a lost connection is an error. That includes `SET autocommit=0` on MySQL and the other ways MySQL spells a transaction (`# comment` before `BEGIN`, `COMMIT AND CHAIN`, `/*!50000 START TRANSACTION */`). In 0.x a `DELETE` typed after the server dropped the connection could be committed on a new one.
 
@@ -181,9 +190,9 @@ If the connection is lost while a transaction is open, the next statement is ref
 
 | Before | Now |
 |---|---|
-| Every query got the CLI's automatic `LIMIT 100` | No automatic limit: you get every row |
+| Every query got the CLI's automatic `LIMIT 100` | No automatic limit: you get every row the engine returns, up to its own ceiling (see [truncated](#truncated-means-rows-were-cut)) |
 | `connect()` printed `Server:` and `Version:` | Prints nothing |
-| `connect(timeout=…)` and `query_timeout_seconds` were ignored | A statement past the timeout raises `DbcrustTimeoutError`. Without `timeout=`, `query_timeout_seconds` applies; `timeout=0` turns it off. A negative or NaN timeout is a `DbcrustArgumentError` |
+| `connect(timeout=…)` and `query_timeout_seconds` were ignored | A statement past the timeout raises `DbcrustTimeoutError`. Without `timeout=`, `query_timeout_seconds` applies (30 seconds by default); `timeout=0` turns it off. A negative or NaN timeout is a `DbcrustArgumentError` |
 | `connect(auto_commit=False)` was accepted and did nothing | Raises `DbcrustArgumentError` (also `connection.auto_commit = False`) |
 | `rollback()` raised `NotImplementedError` | Raises `DbcrustNotSupportedError`, which is a `DbcrustCommandError` and still a `NotImplementedError`. `BEGIN` … `ROLLBACK` as statements work |
 | `row.get("typo")` returned `None` | Raises `KeyError`. Use `row.get("typo", None)` for a default |
@@ -198,10 +207,11 @@ If the connection is lost while a transaction is open, the next statement is ref
 
 ### MongoDB
 
-- **Only commands run.** `db.<c>.find(filter, projection)` with `.sort()`, `.skip()` and `.limit()`, `db.<c>.aggregate([...])`, `db.stats()`, a collection name, and a `SELECT` that translates. Anything else is an error, where 0.x returned a successful one-cell table that said "Error". A bare name must be an existing collection. `db.<c>.find(...)` takes strict JSON; `limit(0)` is refused.
+- **Only commands run.** `db.<c>.find(filter, projection)` with `.sort()`, `.skip()` and `.limit()`, `db.<c>.aggregate([...])`, `db.stats()`, a collection name, `CREATE`/`DROP COLLECTION|DATABASE [IF [NOT] EXISTS]`, and a `SELECT` that translates. Anything else is an error, where 0.x returned a successful one-cell table that said "Error". A bare name must be an existing collection. `db.<c>.find(...)` takes strict JSON; `limit(0)` is refused.
 - **A `SELECT` DBCrust cannot translate is refused** (`JOIN`, `GROUP BY`, `DISTINCT`, aliases, expressions, `= NULL`). 0.x ignored the parts it did not understand and answered anyway. Use `aggregate()` for grouping. `SELECT count(*) FROM c [WHERE …]` works.
+- **Some `SELECT`s return different rows, with no error.** A quoted `'25'` is text and no longer matches the number 25. `LIKE` matches the whole value (it matched any value containing the text): write `'%d%'` for "contains". Only the fields you select come back, `ORDER BY` is applied (both were ignored), and `LIMIT 0` returns no rows. `find` has no hidden limit of 100: `--max-rows 0` returns everything.
 - A filter with a comma is no longer cut in two, `.limit(0)` no longer means "no limit", and text containing `dbStats` no longer returns statistics.
-- `--read-only` accepts what the MongoDB parser accepts as a read, and refuses `$out` and `$merge` pipelines and `\cmi` / `\ddmi`. It used to match method-name prefixes.
+- `--read-only` accepts what the MongoDB parser accepts as a read, and refuses `$out` and `$merge` pipelines and `\cmi` / `\ddmi` (they fail with `command_error`, exit 1). It used to match method-name prefixes.
 - `\collections` and `\dmi` read the real catalog (they listed nothing before). `\cmi` and `\ddmi` create and drop single-field indexes and fail visibly. `EXPLAIN` is refused instead of printing an invented plan. `--timeout` is sent as `maxTimeMS`.
 
 ```bash
@@ -219,6 +229,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 - Backslashes in values are shown as the server wrote them (`a\b`), and an array keeps the server's escapes, so it can be read back. A tab-separated escape is decoded once.
 - `WITH TOTALS` and `extremes` sections are read correctly, and a failure that comes in the middle of a streamed result is reported with the server's message.
 - A timeout is `timeout`, exit 124, also when it comes in the middle of a streamed result.
+- Leading and trailing spaces in values and column names are kept (they were trimmed).
 
 ### MySQL
 
@@ -237,19 +248,20 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 
 ### Files
 
-- A glob reads only the files it matches: `logs/app-*.csv` no longer reads every file in `logs`. Files in one glob may differ: blank files are ignored, CSV column types are widened, Parquet columns are merged by name. See [file formats](/dbcrust/user-guide/file-formats/).
+- A glob reads only the files it matches: `logs/app-*.csv` no longer reads every file in `logs`. Files in one glob may differ: blank files are ignored, CSV column types are widened, Parquet columns are merged by name. CSV files in one glob must have the same column names in the same order; otherwise the connection fails with exit 3 (0.40.0 returned wrong rows). See [file formats](/dbcrust/user-guide/file-formats/).
 
 ## Saved queries
 
 - The number of arguments is checked: too few or too many is an error that names the usage, and nothing is sent to the database. 0.x ran `byid` with a literal `$1` when you gave none, and ignored extra arguments.
 - A parameter inside quotes is a value: in `WHERE name = '$1'` the argument is escaped for the quote around it. A bare `$1` is the text as typed. A parameter in a comment is text.
+- At the interactive prompt, a paragraph that is only saved-query calls next to a statement that writes is refused before anything is sent. `-c` and `-f` are unchanged.
 - The 52 reserved words (`select`, `vacuum`, `use`, `table`, …) are never a saved query name, as before.
 
 ## Sessions and other commands
 
 - **`\s <name>`** connects to that saved session (it only printed that the session existed). A failed switch keeps the old connection; a one-shot run stops with exit 3. Display toggles carry over, and the saved SSH tunnel travels with the session.
 - **Passwords:** a password lookup or prompt happens only when the server rejected the credentials. `connection refused` and `permission denied` no longer ask for a password.
-- **Vault:** the cache keeps the lease Vault issued instead of an invented one-hour lease. `\vcr <role>` fetches fresh credentials for one cached role (`\vcr` alone reloads the cache). After `vault login`, a new cache replaces the old one instead of locking it.
+- **Vault:** the cache keeps the lease Vault issued instead of an invented one-hour lease. Credentials cached by 0.x are listed but never reused: each role gets one new lease after the upgrade. `\vcr <role>` fetches fresh credentials for one cached role (`\vcr` alone reloads the cache). After `vault login`, a new cache replaces the old one instead of locking it.
 - **History** keeps the newest 1,000 lines per file. It kept 50.
 - **`metadata_timeout_seconds`** now does what it says for autocomplete; `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds. A slow or failing catalog is skipped for about 30 seconds and one hint names the setting.
 - **Shell completion**: `--completions powershell`. `power-shell` and `pwsh` still work.
@@ -267,7 +279,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 These are not fixed in 1.0, and fixing one later is not a break.
 
 - **MariaDB** session handling (the held connection, transaction tracking, `max_statement_time`) is written for MySQL and has not been tested against MariaDB.
-- **`SELECT SLEEP(n)` on MySQL returns `1` when the server stops it** instead of an error, so a timeout on it exits 0:
+- **Any MySQL statement that is waiting in `SLEEP()` returns `1` when the server stops it** instead of an error, so a timeout on it exits 0. That includes `insert into t select sleep(5)` with `--timeout 1`, which commits:
 
   ```bash
   dbcrust mysql://root@127.0.0.1:33306/ -o json --timeout 2 -c "SELECT SLEEP(5)"
@@ -277,17 +289,18 @@ These are not fixed in 1.0, and fixing one later is not a break.
   {"columns":["SLEEP(5)"],"rows":[["1"]],"row_count":1,"truncated":false}
   ```
 
-- **A timed-out write may still commit.** Where DBCrust can only stop waiting (MySQL statements that are not `SELECT`s, Elasticsearch), the server may finish the statement. The timeout message says so.
+- **A timed-out write may still commit.** Where DBCrust can only stop waiting (Elasticsearch) or the kill may arrive too late (MySQL statements that are not `SELECT`s), the server may finish the statement. The timeout message says so.
 - **`truncated` costs one extra row.** To know whether more rows exist, DBCrust asks for one more than the limit. A function with a side effect in a limited `SELECT`, such as `nextval()`, runs once more than the rows you see.
 - **A transaction opened inside a stored procedure, or by `XA`, is not tracked.** If the connection is lost then, the next statement is not refused. DBCrust tracks transactions that start with `BEGIN`, `START TRANSACTION` or `SET autocommit=0`.
 - **Ctrl-C in a one-shot run** gives no JSON and no exit code of its own.
-- **`--read-only` is a text check**, plus connect-level settings on SQLite and PostgreSQL. For a hard limit use a read-only database role. See [safety](/dbcrust/ai-agents/safety/).
+- **`--read-only` is a guard, not a guarantee.** It checks the statement text and sets connect-level read-only modes where the engine has them (SQLite, PostgreSQL). For a hard limit use a read-only file or database role. See [safety](/dbcrust/ai-agents/safety/).
 
 ## Checklist
 
-1. Search your scripts for code that treats `""`, `"NULL"` or `"\N"` as NULL in JSON output.
-2. Replace exit-code checks for a timeout (1) with 124.
-3. Split `-c` lists whose later statements must run after an earlier failure.
-4. In Python: drop `PostgresClient`, `transaction()` and `auto_commit=False`; catch `KeyError` from `row.get`; expect every row from a query.
-5. Read your MongoDB and ClickHouse queries once: anything DBCrust could not run exactly is now an error.
-6. Regenerate your shell completion script.
+1. Give jobs that run longer than 30 seconds `--timeout 0` (Python: `connect(timeout=0)`) or a larger `query_timeout_seconds`.
+2. Search your scripts for code that treats `""`, `"NULL"` or `"\N"` as NULL in JSON output.
+3. Replace exit-code checks for a timeout (1) with 124.
+4. Split `-c` lists whose later statements must run after an earlier failure.
+5. In Python: drop `PostgresClient`, `transaction()` and `auto_commit=False`; catch `KeyError` from `row.get`; expect every row from a query (up to the engine's ceiling).
+6. Read your MongoDB and ClickHouse queries once: anything DBCrust could not run exactly is now an error, or returns different rows (`LIKE`, quoted numbers).
+7. Regenerate your shell completion script.

@@ -41,12 +41,12 @@ A blocked statement exits with **code 4** and (under `-o json`) a `read_only_vio
 
 Where the driver supports it, read-only is also enforced below the statement guard, on **every pooled connection**:
 
-- **SQLite** — `PRAGMA query_only=ON` at connect time (the server-side backstop that catches anything the textual guard misses)
+- **SQLite** — `PRAGMA query_only=ON` at connect time, and a `PRAGMA` that could turn it off or change the file is refused by the guard. This is a second check, not a hard limit: a read-only file is the guarantee
 - **PostgreSQL** — `default_transaction_read_only=on` session option
 
 ### Honest limits
 
-The statement guard is **textual and best-effort**. A `SELECT` can still call a user-defined function with side effects, and MySQL/ClickHouse/MongoDB have no connect-level backstop here. For hard guarantees, do what DBAs have always done:
+`--read-only` is a **guard, not a guarantee**. The statement check is **textual and best-effort**. A `SELECT` can still call a user-defined function with side effects, and MySQL/ClickHouse/MongoDB have no connect-level backstop here. For hard guarantees, do what DBAs have always done:
 
 - connect with a **read-only database role**, or
 - point the agent at a **replica**.
