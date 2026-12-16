@@ -1448,6 +1448,24 @@ impl Database {
         dbcrust_core::safety::check_read_only(query, &database_type)
     }
 
+    /// EXPLAIN mode explains `SELECT`/`WITH`; any other statement used to fall
+    /// through and run, so an `UPDATE` typed in that mode changed data although
+    /// the user believed it was only being explained. A statement that cannot
+    /// be explained and is not a read is refused; reads (`SHOW`, `PRAGMA`,
+    /// engine commands) run as they are.
+    fn refuse_unexplainable_write(&self, query: &str) -> std::result::Result<(), Box<dyn StdError>> {
+        if self.explain_mode
+            && !is_query_explainable(query)
+            && self.check_read_only_query(query).is_err()
+        {
+            return Err(
+                "EXPLAIN mode is on and this statement cannot be explained, so it was not run; turn the mode off with \\e to run it"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn get_connection_info(&self) -> Option<&dbcrust_core::database::ConnectionInfo> {
         // Check override first (for Vault connections), then fall back to database client
         if let Some(ref override_info) = self.connection_info_override {
@@ -1581,6 +1599,7 @@ impl Database {
             self.check_read_only_query(query)?;
         }
 
+        self.refuse_unexplainable_write(query)?;
         if self.explain_mode && is_query_explainable(query) {
             let results = self.execute_explain_query(query).await?;
             return Ok(dbcrust_core::database::StructuredQueryResult::from_display_rows(results));
@@ -1702,6 +1721,7 @@ impl Database {
         }
 
         // Check if we should EXPLAIN this query (applies to all database types)
+        self.refuse_unexplainable_write(query)?;
         if self.explain_mode && is_query_explainable(query) {
             debug!("EXPLAIN mode is enabled, executing EXPLAIN query");
 
