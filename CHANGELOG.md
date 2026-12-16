@@ -1,3 +1,37 @@
+## v1.0.0 (2026-12-16)
+
+The first stable release. What 1.x keeps is written down in [Stability](https://clement-tourriere.github.io/dbcrust/reference/stability/).
+
+**Coming from 0.x?** Scripts and Python code may need small changes: read [Upgrade from 0.x](https://clement-tourriere.github.io/dbcrust/reference/upgrading-to-1-0/) first. Your settings, saved sessions, saved queries and passwords are read as they are.
+
+### BREAKING CHANGE
+
+- Statements stop after 30 seconds by default, in one-shot runs and in Python too. Use `--timeout 0` (Python: `timeout=0`) for no limit.
+- In JSON, JSONL and Python, SQL NULL is `null`/`None`, values are whole and without decoration, and an empty result keeps its columns.
+- A run stops at the first failure. Exit codes: 1 statement, 2 usage, 3 connection, 4 refused by read-only, 124 timeout.
+- `PostgresClient`, `dbcrust.django.transaction()` and `\encryptpass` are removed. Use `dbcrust.connect(url)` or `dbcrust.quick_query(url, sql)`, `django.db.transaction.atomic()` and the secret store.
+
+### Feat
+
+- the behaviour 1.0 keeps: exit codes, whole results, one session per run (#50)
+- **gui**: usable saved queries, a fully clickable editor and far fewer animations (#49)
+- new documentation, with a page per database (#52)
+
+### Fix
+
+- **security**: `--read-only` on SQLite and libSQL refuses every PRAGMA that writes, and Python's `connection_url` hides the password (#50)
+- **secrets**: `dbcrust secrets unlock` works on Linux (#51)
+- **postgres**: an unknown `sslmode` is an error, and `sslrootcert` is used (#51)
+- EXPLAIN mode never runs a write, and other wrong or confusing behaviours found while writing the docs (#51)
+- return the right rows on MongoDB, ClickHouse, MySQL, files and Python cursors (#48)
+- session switching, Vault leases and timeouts that work as documented (#47)
+- **install**: a Linux binary that starts on every x86_64 distribution (#45)
+
+### Known limits
+
+- MariaDB is not tested for connection loss and transactions.
+- A write that times out may still have been applied: check before you run it again.
+
 ## v0.40.0 (2026-12-15)
 
 ### Feat
