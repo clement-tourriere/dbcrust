@@ -3310,6 +3310,15 @@ impl StructuredQueryResult {
 pub struct NullMask {
     columns: usize,
     bits: Vec<u64>,
+    /// Cells the engine decorates for display (an array as `[a, b] (2)`, a
+    /// document as `JSON (2 elements): …`): their complete undecorated text,
+    /// which `-o json|jsonl|csv` and the Python API print instead. Keyed by
+    /// (data row, column); a cell not listed is its display text.
+    machine: std::collections::BTreeMap<(usize, usize), String>,
+    /// The last N display rows are messages for people (`(0 rows)`, a note
+    /// about excluded fields), not data: json, jsonl, csv and Python leave
+    /// them out.
+    trailing_notes: usize,
 }
 
 impl NullMask {
@@ -3318,7 +3327,44 @@ impl NullMask {
         Self {
             columns: 0,
             bits: Vec::new(),
+            machine: std::collections::BTreeMap::new(),
+            trailing_notes: 0,
         }
+    }
+
+    /// How many of the last display rows are messages, not data.
+    pub fn trailing_notes(&self) -> usize {
+        self.trailing_notes
+    }
+
+    /// The undecorated text of data row `row`, column `column` when the
+    /// display text of that cell is a decoration of it.
+    pub fn machine(&self, row: usize, column: usize) -> Option<&str> {
+        self.machine.get(&(row, column)).map(String::as_str)
+    }
+
+    /// Record that the cell's machine text is `text` (kept only when it
+    /// differs from what the display shows, which the caller checks).
+    pub fn set_machine(&mut self, row: usize, column: usize, text: String) {
+        self.machine.insert((row, column), text);
+    }
+
+    /// Mark data row `row`, column `column` as SQL NULL in the mask only: its
+    /// display text is left as it is (what tables and CSV show). A column
+    /// beyond the mask's width is ignored unless nothing is marked yet.
+    pub fn set_null(&mut self, row: usize, column: usize) {
+        if column >= self.columns {
+            if !self.bits.is_empty() {
+                return;
+            }
+            self.columns = column + 1;
+        }
+        self.set(row, column);
+    }
+
+    /// True when some cell has a machine text apart from its display text.
+    pub fn has_machine_cells(&self) -> bool {
+        !self.machine.is_empty()
     }
 
     /// Mask of `rows` (cells `None` are NULL); `columns` is the header width.
@@ -3328,6 +3374,8 @@ impl NullMask {
         let mut mask = Self {
             columns: width,
             bits: Vec::new(),
+            machine: std::collections::BTreeMap::new(),
+            trailing_notes: 0,
         };
         for (r, row) in rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
@@ -3381,6 +3429,34 @@ pub struct DisplayRows {
 }
 
 impl DisplayRows {
+    /// These rows with the machine text of the cells that are decorated for
+    /// display: `(data row, column, text)`.
+    pub fn with_machine_cells(
+        mut self,
+        cells: impl IntoIterator<Item = (usize, usize, String)>,
+    ) -> Self {
+        for (row, column, text) in cells {
+            self.nulls.set_machine(row, column, text);
+        }
+        self
+    }
+
+    /// These rows with the cells `(data row, column)` that are SQL NULL in the
+    /// mask while their display text stays as it is.
+    pub fn with_null_cells(mut self, cells: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        for (row, column) in cells {
+            self.nulls.set_null(row, column);
+        }
+        self
+    }
+
+    /// These rows with `count` trailing rows that are messages for people, not
+    /// data (see [`NullMask::trailing_notes`]).
+    pub fn with_trailing_notes(mut self, count: usize) -> Self {
+        self.nulls.trailing_notes = count;
+        self
+    }
+
     /// Legacy display rows: nothing is known to be NULL.
     pub fn without_nulls(rows: Vec<Vec<String>>) -> Self {
         Self {

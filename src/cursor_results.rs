@@ -25,6 +25,9 @@ impl CursorSet {
             nulls,
             empty_columns,
         } = display;
+        // trailing rows that are messages for people are not data
+        let mut rows = rows;
+        rows.truncate(rows.len().saturating_sub(nulls.trailing_notes()).max(1));
         let mut records = rows.into_iter();
         // a result with no row has no header row: its columns, when known,
         // travel on their own
@@ -36,7 +39,12 @@ impl CursorSet {
                 .map(|(r, row)| {
                     row.into_iter()
                         .enumerate()
-                        .map(|(c, cell)| (!nulls.is_null(r, c)).then_some(cell))
+                        .map(|(c, cell)| {
+                            // NULL stays None; a decorated cell is its complete
+                            // undecorated text
+                            (!nulls.is_null(r, c))
+                                .then(|| nulls.machine(r, c).map_or(cell, str::to_string))
+                        })
                         .collect()
                 })
                 .collect(),
@@ -187,6 +195,41 @@ mod tests {
             CursorSet::from_display(DisplayRows::without_nulls(input)),
             expected
         );
+    }
+
+    /// A decorated cell is its complete undecorated text, a missing field is
+    /// None, a message row at the end is not data, and a result with no row
+    /// has its columns.
+    #[test]
+    fn from_display_uses_the_machine_text_and_drops_messages() {
+        let rows = DisplayRows::without_nulls(display(&[
+            &["id", "tags", "gone"],
+            &["1", "[a, b] (2)", ""],
+            &["(0 rows)", "", ""],
+        ]))
+        .with_machine_cells([(0, 1, r#"["a","b"]"#.to_string())])
+        .with_null_cells([(0, 2)])
+        .with_trailing_notes(1);
+        let set = CursorSet::from_display(rows);
+        assert_eq!(set.columns, ["id", "tags", "gone"]);
+        assert_eq!(
+            set.rows,
+            vec![vec![
+                Some("1".to_string()),
+                Some(r#"["a","b"]"#.to_string()),
+                None
+            ]]
+        );
+
+        let empty = CursorSet::from_display(DisplayRows {
+            empty_columns: vec!["a".to_string(), "b".to_string()],
+            ..DisplayRows::default()
+        });
+        assert_eq!(empty, set_of(&["a", "b"]));
+    }
+
+    fn set_of(columns: &[&str]) -> CursorSet {
+        set(columns, &[])
     }
 
     #[test]

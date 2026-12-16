@@ -924,21 +924,32 @@ impl ClickHouseClient {
     /// [`Self::display_rows`] with the mask of NULL cells.
     fn display(&self, result: StructuredQueryResult) -> DisplayRows {
         let StructuredQueryResult { columns, rows } = result;
+        // the value as the server sent it, for the cells decorated for display
+        let mut machine_cells = Vec::new();
         let rows = rows
             .into_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(row_index, row)| {
                 row.into_iter()
                     .enumerate()
                     .map(|(index, cell)| {
                         cell.map(|value| match columns.get(index) {
-                            Some(column) => self.format_value_with_complex_display(&value, column),
+                            Some(column) => {
+                                let shown = self.format_value_with_complex_display(&value, column);
+                                if shown != value {
+                                    machine_cells.push((row_index, index, value));
+                                }
+                                shown
+                            }
                             None => value,
                         })
                     })
                     .collect()
             })
             .collect();
-        StructuredQueryResult { columns, rows }.into_display(CLICKHOUSE_NULL_DISPLAY)
+        StructuredQueryResult { columns, rows }
+            .into_display(CLICKHOUSE_NULL_DISPLAY)
+            .with_machine_cells(machine_cells)
     }
 
     /// Execute a raw query and return structured results (per-cell NULLs).
@@ -1887,6 +1898,27 @@ mod tests {
             result.columns.is_empty() && result.rows.is_empty(),
             "{result:?}"
         );
+    }
+
+    /// An array that the display decorates keeps the text the server sent for
+    /// json/csv/Python; a plain value has none.
+    #[tokio::test]
+    async fn decorated_cells_keep_the_servers_text() {
+        let (port, _) = fake_clickhouse(|_| (200, vec![], String::new())).await;
+        let client = client_on(port);
+        let structured = StructuredQueryResult {
+            columns: vec!["id".to_string(), "tags".to_string(), "name".to_string()],
+            rows: vec![vec![
+                Some("1".to_string()),
+                Some("[1,2,3]".to_string()),
+                Some("a".to_string()),
+            ]],
+        };
+        let display = client.display(structured);
+        assert_ne!(display.rows[1][1], "[1,2,3]", "tables show the decoration");
+        assert_eq!(display.nulls.machine(0, 1), Some("[1,2,3]"));
+        assert_eq!(display.nulls.machine(0, 0), None);
+        assert_eq!(display.nulls.machine(0, 2), None);
     }
 
     #[test]

@@ -673,6 +673,50 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
     }
 }
 
+/// The undecorated text of a cell whose `display` text is a decoration of it,
+/// read from the value itself (never from the display text): `json`/`jsonb`
+/// as compact JSON, `vector`/`halfvec` as a JSON array of numbers, `sparsevec`
+/// as pgvector's own text (`{1:0.5,3:2}/5`), PostGIS output as the GeoJSON (or
+/// the hex WKB) the server sent. `None` when the display text is the value.
+fn postgresql_machine_value(row: &PgRow, column_index: usize, display: &str) -> Option<String> {
+    use sqlx::TypeInfo;
+
+    let type_name = row.column(column_index).type_info().name().to_uppercase();
+    let machine = match type_name.as_str() {
+        "JSON" | "JSONB" => row
+            .try_get::<serde_json::Value, _>(column_index)
+            .ok()?
+            .to_string(),
+        "VECTOR" => {
+            let vector = row.try_get::<pgvector::Vector, _>(column_index).ok()?;
+            serde_json::to_string(vector.as_slice()).ok()?
+        }
+        "HALFVEC" => {
+            let vector = row.try_get::<pgvector::HalfVector, _>(column_index).ok()?;
+            let values: Vec<f32> = vector.as_slice().iter().map(|x| x.to_f32()).collect();
+            serde_json::to_string(&values).ok()?
+        }
+        "SPARSEVEC" => {
+            let vector = row
+                .try_get::<pgvector::SparseVector, _>(column_index)
+                .ok()?;
+            let pairs: Vec<String> = vector
+                .indices()
+                .iter()
+                .zip(vector.values())
+                // pgvector's text form counts from 1
+                .map(|(index, value)| format!("{}:{}", index + 1, value))
+                .collect();
+            format!("{{{}}}/{}", pairs.join(","), vector.dimensions())
+        }
+        "GEOMETRY" | "GEOGRAPHY" | "BOX2D" | "BOX3D" => {
+            row.try_get::<String, _>(column_index).ok()?
+        }
+        _ => return None,
+    };
+    (machine != display).then_some(machine)
+}
+
 /// Format PostgreSQL complex values using appropriate display adapters
 fn format_complex_postgresql_value(
     value: &str,
@@ -1277,6 +1321,16 @@ impl PostgreSQLClient {
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(self.execute_query_cells(sql).await?.0)
+    }
+
+    /// The rows, and the cells (data row, column, text) whose display text is
+    /// a decoration of a value (JSON, vectors, GeoJSON): the text is that
+    /// value undecorated and complete.
+    async fn execute_query_cells(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, Vec<(usize, usize, String)>), DatabaseError> {
         debug!("[PostgreSQLClient::execute_query] Executing query");
 
         // Pinned session connection (transactions/SET/temp tables persist
@@ -1286,10 +1340,11 @@ impl PostgreSQLClient {
         if rows.is_empty() {
             // No row: the columns of a SELECT still exist, a statement without
             // a result set (DDL, INSERT) has none
-            return Ok(StructuredQueryResult {
+            let empty = StructuredQueryResult {
                 columns: self.described_columns(sql).await,
                 rows: Vec::new(),
-            });
+            };
+            return Ok((empty, Vec::new()));
         }
 
         // Get column names from the first row
@@ -1302,7 +1357,8 @@ impl PostgreSQLClient {
         // NULL-ness is decided from the raw value, never from the formatted
         // string (JSON/GeoJSON adapters and friends only see non-NULL cells)
         let mut structured_rows = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut machine_cells = Vec::new();
+        for (row_index, row) in rows.into_iter().enumerate() {
             let mut structured_row = Vec::with_capacity(row.len());
             for i in 0..row.len() {
                 if postgresql_value_is_null(&row, i) {
@@ -1318,6 +1374,9 @@ impl PostgreSQLClient {
                         &e.to_string(),
                     ))
                 })?;
+                if let Some(machine) = postgresql_machine_value(&row, i, &value) {
+                    machine_cells.push((row_index, i, machine));
+                }
                 structured_row.push(Some(value));
             }
             structured_rows.push(structured_row);
@@ -1327,10 +1386,13 @@ impl PostgreSQLClient {
             "[PostgreSQLClient::execute_query] Query completed with {} rows",
             structured_rows.len()
         );
-        Ok(StructuredQueryResult {
-            columns,
-            rows: structured_rows,
-        })
+        Ok((
+            StructuredQueryResult {
+                columns,
+                rows: structured_rows,
+            },
+            machine_cells,
+        ))
     }
 }
 
@@ -1342,10 +1404,10 @@ impl DatabaseClient for PostgreSQLClient {
     }
 
     async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
-        Ok(self
-            .execute_query_structured_impl(sql)
-            .await?
-            .into_sql_display_keeping_columns(self.null_display()))
+        let (result, machine_cells) = self.execute_query_cells(sql).await?;
+        Ok(result
+            .into_sql_display_keeping_columns(self.null_display())
+            .with_machine_cells(machine_cells))
     }
 
     async fn execute_query_structured(

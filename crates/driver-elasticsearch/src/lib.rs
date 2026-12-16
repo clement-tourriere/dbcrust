@@ -2,8 +2,8 @@
 use async_trait::async_trait;
 use dbcrust_core::complex_display::{ComplexDisplayConfig, ComplexDisplayMode, truncate_str_bytes};
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseTypeExt, MetadataProvider, ServerInfo,
-    StructuredQueryResult, elasticsearch_index_needs_quoting,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseTypeExt, DisplayRows, MetadataProvider,
+    ServerInfo, StructuredQueryResult, elasticsearch_index_needs_quoting,
 };
 use dbcrust_core::model::{ColumnInfo, TableDetails};
 use dbcrust_core::password_sanitizer::{redact_error, redact_url};
@@ -1020,7 +1020,11 @@ impl ElasticsearchClient {
     }
 
     /// Execute SQL query via Elasticsearch SQL API
-    async fn execute_sql_query(&self, sql: &str) -> Result<StructuredQueryResult, DatabaseError> {
+    async fn execute_sql_query(
+        &self,
+        sql: &str,
+        notes: &mut CellNotes,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
         debug!(
             "[ElasticsearchClient::execute_sql_query] Executing SQL: {}",
             sql
@@ -1144,11 +1148,18 @@ impl ElasticsearchClient {
                 for row in rows_array {
                     if let Some(row_array) = row.as_array() {
                         let mut row_cells = Vec::new();
-                        for cell in row_array {
-                            row_cells.push(Self::elasticsearch_value_to_cell(
+                        for (column, cell) in row_array.iter().enumerate() {
+                            let display = Self::elasticsearch_value_to_cell(
                                 cell,
                                 &self.complex_display_config,
-                            ));
+                            );
+                            // an array or an object is shown pretty-printed,
+                            // truncated or summarised: json/csv/Python get it
+                            // whole, as compact JSON
+                            if let Some(compact) = machine_json(cell, display.as_deref()) {
+                                notes.machine.push((rows.len(), column, compact));
+                            }
+                            row_cells.push(display);
                         }
                         rows.push(row_cells);
                     }
@@ -1179,6 +1190,7 @@ impl ElasticsearchClient {
                     empty_message_row.push(Some(String::new()));
                 }
                 rows.push(empty_message_row);
+                notes.trailing += 1;
             }
         }
 
@@ -1209,6 +1221,7 @@ impl ElasticsearchClient {
                     info_row.push(Some(String::new()));
                 }
                 rows.push(info_row);
+                notes.trailing += 1;
             }
         }
 
@@ -1266,6 +1279,34 @@ impl ElasticsearchClient {
         }
     }
 
+    /// Run one statement. `notes` collects what json/jsonl/csv and Python
+    /// need beyond the display text of the cells.
+    async fn run_query(
+        &self,
+        query: &str,
+        notes: &mut CellNotes,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
+        debug!(
+            "[ElasticsearchClient::execute_query] Executing query: {}",
+            query
+        );
+
+        if query.trim().is_empty() {
+            return Ok(StructuredQueryResult::from_display_rows(vec![vec![
+                "No query provided".to_string(),
+            ]]));
+        }
+
+        let query = query.trim();
+
+        // Handle Elasticsearch-specific commands or SQL queries
+        if self.is_sql_query(query) {
+            self.execute_sql_query(query, notes).await
+        } else {
+            self.handle_elasticsearch_command(query, notes).await
+        }
+    }
+
     /// Check if query is a supported SQL query
     fn is_sql_query(&self, query: &str) -> bool {
         let query_upper = query.trim().to_uppercase();
@@ -1279,6 +1320,7 @@ impl ElasticsearchClient {
     async fn handle_elasticsearch_command(
         &self,
         command: &str,
+        notes: &mut CellNotes,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         let cmd_upper = command.trim().to_uppercase();
 
@@ -1296,7 +1338,7 @@ impl ElasticsearchClient {
         }
 
         // Default to SQL execution
-        self.execute_sql_query(command).await
+        self.execute_sql_query(command, notes).await
     }
 
     /// List all Elasticsearch indices
@@ -1495,6 +1537,26 @@ impl ElasticsearchClient {
     }
 }
 
+/// The compact JSON of an array or an object cell when its display text (the
+/// pretty-printed, truncated or summarised form) is something else.
+fn machine_json(cell: &Value, display: Option<&str>) -> Option<String> {
+    if !matches!(cell, Value::Array(_) | Value::Object(_)) {
+        return None;
+    }
+    let compact = cell.to_string();
+    (display != Some(compact.as_str())).then_some(compact)
+}
+
+/// What a result's cells need besides their display text.
+#[derive(Debug, Default)]
+struct CellNotes {
+    /// (data row, column, compact JSON) of the arrays and objects shown
+    /// pretty-printed, truncated or summarised
+    machine: Vec<(usize, usize, String)>,
+    /// how many of the last rows are messages (`(0 rows)`), not data
+    trailing: usize,
+}
+
 /// Add the rows of a further page to the first response and take over its
 /// `cursor` (absent on the last page, which ends the walk).
 fn merge_page(body: &mut Value, mut page: Value) {
@@ -1526,25 +1588,16 @@ impl DatabaseClient for ElasticsearchClient {
         &self,
         query: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
-        debug!(
-            "[ElasticsearchClient::execute_query] Executing query: {}",
-            query
-        );
+        self.run_query(query, &mut CellNotes::default()).await
+    }
 
-        if query.trim().is_empty() {
-            return Ok(StructuredQueryResult::from_display_rows(vec![vec![
-                "No query provided".to_string(),
-            ]]));
-        }
-
-        let query = query.trim();
-
-        // Handle Elasticsearch-specific commands or SQL queries
-        if self.is_sql_query(query) {
-            self.execute_sql_query(query).await
-        } else {
-            self.handle_elasticsearch_command(query).await
-        }
+    async fn execute_query_display(&self, query: &str) -> Result<DisplayRows, DatabaseError> {
+        let mut notes = CellNotes::default();
+        let result = self.run_query(query, &mut notes).await?;
+        Ok(result
+            .into_display(self.null_display())
+            .with_machine_cells(notes.machine)
+            .with_trailing_notes(notes.trailing))
     }
 
     async fn test_query(&self, sql: &str) -> Result<(), DatabaseError> {
@@ -1710,6 +1763,39 @@ mod tests {
     };
     use rstest::rstest;
     use serde_json::{Value, json};
+
+    /// An array or an object is whole, compact JSON for json/csv/Python,
+    /// whichever way the display settings shorten it.
+    #[rstest]
+    #[case(json!({"a": [1, 2], "b": {"c": "x"}}))]
+    #[case(json!([1, 2, 3]))]
+    fn complex_cells_have_a_complete_machine_text(#[case] value: Value) {
+        use crate::machine_json;
+        use dbcrust_core::complex_display::ComplexDisplayMode;
+        for mode in [
+            ComplexDisplayMode::Full,
+            ComplexDisplayMode::Truncated,
+            ComplexDisplayMode::Summary,
+        ] {
+            let config = ComplexDisplayConfig {
+                display_mode: mode,
+                max_width: 4,
+                json_pretty_print: true,
+                ..ComplexDisplayConfig::elasticsearch_default()
+            };
+            let display = ElasticsearchClient::elasticsearch_value_to_cell(&value, &config);
+            let machine = machine_json(&value, display.as_deref())
+                .or_else(|| display.clone())
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&machine).unwrap(), value);
+            assert!(
+                !machine.contains('\n') && !machine.contains(": "),
+                "{machine}"
+            );
+        }
+        // scalars have no machine text of their own
+        assert_eq!(machine_json(&json!(1), Some("1")), None);
+    }
 
     #[rstest]
     #[case(json!(null), None)] // JSON null -> SQL NULL

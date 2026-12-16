@@ -1008,6 +1008,16 @@ impl MySqlClient {
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(self.execute_query_cells(sql).await?.0)
+    }
+
+    /// The rows, and the cells (data row, column, text) whose display text is
+    /// a decoration of a value (JSON, an array, GeoJSON): the text is that
+    /// value as the server sent it.
+    async fn execute_query_cells(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, Vec<(usize, usize, String)>), DatabaseError> {
         debug!("[MySqlClient::execute_query] Executing query");
 
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
@@ -1019,10 +1029,11 @@ impl MySqlClient {
         if rows.is_empty() {
             // No row: the columns of a SELECT still exist, a statement without
             // a result set (DDL, INSERT) has none
-            return Ok(StructuredQueryResult {
+            let empty = StructuredQueryResult {
                 columns: self.described_columns(&sql).await,
                 rows: Vec::new(),
-            });
+            };
+            return Ok((empty, Vec::new()));
         }
 
         // Get column names from the first row
@@ -1035,18 +1046,20 @@ impl MySqlClient {
         // SQL NULL distinct from "" (NULL-ness is decided from the raw
         // value, never from the formatted/transformed string)
         let mut structured_rows = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut machine_cells = Vec::new();
+        for (row_index, row) in rows.into_iter().enumerate() {
             let mut structured_row = Vec::with_capacity(row.len());
             for i in 0..row.len() {
                 if mysql_value_is_null(&row, i) {
                     structured_row.push(None);
                 } else {
                     let column_name = row.column(i).name();
-                    structured_row.push(Some(format_mysql_value_with_complex_display(
-                        &row,
-                        i,
-                        column_name,
-                    )?));
+                    let (display, machine) =
+                        format_mysql_value_with_complex_display(&row, i, column_name)?;
+                    if let Some(machine) = machine {
+                        machine_cells.push((row_index, i, machine));
+                    }
+                    structured_row.push(Some(display));
                 }
             }
             structured_rows.push(structured_row);
@@ -1056,10 +1069,13 @@ impl MySqlClient {
             "[MySqlClient::execute_query] Query completed with {} rows",
             structured_rows.len()
         );
-        Ok(StructuredQueryResult {
-            columns,
-            rows: structured_rows,
-        })
+        Ok((
+            StructuredQueryResult {
+                columns,
+                rows: structured_rows,
+            },
+            machine_cells,
+        ))
     }
 }
 
@@ -1077,10 +1093,10 @@ impl DatabaseClient for MySqlClient {
     }
 
     async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
-        Ok(self
-            .execute_query_structured_impl(sql)
-            .await?
-            .into_sql_display_keeping_columns(self.null_display()))
+        let (result, machine_cells) = self.execute_query_cells(sql).await?;
+        Ok(result
+            .into_sql_display_keeping_columns(self.null_display())
+            .with_machine_cells(machine_cells))
     }
 
     async fn execute_query_structured(
@@ -1358,26 +1374,53 @@ impl DatabaseClient for MySqlClient {
     }
 }
 
-/// Format a MySQL value to string representation with complex display support
+/// A MySQL value as `(display text, machine text)`: the display text is the
+/// value with complex display applied (JSON, arrays and GeoJSON are
+/// decorated); the machine text is the value as the server sent it, given
+/// only when the display text is a decoration of it.
 fn format_mysql_value_with_complex_display(
     row: &MySqlRow,
     column_index: usize,
     column_name: &str,
-) -> Result<String, DatabaseError> {
+) -> Result<(String, Option<String>), DatabaseError> {
+    use sqlx::TypeInfo;
     let raw_value = format_mysql_value(row, column_index)?;
+    let display = decorate_mysql_value(&raw_value, column_name);
+    // A JSON column's text is the server's normalised form (`{"a": 1}`):
+    // the machine text is its compact form. Any other value that was
+    // decorated (a string that looks like JSON) is given exactly as stored.
+    let is_json_column = row.column(column_index).type_info().name() == "JSON";
+    let machine = if is_json_column {
+        compact_json(&raw_value)
+    } else {
+        raw_value
+    };
+    Ok((display.clone(), (display != machine).then_some(machine)))
+}
 
+/// `text` as compact JSON (keys in their order), or `text` itself when it does
+/// not parse.
+fn compact_json(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| text.to_string())
+}
+
+/// `raw_value` with complex display applied (unchanged when it is not a
+/// complex value).
+fn decorate_mysql_value(raw_value: &str, column_name: &str) -> String {
     // Check if this value should use complex display
-    if GenericComplexTypeDetector::should_use_complex_display(column_name, &raw_value) {
-        if let Some(detected_type) = GenericComplexTypeDetector::detect_type(&raw_value) {
-            return Ok(format_complex_value(&raw_value, detected_type));
+    if GenericComplexTypeDetector::should_use_complex_display(column_name, raw_value) {
+        if let Some(detected_type) = GenericComplexTypeDetector::detect_type(raw_value) {
+            return format_complex_value(raw_value, detected_type);
         }
     }
 
     // Check for MySQL-specific data types
-    if is_mysql_json_column(column_name) || is_potential_json(&raw_value) {
-        if let Ok(adapter) = JsonDisplayAdapter::new(raw_value.clone()) {
+    if is_mysql_json_column(column_name) || is_potential_json(raw_value) {
+        if let Ok(adapter) = JsonDisplayAdapter::new(raw_value.to_string()) {
             let config = ComplexDisplayConfig::default();
-            return Ok(adapter.format(&config));
+            return adapter.format(&config);
         }
     }
 
@@ -1386,14 +1429,14 @@ fn format_mysql_value_with_complex_display(
         // Try to convert spatial data to GeoJSON using MySQL's ST_AsGeoJSON
         // For now, we'll just detect if the raw value looks like GeoJSON
         if raw_value.contains("coordinates") && raw_value.contains("type") {
-            if let Ok(adapter) = GeoJsonDisplayAdapter::new(raw_value.clone()) {
+            if let Ok(adapter) = GeoJsonDisplayAdapter::new(raw_value.to_string()) {
                 let config = ComplexDisplayConfig::default();
-                return Ok(adapter.format(&config));
+                return adapter.format(&config);
             }
         }
     }
 
-    Ok(raw_value)
+    raw_value.to_string()
 }
 
 /// Check if a column name indicates it's a JSON column
@@ -1748,6 +1791,17 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use sqlx::{MySql, Type};
+
+    /// JSON that the display decorates keeps its whole, compact text for
+    /// json/csv/Python; a string stays exactly as stored.
+    #[test]
+    fn decorated_json_has_a_compact_machine_text() {
+        let raw = r#"{"a": 1, "b": [1, 2, {"c": null}]}"#;
+        assert_ne!(decorate_mysql_value(raw, "payload_json"), raw);
+        assert_eq!(compact_json(raw), r#"{"a":1,"b":[1,2,{"c":null}]}"#);
+        // not JSON: untouched
+        assert_eq!(compact_json("[not json"), "[not json");
+    }
 
     #[rstest]
     #[case(true, &[0], "0000-00-00")]

@@ -6,8 +6,8 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DatabaseTypeExt, MetadataProvider,
-    ServerInfo, StructuredQueryResult,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DatabaseTypeExt, DisplayRows,
+    MetadataProvider, ServerInfo, StructuredQueryResult,
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
@@ -369,7 +369,8 @@ impl MongoDBClient {
             collection
         );
         let plan = FindPlan::from_json(filter, projection, limit)?;
-        self.execute_find(collection, plan).await
+        self.execute_find(collection, plan, &mut CellNotes::default())
+            .await
     }
 
     /// Run one find with one set of options and build the table from the
@@ -378,6 +379,7 @@ impl MongoDBClient {
         &self,
         collection_name: &str,
         plan: FindPlan,
+        notes: &mut CellNotes,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         let collection = self.database.collection::<Document>(collection_name);
         let mut cursor = collection
@@ -401,7 +403,7 @@ impl MongoDBClient {
             }
         }
 
-        let result = plan.table(&documents);
+        let result = plan.table_with_notes(&documents, notes);
         debug!(
             "[MongoDBClient::execute_find] {} columns, {} rows",
             result.columns.len(),
@@ -415,6 +417,18 @@ impl MongoDBClient {
         &self,
         collection: &str,
         pipeline: &str,
+    ) -> Result<Vec<Vec<String>>, DatabaseError> {
+        self.mongo_aggregate_with_notes(collection, pipeline, &mut CellNotes::default())
+            .await
+    }
+
+    /// [`MongoDBClient::mongo_aggregate`] that notes each document's compact
+    /// Extended JSON as the machine text of its (pretty-printed) cell.
+    async fn mongo_aggregate_with_notes(
+        &self,
+        collection: &str,
+        pipeline: &str,
+        notes: &mut CellNotes,
     ) -> Result<Vec<Vec<String>>, DatabaseError> {
         debug!(
             "[MongoDBClient::mongo_aggregate] Executing aggregation on collection: {}",
@@ -444,6 +458,10 @@ impl MongoDBClient {
             .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
         {
             let doc_json = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
+            let machine = serde_json::to_string(&doc).unwrap_or_else(|_| doc_json.clone());
+            if machine != doc_json {
+                notes.machine.push((results.len() - 1, 0, machine));
+            }
             results.push(vec![doc_json]);
         }
 
@@ -504,6 +522,7 @@ impl MongoDBClient {
     async fn execute_mongodb_command(
         &self,
         command: &str,
+        notes: &mut CellNotes,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         debug!(
             "[MongoDBClient::execute_mongodb_command] Executing command: {}",
@@ -517,14 +536,15 @@ impl MongoDBClient {
                 self.mongo_stats().await?,
             )),
             MongoCommand::Collection(collection) => {
-                self.execute_find(collection, FindPlan::everything()).await
+                self.execute_find(collection, FindPlan::everything(), notes)
+                    .await
             }
             MongoCommand::Find(find) => {
-                self.execute_find(find.collection, FindPlan::from_find(&find)?)
+                self.execute_find(find.collection, FindPlan::from_find(&find)?, notes)
                     .await
             }
             MongoCommand::Aggregate(aggregate) => Ok(StructuredQueryResult::from_display_rows(
-                self.mongo_aggregate(aggregate.collection, aggregate.pipeline)
+                self.mongo_aggregate_with_notes(aggregate.collection, aggregate.pipeline, notes)
                     .await?,
             )),
         }
@@ -790,6 +810,7 @@ impl MongoDBClient {
     async fn execute_sql_select(
         &self,
         query: &str,
+        notes: &mut CellNotes,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         debug!(
             "[MongoDBClient::execute_sql_select] Translating SQL query: {}",
@@ -820,15 +841,15 @@ impl MongoDBClient {
             // MongoDB reads limit(0) as "no limit", so LIMIT 0 is answered here
             return Ok(plan.table(&[]));
         }
-        self.execute_find(&select.collection, plan).await
+        self.execute_find(&select.collection, plan, notes).await
     }
-}
 
-#[async_trait]
-impl DatabaseClient for MongoDBClient {
-    async fn execute_query_structured(
+    /// Run one statement. `notes` collects what json/jsonl/csv and Python
+    /// need beyond the display text of the cells.
+    async fn run_query(
         &self,
         query: &str,
+        notes: &mut CellNotes,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         debug!("[MongoDBClient::execute_query] Executing query: {}", query);
 
@@ -843,7 +864,7 @@ impl DatabaseClient for MongoDBClient {
 
         // Handle MongoDB shell syntax
         if mongodb_command::is_shell_input(query) {
-            return self.execute_mongodb_command(query).await;
+            return self.execute_mongodb_command(query, notes).await;
         }
 
         // Handle database management SQL commands
@@ -873,7 +894,7 @@ impl DatabaseClient for MongoDBClient {
 
         // Handle SQL-like queries for MongoDB collections
         if query_upper.starts_with("SELECT") {
-            return self.execute_sql_select(query).await;
+            return self.execute_sql_select(query, notes).await;
         }
 
         // A bare collection name (for backward compatibility). Anything that
@@ -888,7 +909,23 @@ impl DatabaseClient for MongoDBClient {
                 self.current_database
             )));
         }
-        self.execute_find(name, FindPlan::everything()).await
+        self.execute_find(name, FindPlan::everything(), notes).await
+    }
+}
+
+#[async_trait]
+impl DatabaseClient for MongoDBClient {
+    async fn execute_query_structured(
+        &self,
+        query: &str,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
+        self.run_query(query, &mut CellNotes::default()).await
+    }
+
+    async fn execute_query_display(&self, query: &str) -> Result<DisplayRows, DatabaseError> {
+        let mut notes = CellNotes::default();
+        let result = self.run_query(query, &mut notes).await?;
+        Ok(notes.apply(result.into_display(self.null_display())))
     }
 
     async fn test_query(&self, query: &str) -> Result<(), DatabaseError> {
@@ -1103,78 +1140,131 @@ impl DatabaseClient for MongoDBClient {
     }
 }
 
-/// A BSON value as a display cell, with the complex-type formatting the
-/// other engines get.
-///
-/// `None` means the field holds an explicit BSON `Null` (SQL NULL). A field
-/// missing from the document (`value` is `None`) stays `Some("")` so NULL and
-/// absent remain distinguishable for structured consumers.
-pub(crate) fn cell_from_bson(field: &str, value: Option<&Bson>) -> Option<String> {
-    let raw_value = match value {
-        Some(bson::Bson::String(s)) => s.clone(),
-        Some(bson::Bson::Int32(i)) => i.to_string(),
-        Some(bson::Bson::Int64(i)) => i.to_string(),
-        Some(bson::Bson::Double(d)) => d.to_string(),
-        Some(bson::Bson::Boolean(b)) => b.to_string(),
-        Some(bson::Bson::ObjectId(oid)) => oid.to_hex(),
-        Some(bson::Bson::DateTime(dt)) => dt.to_string(),
-        Some(bson::Bson::Array(arr)) => {
-            // Try to use ArrayDisplayAdapter for better formatting
-            match serde_json::to_string(arr) {
-                Ok(json_str) => {
-                    if GenericComplexTypeDetector::should_use_complex_display(field, &json_str) {
-                        if let Some(detected_type) =
-                            GenericComplexTypeDetector::detect_type(&json_str)
-                        {
-                            return Some(MongoDBClient::format_complex_value(
-                                &json_str,
-                                detected_type,
-                            ));
-                        }
-                    }
-                    json_str
-                }
-                Err(_) => format!("[{} items]", arr.len()),
-            }
-        }
-        Some(bson::Bson::Document(nested_doc)) => {
-            // Try to use JSON or GeoJSON display for better formatting
-            match serde_json::to_string(nested_doc) {
-                Ok(json_str) => {
-                    if GenericComplexTypeDetector::should_use_complex_display(field, &json_str) {
-                        if let Some(detected_type) =
-                            GenericComplexTypeDetector::detect_type(&json_str)
-                        {
-                            return Some(MongoDBClient::format_complex_value(
-                                &json_str,
-                                detected_type,
-                            ));
-                        }
-                    }
-                    json_str
-                }
-                Err(_) => "{}".to_string(),
-            }
-        }
-        Some(bson::Bson::Null) => return None,
-        Some(other) => {
-            // For other BSON types, try to serialize as JSON
-            serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}"))
-        }
-        None => return Some(String::new()), // Field not present in this document
-    };
+/// A BSON value as a cell: what tables show, and what `-o json|jsonl|csv` and
+/// Python hold when that differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BsonCell {
+    /// What tables show, with the complex-type formatting the other engines
+    /// get. `None` is an explicit BSON `Null` (SQL NULL); a field missing from
+    /// the document is `Some("")`, so NULL and absent stay distinguishable.
+    pub display: Option<String>,
+    /// The complete undecorated text of an array or a document: compact JSON
+    /// (an ObjectId, date or Decimal128 inside is MongoDB Extended JSON,
+    /// `{"$oid":…}`), whatever the display settings. `None` when the display
+    /// text is already the value.
+    pub machine: Option<String>,
+    /// The field is not in the document: json/jsonl/Python read it as null
+    /// (tables keep showing nothing).
+    pub missing: bool,
+}
 
-    // Check if the raw value should use complex display
-    if GenericComplexTypeDetector::should_use_complex_display(field, &raw_value) {
-        if let Some(detected_type) = GenericComplexTypeDetector::detect_type(&raw_value) {
-            return Some(MongoDBClient::format_complex_value(
-                &raw_value,
-                detected_type,
-            ));
+/// What a result's cells need besides their display text.
+#[derive(Debug, Default)]
+pub(crate) struct CellNotes {
+    machine: Vec<(usize, usize, String)>,
+    missing: Vec<(usize, usize)>,
+}
+
+impl CellNotes {
+    pub(crate) fn note(&mut self, row: usize, column: usize, cell: &BsonCell) {
+        if let Some(text) = &cell.machine {
+            self.machine.push((row, column, text.clone()));
+        }
+        if cell.missing {
+            self.missing.push((row, column));
         }
     }
 
-    Some(raw_value)
+    /// `display` with these notes: machine text for decorated cells, SQL NULL
+    /// (in the mask only; the display text stays empty) for missing fields.
+    pub(crate) fn apply(self, display: DisplayRows) -> DisplayRows {
+        display
+            .with_machine_cells(self.machine)
+            .with_null_cells(self.missing)
+    }
+}
+
+/// A BSON value as a display cell (see [`bson_cell`]).
+#[cfg(test)]
+pub(crate) fn cell_from_bson(field: &str, value: Option<&Bson>) -> Option<String> {
+    bson_cell(field, value).display
+}
+
+/// A BSON date as RFC 3339 (`2026-01-01T00:00:00Z`, milliseconds only when
+/// they are not zero); Extended JSON when the year is out of range.
+fn date_text(date: bson::DateTime) -> String {
+    date.try_to_rfc3339_string().unwrap_or_else(|_| {
+        serde_json::to_string(&Bson::DateTime(date)).unwrap_or_else(|_| date.to_string())
+    })
+}
+
+pub(crate) fn bson_cell(field: &str, value: Option<&Bson>) -> BsonCell {
+    let display_only = |display: Option<String>| BsonCell {
+        display,
+        machine: None,
+        missing: false,
+    };
+    // the display text of a value that may be decorated, and its machine text
+    let (display, machine) = match value {
+        None => {
+            return BsonCell {
+                display: Some(String::new()), // field not present in this document
+                machine: None,
+                missing: true,
+            };
+        }
+        Some(Bson::Null) => return display_only(None),
+        Some(Bson::String(s)) => (s.clone(), None),
+        Some(Bson::Int32(i)) => (i.to_string(), None),
+        Some(Bson::Int64(i)) => (i.to_string(), None),
+        Some(Bson::Double(d)) => (d.to_string(), None),
+        Some(Bson::Boolean(b)) => (b.to_string(), None),
+        Some(Bson::ObjectId(oid)) => (oid.to_hex(), None),
+        Some(Bson::DateTime(dt)) => (date_text(*dt), None),
+        Some(nested @ (Bson::Array(_) | Bson::Document(_))) => {
+            let json = match nested {
+                Bson::Array(arr) => {
+                    serde_json::to_string(arr).unwrap_or_else(|_| format!("[{} items]", arr.len()))
+                }
+                _ => serde_json::to_string(nested).unwrap_or_else(|_| "{}".to_string()),
+            };
+            // the machine text is that JSON itself: compact, complete (an
+            // ObjectId or a date inside is MongoDB Extended JSON), whatever
+            // the display settings
+            (json.clone(), Some(json))
+        }
+        Some(other) => {
+            // For other BSON types, try to serialize as JSON
+            (
+                serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}")),
+                None,
+            )
+        }
+    };
+
+    // Check if the raw value should use complex display
+    let shown = if GenericComplexTypeDetector::should_use_complex_display(field, &display) {
+        match GenericComplexTypeDetector::detect_type(&display) {
+            Some(detected_type) => MongoDBClient::format_complex_value(&display, detected_type),
+            None => display.clone(),
+        }
+    } else {
+        display.clone()
+    };
+    // The machine text of a plain string/number is the cell itself; that of an
+    // array or document is its Extended JSON, which differs from the display
+    // text only when something was decorated or typed values were involved
+    let machine = match machine {
+        Some(text) => (text != shown).then_some(text),
+        // a string that looks like JSON was decorated for display: its
+        // machine text is the string itself
+        None => (shown != display).then_some(display),
+    };
+    BsonCell {
+        display: Some(shown),
+        machine,
+        missing: false,
+    }
 }
 
 /// One `IndexInfo` per index of the collection, `_id_` included.
@@ -1418,6 +1508,64 @@ mod tests {
         assert_eq!(
             cell_from_bson(field, document.get(field)),
             expected.map(str::to_string)
+        );
+    }
+
+    /// A cell shows the complex display in tables; json/jsonl/csv/Python get
+    /// the whole value as compact JSON, whatever the display settings. A date is
+    /// RFC 3339 everywhere.
+    #[test]
+    fn bson_cells_hold_the_whole_value_beside_their_display_text() {
+        let id = bson::oid::ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        let date = bson::DateTime::from_millis(1_767_225_600_000); // 2026-01-01T00:00:00Z
+        let document = doc! {
+            "plain": [1, 2, 3],
+            "embedding": [0.5, 0.25, 0.125, 0.0625, 1.0, 2.0, 3.0, 4.0],
+            "nested": { "id": id, "at": date, "tags": ["a", "b"] },
+            "when": date,
+            "when_ms": bson::DateTime::from_millis(1_767_225_600_123),
+            "missing_is_not_here": Bson::Null,
+        };
+
+        // a date is RFC 3339, with milliseconds only when they are not zero
+        for (field, expected) in [
+            ("when", "2026-01-01T00:00:00Z"),
+            ("when_ms", "2026-01-01T00:00:00.123Z"),
+        ] {
+            let cell = bson_cell(field, document.get(field));
+            assert_eq!(cell.display.as_deref(), Some(expected), "{field}");
+            assert_eq!(cell.machine, None, "{field}: the display text is the value");
+        }
+
+        // an array or a document: compact, complete JSON
+        let nested = bson_cell("nested", document.get("nested"));
+        let machine = nested.machine.expect("a document has a machine text");
+        let parsed: serde_json::Value = serde_json::from_str(&machine).unwrap();
+        assert_eq!(parsed["tags"], serde_json::json!(["a", "b"]));
+        assert!(
+            !machine.contains(" (") && !machine.contains('\n'),
+            "{machine}"
+        );
+        assert!(machine.contains("65a1b2c3d4e5f60718293a4b"), "{machine}");
+
+        // the decorated display of a long numeric array is not what json gets
+        let embedding = bson_cell("embedding", document.get("embedding"));
+        let machine = embedding
+            .machine
+            .or_else(|| embedding.display.clone())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<f64>>(&machine).unwrap(),
+            [0.5, 0.25, 0.125, 0.0625, 1.0, 2.0, 3.0, 4.0]
+        );
+
+        // null and absent are not the same, absent is null for json
+        let null = bson_cell("missing_is_not_here", document.get("missing_is_not_here"));
+        assert_eq!((null.display, null.missing), (None, false));
+        let absent = bson_cell("nope", None);
+        assert_eq!(
+            (absent.display.as_deref(), absent.machine, absent.missing),
+            (Some(""), None, true)
         );
     }
 

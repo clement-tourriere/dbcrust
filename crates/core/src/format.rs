@@ -202,6 +202,19 @@ pub fn render_query_results_with_limit(
     nulls: &NullMask,
     more_rows: bool,
 ) -> String {
+    // json, jsonl and csv carry data only: trailing rows that are messages for
+    // people (`(0 rows)`) stay in the table
+    let data = match format {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv
+            if nulls.trailing_notes() > 0 =>
+        {
+            &data[..data
+                .len()
+                .saturating_sub(nulls.trailing_notes())
+                .max(1.min(data.len()))]
+        }
+        _ => data,
+    };
     match format {
         OutputFormat::Table | OutputFormat::Expanded => {
             if expanded || format == OutputFormat::Expanded {
@@ -214,7 +227,7 @@ pub fn render_query_results_with_limit(
                 format_query_results_psql_with_info(data, column_info)
             }
         }
-        OutputFormat::Csv => format_query_results_csv(data),
+        OutputFormat::Csv => format_query_results_csv_with_cells(data, nulls),
         OutputFormat::Json => format_query_results_json_with_limit(data, nulls, more_rows),
         OutputFormat::Jsonl => format_query_results_jsonl_with_limit(data, nulls, more_rows),
     }
@@ -252,11 +265,11 @@ fn json_string(value: &str) -> String {
 }
 
 /// One cell as JSON: `null` for a SQL NULL, else the string.
-fn json_cell(cell: &str, is_null: bool) -> String {
+fn json_cell(cell: &str, is_null: bool, machine: Option<&str>) -> String {
     if is_null {
         "null".to_string()
     } else {
-        json_string(cell)
+        json_string(machine.unwrap_or(cell))
     }
 }
 
@@ -278,7 +291,11 @@ fn push_json_row(out: &mut String, cells: &[String], data_row: usize, nulls: &Nu
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&json_cell(cell, nulls.is_null(data_row, i)));
+        out.push_str(&json_cell(
+            cell,
+            nulls.is_null(data_row, i),
+            nulls.machine(data_row, i),
+        ));
     }
     out.push(']');
 }
@@ -360,7 +377,11 @@ pub fn format_query_results_jsonl_with_limit(
             }
             line.push_str(&json_string(key));
             line.push(':');
-            line.push_str(&json_cell(cell, nulls.is_null(data_row, i)));
+            line.push_str(&json_cell(
+                cell,
+                nulls.is_null(data_row, i),
+                nulls.machine(data_row, i),
+            ));
         }
         line.push('}');
         bytes += line.len() + 1;
@@ -407,6 +428,13 @@ fn csv_field(value: &str) -> String {
 /// table renderers; truncation is silent here — use `-o json` when it must be
 /// detectable.
 pub fn format_query_results_csv(data: &[Vec<String>]) -> String {
+    format_query_results_csv_with_cells(data, &NullMask::default())
+}
+
+/// [`format_query_results_csv`] where a cell the engine decorated for display
+/// (an array, a document, JSON, a vector) is its complete undecorated text
+/// (`nulls.machine`). Every other cell is the display text, as always.
+pub fn format_query_results_csv_with_cells(data: &[Vec<String>], nulls: &NullMask) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut bytes = 0usize;
     for (i, row) in data.iter().enumerate() {
@@ -415,7 +443,11 @@ pub fn format_query_results_csv(data: &[Vec<String>]) -> String {
         }
         let line = row
             .iter()
-            .map(|cell| csv_field(cell))
+            .enumerate()
+            .map(|(column, cell)| match i.checked_sub(1) {
+                Some(data_row) => csv_field(nulls.machine(data_row, column).unwrap_or(cell)),
+                None => csv_field(cell),
+            })
             .collect::<Vec<_>>()
             .join(",");
         bytes += line.len() + 1;
@@ -1083,6 +1115,76 @@ pub fn format_table_details(details: &TableDetails) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod machine_cell_tests {
+    use super::*;
+    use crate::database::DisplayRows;
+
+    fn decorated() -> (Vec<Vec<String>>, NullMask) {
+        let rows = DisplayRows::without_nulls(vec![
+            vec!["id".to_string(), "tags".to_string(), "gone".to_string()],
+            vec!["1".to_string(), "[a, b] (2)".to_string(), String::new()],
+            vec!["2".to_string(), "plain".to_string(), "x".to_string()],
+        ])
+        .with_machine_cells([(0, 1, r#"["a","b"]"#.to_string())])
+        .with_null_cells([(0, 2)]);
+        (rows.rows, rows.nulls)
+    }
+
+    /// json, jsonl and csv hold the complete value of a decorated cell, a
+    /// missing field is null; table and expanded keep the display text.
+    #[test]
+    fn json_jsonl_and_csv_get_the_machine_text() {
+        let (data, nulls) = decorated();
+        assert_eq!(
+            format_query_results_json(&data, &nulls),
+            r#"{"columns":["id","tags","gone"],"rows":[["1","[\"a\",\"b\"]",null],["2","plain","x"]],"row_count":2,"truncated":false}"#
+        );
+        assert_eq!(
+            format_query_results_jsonl(&data, &nulls),
+            "{\"id\":\"1\",\"tags\":\"[\\\"a\\\",\\\"b\\\"]\",\"gone\":null}\n{\"id\":\"2\",\"tags\":\"plain\",\"gone\":\"x\"}"
+        );
+        assert_eq!(
+            render_query_results(&data, None, OutputFormat::Csv, false, &nulls),
+            "id,tags,gone\n1,\"[\"\"a\"\",\"\"b\"\"]\",\n2,plain,x"
+        );
+        // the table is what it always was
+        let table = render_query_results(&data, None, OutputFormat::Table, false, &nulls);
+        assert!(table.contains("[a, b] (2)"), "{table}");
+        assert!(!table.contains(r#"["a","b"]"#), "{table}");
+    }
+
+    /// Messages for people at the end of a result are not data in json.
+    #[test]
+    fn trailing_notes_are_not_rows() {
+        let rows = DisplayRows::without_nulls(vec![
+            vec!["a".to_string(), "b".to_string()],
+            vec!["(0 rows)".to_string(), String::new()],
+        ])
+        .with_trailing_notes(1);
+        assert_eq!(
+            format_query_results_json(&rows.rows[..rows.rows.len() - 1], &rows.nulls),
+            r#"{"columns":["a","b"],"rows":[],"row_count":0,"truncated":false}"#
+        );
+        for (format, expected) in [
+            (
+                OutputFormat::Json,
+                r#"{"columns":["a","b"],"rows":[],"row_count":0,"truncated":false}"#,
+            ),
+            (OutputFormat::Csv, "a,b"),
+            (OutputFormat::Jsonl, ""),
+        ] {
+            assert_eq!(
+                render_query_results(&rows.rows, None, format, false, &rows.nulls),
+                expected,
+                "{format:?}"
+            );
+        }
+        let table = render_query_results(&rows.rows, None, OutputFormat::Table, false, &rows.nulls);
+        assert!(table.contains("(0 rows)"), "{table}");
+    }
 }
 
 #[cfg(test)]

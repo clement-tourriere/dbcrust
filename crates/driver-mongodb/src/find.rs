@@ -133,14 +133,30 @@ impl FindPlan {
 
     /// The table for the documents this plan returned.
     pub fn table(&self, documents: &[Document]) -> StructuredQueryResult {
+        self.table_with_notes(documents, &mut crate::CellNotes::default())
+    }
+
+    /// [`FindPlan::table`] that also notes, for `-o json|jsonl|csv` and
+    /// Python, the cells whose display text is a decoration of a value and the
+    /// fields a document does not have.
+    pub fn table_with_notes(
+        &self,
+        documents: &[Document],
+        notes: &mut crate::CellNotes,
+    ) -> StructuredQueryResult {
         let columns = ColumnPlan::of(self.projection.as_ref()).columns(documents);
         let rows = documents
             .iter()
-            .map(|document| {
+            .enumerate()
+            .map(|(row, document)| {
                 columns
                     .iter()
-                    .map(|column| {
-                        crate::cell_from_bson(column, resolve(document, column).as_deref())
+                    .enumerate()
+                    .map(|(column, name)| {
+                        let value = resolve(document, name);
+                        let cell = crate::bson_cell(name, value.as_deref());
+                        notes.note(row, column, &cell);
+                        cell.display
                     })
                     .collect()
             })
