@@ -108,7 +108,7 @@ With `-o jsonl` the last line is then `{"_truncated":true,"_row_count":100}`. A 
 
 The limit now reaches MongoDB (`find`, `aggregate`, a bare collection name) and Elasticsearch (which follows its cursor, so `--max-rows 5000` returns 5000 rows). `--max-rows 0`, or larger than 9223372036854775807, means no limit: every row the engine returns is printed, and `row_count` is the number of rows printed.
 
-Some engines have a ceiling of their own that `--max-rows 0` does not lift, and a result cut there has `truncated` set: SQL over files stops at 10,000 rows and cuts a cell at 2,048 characters (`datafusion_max_result_rows`, `datafusion_max_cell_chars`), SQL Server and DuckDB at 100,000 rows, Redis and InfluxDB at 10,000, S3, DynamoDB and CloudWatch Logs at 1,000 (`max_rows`). `-o csv` has no `truncated` field and prints a warning on standard error when rows were left out.
+Some engines have a ceiling of their own that `--max-rows 0` does not lift, and a result cut there has `truncated` set: SQL Server and DuckDB stop at 100,000 rows, Redis and InfluxDB at 10,000, S3, DynamoDB and CloudWatch Logs at 1,000 (`max_rows`). Every result stops at 32 MiB of output, a result over files at 16 MiB (`datafusion_max_output_bytes`). For files, `--max-rows 0` also lifts the 10,000 rows of `datafusion_max_result_rows`, and cells are complete in machine formats: 0.x cut them at 2,048 characters. `-o csv` has no `truncated` field and prints a warning on standard error when rows were left out.
 
 ### Other output changes
 

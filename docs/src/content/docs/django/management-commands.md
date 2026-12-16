@@ -1,65 +1,63 @@
 ---
-title: "Django Management Commands"
-description: The three manage.py commands DBCrust adds to a Django project.
+title: Use manage.py commands
+description: Open the DBCrust prompt on a Django database, ask the AI assistant, and check a file or a query.
 ---
 
-# Django Management Commands
+Add `dbcrust.django` to `INSTALLED_APPS` to get three commands.
 
-## Available commands
+## Open the prompt
 
-DBCrust adds three commands. Add `dbcrust.django` to `INSTALLED_APPS` to get them.
-
-### `dbcrust`
-
-Opens the DBCrust prompt on a database from your Django `DATABASES` setting, like `dbshell`.
-
-```bash
-python manage.py dbcrust                       # the default database
-python manage.py dbcrust --database analytics  # another alias
-python manage.py dbcrust --list-databases      # show the aliases DBCrust can use
-python manage.py dbcrust --show-url            # show the connection URL, password hidden
-python manage.py dbcrust --dry-run             # show the command, do not run it
-python manage.py dbcrust --debug               # print the connection info before connecting
-python manage.py dbcrust --dbcrust-version
+```sh
+python manage.py dbcrust
+python manage.py dbcrust --database analytics
 ```
 
-Arguments after `--` go to `dbcrust`, so they must be real `dbcrust` flags:
+This connects to a database of your `DATABASES` setting, like `dbshell`.
 
-```bash
+| Flag | What it does |
+|---|---|
+| `--database NAME` | Another name in `DATABASES` |
+| `--list-databases` | Shows the names DBCrust can use |
+| `--show-url` | Shows the URL, without the password |
+| `--dry-run` | Shows the command without running it |
+| `--debug` | Prints the connection details first |
+| `--dbcrust-version` | Shows the version |
+
+Put [`dbcrust` flags](/dbcrust/reference/cli/) after `--`:
+
+```sh
 python manage.py dbcrust -- --read-only
-python manage.py dbcrust -- -c "\\dt"
+python manage.py dbcrust -- -c '\dt'
 ```
 
-### `dbcrust_ai`
+## Ask the AI assistant
 
-Asks the [built-in AI assistant](/dbcrust/user-guide/ai-assistant/) a question about the database. It is given your Django models, so it can answer with ORM fixes such as `select_related` or `db_index`.
-
-```bash
-python manage.py dbcrust_ai "why is the order list view slow?"
-python manage.py dbcrust_ai "which foreign keys have no index?" --database analytics
+```sh
+python manage.py dbcrust_ai "why is the order list slow?"
 ```
 
-`--no-agentic` asks for one answer instead of an investigation loop, and `--max-iterations N` caps the investigation. The AI assistant has to be [set up](/dbcrust/user-guide/ai-assistant/) first.
+The assistant sees your models, reads the database and suggests Django fixes. [Set it up](/dbcrust/user-guide/ai-assistant/#set-it-up) first, and read [what is sent](/dbcrust/user-guide/ai-assistant/#privacy-notes).
 
-### `dbcrust_analyze`
+`--database NAME` chooses the database. `--max-iterations N` limits the number of steps. `--no-agentic` asks for one answer, without queries.
 
-Analyzes Django ORM patterns that cost queries, such as a related object read inside a loop. Pick one source:
+## Check a file or a query
 
-```bash
-python manage.py dbcrust_analyze --code-file myapp/views.py     # read a Python file; it is not run
+```sh
+python manage.py dbcrust_analyze --code-file shop/views.py
 python manage.py dbcrust_analyze --model-query "Book.objects.select_related('author')"
 python manage.py dbcrust_analyze --query "SELECT count(*) FROM shop_book"
 ```
 
-- `--code-file` reads a file and lists the patterns it finds. `--verbose` adds a recommendation to each issue, and `--all-issues` lifts the cap of 10 issues.
-- `--model-query` **evaluates** the expression as Python with your models in scope (by class name; when two apps define the same name, use `get_model("app.Name")`) and runs the queries it makes. `--query` **runs** the SQL through Django's connection, writes included. Use neither on data you cannot lose.
+| Flag | What happens |
+|---|---|
+| `--code-file` | Reads a Python file and lists the problems. The file is not run. |
+| `--model-query` | **Runs** the text as Python, with your models available by name, then its queries. If two apps have the same model name, write `get_model("shop.Book")`. |
+| `--query` | **Runs** the SQL on Django's connection, writes included |
+| `--verbose` | Adds advice to each problem |
+| `--all-issues` | Shows all the problems, not only the first 10 |
 
-The command exits non-zero when the query fails, the file does not exist or cannot be parsed, or the model name is unknown or ambiguous.
+Do not use `--model-query` or `--query` on data you cannot lose, or with text you did not write.
 
-To see the queries a piece of code really makes, use the [ORM analyzer](/dbcrust/django-analyzer/) or the [middleware](/dbcrust/django/middleware/).
+The exit code is not zero when the query fails, the file is missing or is not valid Python, or the model name is unknown or used twice.
 
-## See also
-
-- [ORM analyzer](/dbcrust/django-analyzer/)
-- [Middleware](/dbcrust/django/middleware/), including query budgets in tests and CI
-- [Dashboard](/dbcrust/django/dashboard/)
+For the queries that a view really makes, use [the analyzer](/dbcrust/django-analyzer/) or [the middleware](/dbcrust/django/middleware/).

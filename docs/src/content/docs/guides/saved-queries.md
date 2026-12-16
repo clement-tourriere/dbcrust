@@ -24,7 +24,7 @@ id | total
 | `\n` | List the saved queries |
 | `\nd name` | Delete one |
 
-Tab completes the names. The [desktop app](/dbcrust/desktop/workspace/) reads the same queries. `-c` and `-f` do not: they send the text as it is.
+Tab completes the names. The [desktop app](/dbcrust/desktop/workspace/) has the same queries. So does the command line, when the call is alone in its `-c`: `dbc ./shop.db -c 'by_status paid'`. With `-f`, or next to other SQL, the name is sent to the database as it is.
 
 ## Parameters
 
