@@ -1231,9 +1231,10 @@ fn plain_json(value: &Bson) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| format!("{value:?}"))
 }
 
-/// A BSON value as MongoDB Extended JSON text, binary included: `serde_json`
-/// alone writes a binary as a bare array of numbers, which reads as an array
-/// and loses the subtype. Built as text so a document keeps its field order.
+/// A BSON value as relaxed MongoDB Extended JSON text, binary included:
+/// `serde_json` alone writes a binary as a bare array of numbers (which reads
+/// as an array and loses the subtype) and a date in the canonical
+/// `$numberLong` form. Built as text so a document keeps its field order.
 fn extended_json(value: &Bson) -> String {
     match value {
         Bson::Binary(binary) => format!(
@@ -1255,6 +1256,19 @@ fn extended_json(value: &Bson) -> String {
                 .collect();
             format!("{{{}}}", fields.join(","))
         }
+        // relaxed Extended JSON: a date is `{"$date":"2026-01-01T00:00:00Z"}`
+        // (years 1970 to 9999; the `$numberLong` form outside them)
+        Bson::DateTime(date) => match date.try_to_rfc3339_string() {
+            Ok(text) if date.timestamp_millis() >= 0 => {
+                format!(r#"{{"$date":{}}}"#, serde_json::Value::String(text))
+            }
+            _ => format!(
+                r#"{{"$date":{{"$numberLong":"{}"}}}}"#,
+                date.timestamp_millis()
+            ),
+        },
+        // integers and finite doubles are plain numbers, an ObjectId is
+        // `{"$oid":…}`, as serde writes them
         other => serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}")),
     }
 }
@@ -1618,6 +1632,65 @@ mod tests {
             r#"{"_id":1,"blob":{"$binary":{"base64":"YWJj","subType":"00"}}}"#
         );
         assert!(table.contains("97"), "the table text is unchanged: {table}");
+    }
+
+    /// Round 4, item 13: a date inside a document or an aggregation result is
+    /// relaxed Extended JSON for machines (`{"$date":"…"}`, plain numbers),
+    /// as the agent guide says, in `find` cells and in `aggregate` documents.
+    #[test]
+    fn dates_inside_documents_are_relaxed_extended_json() {
+        let id = bson::oid::ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        let document = doc! {
+            "_id": id,
+            "at": bson::DateTime::from_millis(1_767_225_600_000), // 2026-01-01T00:00:00Z
+            "precise": bson::DateTime::from_millis(1_767_225_600_123),
+            "before_1970": bson::DateTime::from_millis(-86_400_000),
+            "n": 7,
+            "big": 9_007_199_254_740_993_i64,
+            "x": 1.5,
+            "list": [bson::DateTime::from_millis(0), 2],
+            "inner": { "when": bson::DateTime::from_millis(1_767_225_600_000) },
+        };
+        let machine = extended_json(&Bson::Document(document.clone()));
+        let parsed: serde_json::Value = serde_json::from_str(&machine).unwrap();
+        assert_eq!(parsed["at"], serde_json::json!({"$date": "2026-01-01T00:00:00Z"}));
+        assert_eq!(
+            parsed["precise"],
+            serde_json::json!({"$date": "2026-01-01T00:00:00.123Z"})
+        );
+        assert_eq!(
+            parsed["before_1970"],
+            serde_json::json!({"$date": {"$numberLong": "-86400000"}})
+        );
+        assert_eq!(parsed["list"][0], serde_json::json!({"$date": "1970-01-01T00:00:00Z"}));
+        assert_eq!(
+            parsed["inner"]["when"],
+            serde_json::json!({"$date": "2026-01-01T00:00:00Z"})
+        );
+        assert_eq!(parsed["_id"], serde_json::json!({"$oid": "65a1b2c3d4e5f60718293a4b"}));
+        assert_eq!(
+            (&parsed["n"], &parsed["x"], &parsed["big"]),
+            (
+                &serde_json::json!(7),
+                &serde_json::json!(1.5),
+                &serde_json::json!(9_007_199_254_740_993_i64)
+            ),
+            "integers and doubles are plain numbers"
+        );
+        assert!(!machine.contains("numberLong\":\"1767"), "{machine}");
+
+        // an aggregation result document
+        let (_, machine) = aggregate_texts(document.clone());
+        assert!(
+            machine.contains(r#""at":{"$date":"2026-01-01T00:00:00Z"}"#),
+            "{machine}"
+        );
+        // a find cell holding the document
+        let cell = bson_cell("inner", document.get("inner"));
+        assert_eq!(
+            cell.machine.as_deref(),
+            Some(r#"{"when":{"$date":"2026-01-01T00:00:00Z"}}"#)
+        );
     }
 
     /// A cell shows the complex display in tables; json/jsonl/csv/Python get
