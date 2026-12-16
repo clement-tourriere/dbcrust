@@ -37,7 +37,7 @@ To watch every request of your site, use [the middleware](/dbcrust/django/middle
 
 ## Choose the fix yourself
 
-The analyzer finds the repeated query reliably, and shows the line of your code that sent it. It is less sure of the remedy: it suggests `select_related` or `prefetch_related` from the SQL, describes both when it cannot tell, and leaves the name of the field to you. Check it against this table, above all for the other side of a foreign key, where the report can contain both.
+The analyzer finds the repeated query reliably, and shows the line of your code that sent it. It is less sure of the remedy: it suggests `select_related` or `prefetch_related` from the SQL, describes both when it cannot tell, and leaves the name of the field to you. Check it against this table.
 
 | The loop reads | Use |
 |---|---|
