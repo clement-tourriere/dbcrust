@@ -38,7 +38,7 @@ local linters = new Mapping<String, Step> {
     }
     // The docs and the code agree on commands, flags, config keys and URL schemes, and links work (reads the whole repo)
     ["docs-drift"] {
-        glob = List("**/*.md", "**/*.mdx", "docs/astro.config.mjs", "docs/public/**", "src/commands.rs", "src/cli.rs", "src/url_scheme.rs", "crates/core/src/database.rs", "src/broker/*.rs", "src/secrets_cli/*.rs", "crates/agent/src/cli.rs", "crates/app/src/config_editor.rs", ".github/scripts/check_docs_drift.py", ".github/scripts/test_check_docs_drift.py")
+        glob = List("**/*.md", "**/*.mdx", "docs/astro.config.mjs", "docs/public/**", "src/commands.rs", "src/cli.rs", "src/url_scheme.rs", "crates/core/src/database.rs", "src/broker/*.rs", "src/secrets_cli/*.rs", "crates/core/src/output_format.rs", "crates/core/src/*_command.rs", "crates/agent/src/cli.rs", "crates/agent/src/mcp.rs", "python/dbcrust/django/management/commands/*.py", "crates/app/src/config_editor.rs", ".github/scripts/check_docs_drift.py", ".github/scripts/test_check_docs_drift.py")
         exclude = vendored
         check = "python3 .github/scripts/check_docs_drift.py && (cd .github/scripts && python3 -m unittest test_check_docs_drift)"
     }

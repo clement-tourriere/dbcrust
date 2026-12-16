@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fail when the docs and the code disagree. Checked:
 
-- every backslash command, flag and config key the docs name exists in the code;
+- every backslash command, flag, subcommand, output format, URL scheme, config key
+  and MCP tool the docs name exists in the code;
 - the reference pages leave out no command, flag, config key or URL scheme, and
   list none that the code does not have;
 - every engine has a row in engines.md and a page with the shared headings;
@@ -16,12 +17,14 @@ the repository root:
 Tests: python3 .github/scripts/test_check_docs_drift.py
 """
 import glob
+import os
+import posixpath
 import re
 import sys
 
 DOCS = ["docs/src/content/docs/**/*.md", "docs/src/content/docs/**/*.mdx",
         "python/**/*.md", "skills/**/*.md", "README.md", "SECURITY.md",
-        "CONTRIBUTING.md", "src/agent_guide.md", "docs/public/llms.txt"]
+        "CONTRIBUTING.md", "crates/agent/README.md", "src/agent_guide.md", "docs/public/llms.txt"]
 PAGES = "docs/src/content/docs"
 COMMAND_PAGE = f"{PAGES}/reference/backslash-commands.md"
 CONFIG_PAGE = f"{PAGES}/reference/configuration-reference.md"
@@ -45,7 +48,7 @@ ALLOWED_COMMANDS = {
     "src/agent_guide.md": {"N"},
     # commands of psql and mysql that DBCrust does not have
     "docs/src/content/docs/user-guide/coming-from-psql.md": {
-        "copy", "timing", "watch", "set", "gset", "df", "dn", "dv", "G"},
+        "?", "copy", "timing", "watch", "set", "gset", "df", "dn", "dv", "G"},
     "docs/src/content/docs/user-guide/mysql.md": {"G"},
     # `\t` as a delimiter, `\b` in a quoting rule
     "docs/src/content/docs/user-guide/file-formats.md": {"t"},
@@ -62,10 +65,25 @@ FREE_TABLES = ("ssh_tunnel_patterns", "sessions", "connections", "mcp_servers", 
 OTHER_TOOLS = ("tool", "project", "build-system", "package", "dependencies", "workspace",
                "profile", "features", "lib", "bin", "target", "mcp_servers", "servers")
 
+# Flags of other programs that the text names. A flag of DBCrust's own programs
+# and of `manage.py` needs no entry.
+OTHER_FLAGS = {
+    "features", "locked", "manifest-path", "no-default-features", "target", "workspace",  # cargo
+    "base",     # check_cargo_cooldown.py
+    "profile",  # aws
+    "scope",    # claude mcp add
+    "skill",    # npx skills add
+    "wait",     # code --wait, as an editor
+}
+# Schemes of other programs
+OTHER_SCHEMES = {"http", "https",
+                 "op"}  # 1Password
+
 PYTHON = ("python", "py")
-SUBCOMMANDS = {"broker", "secrets", "config", "agents"}
-BINARIES = {"dbcrust": "dbcrust", "dbc": "dbcrust", "dbcrust-agent": "agent"}
-COMMAND_WORD = re.compile(r"^(?:\S*/)?(dbcrust-agent|dbcrust|dbc)(?=\s|$)")
+# dbcrust-broker is the copy of dbcrust that `install-service` makes
+BINARIES = {"dbcrust": "dbcrust", "dbc": "dbcrust", "dbcrust-broker": "dbcrust", "dbcrust-agent": "agent"}
+COMMAND_WORD = re.compile(r"^(?:\S*/)?(dbcrust-agent|dbcrust-broker|dbcrust|dbc)(?=\s|$)")
+MCP_TOOL = re.compile(r"\b(?:list|describe|get|query|explain|run|execute)_[a-z_]+\b")
 PREFIX = re.compile(r"^(?:\$\s+|sudo\s+|time\s+|exec\s+|env\s+|nohup\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+")
 
 
@@ -81,7 +99,6 @@ def load_truth(root="."):
     commands = set(shortcuts)
     # the parser-only arms, at 12-space indent
     commands |= set(re.findall(r'^ {12}"([a-z?]+)"(?: \| "[a-z?]+")* =>', commands_rs, re.M))
-    commands |= {"help", "?"}
 
     def flags_of(paths, only_struct=None):
         found = {"help", "version"}
@@ -112,6 +129,39 @@ def load_truth(root="."):
             schemes |= set(consts[const])
         return schemes, engines
 
+    def formats_of(path):
+        body = re.search(r"pub enum OutputFormat \{(.*?)\n\}", read(path), re.S).group(1)
+        return {name.lower() for name in re.findall(r"^    ([A-Z]\w*),", body, re.M)}
+
+    def variants(path, enum):
+        """`kebab-name -> source` of each variant of a subcommand enum."""
+        body = re.search(r"pub enum %s \{\n(.*?)\n\}" % enum, read(path), re.S).group(1)
+        found = re.findall(r"^    ([A-Z]\w*)(,|\(\w+\),| \{.*?^    \},)", body, re.M | re.S)
+        return {re.sub(r"(?<!^)([A-Z])", r"-\1", name).lower(): source for name, source in found}
+
+    def action_flags(source):
+        return {"help"} | {name.replace("_", "-") for name in re.findall(
+            r"#\[usage\((?![^\]]*long = )[^\]]*\blong\b[^\]]*\)\]\s*(\w+)\s*:", source)} | set(re.findall(r'long = "([a-z-]+)"', source))
+
+    cli, agent_cli = f"{root}/src/cli.rs", f"{root}/crates/agent/src/cli.rs"
+    actions = {name: {action: action_flags(source) for action, source in variants(cli, enum).items()}
+               for name, enum in (("broker", "BrokerAction"), ("secrets", "SecretsAction"), ("config", "ConfigAction"))}
+    actions["agents"] = {}
+    agent_actions = {}
+    agent_globals = flags_of([agent_cli], only_struct="Cli") | {"socket", "client"}
+    for action, source in variants(agent_cli, "Command").items():
+        struct = re.match(r"\((\w+)\)", source)
+        own = flags_of([agent_cli], only_struct=struct.group(1)) | {"format"} if struct else set()
+        agent_actions[action] = own | agent_globals
+
+    mcp_rs = read(f"{root}/crates/agent/src/mcp.rs").split("#[cfg(test)]")[0]
+    manage_flags = {name for path in glob.glob(f"{root}/python/dbcrust/django/management/commands/*.py")
+                    for name in re.findall(r"[\"']--([a-z][a-z0-9-]*)[\"']", read(path))}
+
+    # flags of backslash commands and of the S3, DynamoDB and CloudWatch commands
+    prompt_flags = {name for path in [f"{root}/src/commands.rs", *glob.glob(f"{root}/crates/core/src/*_command.rs")]
+                    for name in re.findall(r'"--([a-z][a-z0-9-]*)[ ="]', read(path))}
+
     schemes, engines = schemes_of()
     keys = set(re.findall(r'^\s+path: "([^"]+)"', read(f"{root}/crates/app/src/config_editor.rs"), re.M))
     return {
@@ -125,6 +175,13 @@ def load_truth(root="."):
                                      *glob.glob(f"{root}/src/secrets_cli/*.rs")]),
             "agent": flags_of([f"{root}/crates/agent/src/cli.rs"]),
         },
+        # `{"broker": {"enroll": {flags}}}`, and the same for the agent client
+        "actions": actions,
+        "agent_actions": agent_actions,
+        "formats": {"dbcrust": formats_of(f"{root}/crates/core/src/output_format.rs"), "agent": formats_of(agent_cli)},
+        "tools": set(re.findall(r'^\s+"name": "(\w+)"', mcp_rs, re.M)),
+        "manage_flags": manage_flags,
+        "prompt_flags": prompt_flags,
         # flags that `--help` does not show: they may be named, but need no docs
         "hidden_flags": {name.replace("_", "-") for path in (f"{root}/src/cli.rs", f"{root}/crates/agent/src/cli.rs")
                          for name in re.findall(r"#\[usage\([^\]]*\bhide\b[^\]]*\)\]\s*(?:pub )?(\w+)\s*:", read(path))},
@@ -154,13 +211,73 @@ def command_lines(line, inline):
     return found
 
 
+def command_problems(kind, rest, truth):
+    """The problems of one command line, and the flags it takes (for its next line)."""
+    problems = []
+    words = rest.split()
+    valid = truth["flags"][kind]
+    group = words[0] if words else ""
+    if kind == "dbcrust" and group in truth["actions"]:
+        table, action = truth["actions"][group], words[1] if len(words) > 1 else ""
+        valid = {"help"}
+    elif kind == "agent":
+        table, action = truth["agent_actions"], group
+    else:
+        table, action = {}, ""
+    if table and re.fullmatch(r"[a-z][a-z-]*", action):
+        if action in table:
+            valid = table[action]
+        else:
+            problems.append(f"unknown subcommand {action} of {kind if kind == 'agent' else group}")
+            valid = set().union(*table.values())
+    return problems + flag_problems(kind, rest, valid, truth), valid
+
+
+def flag_problems(kind, rest, valid, truth):
+    problems = [f"unknown flag --{name} for {kind}"
+                for name in re.findall(r"(?<![\w-])--([a-z][a-z0-9-]*)", rest) if name not in valid]
+    for value in re.findall(r"(?:^|\s)(?:-o|--format)[\s=]([a-z]+)(?=\s|$)", rest):
+        if value not in truth["formats"][kind]:
+            problems.append(f"unknown output format {value} for {kind}")
+    return problems
+
+
+def check_names(path, text, truth):
+    """Flags outside of a command, URL schemes and MCP tools, in prose and tables."""
+    problems = []
+    known = set().union(*truth["flags"].values()) | truth["manage_flags"] | truth["prompt_flags"] | OTHER_FLAGS
+    prose = without_fences(text).splitlines()
+    for number, (line, plain) in enumerate(zip(text.splitlines(), prose), 1):
+        # `check_text` has already checked the code that is a command of ours
+        plain = re.sub(r"`[^`]+`", lambda m: "" if command_lines(m.group(0), inline=True) else m.group(0), plain)
+        for name in re.findall(r"(?<![\w-])--([a-z][a-z0-9-]*)", plain):
+            if name not in known:
+                problems.append(f"{path}:{number}: unknown flag --{name}")
+        for name in re.findall(r"(?<![\w+.-])([a-z][a-z0-9+-]*)://", line):
+            if name not in truth["schemes"] | OTHER_SCHEMES:
+                problems.append(f"{path}:{number}: unknown URL scheme {name}://")
+    # a paragraph about MCP names only tools that exist, and a table of tools names them all
+    for m in re.finditer(r"(?:^.+(?:\n|$))+", "\n".join(prose), re.M):
+        number = "\n".join(prose)[:m.start()].count("\n") + 1
+        block = m.group(0)
+        if re.match(r"\|\s*Tool\s*\|", block):
+            named = set(re.findall(r"^\| `(\w+)` \|", block, re.M))
+            problems += [f"{path}:{number}: {p}" for p in
+                         [f"unknown MCP tool {n}" for n in sorted(named - truth["tools"])]
+                         + [f"the table has no MCP tool {n}" for n in sorted(truth["tools"] - named)]]
+        elif "MCP" in block:
+            problems += [f"{path}:{number}: unknown MCP tool {n}"
+                         for n in sorted(set(MCP_TOOL.findall(block)) - truth["tools"])]
+    return problems
+
+
 def check_text(path, text, truth):
     """The problems of one file, as `path:line: message` strings."""
     problems = []
     allowed = ALLOWED_COMMANDS.get(path, set())
     fence = None
     table = ""
-    binary = None  # of a command line that ends in a backslash
+    binary = None  # and the flags of a command line that ends in a backslash
     for number, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         where = f"{path}:{number}"
@@ -179,26 +296,24 @@ def check_text(path, text, truth):
             problems.append(f"{where}: unknown backslash command \\{name}")
 
         # flags: commands in any fence, or in inline code outside fences
-        commands = command_lines(line, inline=fence is None)
+        commands = [(*command, None) for command in command_lines(line, inline=fence is None)]
         if binary and fence is not None:
-            commands.append((binary, blank_quotes(line)))
+            commands.append((binary[0], blank_quotes(line), binary[1]))
         binary = None
-        for kind, rest in commands:
+        for kind, rest, inherited in commands:
             rest = re.split(r"\|\||&&|;|\|", rest)[0]
-            words = rest.split()
-            valid = truth["flags"][kind]
-            if kind == "dbcrust" and SUBCOMMANDS & set(words):
-                valid = valid | truth["flags"]["subcommands"]
-            for m in re.finditer(r"(?<![\w-])--([a-z][a-z0-9-]*)", rest):
-                if m.group(1) not in valid:
-                    problems.append(f"{where}: unknown flag --{m.group(1)} for {kind}")
-            if kind == "dbcrust" and len(words) >= 3 and words[0] == "config" and words[1] in ("get", "set"):
-                key = words[2]
-                known = key in truth["keys"] or any(k.startswith(key + ".") for k in truth["keys"])
-                if re.fullmatch(r"[a-z_][a-z0-9_.]*", key) and not known and not key.startswith(FREE_TABLES):
-                    problems.append(f"{where}: unknown config key {key}")
+            if inherited is None:
+                found, valid = command_problems(kind, rest, truth)
+            else:
+                found, valid = flag_problems(kind, rest, inherited, truth), inherited
+            problems += [f"{where}: {message}" for message in found]
             if stripped.endswith("\\"):
-                binary = kind
+                binary = (kind, valid)
+        for m in re.finditer(r"(?:\\config|\b(?:dbcrust|dbc) config) (?:get|set) ([a-z_][a-z0-9_.]*)(?![\w.]|…)", line):
+            key = m.group(1).rstrip(".")
+            known = key in truth["keys"] or any(k.startswith(key + ".") for k in truth["keys"])
+            if not known and not key.startswith(FREE_TABLES):
+                problems.append(f"{where}: unknown config key {key}")
 
         if fence == "toml":
             m = re.match(r"\[+([\w.\-\"]+)\]+", stripped)
@@ -212,7 +327,7 @@ def check_text(path, text, truth):
                 known = key in truth["keys"] or any(k.startswith(key + ".") for k in truth["keys"])
                 if not known and not key.startswith(FREE_TABLES):
                     problems.append(f"{where}: unknown config key {key}")
-    return problems
+    return problems + check_names(path, text, truth)
 
 
 def missing_commands(page_text, truth):
@@ -331,7 +446,7 @@ def link_problem(target, site, via_redirect=False):
 
 
 def check_links(path, text, site):
-    """Internal links of one file: `/dbcrust/…` and the published address; `#…` in a docs page."""
+    """Internal links of one file: `/dbcrust/…`, the published address, relative ones; `#…` in a docs page."""
     problems = []
     own = None
     if path.startswith(PAGES + "/"):
@@ -343,6 +458,17 @@ def check_links(path, text, site):
         targets += re.findall(r"""(?:\]\(|href=["']|src=["']|link: )(/[^\s)"']*)""", prose)
         for target in targets:
             problem = link_problem(target, site)
+            if problem:
+                problems.append(f"{path}:{number}: {problem}")
+        for target in re.findall(r"""(?:\]\(|href=["']|src=["'])(?![#/]|[a-z]+:)([^\s)"']+)""", prose):
+            if own is not None:
+                # relative to the address of the page, which ends in a slash
+                resolved = posixpath.normpath(f"{BASE}/{own}/{target.partition('#')[0]}")
+                fragment = target.partition("#")[2]
+                problem = link_problem(resolved + ("#" + fragment if fragment else ""), site)
+            else:
+                file = posixpath.join(posixpath.dirname(path), target.partition("#")[0])
+                problem = None if os.path.exists(file) else f"the link {target} leads nowhere"
             if problem:
                 problems.append(f"{path}:{number}: {problem}")
         if own is not None:

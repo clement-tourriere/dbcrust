@@ -6,6 +6,7 @@ and every case feeds the checker a small invented page.
 
 import os
 from pathlib import Path
+import re
 import unittest
 
 import check_docs_drift as drift
@@ -118,7 +119,63 @@ class Flags(unittest.TestCase):
             self.assertTrue(any(path in pattern or Path(path).match(pattern) for pattern in drift.DOCS), path)
 
 
+class Subcommands(unittest.TestCase):
+    def test_the_service_copy_is_a_known_program(self):
+        path = "sudo /usr/local/libexec/dbcrust-broker broker"
+        self.assertEqual(problems(fenced(f"{path} enroll prod URL --mode service")), [])
+        self.assertEqual(len(problems(fenced(f"{path} enroll prod URL --mod service"))), 1)
+        self.assertEqual(len(problems(fenced(f"{path} enrol prod URL"))), 1)
+
+    def test_a_flag_of_another_subcommand_fails(self):
+        self.assertEqual(problems(fenced("dbcrust broker enroll a URL --description x")), [])
+        self.assertEqual(len(problems(fenced("dbcrust broker policy a --description x"))), 1)
+        self.assertEqual(len(problems(fenced("dbcrust secrets status --yes"))), 1)
+        self.assertEqual(len(problems(fenced("dbcrust-agent list --max-rows 5"))), 1)
+
+    def test_the_next_line_belongs_to_the_same_subcommand(self):
+        self.assertEqual(len(problems(fenced("dbcrust broker policy a \\", "  --description x"))), 1)
+        self.assertEqual(problems(fenced("dbcrust broker enroll a URL \\", "  --description x")), [])
+
+    def test_an_unknown_action_fails(self):
+        self.assertEqual(len(problems("Run `dbcrust secrets audits`.")), 1)
+        self.assertEqual(problems("Run `dbcrust secrets audit`."), [])
+        self.assertEqual(len(problems("Run `dbcrust-agent table prod`.")), 1)
+        self.assertEqual(problems("Run `dbcrust secrets <ACTION>` or `dbcrust broker …`."), [])
+
+    def test_an_output_format_must_exist(self):
+        self.assertEqual(problems(fenced("dbcrust x -o jsonl", "dbcrust x --format=expanded")), [])
+        self.assertEqual(len(problems(fenced("dbcrust x -o jsonlines"))), 1)
+        self.assertEqual(len(problems(fenced("dbcrust x --format=yaml"))), 1)
+        self.assertEqual(len(problems(fenced("dbcrust-agent list -o expanded"))), 1)
+
+
+class Names(unittest.TestCase):
+    def test_a_flag_in_prose_or_a_table_is_checked(self):
+        self.assertEqual(problems("Use `--timeout 0`, or `--database` of manage.py."), [])
+        self.assertEqual(len(problems("Use `--time-out 0`.")), 1)
+        self.assertEqual(len(problems("| `--time-out` | Stops |")), 1)
+
+    def test_a_scheme_is_checked_on_every_page(self):
+        self.assertEqual(problems("`postgres://h/d`, https://example.com, `redis+unix:///s`"), [])
+        self.assertEqual(len(problems("Open `sqllite:///x.db`.")), 1)
+        self.assertEqual(len(problems(fenced("dbc dockr://web/shop"))), 1)
+
+    def test_mcp_tools(self):
+        self.assertEqual(problems("The MCP tools are `list_tables` and `query`."), [])
+        self.assertEqual(len(problems("The MCP tools are list_table and query.")), 1)
+        rows = ["| Tool | Arguments |", "|---|---|", *(f"| `{name}` | |" for name in sorted(TRUTH["tools"]))]
+        self.assertEqual(problems("\n".join(rows)), [])
+        self.assertEqual(len(problems("\n".join(rows[:-1]))), 1)
+        self.assertEqual(len(problems("\n".join([*rows, "| `drop_table` | |"]))), 1)
+        self.assertIn("describe_table", TRUTH["tools"])
+
+
 class Config(unittest.TestCase):
+    def test_backslash_config_checks_the_key(self):
+        self.assertEqual(problems("Type `\\config set default_limit 500` or `\\config get KEY`."), [])
+        self.assertEqual(len(problems("Type `\\config set default_limits 500`.")), 1)
+        self.assertEqual(len(problems("Type `\\config get logging.levels`.")), 1)
+
     def test_a_real_key_passes(self):
         self.assertEqual(problems(fenced("default_limit = 100", label="toml")), [])
 
@@ -234,6 +291,15 @@ class Links(unittest.TestCase):
                      "![a](/dbcrust/demo/nope.gif)", '<a href="/dbcrust/nope/">x</a>', "      link: /dbcrust/nope/"):
             self.assertEqual(len(self.links(text)), 1, text)
 
+    def test_relative_links(self):
+        def found(text, path=PAGE):
+            return len(drift.check_links(path, text, drift.load_site()))
+        self.assertEqual(found("[a](../../reference/cli/#broker)"), 0)
+        self.assertEqual(found("[a](../../reference/cly/)"), 1)
+        self.assertEqual(found("[a](../../reference/cli/#brokr)"), 1)
+        self.assertEqual(found("[a](CONTRIBUTING.md#x) [b](mailto:a@example.com)", "README.md"), 0)
+        self.assertEqual(found("[a](CONTRIBUTE.md)", "README.md"), 1)
+
     def test_a_link_to_a_moved_page_fails(self):
         self.assertIn("moved", self.links("[a](/dbcrust/old/)")[0])
 
@@ -271,7 +337,15 @@ class Repository(unittest.TestCase):
         for path, names in drift.ALLOWED_COMMANDS.items():
             text = drift.read(path)
             for name in names:
-                self.assertRegex(text, r"\\" + name + r"(?![A-Za-z0-9_?])", path)
+                self.assertRegex(text, r"\\" + re.escape(name) + r"(?![A-Za-z0-9_?])", path)
+
+    def test_every_name_of_another_program_is_still_needed(self):
+        files = {f for pattern in drift.DOCS for f in drift.glob.glob(pattern, recursive=True)}
+        text = "\n".join(drift.read(f) for f in files)
+        for name in drift.OTHER_FLAGS:
+            self.assertIn(f"--{name}", text)
+        for name in drift.OTHER_SCHEMES:
+            self.assertIn(f"{name}://", text)
 
     def test_the_repository_has_no_drift(self):
         self.assertEqual(drift.main(), 0)
