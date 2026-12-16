@@ -65,6 +65,15 @@ fn main() {
     dbcrust_gui_core::dbcrust_app::process::set_frontend_mode(
         dbcrust_gui_core::dbcrust_app::db::FrontendMode::Gui,
     );
+    rune::set_app_id(dbcrust_gui::APP_ID);
+    #[cfg(target_os = "linux")]
+    if !headless {
+        let _ = rune::set_app_icon(include_bytes!("../assets/brand/dbcrust-icon-256.png"));
+    }
+    #[cfg(target_os = "windows")]
+    if !headless {
+        rune::set_app_icon_resource(1);
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("DBCRUST_GUI_LOG")

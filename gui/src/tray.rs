@@ -206,7 +206,7 @@ pub fn install(s: &mut App) {
     let shown = snapshot(s);
     let status = model::status_text(&shown);
     let result = icon().and_then(|icon| {
-        let spec = TraySpec::new("dev.dbcrust.DBCrust", "DBCrust", icon)
+        let spec = TraySpec::new(crate::APP_ID, "DBCrust", icon)
             .tooltip(tooltip(&status))
             .menu(native(&model::build_menu(&shown)))
             // The macOS habit; elsewhere a click brings the window up.

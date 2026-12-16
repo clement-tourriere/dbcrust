@@ -50,6 +50,10 @@ use app::App;
 use rune::{AppSpec, Chrome, KeyEvent, Tx};
 
 pub const TITLE: &str = "DBCrust";
+/// Desktop application ID shared by Wayland `app_id`, X11 `WM_CLASS`, the
+/// `.desktop` file name, AppStream metainfo, single-instance lock, tray icon,
+/// and Windows AppUserModelID.
+pub const APP_ID: &str = "dev.dbcrust.DBCrust";
 
 /// Keys nothing focused took (and global shortcuts).
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -114,7 +118,7 @@ pub fn instance_id(
             .or_else(|_| std::path::absolute(dir))
             .unwrap_or_else(|_| dir.to_path_buf())
     };
-    let mut id = "dev.dbcrust.DBCrust".to_string();
+    let mut id = APP_ID.to_string();
     if debug {
         id.push_str(".dev");
     }
@@ -181,5 +185,18 @@ mod cli_flag_tests {
         assert!(is_headless(&args(&["dbcrust-gui", "--snap", "out.png"])));
         assert!(!is_headless(&args(&["dbcrust-gui"])));
         assert!(version_line().starts_with("dbcrust-gui "));
+    }
+
+    #[test]
+    fn app_icon_assets_have_valid_headers() {
+        let png = include_bytes!("../assets/brand/dbcrust-icon-256.png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 256);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 256);
+
+        let ico = include_bytes!("../assets/brand/dbcrust.ico");
+        assert_eq!(u16::from_le_bytes(ico[0..2].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(ico[2..4].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(ico[4..6].try_into().unwrap()), 7);
     }
 }
