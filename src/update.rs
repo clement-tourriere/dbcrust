@@ -105,9 +105,17 @@ pub fn upgrade_action(channel: &InstallChannel, exe: &Path, repo_url: &str) -> U
         InstallChannel::Cargo => UpgradeAction::Manual(format!(
             "cargo install --git {repo_url} dbcrust --locked --force\n  (or from a checkout: mise run install)"
         )),
-        InstallChannel::Binary => UpgradeAction::Manual(
-            "curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh".to_string(),
-        ),
+        InstallChannel::Binary => UpgradeAction::Manual(binary_install_command(cfg!(windows))),
+    }
+}
+
+/// The installer one-liner for a plain binary install: PowerShell on
+/// Windows (which has no `sh`), the shell script elsewhere.
+fn binary_install_command(windows: bool) -> String {
+    if windows {
+        "irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex".to_string()
+    } else {
+        "curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh".to_string()
     }
 }
 
@@ -236,6 +244,16 @@ pub async fn run_update() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_install_is_upgraded_with_the_installer_of_its_platform() {
+        let windows = binary_install_command(true);
+        assert!(windows.contains("install.ps1") && windows.contains("iex"), "{windows}");
+        assert!(!windows.contains("curl") && !windows.contains("| sh"), "{windows}");
+        let unix = binary_install_command(false);
+        assert!(unix.contains("install.sh") && unix.ends_with("| sh"), "{unix}");
+    }
+
     use rstest::rstest;
 
     #[rstest]

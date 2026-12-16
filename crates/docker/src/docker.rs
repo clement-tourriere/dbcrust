@@ -624,12 +624,21 @@ impl DockerClient {
         let image_lower = image.to_lowercase();
 
         if image_lower.contains("postgres")
+            || image_lower.contains("postgis")
             || image_lower.contains("pgvector")
             || (image_lower.contains("pg")
                 && (image_lower.contains(":") || image_lower.contains("/")))
         {
             Some(DatabaseType::PostgreSQL)
-        } else if image_lower.contains("mysql") || image_lower.contains("mariadb") {
+        } else if image_lower.contains("mysql")
+            || image_lower.contains("mariadb")
+            // Percona Server / XtraDB Cluster are MySQL; Percona's MongoDB
+            // server, PMM, backup and proxy images are not
+            || (image_lower.contains("percona")
+                && !["mongo", "pmm", "xtrabackup", "proxysql", "haproxy", "operator", "exporter"]
+                    .iter()
+                    .any(|other| image_lower.contains(other)))
+        {
             Some(DatabaseType::MySQL)
         } else if image_lower.contains("sqlite") {
             Some(DatabaseType::SQLite)
@@ -1105,6 +1114,32 @@ mod tests {
             DockerClient::detect_database_type_from_image("mariadb:10.5"),
             Some(DatabaseType::MySQL)
         );
+        for image in [
+            "percona:8.0",
+            "percona/percona-server:8.0",
+            "percona/percona-xtradb-cluster:8.0",
+        ] {
+            assert_eq!(
+                DockerClient::detect_database_type_from_image(image),
+                Some(DatabaseType::MySQL),
+                "{image}"
+            );
+        }
+        assert_eq!(
+            DockerClient::detect_database_type_from_image("percona/percona-server-mongodb:7.0"),
+            Some(DatabaseType::MongoDB)
+        );
+        assert_eq!(
+            DockerClient::detect_database_type_from_image("percona/pmm-server:2"),
+            None
+        );
+        for image in ["postgis/postgis:16-3.4", "docker.io/postgis/postgis:latest"] {
+            assert_eq!(
+                DockerClient::detect_database_type_from_image(image),
+                Some(DatabaseType::PostgreSQL),
+                "{image}"
+            );
+        }
         assert_eq!(
             DockerClient::detect_database_type_from_image("clickhouse:latest"),
             Some(DatabaseType::ClickHouse)
