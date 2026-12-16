@@ -3449,4 +3449,1238 @@ mod tests {
             "Backslash commands should use prefix matching"
         );
     }
+
+    mod characterisation {
+        use super::*;
+        use crate::database::{
+            ConnectionInfo, DatabaseClient, DatabaseError, ServerInfo, StructuredQueryResult,
+        };
+        use crate::model::TableDetails;
+        use async_trait::async_trait;
+
+        struct FixtureMeta {
+            db_type: DatabaseType,
+        }
+
+        impl FixtureMeta {
+            fn default_schema_name(&self) -> Option<&'static str> {
+                match self.db_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => Some("public"),
+                    DatabaseType::SQLite | DatabaseType::LibSql => Some("main"),
+                    DatabaseType::SqlServer => Some("dbo"),
+                    _ => None,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl MetadataProvider for FixtureMeta {
+            async fn get_schemas(&self) -> Result<Vec<String>, DatabaseError> {
+                Ok(match self.db_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => {
+                        vec!["public".into(), "sales".into(), "analytics".into()]
+                    }
+                    DatabaseType::SqlServer => vec!["dbo".into(), "sales".into()],
+                    DatabaseType::ClickHouse => vec!["default".into(), "analytics".into()],
+                    DatabaseType::SQLite => vec!["main".into()],
+                    DatabaseType::MySQL => vec!["shop".into()],
+                    _ => vec![],
+                })
+            }
+
+            async fn get_tables(&self, schema: Option<&str>) -> Result<Vec<String>, DatabaseError> {
+                let tables: Vec<(&str, Option<&str>)> = match self.db_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => vec![
+                        ("orders", Some("public")),
+                        ("customers", Some("public")),
+                        ("order_items", Some("public")),
+                        ("Orders", Some("public")),
+                        ("sales.events", Some("sales")),
+                        ("analytics.metrics", Some("analytics")),
+                    ],
+                    DatabaseType::SqlServer => vec![
+                        ("orders", Some("dbo")),
+                        ("customers", Some("dbo")),
+                        ("order_items", Some("dbo")),
+                        ("Order Items", Some("dbo")),
+                        ("sales.events", Some("sales")),
+                    ],
+                    DatabaseType::ClickHouse => vec![
+                        ("orders", Some("default")),
+                        ("customers", Some("default")),
+                        ("order_items", Some("default")),
+                        ("analytics.metrics", Some("analytics")),
+                    ],
+                    DatabaseType::MySQL => vec![
+                        ("orders", None),
+                        ("customers", None),
+                        ("order_items", None),
+                        ("order items", None),
+                    ],
+                    DatabaseType::SQLite => vec![
+                        ("orders", Some("main")),
+                        ("customers", Some("main")),
+                        ("order_items", Some("main")),
+                        ("sqlite_sequence", Some("main")),
+                    ],
+                    _ => vec![("orders", None), ("customers", None)],
+                };
+                Ok(tables
+                    .into_iter()
+                    .filter(|(_, s)| match schema {
+                        Some(want) => s.is_some_and(|have| have.eq_ignore_ascii_case(want)),
+                        None => true,
+                    })
+                    .map(|(name, _)| {
+                        if let Some(want) = schema {
+                            name.strip_prefix(&format!("{want}."))
+                                .unwrap_or(name)
+                                .to_string()
+                        } else {
+                            name.to_string()
+                        }
+                    })
+                    .collect())
+            }
+
+            async fn get_columns(
+                &self,
+                table: &str,
+                schema: Option<&str>,
+            ) -> Result<Vec<String>, DatabaseError> {
+                let cols: &[&str] = match (schema, table) {
+                    (Some("sales"), "events") | (None, "sales.events") => &["event_id", "payload"],
+                    (Some("analytics"), "metrics") | (None, "analytics.metrics") => &["ts", "val"],
+                    (_, "orders") => &["id", "customer_id", "status", "total"],
+                    (_, "customers") => &["id", "name", "email"],
+                    (_, "order_items") => &["id", "order_id", "price"],
+                    (_, "Orders") => &["Id", "Label"],
+                    (_, "order items") | (_, "Order Items") => &["item_id"],
+                    (_, "events") if schema.is_none() => &["event_id", "payload"],
+                    _ => &[],
+                };
+                Ok(cols.iter().map(|c| (*c).to_string()).collect())
+            }
+
+            async fn get_functions(
+                &self,
+                _schema: Option<&str>,
+            ) -> Result<Vec<String>, DatabaseError> {
+                Ok(vec![])
+            }
+
+            async fn get_table_details(
+                &self,
+                _table: &str,
+                _schema: Option<&str>,
+            ) -> Result<TableDetails, DatabaseError> {
+                Err(DatabaseError::MetadataError("unused in fixture".into()))
+            }
+
+            fn supports_explain(&self) -> bool {
+                false
+            }
+
+            fn default_schema(&self) -> Option<String> {
+                self.default_schema_name().map(str::to_string)
+            }
+        }
+
+        struct FixtureClient {
+            meta: FixtureMeta,
+            info: ConnectionInfo,
+        }
+
+        impl FixtureClient {
+            fn new(db_type: DatabaseType) -> Self {
+                Self {
+                    meta: FixtureMeta {
+                        db_type: db_type.clone(),
+                    },
+                    info: ConnectionInfo {
+                        database_type: db_type,
+                        ..ConnectionInfo::default()
+                    },
+                }
+            }
+        }
+
+        #[async_trait]
+        impl DatabaseClient for FixtureClient {
+            async fn execute_query_structured(
+                &self,
+                _sql: &str,
+            ) -> Result<StructuredQueryResult, DatabaseError> {
+                Ok(StructuredQueryResult::from_display_rows(vec![]))
+            }
+            async fn test_query(&self, _sql: &str) -> Result<(), DatabaseError> {
+                Ok(())
+            }
+            async fn explain_query(&self, _sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
+                Ok(vec![])
+            }
+            async fn explain_query_raw(
+                &self,
+                _sql: &str,
+            ) -> Result<Vec<Vec<String>>, DatabaseError> {
+                Ok(vec![])
+            }
+            async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError> {
+                Ok(vec![])
+            }
+            async fn connect_to_database(&mut self, _database: &str) -> Result<(), DatabaseError> {
+                Ok(())
+            }
+            fn get_current_database(&self) -> String {
+                "shop".into()
+            }
+            fn get_connection_info(&self) -> &ConnectionInfo {
+                &self.info
+            }
+            fn get_metadata_provider(&self) -> &dyn MetadataProvider {
+                &self.meta
+            }
+            async fn is_connected(&self) -> bool {
+                true
+            }
+            async fn close(&mut self) -> Result<(), DatabaseError> {
+                Ok(())
+            }
+            async fn get_server_info(&self) -> Result<ServerInfo, DatabaseError> {
+                Err(DatabaseError::ConnectionError("fixture".into()))
+            }
+        }
+
+        fn completer_for(db_type: DatabaseType) -> SqlCompleter {
+            let mut db = Database::new_for_test();
+            db.install_client_for_test(
+                Box::new(FixtureClient::new(db_type)),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            );
+            SqlCompleter::new(
+                Arc::new(Mutex::new(db)),
+                Arc::new(Mutex::new(Config::default())),
+            )
+        }
+
+        fn at_caret(marked: &str) -> (String, usize) {
+            let caret = marked.find('|').expect("caret marker |");
+            (marked.replacen('|', "", 1), caret)
+        }
+
+        /// The 78-position caret matrix shared with `gui/core/src/completion.rs`.
+        const MATRIX: &[(&str, DatabaseType, &str)] = &[
+            // Group A: SELECT
+            ("A01_select_empty", DatabaseType::PostgreSQL, "SELECT |"),
+            (
+                "A02_select_fwd_cols",
+                DatabaseType::PostgreSQL,
+                "SELECT | FROM orders",
+            ),
+            (
+                "A03_select_fwd_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT st| FROM orders",
+            ),
+            (
+                "A04_select_fwd_alias",
+                DatabaseType::PostgreSQL,
+                "SELECT o.| FROM orders o",
+            ),
+            (
+                "A05_select_fwd_join",
+                DatabaseType::PostgreSQL,
+                "SELECT | FROM orders o JOIN customers c ON o.customer_id = c.id",
+            ),
+            (
+                "A06_select_schema_tbl_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT sales.events.| FROM sales.events",
+            ),
+            (
+                "A07_select_func_arg",
+                DatabaseType::PostgreSQL,
+                "SELECT count(| FROM orders",
+            ),
+            (
+                "A08_select_comma_sqlite",
+                DatabaseType::SQLite,
+                "SELECT id, na| FROM customers",
+            ),
+            // Group B: FROM
+            (
+                "B09_from_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM |",
+            ),
+            (
+                "B10_from_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM ord|",
+            ),
+            (
+                "B11_from_after_table",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders |",
+            ),
+            (
+                "B12_from_after_alias",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o |",
+            ),
+            (
+                "B13_from_comma",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders, |",
+            ),
+            (
+                "B14_from_mysql_backticks",
+                DatabaseType::MySQL,
+                "SELECT * FROM |",
+            ),
+            // Group C: JOIN & ON
+            (
+                "C15_join_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders JOIN |",
+            ),
+            (
+                "C16_left_outer_join_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders LEFT OUTER JOIN cust|",
+            ),
+            (
+                "C17_join_after_alias",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c |",
+            ),
+            (
+                "C18_on_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c ON |",
+            ),
+            (
+                "C19_on_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c ON o.customer_id = c.|",
+            ),
+            (
+                "C20_on_and",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c ON o.id = c.id AND |",
+            ),
+            (
+                "C21_on_mysql_alias_dot",
+                DatabaseType::MySQL,
+                "SELECT * FROM orders o INNER JOIN customers c ON o.|",
+            ),
+            // Group D: WHERE
+            (
+                "D22_where_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE |",
+            ),
+            (
+                "D23_where_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE st|",
+            ),
+            (
+                "D24_where_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o WHERE o.|",
+            ),
+            (
+                "D25_where_after_and",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE status = 'open' AND |",
+            ),
+            (
+                "D26_where_mysql_op",
+                DatabaseType::MySQL,
+                "SELECT * FROM orders WHERE status REG|",
+            ),
+            (
+                "D27_where_sqlite",
+                DatabaseType::SQLite,
+                "SELECT * FROM orders WHERE |",
+            ),
+            // Group E: GROUP BY & HAVING
+            (
+                "E28_group_by_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT status, count(*) FROM orders GROUP BY |",
+            ),
+            (
+                "E29_group_by_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders GROUP BY st|",
+            ),
+            (
+                "E30_having_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT status FROM orders GROUP BY status HAVING |",
+            ),
+            (
+                "E31_group_by_clickhouse",
+                DatabaseType::ClickHouse,
+                "SELECT status, count(*) FROM orders GROUP BY |",
+            ),
+            // Group F: ORDER BY
+            (
+                "F32_order_by_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders ORDER BY |",
+            ),
+            (
+                "F33_order_by_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders ORDER BY tot|",
+            ),
+            (
+                "F34_order_by_dir",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders ORDER BY total |",
+            ),
+            (
+                "F35_order_by_sqlite",
+                DatabaseType::SQLite,
+                "SELECT * FROM orders ORDER BY |",
+            ),
+            // Group G: INSERT
+            (
+                "G36_insert_into_table",
+                DatabaseType::PostgreSQL,
+                "INSERT INTO |",
+            ),
+            (
+                "G37_insert_cols_open",
+                DatabaseType::PostgreSQL,
+                "INSERT INTO orders (|",
+            ),
+            (
+                "G38_insert_cols_comma",
+                DatabaseType::PostgreSQL,
+                "INSERT INTO orders (id, |",
+            ),
+            (
+                "G39_insert_values_mysql",
+                DatabaseType::MySQL,
+                "INSERT INTO orders (id) VALUES (|",
+            ),
+            // Group H: UPDATE
+            ("H40_update_table", DatabaseType::PostgreSQL, "UPDATE |"),
+            (
+                "H41_update_after_table",
+                DatabaseType::PostgreSQL,
+                "UPDATE orders |",
+            ),
+            (
+                "H42_update_set_empty",
+                DatabaseType::PostgreSQL,
+                "UPDATE orders SET |",
+            ),
+            (
+                "H43_update_where",
+                DatabaseType::PostgreSQL,
+                "UPDATE orders SET status = 'done' WHERE |",
+            ),
+            // Group I: DELETE
+            ("I44_delete_empty", DatabaseType::PostgreSQL, "DELETE |"),
+            ("I45_delete_from", DatabaseType::PostgreSQL, "DELETE FROM |"),
+            (
+                "I46_delete_where",
+                DatabaseType::PostgreSQL,
+                "DELETE FROM orders WHERE |",
+            ),
+            // Group J: CTE
+            (
+                "J47_cte_from",
+                DatabaseType::PostgreSQL,
+                "WITH active AS (SELECT * FROM orders) SELECT * FROM |",
+            ),
+            (
+                "J48_cte_select",
+                DatabaseType::PostgreSQL,
+                "WITH active AS (SELECT * FROM orders) SELECT | FROM active",
+            ),
+            (
+                "J49_cte_body_select",
+                DatabaseType::PostgreSQL,
+                "WITH recent AS (SELECT | FROM orders) SELECT * FROM recent",
+            ),
+            (
+                "J50_cte_sqlite_prefix",
+                DatabaseType::SQLite,
+                "WITH recent AS (SELECT 1) SELECT * FROM rec|",
+            ),
+            // Group K: Subquery
+            (
+                "K51_subquery_from",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM (SELECT | FROM orders) sub",
+            ),
+            (
+                "K52_subquery_in",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE customer_id IN (SELECT | FROM customers)",
+            ),
+            (
+                "K53_subquery_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM (SELECT id FROM orders) sub WHERE sub.|",
+            ),
+            // Group L: Quoted names
+            (
+                "L54_quoted_pg_table",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM \"Ord|\"",
+            ),
+            (
+                "L55_quoted_mysql_backtick",
+                DatabaseType::MySQL,
+                "SELECT * FROM `ord|",
+            ),
+            (
+                "L56_quoted_mssql_bracket",
+                DatabaseType::SqlServer,
+                "SELECT * FROM [Ord|",
+            ),
+            (
+                "L57_quoted_pg_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT \"o\".| FROM orders \"o\"",
+            ),
+            (
+                "L58_quoted_pg_schema_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM \"sales\".|",
+            ),
+            // Group M: Schema-qualified
+            (
+                "M59_schema_pg_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM sales.|",
+            ),
+            (
+                "M60_schema_pg_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM sales.ev|",
+            ),
+            (
+                "M61_schema_pg_select_cols",
+                DatabaseType::PostgreSQL,
+                "SELECT | FROM sales.events",
+            ),
+            (
+                "M62_schema_mssql_dbo",
+                DatabaseType::SqlServer,
+                "SELECT * FROM dbo.|",
+            ),
+            (
+                "M63_schema_redshift",
+                DatabaseType::Redshift,
+                "SELECT * FROM analytics.|",
+            ),
+            (
+                "M64_schema_clickhouse",
+                DatabaseType::ClickHouse,
+                "SELECT * FROM analytics.|",
+            ),
+            // Group N: Multi-statement
+            (
+                "N65_multi_stmt_isolation",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM customers; SELECT | FROM orders",
+            ),
+            (
+                "N66_multi_stmt_start",
+                DatabaseType::PostgreSQL,
+                "SELECT 1; |",
+            ),
+            (
+                "N67_multi_stmt_from",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM customers; SELECT * FROM |",
+            ),
+            // Group O: Comments & literals
+            (
+                "O68_leading_line_comment",
+                DatabaseType::PostgreSQL,
+                "-- note\nSELECT * FROM |",
+            ),
+            (
+                "O69_inline_block_comment",
+                DatabaseType::PostgreSQL,
+                "SELECT /* inline */ | FROM orders",
+            ),
+            (
+                "O70_inside_line_comment",
+                DatabaseType::PostgreSQL,
+                "SELECT 1 -- inside comment|",
+            ),
+            (
+                "O71_inside_block_comment",
+                DatabaseType::PostgreSQL,
+                "SELECT /* block| */ 1",
+            ),
+            (
+                "O72_inside_string_literal",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE status = 'op|'",
+            ),
+            // Group P: Incomplete SQL & dialects
+            (
+                "P73_incomplete_stmt_start",
+                DatabaseType::PostgreSQL,
+                "sel|",
+            ),
+            (
+                "P74_inside_number",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE a = 12|",
+            ),
+            (
+                "P75_mssql_top",
+                DatabaseType::SqlServer,
+                "SELECT TOP 10 | FROM orders",
+            ),
+            (
+                "P76_redshift_ilike",
+                DatabaseType::Redshift,
+                "SELECT * FROM orders WHERE status IL|",
+            ),
+            (
+                "P77_clickhouse_from_partial",
+                DatabaseType::ClickHouse,
+                "SELECT * FROM ord|",
+            ),
+            ("P78_sqlite_pragma", DatabaseType::SQLite, "PRAG|"),
+        ];
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn cli_characterisation_matrix_snapshot() {
+            // Baseline snapshot of the legacy CLI completion engine across all
+            // 78 caret positions (6 engines: PostgreSQL, MySQL, SQLite,
+            // SQL Server, Redshift, ClickHouse). Each entry records
+            // `(id, suggestion_count, top_suggestions_up_to_8)`.
+            //
+            // Disagreements with the GUI engine (`gui/core/src/completion.rs`):
+            // - A01: CLI includes `*` and `DISTINCT`; GUI omits `*` in SELECT.
+            // - A03: CLI substring-matches (`customer_id` before `status`); GUI ranks prefix `status` first.
+            // - A04/C19/C21/D24: CLI inserts `alias.col` replacing from before alias; GUI inserts `col` after `.` (plus `*`).
+            // - A05: CLI leaves ambiguous `id` unqualified; GUI qualifies ambiguous `o.id`/`c.id`.
+            // - A06: CLI returns 0 for `sales.events.|`; GUI returns `*`, `event_id`, `payload`.
+            // - B09/I45: CLI adds `LATERAL` in PG FROM; GUI returns tables only.
+            // - B10/P77: CLI suggests keyword `ORDER` before table `orders`; GUI returns tables only.
+            // - B13: CLI suggests keywords after `FROM orders, |`; GUI returns tables.
+            // - C15: CLI puts keywords before tables in `JOIN |`; GUI returns tables only.
+            // - C18/C20: CLI puts keywords before columns in `ON |`; GUI puts columns first.
+            // - E28/E31/F32/F34/F35: CLI puts keywords before columns in GROUP BY / ORDER BY; GUI puts columns first.
+            // - G36/G37/G38: CLI returns 0 tables/columns in INSERT INTO; GUI completes tables and target columns.
+            // - H40: CLI suggests `SET` alongside tables after `UPDATE `; GUI suggests tables only.
+            // - H41: CLI repeats tables after `UPDATE orders |`; GUI suggests `SET` and clause keywords.
+            // - J47/J50: CLI fails to offer CTEs or tables after `WITH ... SELECT * FROM |`; GUI offers CTE first, then tables.
+            // - L54/L55/L57/L58: CLI returns 0 for quoted tables/aliases/schemas; GUI unquotes and completes them.
+            // - L56: CLI returns 0 for SQL Server `[Ord|`; GUI does not tokenize `[...]` as Quoted either (replaces only `Ord` after `[`, producing broken `[orders` / `[[Order Items]`).
+            // - M59/M60/M62/M63/M64: CLI returns 0 for `dbo.|` and wrongly quotes `"analytics.metrics"` / `` `analytics.metrics` `` as one ident; GUI lists bare schema tables.
+            // - N65/N66/N67: CLI leaks previous statement's tables/clauses across `;`; GUI scopes to the statement under the caret.
+            // - P73: CLI uppercases `SELECT` for lowercase `sel|`; GUI matches typed case (`select`).
+            const EXPECTED: &[(&str, usize, &[&str])] = &[
+                (
+                    "A01_select_empty",
+                    80,
+                    &[
+                        "FROM",
+                        "WHERE",
+                        "GROUP",
+                        "ORDER",
+                        "LIMIT",
+                        "UNION",
+                        "INTERSECT",
+                        "EXCEPT",
+                    ],
+                ),
+                (
+                    "A02_select_fwd_cols",
+                    76,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                        "AVG(",
+                        "MAX(",
+                    ],
+                ),
+                (
+                    "A03_select_fwd_partial",
+                    10,
+                    &[
+                        "customer_id",
+                        "status",
+                        "SUBSTR(",
+                        "SUBSTRING(",
+                        "GREATEST(",
+                        "LEAST(",
+                        "STRING_AGG(",
+                        "UNNEST(",
+                    ],
+                ),
+                (
+                    "A04_select_fwd_alias",
+                    4,
+                    &["o.id", "o.customer_id", "o.status", "o.total"],
+                ),
+                (
+                    "A05_select_fwd_join",
+                    78,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "name",
+                        "email",
+                        "COUNT(",
+                        "SUM(",
+                    ],
+                ),
+                ("A06_select_schema_tbl_dot", 0, &[]),
+                (
+                    "A07_select_func_arg",
+                    76,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                        "AVG(",
+                        "MAX(",
+                    ],
+                ),
+                ("A08_select_comma_sqlite", 1, &["name"]),
+                (
+                    "B09_from_empty",
+                    7,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                        "LATERAL",
+                    ],
+                ),
+                (
+                    "B10_from_partial",
+                    4,
+                    &["ORDER", "orders", "order_items", "\"Orders\""],
+                ),
+                (
+                    "B11_from_after_table",
+                    16,
+                    &[
+                        "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
+                    ],
+                ),
+                (
+                    "B12_from_after_alias",
+                    16,
+                    &[
+                        "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
+                    ],
+                ),
+                (
+                    "B13_from_comma",
+                    16,
+                    &[
+                        "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
+                    ],
+                ),
+                (
+                    "B14_from_mysql_backticks",
+                    4,
+                    &["orders", "customers", "order_items", "`order items`"],
+                ),
+                (
+                    "C15_join_empty",
+                    18,
+                    &[
+                        "ON", "USING", "AND", "OR", "WHERE", "GROUP", "ORDER", "LIMIT",
+                    ],
+                ),
+                ("C16_left_outer_join_partial", 1, &["customers"]),
+                (
+                    "C17_join_after_alias",
+                    18,
+                    &[
+                        "ON", "USING", "AND", "OR", "WHERE", "GROUP", "ORDER", "LIMIT",
+                    ],
+                ),
+                (
+                    "C18_on_empty",
+                    18,
+                    &[
+                        "ON", "USING", "AND", "OR", "WHERE", "GROUP", "ORDER", "LIMIT",
+                    ],
+                ),
+                ("C19_on_alias_dot", 3, &["c.id", "c.name", "c.email"]),
+                (
+                    "C20_on_and",
+                    18,
+                    &[
+                        "ON", "USING", "AND", "OR", "WHERE", "GROUP", "ORDER", "LIMIT",
+                    ],
+                ),
+                (
+                    "C21_on_mysql_alias_dot",
+                    4,
+                    &["o.id", "o.customer_id", "o.status", "o.total"],
+                ),
+                (
+                    "D22_where_empty",
+                    55,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "AND",
+                        "OR",
+                        "NOT",
+                        "IN",
+                    ],
+                ),
+                ("D23_where_partial", 2, &["customer_id", "status"]),
+                (
+                    "D24_where_alias_dot",
+                    4,
+                    &["o.id", "o.customer_id", "o.status", "o.total"],
+                ),
+                (
+                    "D25_where_after_and",
+                    55,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "AND",
+                        "OR",
+                        "NOT",
+                        "IN",
+                    ],
+                ),
+                ("D26_where_mysql_op", 1, &["REGEXP"]),
+                (
+                    "D27_where_sqlite",
+                    31,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "AND",
+                        "OR",
+                        "NOT",
+                        "IN",
+                    ],
+                ),
+                (
+                    "E28_group_by_empty",
+                    6,
+                    &["HAVING", "ORDER", "id", "customer_id", "status", "total"],
+                ),
+                ("E29_group_by_partial", 2, &["customer_id", "status"]),
+                (
+                    "E30_having_empty",
+                    21,
+                    &[
+                        "AND", "OR", "ORDER", "NOT", "IN", "EXISTS", "BETWEEN", "LIKE",
+                    ],
+                ),
+                (
+                    "E31_group_by_clickhouse",
+                    6,
+                    &["HAVING", "ORDER", "id", "customer_id", "status", "total"],
+                ),
+                (
+                    "F32_order_by_empty",
+                    8,
+                    &[
+                        "ASC",
+                        "DESC",
+                        "LIMIT",
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "PARTITION BY",
+                    ],
+                ),
+                ("F33_order_by_partial", 1, &["total"]),
+                (
+                    "F34_order_by_dir",
+                    8,
+                    &[
+                        "ASC",
+                        "DESC",
+                        "LIMIT",
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "PARTITION BY",
+                    ],
+                ),
+                (
+                    "F35_order_by_sqlite",
+                    7,
+                    &[
+                        "ASC",
+                        "DESC",
+                        "LIMIT",
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                    ],
+                ),
+                (
+                    "G36_insert_into_table",
+                    9,
+                    &[
+                        "INTO", "VALUES", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER",
+                    ],
+                ),
+                (
+                    "G37_insert_cols_open",
+                    9,
+                    &[
+                        "INTO", "VALUES", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER",
+                    ],
+                ),
+                (
+                    "G38_insert_cols_comma",
+                    9,
+                    &[
+                        "INTO", "VALUES", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER",
+                    ],
+                ),
+                (
+                    "G39_insert_values_mysql",
+                    121,
+                    &[
+                        "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                        "REPLACE",
+                    ],
+                ),
+                (
+                    "H40_update_table",
+                    7,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                        "SET",
+                    ],
+                ),
+                (
+                    "H41_update_after_table",
+                    7,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                        "SET",
+                    ],
+                ),
+                (
+                    "H42_update_set_empty",
+                    5,
+                    &["WHERE", "id", "customer_id", "status", "total"],
+                ),
+                (
+                    "H43_update_where",
+                    55,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "AND",
+                        "OR",
+                        "NOT",
+                        "IN",
+                    ],
+                ),
+                (
+                    "I44_delete_empty",
+                    7,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                        "FROM",
+                    ],
+                ),
+                (
+                    "I45_delete_from",
+                    7,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                        "LATERAL",
+                    ],
+                ),
+                (
+                    "I46_delete_where",
+                    55,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "AND",
+                        "OR",
+                        "NOT",
+                        "IN",
+                    ],
+                ),
+                (
+                    "J47_cte_from",
+                    17,
+                    &[
+                        "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
+                    ],
+                ),
+                (
+                    "J48_cte_select",
+                    85,
+                    &[
+                        "FROM",
+                        "WHERE",
+                        "GROUP",
+                        "ORDER",
+                        "LIMIT",
+                        "UNION",
+                        "INTERSECT",
+                        "EXCEPT",
+                    ],
+                ),
+                (
+                    "J49_cte_body_select",
+                    77,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                        "AVG(",
+                        "MAX(",
+                    ],
+                ),
+                ("J50_cte_sqlite_prefix", 0, &[]),
+                (
+                    "K51_subquery_from",
+                    76,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                        "AVG(",
+                        "MAX(",
+                    ],
+                ),
+                (
+                    "K52_subquery_in",
+                    78,
+                    &[
+                        "id",
+                        "name",
+                        "email",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                    ],
+                ),
+                ("K53_subquery_alias_dot", 0, &[]),
+                ("L54_quoted_pg_table", 0, &[]),
+                ("L55_quoted_mysql_backtick", 0, &[]),
+                ("L56_quoted_mssql_bracket", 0, &[]),
+                ("L57_quoted_pg_alias_dot", 0, &[]),
+                ("L58_quoted_pg_schema_dot", 0, &[]),
+                ("M59_schema_pg_dot", 1, &["sales.events"]),
+                ("M60_schema_pg_partial", 1, &["sales.events"]),
+                (
+                    "M61_schema_pg_select_cols",
+                    74,
+                    &[
+                        "event_id", "payload", "COUNT(", "SUM(", "AVG(", "MAX(", "MIN(", "UPPER(",
+                    ],
+                ),
+                ("M62_schema_mssql_dbo", 0, &[]),
+                ("M63_schema_redshift", 1, &["\"analytics.metrics\""]),
+                ("M64_schema_clickhouse", 1, &["`analytics.metrics`"]),
+                (
+                    "N65_multi_stmt_isolation",
+                    78,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "name",
+                        "email",
+                        "COUNT(",
+                        "SUM(",
+                    ],
+                ),
+                (
+                    "N66_multi_stmt_start",
+                    80,
+                    &[
+                        "FROM",
+                        "WHERE",
+                        "GROUP",
+                        "ORDER",
+                        "LIMIT",
+                        "UNION",
+                        "INTERSECT",
+                        "EXCEPT",
+                    ],
+                ),
+                (
+                    "N67_multi_stmt_from",
+                    16,
+                    &[
+                        "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
+                    ],
+                ),
+                (
+                    "O68_leading_line_comment",
+                    7,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                        "LATERAL",
+                    ],
+                ),
+                (
+                    "O69_inline_block_comment",
+                    76,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                        "AVG(",
+                        "MAX(",
+                    ],
+                ),
+                ("O70_inside_line_comment", 0, &[]),
+                ("O71_inside_block_comment", 0, &[]),
+                ("O72_inside_string_literal", 0, &[]),
+                ("P73_incomplete_stmt_start", 1, &["SELECT"]),
+                ("P74_inside_number", 0, &[]),
+                (
+                    "P75_mssql_top",
+                    76,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "COUNT(",
+                        "SUM(",
+                        "AVG(",
+                        "MAX(",
+                    ],
+                ),
+                ("P76_redshift_ilike", 1, &["ILIKE"]),
+                (
+                    "P77_clickhouse_from_partial",
+                    3,
+                    &["ORDER", "orders", "order_items"],
+                ),
+                ("P78_sqlite_pragma", 1, &["PRAGMA"]),
+            ];
+            assert_eq!(MATRIX.len(), EXPECTED.len());
+
+            let mut completers: HashMap<String, SqlCompleter> = HashMap::new();
+            for ((id, db_type, marked), (exp_id, exp_len, exp_top)) in MATRIX.iter().zip(EXPECTED) {
+                assert_eq!(id, exp_id);
+                let completer = completers
+                    .entry(format!("{db_type:?}"))
+                    .or_insert_with(|| completer_for(db_type.clone()));
+                let (sql, caret) = at_caret(marked);
+                let suggestions = completer.complete(&sql, caret);
+                let vals: Vec<&str> = suggestions.iter().map(|s| s.value.as_str()).collect();
+                let preview: Vec<&str> = vals.iter().copied().take(8).collect();
+                assert_eq!(
+                    (vals.len(), preview.as_slice()),
+                    (*exp_len, *exp_top),
+                    "CLI snapshot mismatch on {id} ({db_type:?}): {marked}"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn perf_500_line_buffer_baseline() {
+            let mut completer = completer_for(DatabaseType::PostgreSQL);
+            // Warm caches once (steady-state keystroke cost)
+            let _ = completer.complete("SELECT * FROM orders WHERE ", 27);
+            let mut buf = String::new();
+            for i in 0..495 {
+                buf.push_str(&format!("SELECT id, status FROM orders WHERE id = {i};\n"));
+            }
+            buf.push_str("SELECT o.id, c.name\nFROM orders o\nJOIN customers c ON o.customer_id = c.id\nWHERE o.st");
+            let caret = buf.len();
+            let iters = 20;
+            let start = Instant::now();
+            for _ in 0..iters {
+                let s = completer.complete(&buf, caret);
+                std::hint::black_box(s);
+            }
+            let per_call = start.elapsed() / iters;
+            println!(
+                "PERF_500_CLI: {:?} per keystroke ({} bytes)",
+                per_call,
+                buf.len()
+            );
+        }
+    }
 }
