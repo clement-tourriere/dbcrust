@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use dbcrust_core::database::{DatabaseType, DatabaseTypeExt};
+use dbcrust_core::database::{ConnectionInfo, DatabaseType, DatabaseTypeExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -3887,6 +3887,59 @@ impl Config {
         &self.recent_connections_storage.connections
     }
 
+    /// Record an opened connection in the recent connections list.
+    ///
+    /// Shared by the CLI and desktop app so both record the same canonical URL,
+    /// display name, and options for Vault, Docker, SQLite, and standard
+    /// connections.
+    pub fn record_connection(
+        &mut self,
+        url: &str,
+        database_type: DatabaseType,
+        connection_info: Option<&ConnectionInfo>,
+    ) -> Result<(), Box<dyn Error>> {
+        if url.starts_with("vault://") {
+            return match connection_info {
+                Some(info) => self.add_recent_connection_with_options(
+                    complete_vault_url(info, url),
+                    DatabaseType::PostgreSQL,
+                    true,
+                    info.options.clone(),
+                ),
+                None => Ok(()),
+            };
+        }
+
+        if let Some(target) = connection_info
+            .and_then(dbcrust_core::docker_target::DockerTarget::from_connection_info)
+        {
+            let db_type = connection_info
+                .map(|info| info.database_type.clone())
+                .unwrap_or(database_type);
+            return self.add_recent_connection(
+                target.render(),
+                docker_display_name(&target),
+                db_type,
+                true,
+            );
+        }
+
+        if let Some(info) = connection_info {
+            return self.add_recent_connection_auto_display(
+                dbcrust_core::password_sanitizer::sanitize_connection_url(&info.to_url()),
+                info.database_type.clone(),
+                true,
+            );
+        }
+
+        let resolved = resolved_sqlite_history_url(url);
+        self.add_recent_connection_auto_display(
+            dbcrust_core::password_sanitizer::sanitize_connection_url(&resolved),
+            database_type,
+            true,
+        )
+    }
+
     /// Remove the recent connection stored under exactly `connection_url`
     /// and persist the list. `Ok(false)` when there is no such entry.
     pub fn remove_recent_connection(
@@ -4289,6 +4342,49 @@ impl Config {
 // in `secrets::paths` (they must be shared with the secret store, which has no
 // dependency on this module); these re-exports keep the historical paths.
 pub use dbcrust_secrets::paths::{is_test_mode, set_config_dir_override, write_file_atomically};
+
+/// Rebuild a `vault://role@mount/database` URL from resolved Vault metadata in
+/// `info`, falling back to `fallback` when the metadata is absent.
+pub fn complete_vault_url(info: &ConnectionInfo, fallback: &str) -> String {
+    match (
+        info.options.get("vault_mount"),
+        info.options.get("vault_database"),
+        info.options.get("vault_role"),
+    ) {
+        (Some(mount), Some(database), Some(role)) if role.is_empty() => {
+            format!("vault://{mount}/{database}")
+        }
+        (Some(mount), Some(database), Some(role)) => format!("vault://{role}@{mount}/{database}"),
+        _ => fallback.to_string(),
+    }
+}
+
+/// `user@container/database (Docker: container)`: the display name a Docker
+/// recent connection is listed under.
+pub fn docker_display_name(target: &dbcrust_core::docker_target::DockerTarget) -> String {
+    let mut name = String::new();
+    if let Some(user) = target.user.as_deref().filter(|u| !u.is_empty()) {
+        name.push_str(user);
+        name.push('@');
+    }
+    name.push_str(&target.container);
+    if let Some(database) = target.database.as_deref().filter(|d| !d.is_empty()) {
+        name.push('/');
+        name.push_str(database);
+    }
+    format!("{name} (Docker: {})", target.container)
+}
+
+/// `sqlite:///shop.db` may have opened `./shop.db`: the recent connection must
+/// name the file that was opened, not the typed text.
+pub fn resolved_sqlite_history_url(url: &str) -> String {
+    if dbcrust_core::database::sqlite_three_slash_paths(url).is_none() {
+        return url.to_string();
+    }
+    ConnectionInfo::parse_url(url)
+        .map(|info| info.to_url())
+        .unwrap_or_else(|_| url.to_string())
+}
 
 fn get_config_path() -> Option<PathBuf> {
     Config::get_config_file_path().ok()
@@ -8437,5 +8533,114 @@ role_name = "reader"
             let row: Row = toml::from_str(&format!("database_type = \"{name}\"")).unwrap();
             assert_eq!(row.database_type, expected);
         }
+    }
+
+    #[test]
+    fn test_complete_vault_url_rebuilds_from_metadata() {
+        let with_role = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            options: HashMap::from([
+                ("vault_mount".to_string(), "database".to_string()),
+                ("vault_database".to_string(), "orders".to_string()),
+                ("vault_role".to_string(), "ro".to_string()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            complete_vault_url(&with_role, "vault://database"),
+            "vault://ro@database/orders"
+        );
+
+        let empty_role = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            options: HashMap::from([
+                ("vault_mount".to_string(), "database".to_string()),
+                ("vault_database".to_string(), "orders".to_string()),
+                ("vault_role".to_string(), String::new()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            complete_vault_url(&empty_role, "vault://database"),
+            "vault://database/orders"
+        );
+
+        let missing = ConnectionInfo::default();
+        assert_eq!(
+            complete_vault_url(&missing, "vault://fallback"),
+            "vault://fallback"
+        );
+    }
+
+    #[test]
+    fn test_record_connection_handles_vault_docker_and_standard_uniformly() {
+        let mut config = Config::default();
+
+        // Vault: rebuilt URL + preserved options (including sslmode)
+        let vault_info = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            options: HashMap::from([
+                ("vault_mount".to_string(), "db".to_string()),
+                ("vault_database".to_string(), "app".to_string()),
+                ("vault_role".to_string(), "reader".to_string()),
+                ("sslmode".to_string(), "verify-full".to_string()),
+            ]),
+            ..Default::default()
+        };
+        config
+            .record_connection("vault://db", DatabaseType::PostgreSQL, Some(&vault_info))
+            .unwrap();
+        let vault_recent = &config.get_recent_connections()[0];
+        assert_eq!(vault_recent.connection_url, "vault://reader@db/app");
+        assert_eq!(
+            vault_recent.options.get("sslmode").map(String::as_str),
+            Some("verify-full")
+        );
+
+        // Docker: canonical docker:// URL (no password, no relay port) + display name
+        let docker_info = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            host: Some("127.0.0.1".to_string()),
+            port: Some(54321),
+            username: Some("app".to_string()),
+            password: Some("secret-pw".to_string()),
+            database: Some("analytics".to_string()),
+            docker_container: Some("pg-dev".to_string()),
+            options: HashMap::from([("sslmode".to_string(), "require".to_string())]),
+            ..Default::default()
+        };
+        config
+            .record_connection(
+                "docker://app:secret-pw@pg-dev",
+                DatabaseType::PostgreSQL,
+                Some(&docker_info),
+            )
+            .unwrap();
+        let docker_recent = &config.get_recent_connections()[0];
+        assert_eq!(
+            docker_recent.connection_url,
+            "docker://app@pg-dev/analytics?sslmode=require"
+        );
+        assert_eq!(
+            docker_recent.display_name,
+            "app@pg-dev/analytics (Docker: pg-dev)"
+        );
+        assert!(!docker_recent.connection_url.contains("secret-pw"));
+        assert!(!docker_recent.connection_url.contains("54321"));
+
+        // Standard URL without ConnectionInfo: password scrubbed
+        config
+            .record_connection(
+                "postgres://alice:hunter2@db.example.com:5432/shop",
+                DatabaseType::PostgreSQL,
+                None,
+            )
+            .unwrap();
+        let pg_recent = &config.get_recent_connections()[0];
+        assert!(!pg_recent.connection_url.contains("hunter2"));
+        assert_eq!(
+            pg_recent.connection_url,
+            "postgres://alice@db.example.com:5432/shop"
+        );
     }
 }

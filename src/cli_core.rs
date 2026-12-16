@@ -1815,36 +1815,10 @@ impl CliCore {
             self.apply_run_overrides(&mut database);
 
             // Track vault connection in history with vault metadata
-            // Reconstruct the complete vault URL from metadata (like saved sessions do)
-            let complete_vault_url = if let Some(ref conn_info) = connection_info {
-                if let (Some(vault_mount), Some(vault_database), Some(vault_role)) = (
-                    conn_info.options.get("vault_mount"),
-                    conn_info.options.get("vault_database"),
-                    conn_info.options.get("vault_role"),
-                ) {
-                    if vault_role.is_empty() {
-                        format!("vault://{vault_mount}/{vault_database}")
-                    } else {
-                        format!("vault://{vault_role}@{vault_mount}/{vault_database}")
-                    }
-                } else {
-                    full_url_str.to_string()
-                }
-            } else {
-                full_url_str.to_string()
-            };
-
-            let options = if let Some(ref conn_info) = connection_info {
-                conn_info.options.clone()
-            } else {
-                std::collections::HashMap::new()
-            };
-
-            if let Err(e) = self.config.add_recent_connection_with_options(
-                complete_vault_url,
-                crate::database::DatabaseType::PostgreSQL, // Vault connections are typically PostgreSQL
-                true,
-                options,
+            if let Err(e) = self.config.record_connection(
+                &full_url_str,
+                database.get_database_type(),
+                connection_info.as_ref(),
             ) {
                 debug!("Failed to add vault connection to history: {}", e);
             }
@@ -1894,32 +1868,10 @@ impl CliCore {
         };
 
         // Track connection in history
-        let (database_type, connection_url_for_history) = if let Some(ref resolved_info) =
-            connection_info
-        {
-            let resolved_url = resolved_info.to_url();
-            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(&resolved_url);
-            (resolved_info.database_type.clone(), sanitized_url)
-        } else {
-            // Extract scheme from URL and use from_scheme method
-            let database_type = if let Some(scheme_end) = full_url_str.find("://") {
-                let scheme = &full_url_str[..scheme_end];
-                crate::database::DatabaseType::from_scheme(scheme)
-                    .unwrap_or(crate::database::DatabaseType::PostgreSQL)
-            } else {
-                crate::database::DatabaseType::PostgreSQL
-            };
-
-            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(
-                &Self::resolved_sqlite_history_url(&full_url_str),
-            );
-            (database_type, sanitized_url)
-        };
-
-        if let Err(e) = self.config.add_recent_connection_auto_display(
-            connection_url_for_history,
-            database_type,
-            true,
+        if let Err(e) = self.config.record_connection(
+            &full_url_str,
+            database.get_database_type(),
+            connection_info.as_ref(),
         ) {
             debug!("Failed to add connection to history: {}", e);
         }
@@ -1934,13 +1886,9 @@ impl CliCore {
 
     /// `sqlite:///shop.db` may have opened `./shop.db`: the recent connection
     /// must name the file that was opened, not the typed text.
+    #[cfg(test)]
     fn resolved_sqlite_history_url(url: &str) -> String {
-        if crate::database::sqlite_three_slash_paths(url).is_none() {
-            return url.to_string();
-        }
-        ConnectionInfo::parse_url(url)
-            .map(|info| info.to_url())
-            .unwrap_or_else(|_| url.to_string())
+        crate::config::resolved_sqlite_history_url(url)
     }
 
     /// Apply the per-run settings (`--read-only`, `-o`, expanded display) to a

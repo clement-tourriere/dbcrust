@@ -8,7 +8,7 @@ use crate::ids::ConnectionId;
 use crate::store::ConfigStore;
 use crate::types::{ConnectRequest, ConnectTarget, ConnectionSummary};
 use crate::vault::format_vault_error;
-use dbcrust_app::config::Config;
+use dbcrust_app::config::{Config, complete_vault_url};
 use dbcrust_app::db::{Database, FrontendMode};
 use dbcrust_core::database::{ConnectionInfo, DatabaseType, DatabaseTypeExt};
 use dbcrust_core::password_sanitizer::sanitize_connection_url;
@@ -481,74 +481,10 @@ fn record_recent(
     connection_info: Option<&ConnectionInfo>,
 ) {
     let result = store.update_recents(|config: &mut Config| {
-        if url.starts_with("vault://") {
-            match connection_info {
-                Some(info) => config.add_recent_connection_with_options(
-                    complete_vault_url(info, url),
-                    DatabaseType::PostgreSQL,
-                    true,
-                    info.options.clone(),
-                ),
-                None => Ok(()),
-            }
-        } else if let Some(target) = connection_info.and_then(DockerTarget::from_connection_info) {
-            // The canonical container target (user, database, options): never
-            // the password, never the address a relay happened to use
-            let database_type = connection_info
-                .map(|info| info.database_type.clone())
-                .unwrap_or(DatabaseType::PostgreSQL);
-            config.add_recent_connection(
-                target.render(),
-                docker_display_name(&target),
-                database_type,
-                true,
-            )
-        } else if let Some(info) = connection_info {
-            config.add_recent_connection_auto_display(
-                sanitize_connection_url(&info.to_url()),
-                info.database_type.clone(),
-                true,
-            )
-        } else {
-            config.add_recent_connection_auto_display(
-                sanitize_connection_url(url),
-                database.get_database_type(),
-                true,
-            )
-        }
+        config.record_connection(url, database.get_database_type(), connection_info)
     });
     if let Err(e) = result {
         tracing::warn!("could not record recent connection: {e}");
-    }
-}
-
-/// `user@container/database (Docker: container)`: the name a Docker recent
-/// is listed under.
-fn docker_display_name(target: &DockerTarget) -> String {
-    let mut name = String::new();
-    if let Some(user) = target.user.as_deref().filter(|u| !u.is_empty()) {
-        name.push_str(user);
-        name.push('@');
-    }
-    name.push_str(&target.container);
-    if let Some(database) = target.database.as_deref().filter(|d| !d.is_empty()) {
-        name.push('/');
-        name.push_str(database);
-    }
-    format!("{name} (Docker: {})", target.container)
-}
-
-fn complete_vault_url(info: &ConnectionInfo, fallback: &str) -> String {
-    match (
-        info.options.get("vault_mount"),
-        info.options.get("vault_database"),
-        info.options.get("vault_role"),
-    ) {
-        (Some(mount), Some(database), Some(role)) if role.is_empty() => {
-            format!("vault://{mount}/{database}")
-        }
-        (Some(mount), Some(database), Some(role)) => format!("vault://{role}@{mount}/{database}"),
-        _ => fallback.to_string(),
     }
 }
 
