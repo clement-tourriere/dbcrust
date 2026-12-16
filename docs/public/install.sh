@@ -156,6 +156,12 @@ get_architecture() {
             ;;
     esac
 
+    # The static build runs on every x86_64 Linux. The glibc one only starts on
+    # distributions at least as recent as the machine that built it.
+    if [ "${_cputype}-${_ostype}" = x86_64-unknown-linux-gnu ]; then
+        _ostype="unknown-linux-musl"
+    fi
+
     echo "${_cputype}-${_ostype}"
 }
 
@@ -240,7 +246,7 @@ download_and_install() {
     ensure tar xzf "$_archive_file" -C "$_tmp_dir"
     
     # Install binaries
-    install_binaries "$_tmp_dir" "dbcrust dbc"
+    install_binaries "$_tmp_dir" "dbcrust dbc dbcrust-agent"
     local _retval=$?
     
     # Cleanup
