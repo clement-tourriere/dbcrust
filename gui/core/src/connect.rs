@@ -552,13 +552,10 @@ fn complete_vault_url(info: &ConnectionInfo, fallback: &str) -> String {
     }
 }
 
-/// The settings Vault credential handling runs with: a test connection reads
-/// the credential cache but never writes to it.
-fn vault_config_for(mode: ConnectMode, mut config: Config) -> Config {
-    if mode == ConnectMode::Test {
-        config.vault_credential_cache_enabled = false;
-    }
-    config
+/// The cache config Vault credential handling runs with: a test connection
+/// runs in no-persist mode so it never writes credentials to disk.
+fn vault_cache_config_for(mode: ConnectMode, config: &mut Config) -> Option<&mut Config> {
+    (mode == ConnectMode::Open).then_some(config)
 }
 
 /// A Vault-issued PostgreSQL login, resolved before connecting.
@@ -601,67 +598,22 @@ async fn resolve_vault(
             ))
         })?;
 
-    // Credential caching mutates (and persists) the vault credential store:
-    // a test connection must not leave credentials behind
-    let mut config = vault_config_for(mode, store.snapshot());
-    let (credentials, _lease) = vault::get_dynamic_credentials_with_caching_with_auth(
+    // A test connection must not persist credentials to the cache.
+    let mut config = store.snapshot();
+    let login = vault::resolve_vault_login(
         &mount,
         &database,
         &role,
-        &mut config,
         &auth,
+        vault_cache_config_for(mode, &mut config),
     )
     .await
-    .map_err(|e| {
-        GuiError::Vault(format_vault_error(
-            "Vault connection failed",
-            format!("Failed to get Vault credentials: {e}"),
-        ))
-    })?;
+    .map_err(|e| GuiError::Vault(format_vault_error("Vault connection failed", e.to_string())))?;
 
-    let db_config = vault::get_vault_database_config_with_auth(&mount, &database, &auth)
-        .await
-        .map_err(|e| {
-            GuiError::Vault(format_vault_error(
-                "Vault connection failed",
-                format!("Failed to get database config from Vault: {e}"),
-            ))
-        })?;
-    let template = db_config
-        .connection_details
-        .connection_url
-        .as_ref()
-        .ok_or_else(|| GuiError::Vault("Vault's database config has no connection URL".into()))?;
-    let postgres_url =
-        vault::construct_postgres_url(template, &credentials.username, &credentials.password)
-            .map_err(|e| GuiError::Vault(format!("Could not build the connection URL: {e}")))?;
-
-    let template_info = ConnectionInfo::parse_url(template)
-        .map_err(|e| GuiError::Vault(format!("Could not parse Vault's connection URL: {e}")))?;
-    // Keep the template's connection options (sslmode, …): siblings opened
-    // from this connection must not lose TLS verification
-    let mut options = template_info.options.clone();
-    options.extend([
-        ("vault_mount".to_string(), mount),
-        ("vault_database".to_string(), database),
-        ("vault_role".to_string(), role),
-    ]);
-    let info = ConnectionInfo {
-        database_type: DatabaseType::PostgreSQL,
-        host: template_info.host.clone(),
-        port: template_info.port,
-        username: Some(credentials.username.clone()),
-        password: Some(credentials.password),
-        database: template_info.database.clone(),
-        options,
-        use_tls: template_info.use_tls,
-        ..Default::default()
-    };
-    let server = auth.addr().to_string();
     Ok(VaultLogin {
-        postgres_url,
-        info,
-        server,
+        postgres_url: login.connection_url,
+        info: login.connection_info,
+        server: auth.addr().to_string(),
     })
 }
 
@@ -853,8 +805,8 @@ mod tests {
     fn a_test_connection_never_writes_the_vault_credential_cache() {
         let mut config = Config::default();
         config.vault_credential_cache_enabled = true;
-        assert!(vault_config_for(ConnectMode::Open, config.clone()).vault_credential_cache_enabled);
-        assert!(!vault_config_for(ConnectMode::Test, config).vault_credential_cache_enabled);
+        assert!(vault_cache_config_for(ConnectMode::Open, &mut config).is_some());
+        assert!(vault_cache_config_for(ConnectMode::Test, &mut config).is_none());
     }
 
     #[tokio::test]
