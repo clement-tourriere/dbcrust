@@ -22,6 +22,8 @@ fi
 
 if [ -n "${DBCRUST_DOWNLOAD_URL:-}" ]; then
     ARTIFACT_DOWNLOAD_URL="$DBCRUST_DOWNLOAD_URL"
+elif [ -n "${ARTIFACT_DOWNLOAD_URL:-}" ]; then
+    :
 elif [ "$APP_VERSION" = "latest" ]; then
     ARTIFACT_DOWNLOAD_URL="${INSTALLER_BASE_URL}/${GITHUB_REPO}/releases/latest/download"
 else
@@ -286,10 +288,11 @@ install_binaries() {
     say "installing to $_install_dir_expr"
     ensure mkdir -p "$_install_dir"
 
-    # Copy binaries
+    # Copy binaries (unlink first so an existing symlink or running binary is replaced cleanly)
     for _bin_name in $_bins; do
         local _bin_path="$_src_dir/$_bin_name"
         if [ -f "$_bin_path" ]; then
+            ensure rm -f "$_install_dir/$_bin_name"
             ensure cp "$_bin_path" "$_install_dir/"
             ensure chmod +x "$_install_dir/$_bin_name"
             say "  $_bin_name"

@@ -21,7 +21,11 @@ if ($env:DBCRUST_VERSION) { $Version = $env:DBCRUST_VERSION }
 if ($env:DBCRUST_INSTALL_DIR) { $InstallDir = $env:DBCRUST_INSTALL_DIR }
 if ($env:DBCRUST_NO_MODIFY_PATH -eq "1") { $NoModifyPath = $true }
 
-$ARTIFACT_DOWNLOAD_URL = if ($Version -eq "latest") {
+$ARTIFACT_DOWNLOAD_URL = if ($env:DBCRUST_DOWNLOAD_URL) {
+    $env:DBCRUST_DOWNLOAD_URL
+} elseif ($env:ARTIFACT_DOWNLOAD_URL) {
+    $env:ARTIFACT_DOWNLOAD_URL
+} elseif ($Version -eq "latest") {
     "$INSTALLER_BASE_URL/$GITHUB_REPO/releases/latest/download"
 } else {
     "$INSTALLER_BASE_URL/$GITHUB_REPO/releases/download/$Version"
@@ -156,11 +160,14 @@ function Install-Binaries {
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     }
     
-    # Copy binaries
+    # Copy binaries (remove an existing symlink or file first so both launcher and legacy full dbc.exe install cleanly)
     foreach ($binary in $Binaries) {
         $sourcePath = Join-Path $SourceDir $binary
         if (Test-Path $sourcePath) {
             $destPath = Join-Path $installDir $binary
+            if (Test-Path $destPath) {
+                Remove-Item $destPath -Force
+            }
             Copy-Item $sourcePath $destPath -Force
             Write-Info "  $binary"
         } else {

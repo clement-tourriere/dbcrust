@@ -24,9 +24,10 @@ concurrency:
 
 # Release artefacts ship every engine and add-on: the native binaries name the
 # `bundled` preset explicitly, and the wheels (`--features python`, which keeps
-# the default features) get it because `default = ["bundled"]`. A slimmer build
-# is a user choice (`--no-default-features --features standard`), not a release
-# artefact. Do not drop `bundled` here without an announced release.
+# the default features) get it because `default = ["bundled"]`. `dbc` is a thin
+# std-only launcher (`src/bin/dbc.rs`) that execs/spawns the sibling `dbcrust`.
+# A slimmer build is a user choice (`--no-default-features --features standard`),
+# not a release artefact. Do not drop `bundled` here without an announced release.
 env:
   PACKAGE_NAME: dbcrust
   MODULE_NAME: dbcrust

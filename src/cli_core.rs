@@ -542,7 +542,7 @@ impl CliCore {
         // Handle shell completion generation if requested; the script calls
         // the binary it was generated for (`dbc` keeps its own name)
         if let Some(shell) = args.completions {
-            let binary_name = crate::shell_completion::binary_name_from_argv0(
+            let binary_name = crate::shell_completion::resolve_binary_name(
                 original_args
                     .as_ref()
                     .and_then(|args| args.first())
