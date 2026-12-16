@@ -1329,6 +1329,52 @@ impl CliCore {
             .unwrap_or_else(|| format!("postgres://{connection_url}"))
     }
 
+    /// A bare target that names a path (a separator, `./`, `~/`, a file
+    /// extension we open) is never a PostgreSQL host: when it was not
+    /// recognised as a file, or the file is not there, say so. `host/db`,
+    /// `host:5432/db` and `user@host/db` keep their PostgreSQL meaning.
+    fn mistyped_file_target(connection_url: &str, normalized: &str) -> Option<String> {
+        if connection_url.contains("://") {
+            return None;
+        }
+        let (path, _) = Self::split_path_and_query(connection_url.trim());
+        if Self::detect_file_database_type(path).is_some() {
+            // An opened file type: the driver says "File not found"
+            return None;
+        }
+        if !normalized.starts_with("postgres://") || !Self::looks_like_path(path) {
+            return None;
+        }
+        let expanded = expand_tilde(path);
+        if Path::new(&expanded).exists() {
+            Some(format!(
+                "'{path}' is not a file type dbcrust opens ({}); for a PostgreSQL server use a postgres:// URL",
+                Self::supported_file_extensions()
+            ))
+        } else {
+            Some(format!("file '{path}' does not exist"))
+        }
+    }
+
+    /// `./x`, `../x`, `/x`, `~/x`, `a\b` and `dir/file` are paths; a first
+    /// segment that is a host (`localhost`, `db.example.com`, `host:5432`,
+    /// `user@host`) is a PostgreSQL `host/database` shorthand.
+    fn looks_like_path(target: &str) -> bool {
+        if target.starts_with(['/', '~']) || target.starts_with("./") || target.starts_with("../") {
+            return true;
+        }
+        if target.starts_with(".\\") || target.starts_with("..\\") {
+            return true;
+        }
+        match target.find(['/', '\\']) {
+            Some(at) => {
+                let first = &target[..at];
+                !(first == "localhost" || first.contains(['.', ':', '@']))
+            }
+            None => false,
+        }
+    }
+
     fn split_path_and_query(input: &str) -> (&str, Option<&str>) {
         match input.split_once('?') {
             Some((path, query)) => (path, Some(query)),
@@ -1664,6 +1710,9 @@ impl CliCore {
         // Normalize bare targets: known local file extensions open as file-backed
         // connections, everything else keeps the historical PostgreSQL default.
         let full_url_str = Self::normalize_connection_target(connection_url);
+        if let Some(message) = Self::mistyped_file_target(connection_url, &full_url_str) {
+            return Err(CliError::ConnectionError(message));
+        }
 
         // Handle different URL schemes
         let (full_url_str, saved_ssh_tunnel) =
@@ -4609,6 +4658,61 @@ mod tests {
             CliCore::supported_file_extensions().contains("*.duckdb"),
             duckdb
         );
+    }
+
+    /// Elasticsearch `?timeout=1` is honoured: a server that accepts the
+    /// connection and never answers fails the connection after about a
+    /// second instead of hanging.
+    #[cfg(feature = "elasticsearch")]
+    #[tokio::test]
+    async fn test_elasticsearch_timeout_option_bounds_a_silent_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _holder = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).flatten().collect();
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            drop(held);
+        });
+        let url = format!("elasticsearch://127.0.0.1:{port}?timeout=1");
+        let mut core = CliCore::new();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            core.handle_database_connection(&one_shot_args(&url, vec!["select 1".into()])),
+        )
+        .await;
+        assert!(result.is_ok(), "the request was not bounded by timeout=1");
+        assert!(result.unwrap().is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A bare target that is a path is never taken for a PostgreSQL host.
+    #[test]
+    fn test_a_mistyped_file_name_is_not_a_postgres_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("notes.txt");
+        std::fs::write(&real, "x").unwrap();
+        let check = |target: &str| {
+            CliCore::mistyped_file_target(target, &CliCore::normalize_connection_target(target))
+        };
+        for missing in ["./nothere.txt", "../up/x", "/no/such/file", "~/nothere", "sub/dir", ".\\x"] {
+            let message = check(missing).unwrap_or_default();
+            assert!(message.contains("does not exist"), "{missing}: {message}");
+        }
+        let message = check(&real.to_string_lossy()).unwrap();
+        assert!(message.contains("not a file type dbcrust opens"), "{message}");
+        // hosts and URLs keep their meaning
+        for target in [
+            "localhost/mydb",
+            "localhost:5432/mydb",
+            "user@db.example.com/shop",
+            "db.example.com/shop",
+            "myhost",
+            "postgres://h/db",
+            "ordrs.csv",
+        ] {
+            assert_eq!(check(target), None, "{target}");
+        }
     }
 
     #[test]

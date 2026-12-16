@@ -653,6 +653,17 @@ impl SqliteClient {
             }
         };
 
+        // A file that is not there is said so (sqlx only reports "unable to
+        // open database file")
+        if !in_memory && !file_path.starts_with("sqlite://") {
+            let path = database_url.strip_prefix("sqlite://").unwrap_or(&database_url);
+            if !std::path::Path::new(path).exists() {
+                return Err(DatabaseError::ConnectionError(format!(
+                    "File not found: {path}"
+                )));
+            }
+        }
+
         debug!(
             "[SqliteClient::new] Connecting to: {}",
             redact_url(&database_url)
