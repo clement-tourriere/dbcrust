@@ -654,6 +654,7 @@ impl CliCore {
             // Handle -c/-f sources if provided (execute and exit)
             if !args.one_shot_sources().is_empty() {
                 let exit_code = cli_core.handle_command_mode(&args).await?;
+                cli_core.finish_one_shot().await;
                 return Ok(exit_code);
             }
 
@@ -663,6 +664,7 @@ impl CliCore {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut script)
                     .map_err(|e| CliError::CommandError(format!("Failed to read stdin: {e}")))?;
                 let exit_code = cli_core.run_sql_script(&script).await?;
+                cli_core.finish_one_shot().await;
                 return Ok(exit_code);
             }
 
@@ -1829,6 +1831,14 @@ impl CliCore {
         }
         if self.run_overrides.read_only {
             database.set_read_only(true);
+        }
+    }
+
+    /// The one-shot run is over: an engine that sent `KILL QUERY` for a
+    /// cancelled statement waits for it before the process exits.
+    async fn finish_one_shot(&mut self) {
+        if let Some(database) = self.database.as_mut() {
+            database.close_client().await;
         }
     }
 

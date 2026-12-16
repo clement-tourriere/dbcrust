@@ -2768,6 +2768,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dbcrust-core",
+ "futures-util",
  "hex",
  "percent-encoding",
  "rstest",

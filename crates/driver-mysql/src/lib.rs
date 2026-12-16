@@ -5,9 +5,8 @@ use dbcrust_core::complex_display::{
     ComplexTypeDetector, GenericComplexTypeDetector,
 };
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DisplayRows, MetadataProvider,
-    ServerInfo, StructuredQueryResult, connection_read_only, connection_timeout_secs,
-    escape_sql_string,
+    ConnectionInfo, DatabaseClient, DatabaseError, DisplayRows, MetadataProvider, ServerInfo,
+    StructuredQueryResult, connection_read_only, connection_timeout_secs, escape_sql_string,
 };
 use dbcrust_core::geojson_display::GeoJsonDisplayAdapter;
 use dbcrust_core::json_display::JsonDisplayAdapter;
@@ -16,153 +15,25 @@ use dbcrust_core::options::is_dbcrust_internal_connection_option;
 use dbcrust_core::password_sanitizer::sanitize_connection_url;
 use dbcrust_core::performance_analyzer::PerformanceAnalyzer;
 use dbcrust_core::regex_operators::{RegexTarget, translate_regex_operators};
+use session::{Kind, SessionConfig, SessionHandle};
+use sqlx::mysql::MySqlRow;
 use sqlx::mysql::types::MySqlTime;
-use sqlx::mysql::{MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::types::Decimal;
 use sqlx::{Column, Row};
 use tracing::debug;
 
-/// MySQL's sqlx errors as a [`DatabaseError`] (`SQLx error: …`, secrets redacted).
-fn db_err(error: sqlx::Error) -> DatabaseError {
-    DatabaseError::driver(DatabaseType::MySQL, error)
-}
-
-/// MySQL error 3024 (`ER_QUERY_TIMEOUT`, `max_execution_time`) and MariaDB's
-/// 1969 (`ER_STATEMENT_TIMEOUT`, `max_statement_time`): the server stopped the
-/// statement at its time limit.
-const SERVER_TIMEOUT_CODES: [u16; 2] = [3024, 1969];
-
-/// The server's error number: the real one from MySQL's error packet, else a
-/// numeric `code()` (what a driver that has no packet reports).
-fn server_error_number(db: &dyn sqlx::error::DatabaseError) -> Option<u16> {
-    db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
-        .map(|mysql| mysql.number())
-        .or_else(|| db.code().and_then(|code| code.parse().ok()))
-}
-
-/// A statement error: the server's time limit firing is a timeout, anything
-/// else the engine's own error. (The error *number* identifies it: the
-/// SQLSTATE of 3024 is the generic `HY000`.)
-fn statement_err(error: sqlx::Error) -> DatabaseError {
-    if let sqlx::Error::Database(db) = &error
-        && server_error_number(db.as_ref()).is_some_and(|n| SERVER_TIMEOUT_CODES.contains(&n))
-    {
-        return DatabaseError::Timeout(format!(
-            "query timed out after {}s and was stopped by the server",
-            dbcrust_core::database::query_timeout().map_or(0, |limit| limit.as_secs())
-        ));
-    }
-    db_err(error)
-}
-
-/// MySQL error 1295 (`ER_UNSUPPORTED_PS`): the statement cannot go through the
-/// prepared-statement protocol (`BEGIN`, `LOCK TABLES`, `KILL`, …). It is
-/// refused before anything runs, so the same text can be sent as a plain query.
-fn is_unsupported_in_prepared_protocol(error: &sqlx::Error) -> bool {
-    matches!(
-        error,
-        sqlx::Error::Database(db) if server_error_number(db.as_ref()) == Some(1295)
-    )
-}
-
-/// `fetch_all` over the prepared protocol, and over the text protocol for a
-/// statement the prepared one refuses.
-async fn fetch_all_any_protocol(pool: &MySqlPool, sql: &str) -> Result<Vec<MySqlRow>, sqlx::Error> {
-    match sqlx::query(sql).fetch_all(pool).await {
-        Err(error) if is_unsupported_in_prepared_protocol(&error) => {
-            sqlx::raw_sql(sql).fetch_all(pool).await
-        }
-        other => other,
-    }
-}
-
-/// Which server-side statement time limit this server has, learned the first
-/// time one is set.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ServerLimit {
-    Unknown,
-    /// MySQL: `max_execution_time` in milliseconds, SELECT only
-    MySql,
-    /// MariaDB: `max_statement_time` in seconds
-    MariaDb,
-    /// Neither accepted the setting: the client limit is the limit
-    None,
-}
-
-/// The one connection of a session, as the pool sees it: how many have been
-/// opened (a new one means the old one is gone and with it the session's
-/// transaction, variables and temporary tables) and the server's id of the
-/// current one (what `KILL QUERY` needs).
-#[derive(Default)]
-struct SessionState {
-    generation: std::sync::atomic::AtomicU64,
-    connection_id: std::sync::atomic::AtomicU64,
-}
-
-/// Armed while a statement runs: dropped before it finished, the future was
-/// cancelled (client timeout, Ctrl-C) with the statement still running on the
-/// server. It then asks the server, from a second connection, to stop that
-/// statement, so the session's next statement does not queue behind it.
-struct StatementGuard {
-    options: Option<sqlx::mysql::MySqlConnectOptions>,
-    state: std::sync::Arc<SessionState>,
-}
-
-impl StatementGuard {
-    fn finish(mut self) {
-        self.options = None;
-    }
-}
-
-impl Drop for StatementGuard {
-    fn drop(&mut self) {
-        let Some(options) = self.options.take() else {
-            return;
-        };
-        let id = self
-            .state
-            .connection_id
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if id == 0 {
-            return;
-        }
-        handle.spawn(async move {
-            use sqlx::{ConnectOptions, Connection, Executor};
-            let kill = async {
-                let mut side = options.connect().await?;
-                side.execute(&*format!("KILL QUERY {id}")).await?;
-                side.close().await
-            };
-            if let Err(error) = kill.await {
-                debug!("[MySqlClient] KILL QUERY {id} failed: {error}");
-            }
-        });
-    }
-}
-
-/// A statement the server's time limit applies to on every flavour: a
-/// `SELECT` (MySQL's `max_execution_time` covers nothing else).
-fn is_server_limited_statement(sql: &str) -> bool {
-    dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql)
-        .first()
-        .is_some_and(|word| word == "select" || word == "with")
-}
-
-/// What the user is told when the session's connection had to be replaced
-/// with a transaction open.
-const LOST_TRANSACTION: &str = "the connection was replaced (a statement was interrupted or the server closed it), so the open transaction was rolled back and session settings were lost; the statement was not run. Start again with BEGIN";
+mod session;
+#[cfg(test)]
+mod session_tests;
 
 /// MySQL metadata provider implementation
 pub struct MySqlMetadataProvider {
-    pool: MySqlPool,
+    session: std::sync::Arc<SessionHandle>,
 }
 
 impl MySqlMetadataProvider {
-    pub fn new(pool: MySqlPool) -> Self {
-        Self { pool }
+    fn new(session: std::sync::Arc<SessionHandle>) -> Self {
+        Self { session }
     }
 }
 
@@ -172,17 +43,17 @@ impl MetadataProvider for MySqlMetadataProvider {
         debug!("[MySqlMetadataProvider::get_schemas] Starting query");
 
         // MySQL schemas are essentially databases
-        let rows = sqlx::query(
-            r#"
+        let rows = self
+            .session
+            .rows(
+                r#"
             SELECT SCHEMA_NAME
             FROM INFORMATION_SCHEMA.SCHEMATA
             WHERE SCHEMA_NAME NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')
             ORDER BY SCHEMA_NAME
             "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+            )
+            .await?;
 
         let schemas: Vec<String> = rows
             .iter()
@@ -236,10 +107,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             .to_string()
         };
 
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(&query).await?;
         let tables: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -298,10 +166,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(&query).await?;
         let columns: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -394,10 +259,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             return Ok(builtin_functions);
         };
 
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(&query).await?;
         let functions: Vec<String> = rows
             .iter()
             .filter_map(|row| mysql_text(row, "function_name"))
@@ -445,10 +307,12 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let table_exists = sqlx::query(&table_exists_query)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let table_exists = self
+            .session
+            .rows(&table_exists_query)
+            .await?
+            .into_iter()
+            .next();
 
         if table_exists.is_none() {
             return Err(DatabaseError::QueryError(format!(
@@ -487,10 +351,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let column_rows = sqlx::query(&columns_query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let column_rows = self.session.rows(&columns_query).await?;
 
         let mut columns = Vec::new();
         for row in column_rows {
@@ -568,10 +429,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let index_rows = sqlx::query(&indexes_query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let index_rows = self.session.rows(&indexes_query).await?;
 
         let mut indexes = Vec::new();
         for row in index_rows {
@@ -649,10 +507,7 @@ impl MetadataProvider for MySqlMetadataProvider {
             )
         };
 
-        let fk_rows = sqlx::query(&fk_query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let fk_rows = self.session.rows(&fk_query).await?;
 
         let mut foreign_keys = Vec::new();
         for row in fk_rows {
@@ -712,22 +567,10 @@ impl MetadataProvider for MySqlMetadataProvider {
 
 /// MySQL database client implementation
 pub struct MySqlClient {
-    pool: MySqlPool,
+    session: std::sync::Arc<SessionHandle>,
     connection_info: ConnectionInfo,
     current_database: String,
     metadata_provider: MySqlMetadataProvider,
-    /// How to open another connection to the same server (for `KILL QUERY`)
-    connect_options: sqlx::mysql::MySqlConnectOptions,
-    session: std::sync::Arc<SessionState>,
-    /// The generation of the connection the last statement ran on
-    seen_generation: std::sync::atomic::AtomicU64,
-    /// A `BEGIN`/`START TRANSACTION` was sent and no `COMMIT`/`ROLLBACK` since
-    in_transaction: std::sync::atomic::AtomicBool,
-    server_limit: std::sync::Mutex<ServerLimit>,
-    /// The limit the session currently carries, in seconds (0 = none)
-    session_limit_secs: std::sync::atomic::AtomicU64,
-    /// The database `USE` last selected, which a replacement connection re-selects
-    selected_database: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 impl MySqlClient {
@@ -752,10 +595,11 @@ impl MySqlClient {
             .clone()
             .unwrap_or_else(|| "mysql".to_string());
 
+        // the URL names no database: each connection selects its own
         let mut database_url = if let Some(password) = &connection_info.password {
-            format!("mysql://{username}:{password}@{connection_host}:{port}/{database}")
+            format!("mysql://{username}:{password}@{connection_host}:{port}")
         } else {
-            format!("mysql://{username}@{connection_host}:{port}/{database}")
+            format!("mysql://{username}@{connection_host}:{port}")
         };
 
         // Add query parameters and preserve original hostname if resolved
@@ -792,164 +636,33 @@ impl MySqlClient {
             sanitize_connection_url(&database_url)
         );
 
-        // The pool is the session: ONE connection, never retired. A
+        // The session is ONE explicitly held connection (see `session`): a
         // transaction, `SET @x`, a temporary table or `USE` lives on a
-        // connection, so every statement and every metadata query runs on the
-        // same one (callers queue). A replacement is detected through
-        // `SessionState::generation`.
-        let session = std::sync::Arc::new(SessionState::default());
-        let selected_database = std::sync::Arc::new(std::sync::Mutex::new(database.clone()));
-        let mut pool_options = MySqlPoolOptions::new()
-            .max_connections(1)
-            .min_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(3600))
-            .idle_timeout(None)
-            .max_lifetime(None);
-
-        // Per-connection setup, on EVERY connection the pool opens (the first
-        // and any replacement): optimizations, hardening (credential broker /
-        // --read-only), the broker's time limit, the database `USE` selected
+        // connection, and every statement and metadata query runs on it.
         let read_only = connection_read_only(&connection_info.options);
-        let timeout_secs = connection_timeout_secs(&connection_info.options);
-        {
-            let session = session.clone();
-            let selected = selected_database.clone();
-            let initial_database = database.clone();
-            pool_options = pool_options.after_connect(move |conn, _meta| {
-                let session = session.clone();
-                let selected = selected.clone();
-                let initial_database = initial_database.clone();
-                Box::pin(async move {
-                    use sqlx::Executor;
-                    conn.execute("SET SESSION sql_mode = 'TRADITIONAL'").await?;
-                    // The query cache may be disabled or gone: best effort
-                    let _ = conn.execute("SET SESSION query_cache_type = ON").await;
-                    if read_only {
-                        conn.execute("SET SESSION TRANSACTION READ ONLY").await?;
-                    }
-                    if let Some(secs) = timeout_secs {
-                        // MySQL: milliseconds, SELECT only; MariaDB: seconds
-                        // under another name. Each is best effort.
-                        let _ = conn
-                            .execute(&*format!(
-                                "SET SESSION max_execution_time = {}",
-                                secs * 1000
-                            ))
-                            .await;
-                        let _ = conn
-                            .execute(&*format!("SET SESSION max_statement_time = {secs}"))
-                            .await;
-                    }
-                    let wanted = selected
-                        .lock()
-                        .map(|name| name.clone())
-                        .unwrap_or_else(|_| initial_database.clone());
-                    if wanted != initial_database {
-                        conn.execute(&*format!("USE `{}`", wanted.replace('`', "``")))
-                            .await?;
-                    }
-                    let id: (u64,) = sqlx::query_as("SELECT CONNECTION_ID()")
-                        .fetch_one(&mut *conn)
-                        .await?;
-                    session
-                        .connection_id
-                        .store(id.0, std::sync::atomic::Ordering::Relaxed);
-                    session
-                        .generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Ok(())
-                })
-            });
-        }
-        let connect_options = {
+        let broker_timeout_secs = connection_timeout_secs(&connection_info.options);
+        let options = {
             use std::str::FromStr;
             sqlx::mysql::MySqlConnectOptions::from_str(&database_url)
                 .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
         };
-        let pool = pool_options
-            .connect_with(connect_options.clone())
-            .await
-            .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+        let session = SessionHandle::open(
+            SessionConfig {
+                options,
+                read_only,
+                broker_timeout_secs,
+            },
+            &database,
+        )
+        .await?;
+        let metadata_provider = MySqlMetadataProvider::new(session.clone());
 
-        let metadata_provider = MySqlMetadataProvider::new(pool.clone());
-
-        let seen_generation = std::sync::atomic::AtomicU64::new(
-            session
-                .generation
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
         Ok(Self {
-            pool,
+            session,
             connection_info,
             current_database: database,
             metadata_provider,
-            connect_options,
-            session,
-            seen_generation,
-            in_transaction: std::sync::atomic::AtomicBool::new(false),
-            server_limit: std::sync::Mutex::new(ServerLimit::Unknown),
-            session_limit_secs: std::sync::atomic::AtomicU64::new(0),
-            selected_database,
         })
-    }
-
-    /// Refuse the statement when the session's connection was replaced under an
-    /// open transaction: running it would silently autocommit.
-    fn check_session_continuity(&self) -> Result<(), DatabaseError> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let now = self.session.generation.load(Relaxed);
-        let before = self.seen_generation.swap(now, Relaxed);
-        if now != before && self.in_transaction.swap(false, Relaxed) {
-            return Err(DatabaseError::QueryError(LOST_TRANSACTION.to_string()));
-        }
-        Ok(())
-    }
-
-    /// Set the server-side time limit for the SELECT about to run to the
-    /// process-wide query timeout (`--timeout`), once per change. The server
-    /// then stops the statement itself (error 3024/1969, a timeout) instead of
-    /// the client giving up on one that keeps running. A server that accepts
-    /// neither variable keeps the client-side limit only, silently. A
-    /// broker-set limit (per-connection hardening) is left alone.
-    async fn arm_server_limit(&self, sql: &str) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if connection_timeout_secs(&self.connection_info.options).is_some()
-            || !is_server_limited_statement(sql)
-        {
-            return;
-        }
-        let wanted = dbcrust_core::database::query_timeout().map_or(0, |limit| limit.as_secs());
-        let Ok(mut flavour) = self.server_limit.lock().map(|guard| *guard) else {
-            return;
-        };
-        if flavour == ServerLimit::None
-            || self.session_limit_secs.load(Relaxed) == wanted
-            || (wanted == 0 && flavour == ServerLimit::Unknown)
-        {
-            return;
-        }
-        let try_set = |variable: &'static str, value: u64| {
-            let statement = format!("SET SESSION {variable} = {value}");
-            let pool = self.pool.clone();
-            async move { sqlx::raw_sql(&statement).execute(&pool).await.is_ok() }
-        };
-        if matches!(flavour, ServerLimit::Unknown | ServerLimit::MySql)
-            && try_set("max_execution_time", wanted.saturating_mul(1000)).await
-        {
-            flavour = ServerLimit::MySql;
-        } else if matches!(flavour, ServerLimit::Unknown | ServerLimit::MariaDb)
-            && try_set("max_statement_time", wanted).await
-        {
-            flavour = ServerLimit::MariaDb;
-        } else {
-            flavour = ServerLimit::None;
-        }
-        if let Ok(mut guard) = self.server_limit.lock() {
-            *guard = flavour;
-        }
-        if flavour != ServerLimit::None {
-            self.session_limit_secs.store(wanted, Relaxed);
-        }
     }
 
     /// Format JSON EXPLAIN output into a readable format
@@ -1193,21 +906,10 @@ impl MySqlClient {
     /// is not run). Empty when it has none, when the server refuses to
     /// prepare it (DDL) or cannot say.
     async fn described_columns(&self, sql: &str) -> Vec<String> {
-        use sqlx::Executor;
         if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
             return Vec::new();
         }
-        match (&self.pool).describe(sql).await {
-            Ok(description) => description
-                .columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect(),
-            Err(error) => {
-                debug!("[MySqlClient] describe failed, no columns for the empty result: {error}");
-                Vec::new()
-            }
-        }
+        self.session.describe(sql).await
     }
 
     async fn execute_query_structured_impl(
@@ -1227,21 +929,7 @@ impl MySqlClient {
         debug!("[MySqlClient::execute_query] Executing query");
 
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
-        self.check_session_continuity()?;
-        self.arm_server_limit(&sql).await;
-        // Cancelled mid-statement (the client's own timeout, Ctrl-C): the guard
-        // asks the server to stop it
-        let guard = StatementGuard {
-            options: Some(self.connect_options.clone()),
-            state: self.session.clone(),
-        };
-        let fetched = fetch_all_any_protocol(&self.pool, &sql).await;
-        guard.finish();
-        let rows = fetched.map_err(statement_err)?;
-        if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(&sql) {
-            self.in_transaction
-                .store(open, std::sync::atomic::Ordering::Relaxed);
-        }
+        let rows = self.session.execute(&sql, Kind::User).await?;
 
         if rows.is_empty() {
             // No row: the columns of a SELECT still exist, a statement without
@@ -1298,20 +986,11 @@ impl MySqlClient {
 
 #[async_trait]
 impl DatabaseClient for MySqlClient {
-    fn timeout_grace(&self, sql: &str) -> std::time::Duration {
-        // A SELECT carries the server's own time limit (see `arm_server_limit`):
-        // give the server's answer a moment to arrive before giving up. Anything
-        // else has no server limit, so the limit asked for is the limit.
-        let server_limited = is_server_limited_statement(sql)
-            && self
-                .server_limit
-                .lock()
-                .is_ok_and(|flavour| *flavour != ServerLimit::None);
-        if server_limited {
-            dbcrust_core::database::DEFAULT_TIMEOUT_GRACE
-        } else {
-            std::time::Duration::ZERO
-        }
+    fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
+        // The driver cancels a statement itself (KILL QUERY, then waits for the
+        // server's answer, all bounded): the app's backstop must not fire
+        // before it has finished
+        session::WORST_CASE_CANCELLATION
     }
 
     fn null_display(&self) -> &'static str {
@@ -1339,7 +1018,7 @@ impl DatabaseClient for MySqlClient {
         // For MySQL, we can use EXPLAIN to validate query syntax without executing it
         let explain_sql = format!("EXPLAIN {sql}");
 
-        match sqlx::query(&explain_sql).fetch_all(&self.pool).await {
+        match self.session.rows(&explain_sql).await {
             Ok(_) => Ok(()),
             Err(e) => Err(DatabaseError::QueryError(format!(
                 "Query validation failed: {e}"
@@ -1353,7 +1032,7 @@ impl DatabaseClient for MySqlClient {
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
         // Try EXPLAIN FORMAT=JSON first for better structured output
         let json_explain_sql = format!("EXPLAIN FORMAT=JSON {sql}");
-        let json_result = sqlx::query(&json_explain_sql).fetch_all(&self.pool).await;
+        let json_result = self.session.rows(&json_explain_sql).await;
 
         match json_result {
             Ok(rows) if !rows.is_empty() => {
@@ -1411,7 +1090,7 @@ impl DatabaseClient for MySqlClient {
             ORDER BY SCHEMA_NAME
         "#;
 
-        let enhanced_result = sqlx::query(enhanced_query).fetch_all(&self.pool).await;
+        let enhanced_result = self.session.rows(enhanced_query).await;
 
         match enhanced_result {
             Ok(rows) => {
@@ -1463,10 +1142,7 @@ impl DatabaseClient for MySqlClient {
         // Fallback to basic SHOW DATABASES
         debug!("[MySqlClient::list_databases] Using basic SHOW DATABASES format");
         let query = "SHOW DATABASES";
-        let rows = sqlx::query(query)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows = self.session.rows(query).await?;
 
         let mut results = Vec::new();
 
@@ -1498,18 +1174,11 @@ impl DatabaseClient for MySqlClient {
             database
         );
 
-        // Execute USE statement to change database
-        let use_query = format!("USE `{database}`");
-        sqlx::raw_sql(&use_query)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-
+        // `USE` on the session's connection; a connection that is gone is
+        // replaced by one opened on the new database. A replacement
+        // connection selects it again.
+        self.session.select_database(database).await?;
         self.current_database = database.to_string();
-        // a replacement connection selects it again
-        if let Ok(mut selected) = self.selected_database.lock() {
-            *selected = database.to_string();
-        }
 
         Ok(())
     }
@@ -1528,12 +1197,12 @@ impl DatabaseClient for MySqlClient {
 
     async fn is_connected(&self) -> bool {
         // Try a simple query to check if connection is still alive
-        (sqlx::query("SELECT 1").fetch_one(&self.pool).await).is_ok()
+        self.session.is_connected().await
     }
 
     async fn close(&mut self) -> Result<(), DatabaseError> {
         debug!("[MySqlClient::close] Closing MySQL connection");
-        self.pool.close().await;
+        self.session.close().await;
         Ok(())
     }
 
@@ -1542,10 +1211,16 @@ impl DatabaseClient for MySqlClient {
 
         // Query MySQL version
         let version_query = "SELECT VERSION()";
-        let version_row = sqlx::query(version_query)
-            .fetch_one(&self.pool)
+        let version_row = self
+            .session
+            .rows(version_query)
             .await
-            .map_err(|e| DatabaseError::QueryError(format!("Failed to get MySQL version: {e}")))?;
+            .map_err(|e| DatabaseError::QueryError(format!("Failed to get MySQL version: {e}")))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                DatabaseError::QueryError("Failed to get MySQL version: no row".to_string())
+            })?;
 
         let version_string = mysql_text(&version_row, 0).ok_or_else(|| {
             DatabaseError::QueryError("Failed to read the MySQL version string".to_string())
@@ -1565,9 +1240,12 @@ impl DatabaseClient for MySqlClient {
         );
 
         // Try to get additional server information (non-critical, don't fail if these queries fail)
-        if let Ok(uptime_row) = sqlx::query("SHOW GLOBAL STATUS LIKE 'Uptime'")
-            .fetch_one(&self.pool)
+        if let Some(uptime_row) = self
+            .session
+            .rows("SHOW GLOBAL STATUS LIKE 'Uptime'")
             .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
         {
             if let Some(uptime_seconds) = mysql_text(&uptime_row, "Value") {
                 if let Ok(uptime) = uptime_seconds.parse::<u64>() {
@@ -1579,9 +1257,12 @@ impl DatabaseClient for MySqlClient {
             }
         }
 
-        if let Ok(max_conn_row) = sqlx::query("SHOW VARIABLES LIKE 'max_connections'")
-            .fetch_one(&self.pool)
+        if let Some(max_conn_row) = self
+            .session
+            .rows("SHOW VARIABLES LIKE 'max_connections'")
             .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
         {
             if let Some(max_connections) = mysql_text(&max_conn_row, "Value") {
                 server_info
@@ -2020,6 +1701,7 @@ fn format_mysql_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbcrust_core::database::DatabaseType;
     use rstest::rstest;
     use sqlx::{MySql, Type};
 
@@ -2120,7 +1802,7 @@ mod tests {
     /// the boxed `Driver` variant must keep that text byte for byte.
     #[test]
     fn driver_error_text_matches_the_old_sqlx_variant() {
-        let error = db_err(sqlx::Error::Configuration(
+        let error = session::db_err(sqlx::Error::Configuration(
             "bad url postgres://app:hunter2@db.internal/prod".into(),
         ));
         assert_eq!(
@@ -2202,20 +1884,6 @@ mod tests {
 
     fn some(values: &[&str]) -> Vec<Option<String>> {
         values.iter().map(|v| Some(v.to_string())).collect()
-    }
-
-    #[test]
-    fn only_a_select_carries_the_server_time_limit() {
-        for (sql, expected) in [
-            ("SELECT 1", true),
-            ("  -- c\n with x as (select 1) select * from x", true),
-            ("INSERT INTO t VALUES (1)", false),
-            ("BEGIN", false),
-            ("SHOW TABLES", false),
-            ("", false),
-        ] {
-            assert_eq!(is_server_limited_statement(sql), expected, "{sql}");
-        }
     }
 
     async fn live_scalar(client: &MySqlClient, sql: &str) -> String {
@@ -2393,26 +2061,24 @@ mod tests {
             "CREATE TABLE dbcrust_live_dates (id INT, d DATE, dt DATETIME, dt6 DATETIME(6), \
              ts TIMESTAMP NULL, ts6 TIMESTAMP(6) NULL)",
         ];
-        let pool = client.pool.clone();
         for statement in setup {
-            sqlx::query(statement).execute(&pool).await.unwrap();
+            client.execute_query(statement).await.unwrap();
         }
-        let mut connection = pool.acquire().await.unwrap();
-        sqlx::query("SET SESSION sql_mode = ''")
-            .execute(&mut *connection)
+        // the one session connection is "a session of its own" for this test
+        client
+            .execute_query("SET SESSION sql_mode = ''")
             .await
             .unwrap();
-        sqlx::query(
+        client
+            .execute_query(
             "INSERT INTO dbcrust_live_dates VALUES \
              (1, '2024-00-00', '2024-05-00 00:00:00', '2024-05-00 10:11:12.5', '2024-01-02 03:04:05', '2024-01-02 03:04:05.123456'), \
              (2, '2024-05-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00.000000', '0000-00-00 00:00:00', '0000-00-00 00:00:00.000000'), \
              (3, '0000-00-00', '2024-05-06 07:08:09', '2024-05-06 07:08:09.000001', NULL, NULL), \
              (4, '2024-02-29', NULL, NULL, NULL, NULL)",
         )
-        .execute(&mut *connection)
         .await
         .unwrap();
-        drop(connection);
 
         let d = live_column(&client, "SELECT d FROM dbcrust_live_dates ORDER BY id").await;
         assert_eq!(
@@ -2472,8 +2138,8 @@ mod tests {
             .expect("a partial date does not fail the query");
         assert_eq!(all.rows.len(), 4);
 
-        sqlx::query("DROP TABLE dbcrust_live_dates")
-            .execute(&pool)
+        client
+            .execute_query("DROP TABLE dbcrust_live_dates")
             .await
             .unwrap();
     }
@@ -2534,11 +2200,7 @@ mod tests {
     #[case::mariadb("1969", true)]
     #[case::syntax("1064", false)]
     fn the_servers_time_limit_is_a_timeout(#[case] code: &'static str, #[case] timeout: bool) {
-        let error = statement_err(sqlx::Error::Database(Box::new(ServerError(code))));
-        assert_eq!(
-            matches!(error, DatabaseError::Timeout(_)),
-            timeout,
-            "{error:?}"
-        );
+        let error = sqlx::Error::Database(Box::new(ServerError(code)));
+        assert_eq!(session::is_server_timeout(&error), timeout, "{error:?}");
     }
 }

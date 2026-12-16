@@ -2034,6 +2034,15 @@ impl Database {
         }
     }
 
+    /// End of a one-shot run: let the engine finish what it has in flight (a
+    /// `KILL QUERY` for a statement that was cancelled) and close its
+    /// connection, never for more than a few seconds.
+    pub async fn close_client(&mut self) {
+        if let Some(client) = self.database_client.as_mut() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), client.close()).await;
+        }
+    }
+
     pub fn maybe_add_limit(&self, query: &str) -> String {
         add_engine_default_limit(&self.get_database_type(), query, self.default_limit)
     }
