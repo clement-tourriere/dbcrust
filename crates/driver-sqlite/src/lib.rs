@@ -593,6 +593,18 @@ impl MetadataProvider for SqliteMetadataProvider {
     }
 }
 
+/// Wait for the connection's handle (queued behind a statement abandoned by a
+/// cancelled caller), then clear the abort flag that was stopping it: also
+/// when the handle cannot be had.
+async fn clear_abort_after_lock<H, E>(
+    lock: impl std::future::Future<Output = Result<H, E>>,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<H, E> {
+    let handle = lock.await;
+    abort.store(false, std::sync::atomic::Ordering::Relaxed);
+    handle
+}
+
 /// SQLite database client implementation
 pub struct SqliteClient {
     pool: SqlitePool,
@@ -751,10 +763,12 @@ impl SqliteClient {
                         .check_transaction
                         .swap(false, std::sync::atomic::Ordering::Relaxed);
                     if abandoned || interrupted {
-                        let mut handle = conn.lock_handle().await?;
-                        clock
-                            .abort
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        // cleared whether or not the handle comes: a
+                        // connection whose worker is gone has no statement
+                        // left to stop, and a flag left set would abort the
+                        // next statement on a fresh connection
+                        let mut handle =
+                            clear_abort_after_lock(conn.lock_handle(), &clock.abort).await?;
                         if interrupted && in_transaction.load(std::sync::atomic::Ordering::Relaxed)
                         {
                             // SAFETY: the handle is the live connection, locked
@@ -1543,6 +1557,40 @@ fn format_sqlite_value(row: &SqliteRow, column_index: usize) -> Result<String, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The release hook clears the abort flag whether or not the connection's
+    /// handle can still be locked (a dead worker returns an error): a flag
+    /// left set would abort the first statement of the next connection.
+    #[tokio::test]
+    async fn the_abort_flag_is_cleared_when_the_handle_cannot_be_locked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(true);
+        let failed = clear_abort_after_lock(async { Err::<(), _>("worker gone") }, &flag).await;
+        assert_eq!(failed, Err("worker gone"));
+        assert!(
+            !flag.load(Ordering::Relaxed),
+            "left set after a failed lock"
+        );
+
+        flag.store(true, Ordering::Relaxed);
+        let locked = clear_abort_after_lock(async { Ok::<_, &str>(7) }, &flag).await;
+        assert_eq!(locked, Ok(7));
+        assert!(!flag.load(Ordering::Relaxed));
+
+        // the flag stays set while the lock is still waiting behind the
+        // abandoned statement
+        flag.store(true, Ordering::Relaxed);
+        let seen = std::cell::Cell::new(false);
+        let _ = clear_abort_after_lock(
+            async {
+                seen.set(flag.load(Ordering::Relaxed));
+                Ok::<_, &str>(())
+            },
+            &flag,
+        )
+        .await;
+        assert!(seen.get(), "cleared before the lock was had");
+    }
 
     /// `DatabaseError::SqlxError` used to render `SQLx error: <redacted text>`;
     /// the boxed `Driver` variant must keep that text byte for byte.
