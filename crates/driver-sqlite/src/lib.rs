@@ -978,15 +978,21 @@ impl DatabaseClient for SqliteClient {
             database
         );
 
-        // For SQLite, this could mean attaching a different database file
-        // For now, we'll just update the current database name for display purposes
-        self.current_database = database.to_string();
-
-        // In a full implementation, we might:
-        // 1. ATTACH DATABASE 'path/to/database.db' AS database_name
-        // 2. Or create a new connection to a different file
-
-        Ok(())
+        // A SQLite connection is one file. Naming the active database (its
+        // file name without extension, or SQLite's own name `main`) is a
+        // no-op; any other name used to rename the prompt and keep querying
+        // the same file, so it is refused. Nothing is created or attached.
+        if database == self.current_database || database == "main" {
+            return Ok(());
+        }
+        Err(DatabaseError::FeatureNotSupported {
+            database_type: DatabaseType::SQLite,
+            feature: format!(
+                "switching to '{database}': a SQLite connection is a single file ('{}'). \
+                 Open the other file with `dbcrust <path>`, or switch with \\s <session>",
+                self.current_database
+            ),
+        })
     }
 
     fn get_current_database(&self) -> String {
@@ -1169,11 +1175,15 @@ fn format_sqlite_value(row: &SqliteRow, column_index: usize) -> Result<String, D
             }
         }
         _ => {
-            // Final fallback: return a descriptive message for unknown types
-            Ok(format!(
-                "[SQLite {} type - conversion not implemented]",
+            // Every storage class (integer, real, text, blob) decodes above,
+            // so this is not expected to be reached. If it ever is, a cell
+            // must not become descriptive text that looks like data: fail the
+            // query and say which column.
+            Err(DatabaseError::QueryError(format!(
+                "Unable to decode a {} value at column {column_index}; \
+                 select it as text (CAST(<column> AS TEXT)) or as hex (hex(<column>))",
                 type_info.name()
-            ))
+            )))
         }
     }
 }
@@ -1194,6 +1204,165 @@ mod tests {
             "SQLx error: error with configuration: bad url postgres://app:[REDACTED]@db.internal/prod"
         );
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// A fresh, empty database file in its own temp directory.
+    fn temp_database(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "dbcrust_sqlite_switch_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}.db"));
+        std::fs::write(&file, b"").unwrap();
+        (dir, file)
+    }
+
+    async fn client_for(file: &std::path::Path) -> SqliteClient {
+        SqliteClient::new(ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(file.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn switching_to_another_database_is_refused_and_changes_nothing() {
+        let (dir_a, file_a) = temp_database("alpha");
+        let (dir_b, file_b) = temp_database("beta");
+        let mut client = client_for(&file_a).await;
+        client
+            .execute_query("CREATE TABLE only_in_alpha (id INTEGER)")
+            .await
+            .unwrap();
+        client_for(&file_b)
+            .await
+            .execute_query("CREATE TABLE only_in_beta (id INTEGER)")
+            .await
+            .unwrap();
+
+        // Active name (and SQLite's own name for it): a no-op that succeeds
+        client.connect_to_database("alpha").await.unwrap();
+        client.connect_to_database("main").await.unwrap();
+
+        // Anything else: an error, not a renamed prompt
+        for target in ["beta", "gamma", "beta.db"] {
+            let error = client
+                .connect_to_database(target)
+                .await
+                .expect_err("a second database is not reachable from one SQLite connection");
+            let text = error.to_string();
+            assert!(matches!(error, DatabaseError::FeatureNotSupported { .. }));
+            assert!(text.contains(&format!("switching to '{target}'")), "{text}");
+            assert!(text.contains("dbcrust <path>"), "{text}");
+            assert_eq!(client.get_current_database(), "alpha");
+        }
+
+        // Still reading A, never B, and no file appeared for the refused names
+        let tables = client
+            .execute_query("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .await
+            .unwrap();
+        let names: Vec<&str> = tables.iter().skip(1).map(|row| row[0].as_str()).collect();
+        assert_eq!(names, ["only_in_alpha"]);
+        let mut files: Vec<_> = std::fs::read_dir(&dir_a)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| !name.contains("-wal") && !name.contains("-shm"))
+            .collect();
+        files.sort();
+        assert_eq!(files, ["alpha.db"]);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Declared types are only affinity hints in SQLite: whatever a column is
+    /// called, every stored value must come back as itself, never as a
+    /// "conversion not implemented" placeholder.
+    #[tokio::test]
+    async fn every_storage_class_decodes_whatever_the_declared_type() {
+        let (dir, file) = temp_database("types");
+        let client = client_for(&file).await;
+        client
+            .execute_query(
+                "CREATE TABLE t (i INTEGER, r REAL, s TEXT, b BLOB, bo BOOLEAN, d DATE, \
+                 dt DATETIME, ts TIMESTAMP, dec DECIMAL(10,2), num NUMERIC, j JSON, \
+                 u UNSIGNED BIG INT, n VARCHAR(20), anything MYTYPE, bare)",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "INSERT INTO t VALUES (9223372036854775807, 1.5, 'é text', x'00ff10', 1, \
+                 '2024-01-15', '2024-01-15 10:30:00', '2024-01-15T10:30:00Z', 12.34, '7', \
+                 '{\"a\":1}', 18446744073709551615, 'v', 'custom', 'free')",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
+                 NULL, NULL, NULL, NULL, NULL, NULL)",
+            )
+            .await
+            .unwrap();
+        // typed ints stored in text-declared columns and the reverse
+        client
+            .execute_query(
+                "INSERT INTO t (i, s, b, dt, anything) VALUES ('seven', 42, 'text', 20240115, x'')",
+            )
+            .await
+            .unwrap();
+
+        let rows = client
+            .execute_query("SELECT * FROM t ORDER BY rowid")
+            .await
+            .unwrap();
+        let all: Vec<&String> = rows.iter().flatten().collect();
+        assert!(
+            all.iter().all(|cell| !cell.contains("not implemented")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[1],
+            [
+                "9223372036854775807",
+                "1.5",
+                "é text",
+                "\\x00ff10",
+                "1",
+                "2024-01-15",
+                "2024-01-15 10:30:00",
+                "2024-01-15T10:30:00Z",
+                "12.34",
+                "7",
+                "{\"a\":1}",
+                // 2^64-1 does not fit INTEGER: SQLite keeps it as a REAL
+                "18446744073709552000",
+                "v",
+                "custom",
+                "free",
+            ]
+        );
+        assert!(rows[2].iter().all(String::is_empty), "NULLs are empty");
+        assert_eq!(rows[3][0], "seven");
+        assert_eq!(rows[3][2], "42");
+        assert_eq!(rows[3][6], "20240115");
+
+        // expressions have no declared type at all
+        let rows = client
+            .execute_query(
+                "SELECT 1 + 1, 'a' || 'b', 2.5 * 2, x'0a', NULL, typeof(1.0), date('2024-01-15')",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["2", "ab", "5", "\\x0a", "", "real", "2024-01-15"]);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

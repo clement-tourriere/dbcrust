@@ -36,6 +36,10 @@ class PlanNode:
     # Join information
     join_type: Optional[str] = None
     parent_relationship: Optional[str] = None
+
+    # Sort / Incremental Sort nodes: the "Sort Key" entries exactly as
+    # PostgreSQL prints them (`created_at DESC`, `(lower(name))`, `t.id`)
+    sort_keys: List[str] = field(default_factory=list)
     
     # Buffer usage
     shared_hit_blocks: int = 0
@@ -157,6 +161,9 @@ class PostgreSQLPlanAnalyzer:
             join_filter=node_data.get('Join Filter'),
             join_type=node_data.get('Join Type'),
             parent_relationship=node_data.get('Parent Relationship'),
+            sort_keys=[
+                key for key in (node_data.get('Sort Key') or []) if isinstance(key, str)
+            ],
         )
         
         # Parse buffer usage if available
@@ -317,14 +324,32 @@ class PostgreSQLPlanAnalyzer:
         """Analyze sort operations."""
         if node.actual_total_time > 50:  # 50ms threshold
             sort_keys = self._extract_sort_keys(node)
-            
+
+            if sort_keys:
+                sql_suggestion = (
+                    f"Consider adding an index on sort columns: {', '.join(sort_keys)}"
+                )
+            elif node.sort_keys:
+                # Sorting on an expression (lower(name), a + b, ...): a plain
+                # column index would not help, and naming columns would mislead.
+                sql_suggestion = (
+                    "The sort key is an expression "
+                    f"({', '.join(node.sort_keys)}); an index on that expression "
+                    "(or storing the value in a column) can avoid the sort"
+                )
+            else:
+                sql_suggestion = (
+                    "The plan does not list the sort key; check the ORDER BY clause "
+                    "for a matching index"
+                )
+
             suggestion = OptimizationSuggestion(
                 priority="medium",
                 category="index",
                 title="Expensive Sort Operation",
                 description=f"Sort operation taking {node.actual_total_time:.1f}ms on {node.actual_rows:,} rows",
                 django_suggestion=self._generate_django_ordering_suggestion(sort_keys),
-                sql_suggestion=f"Consider adding an index on sort columns: {', '.join(sort_keys)}",
+                sql_suggestion=sql_suggestion,
                 estimated_improvement="Could eliminate sort step with proper index",
                 affected_columns=sort_keys
             )
@@ -392,11 +417,35 @@ class PostgreSQLPlanAnalyzer:
         
         return list(set(tables))
     
+    # `[alias.]column [ASC|DESC] [NULLS FIRST|LAST]`, the plain-column forms of
+    # a plan's "Sort Key"; anything else is an expression.
+    _SORT_KEY_COLUMN = re.compile(
+        r'^(?:(?:[A-Za-z_][\w$]*|"(?:[^"]|"")+")\.)?'
+        r'(?P<column>[A-Za-z_][\w$]*|"(?:[^"]|"")+")'
+        r'(?:\s+(?:ASC|DESC|NULLS\s+(?:FIRST|LAST)))*$',
+        re.IGNORECASE,
+    )
+
     def _extract_sort_keys(self, node: PlanNode) -> List[str]:
-        """Extract sort keys from a sort node."""
-        # This would need more sophisticated parsing of the sort keys
-        # For now, return empty list as placeholder
-        return []
+        """Column names a Sort node sorts on, in order.
+
+        Only a sort made of plain columns gets column advice. An expression
+        key (``lower(name)``, ``a + b``, a cast) has no column to index, and an
+        index on just the plain columns of a mixed sort would not remove the
+        sort, so any expression gives an empty list: "no column-specific
+        advice".
+        """
+        columns: List[str] = []
+        for raw in node.sort_keys:
+            match = self._SORT_KEY_COLUMN.match(raw.strip())
+            if not match:
+                return []
+            column = match.group('column')
+            if column.startswith('"'):
+                column = column[1:-1].replace('""', '"')
+            if column not in columns:
+                columns.append(column)
+        return columns
     
     def _generate_django_index_suggestion(self, table_name: Optional[str], columns: List[str]) -> str:
         """Generate Django model index suggestion."""
@@ -433,7 +482,7 @@ class {model_name}(models.Model):
         
         fields_str = ', '.join(f"'{key}'" for key in sort_keys)
         
-        return f"""Add index for ordering:
+        return f"""Add index for ordering (column names; use the field name for a ForeignKey column such as author_id):
 
 class Meta:
     indexes = [

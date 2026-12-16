@@ -150,13 +150,16 @@ fn get_dialect_notes(db_type: &DatabaseType) -> String {
             .to_string(),
 
         DatabaseType::MongoDB => r#"MONGODB QUERY NOTES:
-- Queries use MongoDB aggregation pipeline syntax
-- Use $match, $group, $sort, $project, $limit stages
+- Answer with exactly one shell command, in one of these forms:
+  db.<collection>.find({filter}, {projection}).sort({"field": 1}).skip(n).limit(n)
+  db.<collection>.aggregate([{"$match": {...}}, {"$group": {...}}])
+- Every key and string must be double-quoted (strict JSON, not JavaScript): {"status": "open"}, never {status: 'open'}
+- No JavaScript values or helpers (ObjectId(), ISODate(), new Date(), regex literals); use plain JSON, {"$regex": "..."} and {"$oid": "..."} / {"$date": "..."} extended JSON
+- Aggregation stages are separate objects, one operator per stage: $match, $group, $sort, $project, $limit, $lookup
+- limit() must be a positive integer; sorting uses 1 (ascending) or -1 (descending)
 - Field access: use dot notation for nested fields
-- Comparison: $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin
-- Logical: $and, $or, $not, $nor
-- String: $regex for pattern matching
-- Generate aggregation pipelines as JSON arrays"#
+- Comparison: $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin; logical: $and, $or, $not, $nor
+- Reads only: never use $out or $merge, insert/update/delete or runCommand"#
             .to_string(),
 
         DatabaseType::Elasticsearch => r#"ELASTICSEARCH QUERY NOTES:
@@ -273,5 +276,21 @@ fn get_dialect_notes(db_type: &DatabaseType) -> String {
 - Type conversion: CAST, TRY_CAST
 - File names used as table names (dots/dashes → underscores)"#
             .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod mongodb_notes_tests {
+    use super::*;
+
+    #[test]
+    fn mongodb_notes_ask_for_a_shell_command_the_driver_can_run() {
+        let notes = get_dialect_notes(&DatabaseType::MongoDB);
+        // The driver accepts `db.<collection>.find/aggregate(...)` with strict
+        // JSON; a bare pipeline array is not a command it can execute.
+        assert!(notes.contains("db.<collection>.aggregate(["), "{notes}");
+        assert!(notes.contains("db.<collection>.find("), "{notes}");
+        assert!(notes.contains("strict JSON"), "{notes}");
+        assert!(!notes.contains("Generate aggregation pipelines as JSON arrays"));
     }
 }

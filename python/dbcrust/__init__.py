@@ -40,7 +40,6 @@ from .connector import (
 )
 
 # Legacy imports for backward compatibility
-from .client import PostgresClient
 from .__main__ import main as _run_cli_main, run_with_url
 
 def run_cli(db_url=None):
@@ -78,7 +77,6 @@ __all__ = [
     # Legacy API (backward compatibility)
     "PyDatabase",
     "PyConfig",
-    "PostgresClient",
     "run_cli",
     "run_with_url",
     "run_command",

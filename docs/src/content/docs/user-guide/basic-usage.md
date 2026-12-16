@@ -229,6 +229,24 @@ dbcrust session://prod -o csv -c "SELECT * FROM users" > users.csv
 
 In one-shot mode stdout carries results only (status messages go to stderr and the pager never engages), so output pipes cleanly into `jq`, files, and other tools.
 
+#### ClickHouse values and NULLs
+
+ClickHouse results are read as `TabSeparatedWithNames`, byte for byte: leading and trailing spaces and empty values are kept, a result with column names and no rows is an empty result (not a fake row), and TabSeparated escapes (`\t`, `\n`, `\\`, `\xHH`, …) are decoded exactly once. A result row whose width differs from its header is reported as an error rather than truncated.
+
+`WITH TOTALS` and `extremes = 1` add sections after the data. DBCrust asks the server for the number of data rows (it runs each statement with `wait_end_of_query=1`, so the server finishes the query before it answers), so the totals row and the min/max rows are shown after the data rows, one row each, and an empty value in a one-column result is never mistaken for a section break. A failure of a statement that parsed (a timeout, a missing table, `throwIf`) is reported with the server's own message, and the statement is not run a second time. The client asks for uncompressed responses: ClickHouse 26 compresses with ZSTD by default, which the client library cannot read.
+
+The desktop app reads the structured result, where SQL NULL is a real NULL and the string `\N` (sent by ClickHouse as `\\N`) stays a string. The CLI (table, `-o json`, `-o csv`, the Python API) renders from the legacy display rows, where NULL is written `\N`, so a NULL and the text `\N` look the same there.
+
+#### PostgreSQL `timetz`
+
+`timetz` (time with time zone) values are shown the way PostgreSQL prints them: the time, with its fractional seconds when there are any, then the UTC offset as `±HH`, `±HH:MM` or `±HH:MM:SS` (`12:34:56+02`, `08:00:00-03:30`, `12:34:56.5+05:30`). `24:00:00` is kept as written, `NULL` is an empty cell, and `timetz[]` columns show each element the same way.
+
+#### Values a driver cannot decode
+
+SQLite and MySQL never show a placeholder in a cell. A value that cannot be decoded fails the query with the column number, and selecting it as text (`CAST(col AS TEXT)` in SQLite, `CAST(col AS CHAR)` in MySQL) shows it. MySQL `TIME` values are read in full (`-838:59:59` to `838:59:59`, with fractional seconds).
+
+MySQL `DATE`, `DATETIME` and `TIMESTAMP` values are printed from what the server sent, so a zero date (`0000-00-00`, `0000-00-00 00:00:00`) and a partial date (`2024-05-00`) show as MySQL shows them, not as NULL and not as an error. A fraction (`DATETIME(6)`) is shown when it is not zero, without trailing zeros.
+
 ### Guardrails and exit codes
 
 ```bash
