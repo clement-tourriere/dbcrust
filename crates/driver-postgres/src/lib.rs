@@ -905,6 +905,42 @@ pub struct PostgreSQLClient {
     session: tokio::sync::Mutex<SessionState>,
 }
 
+/// `sslmode` and `sslrootcert` from the URL. An unknown `sslmode` is an error
+/// naming the accepted values (it used to become `prefer` in silence, which
+/// turns a typo like `verify_full` into an unverified connection); no value
+/// keeps sqlx's default. A `sslrootcert` that cannot be read is an error here,
+/// not a TLS failure at the first query.
+fn apply_ssl_options(
+    mut connect_options: sqlx::postgres::PgConnectOptions,
+    options: &std::collections::HashMap<String, String>,
+) -> Result<sqlx::postgres::PgConnectOptions, DatabaseError> {
+    if let Some(sslmode) = options.get("sslmode") {
+        let ssl_mode = match sslmode.as_str() {
+            "disable" => sqlx::postgres::PgSslMode::Disable,
+            "allow" => sqlx::postgres::PgSslMode::Allow,
+            "prefer" => sqlx::postgres::PgSslMode::Prefer,
+            "require" => sqlx::postgres::PgSslMode::Require,
+            "verify-ca" => sqlx::postgres::PgSslMode::VerifyCa,
+            "verify-full" => sqlx::postgres::PgSslMode::VerifyFull,
+            other => {
+                return Err(DatabaseError::ConnectionError(format!(
+                    "unknown sslmode '{other}': use one of disable, allow, prefer, require, verify-ca, verify-full"
+                )));
+            }
+        };
+        connect_options = connect_options.ssl_mode(ssl_mode);
+    }
+    if let Some(root_cert) = options.get("sslrootcert") {
+        if let Err(e) = std::fs::File::open(root_cert) {
+            return Err(DatabaseError::ConnectionError(format!(
+                "cannot read sslrootcert '{root_cert}': {e}"
+            )));
+        }
+        connect_options = connect_options.ssl_root_cert(root_cert);
+    }
+    Ok(connect_options)
+}
+
 impl PostgreSQLClient {
     pub async fn new(connection_info: ConnectionInfo) -> Result<Self, DatabaseError> {
         // Build PostgreSQL connection options
@@ -977,19 +1013,7 @@ impl PostgreSQLClient {
             connect_options = connect_options.options(server_options);
         }
 
-        // Handle SSL mode from options
-        if let Some(sslmode) = connection_info.options.get("sslmode") {
-            let ssl_mode = match sslmode.as_str() {
-                "disable" => sqlx::postgres::PgSslMode::Disable,
-                "allow" => sqlx::postgres::PgSslMode::Allow,
-                "prefer" => sqlx::postgres::PgSslMode::Prefer,
-                "require" => sqlx::postgres::PgSslMode::Require,
-                "verify-ca" => sqlx::postgres::PgSslMode::VerifyCa,
-                "verify-full" => sqlx::postgres::PgSslMode::VerifyFull,
-                _ => sqlx::postgres::PgSslMode::Prefer, // Default
-            };
-            connect_options = connect_options.ssl_mode(ssl_mode);
-        }
+        connect_options = apply_ssl_options(connect_options, &connection_info.options)?;
 
         // No cached prepared statements: the server refuses a cached one once
         // DDL changed the table it reads ("cached plan must not change result
@@ -2886,6 +2910,54 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sslmode_unknown_is_an_error_naming_the_accepted_values() {
+        use std::collections::HashMap;
+        let options = HashMap::from([("sslmode".to_string(), "verify_full".to_string())]);
+        let err = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("verify_full") && err.contains("verify-full"), "{err}");
+
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] {
+            let options = HashMap::from([("sslmode".to_string(), mode.to_string())]);
+            assert!(apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).is_ok());
+        }
+        // a missing value keeps the default
+        let none = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &HashMap::new())
+            .unwrap();
+        assert_eq!(
+            none.get_ssl_mode() as u8,
+            sqlx::postgres::PgConnectOptions::new().get_ssl_mode() as u8
+        );
+    }
+
+    #[test]
+    fn sslrootcert_is_honoured_and_an_unreadable_file_is_an_error() {
+        use std::collections::HashMap;
+        let dir = std::env::temp_dir().join(format!("dbcrust_pg_rootcert_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("root.pem");
+        std::fs::write(&cert, "x").unwrap();
+        let options = HashMap::from([(
+            "sslrootcert".to_string(),
+            cert.to_string_lossy().into_owned(),
+        )]);
+        let built =
+            apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).unwrap();
+        assert!(format!("{built:?}").contains("root.pem"), "{built:?}");
+
+        let missing = HashMap::from([(
+            "sslrootcert".to_string(),
+            dir.join("nope.pem").to_string_lossy().into_owned(),
+        )]);
+        let err = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sslrootcert") && err.contains("nope.pem"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Discarding the pinned connection with a transaction open is remembered:
     /// the next statement is refused once instead of silently autocommitting
