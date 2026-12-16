@@ -24,7 +24,7 @@ dbc docker://my-mysql
 ```
 
 - Without them, the port is 3306, the user `root` and the database `mysql`.
-- Leave the password out of the URL. DBCrust looks in its [secret store](/dbcrust/user-guide/secret-storage/), then in your MySQL option file, then asks. It reads the first of `$MYSQL_CONFIG`, `~/.my.cnf`, `/etc/mysql/my.cnf`, `/etc/my.cnf` and `/usr/local/etc/my.cnf` that has a password for this server. `\myconf` in the prompt shows what it found.
+- Leave the password out of the URL. DBCrust looks in its [secret store](/dbcrust/user-guide/secret-storage/), then in your MySQL option file, then asks. It reads the first of `$MYSQL_CONFIG`, `~/.my.cnf`, `/etc/mysql/my.cnf`, `/etc/my.cnf` and `/usr/local/etc/my.cnf` that has a password for this server. `\myconf` in the prompt shows which file is used.
 - Connecting and reconnecting give up after 10 seconds (exit code 3).
 - A host that ends in `.localhost` connects to 127.0.0.1.
 

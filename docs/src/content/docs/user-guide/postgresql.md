@@ -24,7 +24,7 @@ dbc docker://my-postgres
 ```
 
 - The port defaults to 5432 and the database to `postgres`. DBCrust waits up to 15 seconds for a connection.
-- Leave the password out of the URL. DBCrust looks in its [secret store](/dbcrust/user-guide/secret-storage/), then in `~/.pgpass` (or the file named by `PGPASSFILE`), then asks. `\pgpass` in the prompt shows what it found in that file.
+- Leave the password out of the URL. DBCrust looks in its [secret store](/dbcrust/user-guide/secret-storage/), then in `~/.pgpass` (or the file named by `PGPASSFILE`), then asks. `\pgpass` in the prompt shows which file is used.
 - A host that ends in `.localhost` connects to 127.0.0.1.
 - For a server behind a bastion, see [SSH tunnels](/dbcrust/advanced/ssh-tunneling/). For short-lived credentials, see [Vault](/dbcrust/advanced/vault-integration/).
 
