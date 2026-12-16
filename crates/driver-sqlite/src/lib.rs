@@ -45,17 +45,38 @@ fn pool_options() -> SqlitePoolOptions {
 const TRANSACTION_NOTE: &str = "; the open transaction may have been rolled back by SQLite \
 (check with a new BEGIN or by reading the data back before relying on a COMMIT)";
 
+/// Why the progress handler stopped a statement (so the error can say so).
+const STOP_NONE: u8 = 0;
+const STOP_TIMEOUT: u8 = 1;
+const STOP_CTRL_C: u8 = 2;
+const STOP_ABANDONED: u8 = 3;
+
+/// What the user is told when SQLite rolled the open transaction back under an
+/// interrupted statement (an interrupted write rolls back the whole
+/// transaction, and the session then goes on in autocommit).
+pub(crate) const LOST_TRANSACTION: &str = "the open transaction was rolled back (SQLite rolls the whole transaction back when a write inside it is interrupted), so the statement was not run: it would have been committed on its own. Start again with BEGIN";
+
 /// When the statement being timed started, shared with the progress handler
 /// of every connection. Zero means "no statement is being timed". The same
-/// handler watches `abort`: a statement whose future was dropped (Ctrl-C, the
-/// app's own backstop) keeps running on the connection's worker thread, so
-/// the guard sets it and the handler stops that statement at its next tick,
-/// with or without a time limit.
+/// handler watches the caller's interrupt flag (Ctrl-C) and `abort`: a
+/// statement whose future was dropped (the app's own backstop) keeps running
+/// on the connection's worker thread, so the guard sets `abort` and the
+/// handler stops that statement at its next tick, with or without a time
+/// limit. The pool clears `abort` when the connection is released, which is
+/// after the abandoned statement ended and before anyone else can take it.
 #[derive(Clone)]
 struct StatementClock {
     epoch: std::time::Instant,
     started: std::sync::Arc<std::sync::atomic::AtomicU64>,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The interrupt flag of the thread that armed the statement (the
+    /// handler runs on the connection's worker thread, which has its own)
+    interrupt: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Why the handler stopped the statement, until someone reads it
+    stopped: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// A statement was interrupted: when the connection is released, look at
+    /// whether the open transaction survived
+    check_transaction: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StatementClock {
@@ -64,6 +85,9 @@ impl StatementClock {
             epoch: std::time::Instant::now(),
             started: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            interrupt: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            stopped: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(STOP_NONE)),
+            check_transaction: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -76,12 +100,16 @@ impl StatementClock {
     /// A guard dropped without [`ArmedClock::finish`] means the statement's
     /// future was cancelled: the statement is interrupted and the connection
     /// is cleared of the interrupt once the statement is gone.
-    fn arm(&self, pool: &SqlitePool) -> ArmedClock<'_> {
+    fn arm(&self) -> ArmedClock<'_> {
+        self.stopped
+            .store(STOP_NONE, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut slot) = self.interrupt.lock() {
+            *slot = Some(dbcrust_core::database::interrupt_flag());
+        }
         self.started
             .store(self.now_ms(), std::sync::atomic::Ordering::Relaxed);
         ArmedClock {
             clock: self,
-            pool: pool.clone(),
             finished: false,
         }
     }
@@ -94,22 +122,45 @@ impl StatementClock {
         }
     }
 
+    fn stop(&self, why: u8) -> bool {
+        self.stopped
+            .store(why, std::sync::atomic::Ordering::Relaxed);
+        self.check_transaction
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        false
+    }
+
     /// Should the running statement stop now? (`false` keeps it running: the
     /// progress handler's convention.)
     fn keep_running(&self, limit_ms: Option<u64>) -> bool {
         if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
-            return false;
+            return self.stop(STOP_ABANDONED);
         }
         let Some(elapsed) = self.elapsed_ms() else {
             return true;
         };
-        limit_ms.is_none_or(|limit| elapsed < limit)
+        let interrupted = self.interrupt.lock().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        if interrupted {
+            return self.stop(STOP_CTRL_C);
+        }
+        if limit_ms.is_some_and(|limit| elapsed >= limit) {
+            return self.stop(STOP_TIMEOUT);
+        }
+        true
+    }
+
+    /// Why the last statement was stopped, once.
+    fn take_stop(&self) -> u8 {
+        self.stopped
+            .swap(STOP_NONE, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 struct ArmedClock<'a> {
     clock: &'a StatementClock,
-    pool: SqlitePool,
     finished: bool,
 }
 
@@ -129,20 +180,15 @@ impl Drop for ArmedClock<'_> {
             return;
         }
         // Cancelled mid-statement. The statement is still running on the
-        // connection's worker thread: tell it to stop, and clear the flag
-        // again once the connection is free (the connection returns to the
-        // pool only after the worker finished the statement, and the first
-        // acquirer in line is this task, ahead of the next statement).
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let abort = self.clock.abort.clone();
-        abort.store(true, std::sync::atomic::Ordering::Relaxed);
-        let pool = self.pool.clone();
-        runtime.spawn(async move {
-            let _connection = pool.acquire().await;
-            abort.store(false, std::sync::atomic::Ordering::Relaxed);
-        });
+        // connection's worker thread: tell it to stop. The connection returns
+        // to the pool only after the worker finished the statement, and the
+        // pool's release hook clears the flag and looks at the transaction.
+        self.clock
+            .abort
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.clock
+            .check_transaction
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -164,10 +210,13 @@ fn is_interrupt(error: &sqlx::Error) -> bool {
     )
 }
 
-/// A statement error: an interrupt is the query timeout firing (nothing else
-/// interrupts these connections), anything else is the engine's own error.
-fn statement_err(error: sqlx::Error, broker_limit_ms: Option<u64>) -> DatabaseError {
+/// A statement error: an interrupt is the query timeout firing or Ctrl-C (the
+/// progress handler says which), anything else is the engine's own error.
+fn statement_err(error: sqlx::Error, broker_limit_ms: Option<u64>, why: u8) -> DatabaseError {
     if is_interrupt(&error) {
+        if why == STOP_CTRL_C {
+            return DatabaseError::QueryError("Query cancelled".to_string());
+        }
         let secs = statement_limit_ms(broker_limit_ms).map_or(0, |ms| ms.div_ceil(1000));
         return DatabaseError::Timeout(format!(
             "query timed out after {secs}s and was interrupted"
@@ -552,7 +601,10 @@ pub struct SqliteClient {
     clock: StatementClock,
     /// A `BEGIN`/`SAVEPOINT` was sent and no `COMMIT`/`ROLLBACK` since: only
     /// used to word the timeout error
-    in_transaction: std::sync::atomic::AtomicBool,
+    in_transaction: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An interrupted write rolled the open transaction back: the next user
+    /// statement is refused once
+    lost_transaction: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SqliteClient {
@@ -608,7 +660,12 @@ impl SqliteClient {
         // powers the translated `~` / `~*` regex operators
         let mut connect_options = SqliteConnectOptions::from_str(&database_url)
             .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
-            .with_regexp();
+            .with_regexp()
+            // No cached prepared statements: sqlx keeps the column list it
+            // saw when it prepared a text, so after `ALTER TABLE … ADD
+            // COLUMN` the same `SELECT *` read past it and panicked its worker
+            // thread, and a shadowing temp table or an ATTACH went unseen
+            .statement_cache_capacity(0);
 
         // --read-only hardening at connect-options level: the pragma applies
         // to EVERY pooled connection (a post-connect PRAGMA would reach one)
@@ -652,6 +709,46 @@ impl SqliteClient {
             });
         }
 
+        // When the connection comes back from a statement (after it ended, and
+        // before anyone else can take it): the abort aimed at that statement
+        // is spent, and if the statement was interrupted while a transaction
+        // was open, SQLite may have rolled the transaction back — then the
+        // session is in autocommit and the next statement would commit on its
+        // own.
+        let in_transaction = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost_transaction = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let clock = clock.clone();
+            let in_transaction = in_transaction.clone();
+            let lost_transaction = lost_transaction.clone();
+            pool_options = pool_options.after_release(move |conn, _meta| {
+                let clock = clock.clone();
+                let in_transaction = in_transaction.clone();
+                let lost_transaction = lost_transaction.clone();
+                Box::pin(async move {
+                    clock
+                        .abort
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    if clock
+                        .check_transaction
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                        && in_transaction.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let mut handle = conn.lock_handle().await?;
+                        // SAFETY: the handle is the live connection, locked
+                        let autocommit = unsafe {
+                            libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr())
+                        };
+                        if autocommit != 0 {
+                            in_transaction.store(false, std::sync::atomic::Ordering::Relaxed);
+                            lost_transaction.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Ok(true)
+                })
+            });
+        }
+
         let pool = pool_options
             .connect_with(connect_options)
             .await
@@ -683,7 +780,8 @@ impl SqliteClient {
             current_database,
             metadata_provider,
             clock,
-            in_transaction: std::sync::atomic::AtomicBool::new(false),
+            in_transaction,
+            lost_transaction,
         })
     }
 
@@ -968,9 +1066,26 @@ impl SqliteClient {
         let sql = translate_regex_operators(sql, RegexTarget::Sqlite)?;
         let broker_limit_ms =
             connection_timeout_secs(&self.connection_info.options).map(|s| s.saturating_mul(1000));
-        let armed = self.clock.arm(&self.pool);
-        let fetched = sqlx::query(&sql).fetch_all(&self.pool).await;
+        // The connection first (a cancelled statement ahead of this one has
+        // ended and been looked at by the time it is released), then the
+        // refusal, then the clock: waiting for the connection is not part of
+        // this statement's time.
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+        if self
+            .lost_transaction
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(DatabaseError::QueryError(LOST_TRANSACTION.to_string()));
+        }
+        let armed = self.clock.arm();
+        let fetched = sqlx::query(&sql).fetch_all(&mut *connection).await;
         armed.finish();
+        let stopped = self.clock.take_stop();
+        drop(connection);
         let rows = match fetched {
             Ok(rows) => {
                 if let Some(open) = dbcrust_core::sql_buffer::transaction_effect(&sql) {
@@ -980,7 +1095,7 @@ impl SqliteClient {
                 rows
             }
             Err(error) => {
-                return Err(match statement_err(error, broker_limit_ms) {
+                return Err(match statement_err(error, broker_limit_ms, stopped) {
                     DatabaseError::Timeout(message)
                         if self
                             .in_transaction
@@ -1439,6 +1554,67 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// Round 4, item 1: the same statement text must mean what it says now,
+    /// after DDL, a shadowing temporary table or an ATTACH.
+    #[tokio::test]
+    async fn the_same_text_after_ddl_a_temp_table_or_an_attach_means_what_it_says_now() {
+        let (dir, file) = temp_database("same_text");
+        let (dir_b, file_b) = temp_database("same_text_b");
+        let mut client = client_for(&file).await;
+        for sql in [
+            "CREATE TABLE t (a INTEGER)",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let select = "SELECT * FROM t";
+        for _ in 0..2 {
+            assert_eq!(client.execute_query(select).await.unwrap()[0], ["a"]);
+        }
+        client
+            .execute_query("ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 7")
+            .await
+            .unwrap();
+        let rows = client.execute_query(select).await.unwrap();
+        assert_eq!(rows[0], ["a", "b"], "the new column is seen");
+        assert_eq!(rows[1], ["1", "7"]);
+
+        // a temporary table shadows the main one
+        client
+            .execute_query("CREATE TEMP TABLE t AS SELECT 'temp' AS c")
+            .await
+            .unwrap();
+        let rows = client.execute_query(select).await.unwrap();
+        assert_eq!(rows[0], ["c"], "the temp table is read now");
+        client.execute_query("DROP TABLE temp.t").await.unwrap();
+        assert_eq!(client.execute_query(select).await.unwrap()[0], ["a", "b"]);
+
+        // ATTACH another file that has its own `t`; `x.t` is addressed by name
+        let attached = {
+            let mut other = client_for(&file_b).await;
+            other
+                .execute_query("CREATE TABLE t AS SELECT 'other' AS o")
+                .await
+                .unwrap();
+            let _ = other.close().await;
+            file_b.to_string_lossy().replace('\'', "''")
+        };
+        client
+            .execute_query(&format!("ATTACH '{attached}' AS x"))
+            .await
+            .unwrap();
+        let qualified = "SELECT * FROM x.t";
+        for _ in 0..2 {
+            assert_eq!(client.execute_query(qualified).await.unwrap()[1], ["other"]);
+        }
+        client.execute_query("DETACH x").await.unwrap();
+        assert!(client.execute_query(qualified).await.is_err());
+        assert_eq!(client.execute_query(select).await.unwrap()[0], ["a", "b"]);
+        let _ = client.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 
     #[tokio::test]
@@ -2167,11 +2343,173 @@ mod tests {
         assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
         assert!(error.to_string().contains("open transaction"), "{error}");
 
-        // the connection answers, and the table (created before BEGIN) is there
+        // SQLite rolled the transaction back under the interrupted write: the
+        // next statement is refused once (see the tests below), then the
+        // connection answers and the table (created before BEGIN) is there
+        let refused = client.execute_query("SELECT count(*) FROM t").await;
+        assert!(refused.is_err());
         assert_eq!(count(&client, "SELECT count(*) FROM t").await, "0");
-        // once the transaction is closed the note disappears
-        let _ = client.execute_query("ROLLBACK").await;
-        client.execute_query("COMMIT").await.ok();
+    }
+
+    const LONG_WRITE: &str = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 INSERT INTO t SELECT n FROM r WHERE n < 0 OR n > 0";
+    const LONG_SELECT: &str = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                 SELECT count(*) FROM r WHERE n < 0";
+
+    fn is_lost_transaction(error: &DatabaseError) -> bool {
+        error.to_string().contains("statement was not run")
+    }
+
+    async fn ids_of(client: &SqliteClient) -> String {
+        let rows = client
+            .execute_query("SELECT id FROM t ORDER BY id")
+            .await
+            .unwrap();
+        rows.iter()
+            .skip(1)
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Round 4, item 2: an interrupted write rolls the WHOLE transaction back
+    /// and the session goes on in autocommit; the next write would be
+    /// permanent. Whether the time limit or a dropped future stopped it, the
+    /// next user statement is refused once, and then things are normal.
+    #[tokio::test]
+    async fn test_an_interrupted_write_that_rolled_the_transaction_back_refuses_the_next_statement()
+     {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        for how in ["timeout", "dropped"] {
+            let client = session_client(None).await;
+            client
+                .execute_query("CREATE TABLE t (id INTEGER)")
+                .await
+                .unwrap();
+            client.execute_query("BEGIN").await.unwrap();
+            client
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+            if how == "timeout" {
+                dbcrust_core::database::set_query_timeout_seconds(1);
+                let result = client.execute_query(LONG_WRITE).await;
+                dbcrust_core::database::set_query_timeout_seconds(30);
+                assert!(matches!(result, Err(DatabaseError::Timeout(_))), "{result:?}");
+            } else {
+                dbcrust_core::database::set_query_timeout_seconds(0);
+                let cancelled = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    client.execute_query(LONG_WRITE),
+                )
+                .await;
+                dbcrust_core::database::set_query_timeout_seconds(30);
+                assert!(cancelled.is_err(), "[{how}] still running");
+            }
+            let error = client
+                .execute_query("INSERT INTO t VALUES (2)")
+                .await
+                .expect_err("the INSERT would have been committed on its own");
+            assert!(is_lost_transaction(&error), "[{how}] {error}");
+            assert_eq!(ids_of(&client).await, "", "[{how}] nothing was committed");
+            // once, then normal
+            client
+                .execute_query("INSERT INTO t VALUES (3)")
+                .await
+                .unwrap();
+            assert_eq!(ids_of(&client).await, "3", "[{how}]");
+        }
+    }
+
+    /// An interrupted statement that does NOT roll the transaction back (a
+    /// SELECT) leaves it open, and nothing is refused.
+    #[tokio::test]
+    async fn test_an_interrupted_read_keeps_the_transaction_and_refuses_nothing() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let client = session_client(None).await;
+        client
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+        dbcrust_core::database::set_query_timeout_seconds(1);
+        let result = client.execute_query(LONG_SELECT).await;
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        assert!(matches!(result, Err(DatabaseError::Timeout(_))), "{result:?}");
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            client.execute_query(LONG_SELECT),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        client
+            .execute_query("INSERT INTO t VALUES (2)")
+            .await
+            .unwrap();
+        client.execute_query("ROLLBACK").await.unwrap();
+        assert_eq!(ids_of(&client).await, "", "the ROLLBACK undid both");
+    }
+
+    /// Round 4, item 9: Ctrl-C (the interrupt flag) stops a running statement
+    /// at the next tick of the progress handler, at once, with its own
+    /// message; the session goes on.
+    #[tokio::test]
+    async fn test_ctrl_c_stops_the_running_statement() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let client = session_client(None).await;
+        dbcrust_core::database::set_query_timeout_seconds(0);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        dbcrust_core::database::set_thread_interrupt_flag(Some(flag.clone()));
+        let trigger = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let result = client.execute_query(LONG_SELECT).await;
+        let took = started.elapsed();
+        trigger.join().unwrap();
+        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        dbcrust_core::database::set_thread_interrupt_flag(None);
+        dbcrust_core::database::set_query_timeout_seconds(30);
+        let error = result.expect_err("the statement was stopped");
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(!matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert_eq!(count(&client, "SELECT 5").await, "5");
+    }
+
+    /// Round 4, item 9: a statement started at the same instant as the cancel
+    /// of the previous one must not be interrupted by it.
+    #[tokio::test]
+    async fn test_a_statement_right_after_a_cancel_is_not_interrupted() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
+        let client = session_client(None).await;
+        dbcrust_core::database::set_query_timeout_seconds(0);
+        for round in 0..40 {
+            let cancelled = tokio::time::timeout(
+                std::time::Duration::from_millis(15 + (round % 5) * 7),
+                client.execute_query(LONG_SELECT),
+            )
+            .await;
+            assert!(cancelled.is_err(), "round {round}");
+            // immediately, no pause
+            let rows = client
+                .execute_query(
+                    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) \
+                     SELECT count(*) FROM r",
+                )
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert_eq!(rows[1], ["20000"], "round {round}");
+        }
+        dbcrust_core::database::set_query_timeout_seconds(30);
     }
 
     /// `--read-only` (`query_only`) still applies on the one connection.

@@ -2437,6 +2437,7 @@ dependencies = [
  "async-trait",
  "dbcrust-core",
  "hex",
+ "libsqlite3-sys",
  "sqlx",
  "tokio",
  "tracing",
