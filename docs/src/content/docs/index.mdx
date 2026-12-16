@@ -1,117 +1,108 @@
 ---
 title: DBCrust
-description: Fast psql-style terminal database workbench built in Rust
+description: A database client for the terminal and the desktop, with a broker that lets AI agents query your databases without the passwords.
 template: splash
 hero:
-  tagline: One CLI for PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB, Elasticsearch, Docker databases, Vault-backed connections, and SQL over Parquet/CSV/JSON files — with optional AI, Python/Django, and a desktop GUI.
+  title: DBCrust
+  tagline: A database client for the terminal and the desktop. Its broker lets AI agents query your databases without ever receiving the passwords.
   actions:
-    - text: Get Started
+    - text: Quick start
       link: /dbcrust/quick-start/
       icon: right-arrow
       variant: primary
-    - text: View on GitHub
+    - text: Download for macOS
+      link: https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg
+      icon: laptop
+      variant: secondary
+    - text: GitHub
       link: https://github.com/clement-tourriere/dbcrust
       icon: external
       variant: minimal
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import { Tabs, TabItem, LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+<img class="only-dark shot" src="/dbcrust/screenshots/gui-query.png" width="2880" height="1800" alt="Desktop app: list of tables, SQL editor and results" />
+<img class="only-light shot" src="/dbcrust/screenshots/gui-query-light.png" width="2880" height="1800" alt="Desktop app: list of tables, SQL editor and results" />
+
+Works with PostgreSQL, MySQL and MariaDB, SQLite, ClickHouse, MongoDB, Elasticsearch, Redis and Valkey, SQL Server, Amazon Redshift, libSQL and Turso, InfluxDB and White Dragon, and with Parquet, CSV and JSON files. [All databases and files](/dbcrust/engines/).
+
+## Install the command line
+
+<Tabs syncKey="os">
+  <TabItem label="macOS and Linux">
+    ```sh
+    curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Windows">
+    ```powershell
+    irm https://clement-tourriere.github.io/dbcrust/install.ps1 | iex
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```sh
+    uv tool install dbcrust
+    ```
+  </TabItem>
+</Tabs>
+
+Then try it without a database server:
+
+```sh
+dbc sqlite://:memory: -c "SELECT 42 AS answer"
+```
+
+There are [other ways to install](/dbcrust/installation/).
+
+## In the terminal
+
+A target is a URL or a file path. `dbc` is short for `dbcrust`.
+
+```sh
+dbc postgres://user@localhost/mydb     # asks for the password if it needs one
+dbc docker://                          # pick a running database container
+dbc ./events.parquet                   # query a file with SQL, nothing to import
+```
+
+<details>
+<summary>Watch a terminal session</summary>
+
+<img src="/dbcrust/demo/cli.gif" width="1102" height="781" loading="lazy" alt="Connect, list the tables, run a query, then query a CSV file" />
+
+</details>
+
+## On the desktop
+
+The [desktop app](/dbcrust/user-guide/gui/) uses the same saved connections, SSH tunnels and Vault setup as the command line. Download it for macOS 13 or later, or build it on Linux and Windows.
+
+<details>
+<summary>Watch the desktop app</summary>
+
+<img src="/dbcrust/demo/gui.gif" width="1080" height="675" loading="lazy" alt="Open the command palette, type a table name, and open its columns" />
+
+</details>
+
+## For AI agents
+
+Give your agent a name such as `prod` instead of a connection string. The broker holds the password, runs the query and returns the result. Connections are read-only unless you decide otherwise.
+
+The database role is the real limit: the agent can read all that the role can read, and the results may reach your model provider. [Set up the broker](/dbcrust/user-guide/agent-connections/).
+
+<details>
+<summary>Watch an agent query a database</summary>
+
+<img src="/dbcrust/demo/agent.gif" width="1145" height="378" loading="lazy" alt="An agent lists its connections, queries prod, and has a DELETE and a DROP refused" />
+
+</details>
+
+## Where to go next
 
 <CardGrid>
-  <Card title="6 databases" icon="setting">
-    PostgreSQL · MySQL · SQLite · ClickHouse · MongoDB · Elasticsearch
-  </Card>
-  <Card title="File formats" icon="document">
-    Parquet · CSV · JSON — query with SQL via Apache DataFusion
-  </Card>
-  <Card title="Smart CLI" icon="rocket">
-    Autocompletion · syntax highlighting · EXPLAIN visualizer · 60+ commands
-  </Card>
-  <Card title="Built for AI agents" icon="puzzle">
-    One-shot JSON output · stable exit codes · read-only guard · self-documenting (`dbcrust agents`)
-  </Card>
-  <Card title="Optional AI" icon="rocket">
-    Text-to-SQL · read-only investigations · SQL shown before execution · local providers
-  </Card>
-  <Card title="Desktop GUI" icon="laptop">
-    Native Rune app — schema-aware SQL editor · schema explorer · plan visualizer · ⌘K palette
-  </Card>
-  <Card title="Security & privacy" icon="approve-check-circle">
-    SSH tunneling · HashiCorp Vault · encrypted passwords · explicit AI privacy modes
-  </Card>
-  <Card title="Python & Django" icon="open-book">
-    Library API · Django middleware · N+1 query detection
-  </Card>
+  <LinkCard title="Quick start" description="Install, run a query, connect to your data." href="/dbcrust/quick-start/" />
+  <LinkCard title="Coming from psql, mysql or redis-cli" description="What is the same and what differs." href="/dbcrust/user-guide/coming-from-psql/" />
+  <LinkCard title="Desktop app" description="Install it and open a connection." href="/dbcrust/user-guide/gui/" />
+  <LinkCard title="Give an agent a database alias" description="The broker, MCP and their limits." href="/dbcrust/user-guide/agent-connections/" />
+  <LinkCard title="Python and Django" description="Run queries from Python, find N+1 queries in Django." href="/dbcrust/python-api/overview/" />
+  <LinkCard title="Upgrade from 0.x" description="What changed in 1.0." href="/dbcrust/reference/upgrading-to-1-0/" />
 </CardGrid>
-
-## Connect to anything
-
-```bash
-dbcrust postgres://user:pass@localhost/mydb       # PostgreSQL
-dbcrust mysql://root:pass@localhost:3306/app       # MySQL
-dbcrust sqlite:///data/app.db                      # SQLite
-# or simply: dbcrust ./data/app.db
-dbcrust clickhouse://user:pass@localhost:8123/db   # ClickHouse
-dbcrust mongodb://user:pass@localhost:27017/app    # MongoDB
-dbcrust elasticsearch://localhost:9200             # Elasticsearch
-
-dbcrust ./data/sales.parquet                       # Parquet (scheme inferred)
-dbcrust './logs/*.csv?header=true'                 # CSV with globs (scheme inferred)
-dbcrust file://                                    # pick a compatible local file
-dbcrust json:///events.json                        # JSON / NDJSON (explicit scheme still works)
-
-dbcrust docker://my-postgres                       # Docker container
-dbcrust session://production_db                    # Saved session
-dbcrust vault://readonly@database/postgres-prod    # Vault credentials
-```
-
-## Interactive CLI
-
-```sql
-\dt                    -- list tables
-\d users               -- describe table
-\e                     -- toggle EXPLAIN mode
-\ev                    -- interactive EXPLAIN TUI
-\cs                    -- column selection for wide results
-\ns --global daily SELECT * FROM orders WHERE created_at >= current_date - interval '$1 days'
-daily 7                -- run named query with parameter
-```
-
-## Optional AI with explicit privacy modes
-
-AI is disabled until you run `\ai setup`. Text-to-SQL (`??`) uses schema metadata and your question, shows the generated SQL, and asks before execution. Agentic investigations (`???`) can run bounded read-only inspection queries and may send limited result rows to the configured provider.
-
-```sql
-?? top 10 customers by total order value this year
-??? why is the orders join slow?
-```
-
-Use a local provider (Ollama / LM Studio) or a read-only database role for sensitive environments. See the [AI assistant guide](/dbcrust/user-guide/ai-assistant/) and [privacy notes](/dbcrust/user-guide/ai-assistant/#privacy-notes).
-
-## Desktop GUI
-
-A native, GPU-accelerated desktop app on the same Rust core as the CLI: connect to any engine (several at once), explore schemas, write SQL with schema-aware completion, browse results in a virtualized grid, and read EXPLAIN plans as a tree.
-
-![DBCrust desktop app](/dbcrust/screenshots/gui-query.png)
-
-```bash
-mise run gui:dev
-```
-
-[Learn more →](/dbcrust/user-guide/gui/)
-
-## Python & Django
-
-```python
-import dbcrust
-rows = dbcrust.quick_query("postgres://…/mydb", "SELECT count(*) FROM users")
-```
-
-```python
-from dbcrust.django import analyzer
-with analyzer.analyze() as a:
-    for book in Book.objects.all():
-        print(book.author.name)  # N+1 detected
-```
-
-[Python API →](/dbcrust/python-api/overview/) · [Django integration →](/dbcrust/django-analyzer/)

@@ -1,9 +1,7 @@
 ---
-title: "Upgrading to 1.0"
+title: Upgrade from 0.x
 description: What changes when you move from 0.x to DBCrust 1.0, who has to act, and how to adapt.
 ---
-
-# Upgrading to 1.0
 
 1.0 fixes places where 0.x printed something that looked right and was not. Most of the changes make a result more exact, and a few of them break a script that relied on the old output. This page lists them all. From 1.0 on, what [Stability](/dbcrust/reference/stability/) lists does not change in a 1.x release.
 
@@ -293,7 +291,7 @@ These are not fixed in 1.0, and fixing one later is not a break.
 - **`truncated` costs one extra row.** To know whether more rows exist, DBCrust asks for one more than the limit. A function with a side effect in a limited `SELECT`, such as `nextval()`, runs once more than the rows you see.
 - **A transaction opened inside a stored procedure, or by `XA`, is not tracked.** If the connection is lost then, the next statement is not refused. DBCrust tracks transactions that start with `BEGIN`, `START TRANSACTION` or `SET autocommit=0`.
 - **Ctrl-C in a one-shot run** gives no JSON and no exit code of its own.
-- **`--read-only` is a guard, not a guarantee.** It checks the statement text and sets connect-level read-only modes where the engine has them (SQLite, PostgreSQL). For a hard limit use a read-only file or database role. See [safety](/dbcrust/ai-agents/safety/).
+- **`--read-only` is a guard, not a guarantee.** It checks the statement text and sets connect-level read-only modes where the engine has them (SQLite, PostgreSQL). For a hard limit use a read-only file or database role. See [read-only limits](/dbcrust/ai-agents/quickstart/#read-only-limits).
 
 ## Checklist
 

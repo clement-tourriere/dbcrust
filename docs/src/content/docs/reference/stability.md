@@ -1,11 +1,9 @@
 ---
-title: "Stability"
+title: Stability
 description: What DBCrust 1.x promises to keep working, what it does not promise, and how something is deprecated.
 ---
 
-# Stability
-
-From 1.0.0, DBCrust follows [semantic versioning](https://semver.org/). This page says what that covers. If a script, an agent or a config file relies only on what is listed under "Stable", it keeps working with every 1.x release. Coming from 0.x? Read [Upgrading to 1.0](/dbcrust/reference/upgrading-to-1-0/) first: a few things changed on purpose.
+From 1.0.0, DBCrust follows [semantic versioning](https://semver.org/). This page says what that covers. If a script, an agent or a config file relies only on what is listed under "Stable", it keeps working with every 1.x release. Coming from 0.x? Read [Upgrade from 0.x](/dbcrust/reference/upgrading-to-1-0/) first: a few things changed on purpose.
 
 - **Patch release** (1.0.x): fixes only.
 - **Minor release** (1.x.0): new features. Nothing listed as stable is removed or changes meaning.
