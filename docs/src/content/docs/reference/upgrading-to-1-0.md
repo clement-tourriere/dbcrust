@@ -167,7 +167,7 @@ In every format, a backslash command that fails exits 1 (`\collections` on SQLit
 
 ### A mistyped path is not a PostgreSQL server
 
-`dbc ./notes.txt` is now an error about the file (exit 3). 0.x tried to connect to PostgreSQL. `host/database`, as in `localhost/shop`, is still a PostgreSQL address.
+`dbc ./notes.txt` is now an error about the file (exit 3). 0.x tried to connect to PostgreSQL. `host/database`, as in `localhost/shop`, is still a PostgreSQL address. If the server cannot be found, the error adds that no such file exists. URL schemes may be written in any case.
 
 ## One connection per run
 
@@ -252,7 +252,8 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 ### SQLite
 
 - `sqlite://:memory:` and `sqlite:///:memory:` open an in-memory database. They named a file called `:memory:` or failed. The database lives as long as the run.
-- Four slashes, as in `sqlite:////srv/shop.db`, always mean an absolute path. With three, `sqlite:///shop.db` opens `/shop.db` if it exists and else `shop.db` in the current directory, as in 0.x.
+- Four slashes, as in `sqlite:////srv/shop.db`, always mean an absolute path. With three, `sqlite:///shop.db` opens `/shop.db` if it exists and else `shop.db` in the current directory, as in 0.x. A `note:` on standard error now names the file it opened. A session you save from now on reopens exactly that file; those saved by 0.x still look in both places.
+- `?mode=ro` opens the file read-only. `mode` was ignored; any value but `ro` and `rw` is now an error.
 - Opening a file no longer switches it to the WAL journal mode. A file that 0.x opened stays in WAL until you run `PRAGMA journal_mode=DELETE`.
 - `--read-only` accepts only pragmas that read, and opens the file read-only. A refused pragma is exit 4. The same list applies to libSQL.
 - A statement you repeat after `ALTER TABLE` works. 0.x could fail on it.
@@ -260,7 +261,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 
 ### PostgreSQL
 
-- An unknown `sslmode` is an error; it was read as `prefer`. `sslrootcert` in the URL is used; it was ignored. `sslrootcert=system` means the CAs built into DBCrust.
+- An unknown `sslmode` is an error; it was read as `prefer`. `sslrootcert` in the URL is used; it was ignored. `sslrootcert=system` means the public CAs built into DBCrust, and `verify-full` unless you give an `sslmode`.
 - `timetz` shows its offset (`12:34:56+02`). `inet` and `cidr` values with a prefix decode (they printed `?error?`). Arrays of any dimension decode, and so do arrays of enums, domains, composites, `citext` and network types. An array of another extension type, such as `ltree[]`, is an error that asks for `col::text`.
 - A statement you repeat after its table changed works. It failed with `cached plan must not change result type`.
 
@@ -285,7 +286,7 @@ dbcrust mongodb://127.0.0.1:27117/shop -o json -c "FOO BAR"
 
 - **`\s <name>`** connects to that saved session (it only printed that the session existed). A failed switch keeps the old connection; a one-shot run stops with exit 3. Display toggles carry over, and the saved SSH tunnel travels with the session.
 - **Passwords:** a password lookup or prompt happens only when the server rejected the credentials. `connection refused` and `permission denied` no longer ask for a password.
-- **Saved passwords on Linux:** `dbcrust secrets unlock` now really unlocks the store for the login session. Where nothing can be cached (no kernel keyring, or the encrypted file on macOS and Windows), it says so and exits 2.
+- **Saved passwords on Linux:** `dbcrust secrets unlock` now really unlocks the store for the login session. Where nothing can be cached (no kernel keyring, or the encrypted file on macOS and Windows), it says so and exits 2. `dbcrust secrets lock` also removes a key kept by 0.x.
 - **SSH tunnels:** without a port in the tunnel, the `Port` of `~/.ssh/config` applies; 0.x always used 22. When several patterns match a host, the longest wins; the choice was random. A password in a tunnel is still ignored, now with a warning.
 - **Recent connections** keep the right path and options. 0.x could save a SQLite path twice, and a `;` CSV delimiter as `&`. Such entries do not repair themselves: clear them with `\rc`.
 - **Docker:** `percona` and `postgis` images are recognized, as MySQL and PostgreSQL.

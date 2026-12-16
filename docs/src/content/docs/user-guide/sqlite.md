@@ -24,11 +24,17 @@ dbc sqlite://./shop.db           # a dot: a relative path
 dbc sqlite://:memory:            # an empty database that ends with the run
 ```
 
-The file must exist: a wrong path is an error (exit code 3), not a new database. With three slashes, `sqlite:///shop.db` opens `/shop.db` if it exists, and else `shop.db` in the current directory. To start a new database, create the file first:
+The file must exist: a wrong path is an error (exit code 3), not a new database. To start a new database, create the file first:
 
 ```bash
 touch shop.db && dbc ./shop.db
 ```
+
+With three slashes, `sqlite:///shop.db` opens `/shop.db` if it exists, and else `shop.db` in the current directory. DBCrust then prints a `note:` on standard error that names the file it opened. A saved session always reopens that same file.
+
+| URL option | Value |
+|---|---|
+| `mode` | `rw` (default), or `ro` to open the file read-only. Any other value is an error |
 
 Opening a file does not change it: its journal mode stays what it was. Without `--read-only`, DBCrust turns foreign keys on, and sets `synchronous=NORMAL` if the file is in WAL mode, for its own session only.
 
@@ -82,6 +88,8 @@ dbc ./shop.db --read-only
 
 The file itself is opened read-only, `query_only` is on, and DBCrust refuses any statement that is not a read, with exit code 4. Only pragmas that read are accepted.
 
+With `?mode=ro` in the URL the check is SQLite's alone: a write is then a statement error, exit code 1.
+
 A file your account cannot write is the hard limit.
 
 ## Agents
@@ -90,5 +98,5 @@ A SQLite file can be enrolled in the [broker](/dbcrust/user-guide/agent-connecti
 
 ## Limits
 
-- `?mode=rwc` in the URL does not create a missing file.
+- `?mode=rwc`, which creates a missing file in other programs, is refused.
 - DBCrust adds no encryption. A file made by SQLCipher cannot be opened.

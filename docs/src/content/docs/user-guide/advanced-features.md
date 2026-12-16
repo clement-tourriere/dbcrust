@@ -81,7 +81,7 @@ id | parent | notused | detail
 
 The plan is an estimate. These commands do not run the query, so they show no real times. The [desktop app](/dbcrust/desktop/workspace/) can run a PostgreSQL read and show its times.
 
-In EXPLAIN mode you see the plan of each `SELECT` and `WITH` instead of its rows. An `UPDATE`, a `DELETE` or any other write is refused. Statements such as `SHOW` still run.
+In EXPLAIN mode you see the plan of each `SELECT` and `WITH` instead of its rows. An `UPDATE`, a `DELETE` or any other write is refused. Statements such as `SHOW`, `BEGIN` and `COMMIT` still run, and so does `USE` on MySQL.
 
 | Engine | What you get |
 |---|---|
