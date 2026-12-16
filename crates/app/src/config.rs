@@ -427,7 +427,7 @@ pub fn save_connection_password(
         .map(|_| ())
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct SSHTunnelConfig {
     pub enabled: bool,
     pub ssh_host: String,
@@ -452,19 +452,6 @@ impl std::fmt::Debug for SSHTunnelConfig {
             )
             .field("ssh_key_path", &self.ssh_key_path)
             .finish()
-    }
-}
-
-impl Default for SSHTunnelConfig {
-    fn default() -> Self {
-        SSHTunnelConfig {
-            enabled: false,
-            ssh_host: String::new(),
-            ssh_port: None,
-            ssh_username: None,
-            ssh_password: None,
-            ssh_key_path: None,
-        }
     }
 }
 
