@@ -386,7 +386,6 @@ fn write_file(s: &mut App, tab: TabId, path: PathBuf) {
 /// [`crate::settings::saved_queries::edit_saved_query`].
 pub fn use_saved_query(s: &mut App, tab: TabId, key: &str) {
     use dbcrust_gui_core::dbcrust_core::named_query::is_callable_name;
-    use dbcrust_gui_core::dbcrust_core::sql_buffer::ends_in_line_comment;
     let Some(saved) = s.store.saved_query(key) else {
         s.notices.warning(
             "That saved query is gone",
