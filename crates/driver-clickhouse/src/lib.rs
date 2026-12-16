@@ -37,20 +37,103 @@ fn takes_format_clause(sql: &str) -> bool {
         .is_none_or(|word| word != "insert")
 }
 
+/// A token of a ClickHouse statement as far as the `FORMAT` clause needs it:
+/// words (lowercased), single characters, and "something quoted" (a string or
+/// a quoted identifier, never a keyword).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Quoted,
+    Symbol(char),
+}
+
+fn tokens(sql: &str) -> Vec<Token> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '#' || (c == '-' && next == Some('-')) {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '\'' || c == '"' || c == '`' {
+            i += 1;
+            while i < chars.len() && chars[i] != c {
+                // a backslash escapes the next character in a string
+                i += if chars[i] == '\\' && c != '`' { 2 } else { 1 };
+            }
+            i += 1;
+            out.push(Token::Quoted);
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(Token::Word(
+                chars[start..i].iter().collect::<String>().to_lowercase(),
+            ));
+        } else {
+            out.push(Token::Symbol(c));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Words after which a following `format` is a name, not a clause (`ORDER BY
+/// format DESC`, `WHERE format = …`, `ADD COLUMN format String`, `SELECT
+/// format FROM t`).
+const NAME_FOLLOWS: [&str; 41] = [
+    "by", "where", "prewhere", "having", "column", "as", "and", "or", "not", "select", "distinct",
+    "on", "from", "join", "set", "add", "drop", "modify", "rename", "comment", "exists", "using",
+    "then", "else", "when", "case", "in", "like", "ilike", "between", "is", "limit", "offset",
+    "with", "table", "to", "update", "into", "values", "interval", "sample",
+];
+
 /// Whether the statement names its own output format (`SELECT … FORMAT JSON`,
-/// `SHOW TABLES FORMAT CSV`, also followed by `SETTINGS …`): a `FORMAT` word
-/// followed by exactly one name and then the end (or `SETTINGS`). A
-/// `format(...)` call or a column named `format` is not. An `INSERT … FORMAT`
+/// `SHOW TABLES FORMAT CSV`, also followed by `SETTINGS …`): the clause
+/// `FORMAT <name>` at the tail of the statement, where the `format` is not
+/// being used as a name (`ORDER BY format DESC`, `WHERE format = format`,
+/// `ADD COLUMN format String`, `format(…)`, an alias). An `INSERT … FORMAT`
 /// is data, not a result format.
 fn has_own_format_clause(sql: &str) -> bool {
-    let words = dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql);
-    if words.first().is_none_or(|word| word == "insert") {
+    let tokens = tokens(sql);
+    if tokens
+        .first()
+        .is_none_or(|first| matches!(first, Token::Word(word) if word == "insert"))
+    {
         return false;
     }
-    words.iter().enumerate().any(|(at, word)| {
-        word == "format"
-            && at > 0
-            && (words.len() == at + 2 || words.get(at + 2).is_some_and(|w| w == "settings"))
+    tokens.iter().enumerate().any(|(at, token)| {
+        if !matches!(token, Token::Word(word) if word == "format") || at == 0 {
+            return false;
+        }
+        // what comes before ends a query body: a word that is not a keyword
+        // asking for a name, a literal, a closing bracket
+        let after_a_body = match &tokens[at - 1] {
+            Token::Word(word) => !NAME_FOLLOWS.contains(&word.as_str()),
+            Token::Quoted => true,
+            Token::Symbol(c) => matches!(c, ')' | ']'),
+        };
+        // `<name>` and then the end, `;`, or `SETTINGS …`
+        let named_then_end = matches!(tokens.get(at + 1), Some(Token::Word(_)))
+            && match tokens.get(at + 2) {
+                None => true,
+                Some(Token::Symbol(';')) => true,
+                Some(Token::Word(word)) => word == "settings",
+                _ => false,
+            };
+        after_a_body && named_then_end
     })
 }
 
@@ -2019,6 +2102,25 @@ mod tests {
             ("SELECT 'x FORMAT JSON'", false),
             ("SELECT 1 -- FORMAT JSON", false),
             ("SELECT a AS format FROM t", false),
+            ("SELECT a FROM t ORDER BY format DESC", false),
+            ("SELECT a FROM t ORDER BY format ASC LIMIT 3", false),
+            ("SELECT * FROM t WHERE format = format", false),
+            ("SELECT * FROM t WHERE a = 1 AND format = 'x'", false),
+            ("ALTER TABLE t ADD COLUMN format String", false),
+            ("ALTER TABLE t ADD COLUMN IF NOT EXISTS format String", false),
+            ("CREATE TABLE t (a UInt8, format String) ENGINE = Memory", false),
+            ("SELECT t.format, u.format FROM t JOIN u ON t.format = u.format", false),
+            ("SELECT format FROM t", false),
+            ("SELECT a, format FROM t", false),
+            ("SELECT * FROM format", false),
+            ("SELECT sum(format) FROM t GROUP BY format", false),
+            ("SELECT `format` FROM t", false),
+            ("SELECT x FROM t ORDER BY format SETTINGS max_threads = 1", false),
+            ("SELECT * FROM t WHERE a = 1 FORMAT JSON", true),
+            ("SELECT * FROM t ORDER BY a DESC FORMAT TSV", true),
+            ("SELECT (1) FORMAT JSON;", true),
+            ("SELECT 'a' FORMAT Vertical", true),
+            ("DESCRIBE TABLE t FORMAT JSON", true),
             ("INSERT INTO t FORMAT JSONEachRow {\"a\":1}", false),
             ("SELECT 1", false),
         ] {
