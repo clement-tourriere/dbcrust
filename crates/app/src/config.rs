@@ -431,7 +431,9 @@ pub fn save_connection_password(
 pub struct SSHTunnelConfig {
     pub enabled: bool,
     pub ssh_host: String,
-    pub ssh_port: u16,
+    /// `None` = no `-p`: ssh uses its own `Port` (~/.ssh/config), then 22
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
     pub ssh_username: Option<String>,
     pub ssh_password: Option<String>,
     pub ssh_key_path: Option<String>,
@@ -458,7 +460,7 @@ impl Default for SSHTunnelConfig {
         SSHTunnelConfig {
             enabled: false,
             ssh_host: String::new(),
-            ssh_port: 22,
+            ssh_port: None,
             ssh_username: None,
             ssh_password: None,
             ssh_key_path: None,
@@ -2931,6 +2933,8 @@ impl Config {
                 .push_str("# Automatically open SSH tunnels for hosts matching these patterns\n");
             content.push_str("# Format: \"regex_pattern\" = \"user@ssh_host:port\"\n");
             content.push_str("# Supports command substitution with backticks: \"pattern\" = \"user@`command`\"\n");
+            content.push_str("# When several patterns match a host, the longest pattern wins, then the alphabetically first\n");
+            content.push_str("# Without a :port, ssh uses the Port of ~/.ssh/config (else 22); a password in the target is ignored\n");
             content.push_str("# ================================================================================\n\n");
             content.push_str("[ssh_tunnel_patterns]\n");
             if self.ssh_tunnel_patterns.is_empty() {
@@ -3521,7 +3525,7 @@ impl Config {
                     let hp_parts: Vec<&str> = host_port.split(':').collect();
                     ssh_config.ssh_host = hp_parts[0].to_string();
                     if let Ok(port) = hp_parts[1].parse::<u16>() {
-                        ssh_config.ssh_port = port;
+                        ssh_config.ssh_port = Some(port);
                     }
                 } else {
                     ssh_config.ssh_host = host_port.to_string();
@@ -3533,7 +3537,7 @@ impl Config {
                 let parts: Vec<&str> = ssh_tunnel_str.split(':').collect();
                 ssh_config.ssh_host = parts[0].to_string();
                 if let Ok(port) = parts[1].parse::<u16>() {
-                    ssh_config.ssh_port = port;
+                    ssh_config.ssh_port = Some(port);
                 }
             } else {
                 ssh_config.ssh_host = ssh_tunnel_str.to_string();
@@ -3602,8 +3606,12 @@ impl Config {
         Ok(result)
     }
 
+    /// The tunnel for `host`. When several patterns match, the longest pattern
+    /// wins, then the alphabetically first (the map's own order is random).
     pub fn get_ssh_tunnel_for_host(&self, host: &str) -> Option<SSHTunnelConfig> {
-        for (pattern, tunnel_config) in &self.ssh_tunnel_patterns {
+        let mut patterns: Vec<(&String, &String)> = self.ssh_tunnel_patterns.iter().collect();
+        patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        for (pattern, tunnel_config) in patterns {
             if let Ok(regex) = Regex::new(pattern) {
                 if regex.is_match(host) {
                     // Check if tunnel_config contains command syntax with backticks
@@ -6076,8 +6084,36 @@ mod tests {
         let tunnel = tunnel_config.unwrap();
         assert_eq!(tunnel.ssh_host, "192.168.1.100");
         assert_eq!(tunnel.ssh_username, Some("user".to_string()));
-        assert_eq!(tunnel.ssh_port, 22);
+        assert_eq!(tunnel.ssh_port, None);
         assert!(tunnel.enabled);
+    }
+
+    #[rstest]
+    fn test_overlapping_tunnel_patterns_pick_the_longest_then_alphabetical() {
+        let mut config = get_test_config();
+        config.ssh_tunnel_patterns.clear();
+        for (pattern, target) in [
+            (".*", "u@catch-all"),
+            ("db\\..*", "u@short"),
+            ("db\\.prod\\..*", "u@longest"),
+            ("a.*", "u@second"),
+            (".*b", "u@first"),
+        ] {
+            config
+                .ssh_tunnel_patterns
+                .insert(pattern.to_string(), target.to_string());
+        }
+        for _ in 0..20 {
+            // `a.*` and `.*b` are equally long: the alphabetically first wins
+            let tunnel = config.get_ssh_tunnel_for_host("ab").unwrap();
+            assert_eq!(tunnel.ssh_host, "first");
+            let tunnel = config.get_ssh_tunnel_for_host("db.prod.zzz").unwrap();
+            assert_eq!(tunnel.ssh_host, "longest");
+            let tunnel = config.get_ssh_tunnel_for_host("db.test").unwrap();
+            assert_eq!(tunnel.ssh_host, "short");
+            let tunnel = config.get_ssh_tunnel_for_host("elsewhere").unwrap();
+            assert_eq!(tunnel.ssh_host, "catch-all");
+        }
     }
 
     #[rstest]
@@ -6098,7 +6134,7 @@ mod tests {
         let tunnel = tunnel_config.unwrap();
         assert_eq!(tunnel.ssh_host, "10.200.29.189");
         assert_eq!(tunnel.ssh_username, Some("app".to_string()));
-        assert_eq!(tunnel.ssh_port, 22);
+        assert_eq!(tunnel.ssh_port, None);
         assert!(tunnel.enabled);
     }
 
@@ -8041,7 +8077,7 @@ role_name = "reader"
         let tunnel = SSHTunnelConfig {
             enabled: true,
             ssh_host: "jump".to_string(),
-            ssh_port: 22,
+            ssh_port: Some(22),
             ssh_username: Some("me".to_string()),
             ssh_password: Some(CANARY.to_string()),
             ssh_key_path: None,

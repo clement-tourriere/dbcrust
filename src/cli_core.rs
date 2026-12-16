@@ -4530,7 +4530,7 @@ mod tests {
         assert!(tunnel.enabled);
         assert_eq!(tunnel.ssh_username.as_deref(), Some("root"));
         assert_eq!(tunnel.ssh_host, "62.210.39.121");
-        assert_eq!(tunnel.ssh_port, 22);
+        assert_eq!(tunnel.ssh_port, None);
 
         let tunnel = core
             .parse_explicit_ssh_tunnel(Some("admin@bastion.example.com:2222"))
@@ -4538,7 +4538,7 @@ mod tests {
             .unwrap();
         assert_eq!(tunnel.ssh_username.as_deref(), Some("admin"));
         assert_eq!(tunnel.ssh_host, "bastion.example.com");
-        assert_eq!(tunnel.ssh_port, 2222);
+        assert_eq!(tunnel.ssh_port, Some(2222));
 
         assert!(core.parse_explicit_ssh_tunnel(None).unwrap().is_none());
         assert!(core.parse_explicit_ssh_tunnel(Some("")).is_err());
