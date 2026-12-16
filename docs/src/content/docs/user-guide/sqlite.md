@@ -1,6 +1,6 @@
 ---
 title: SQLite
-description: Open a SQLite file with DBCrust, and know what opening it changes.
+description: Open a SQLite file with DBCrust, query it, and share it safely with other programs and agents.
 ---
 
 SQLite is built into DBCrust. Give it a file and it opens it; no server is involved.
@@ -29,11 +29,7 @@ The file must exist: a wrong path is an error (exit code 3), not a new database.
 touch shop.db && dbc ./shop.db
 ```
 
-:::caution
-Opening a file without `--read-only` switches it to SQLite's WAL journal mode. The change stays in the file, and `-wal` and `-shm` files appear next to it while it is open. Open a file that other programs depend on with `--read-only`, which leaves the journal mode alone.
-:::
-
-Without `--read-only`, DBCrust also turns foreign keys on and sets `synchronous=NORMAL` for its own session.
+Opening a file does not change it: its journal mode stays what it was. Without `--read-only`, DBCrust turns foreign keys on and sets `synchronous=NORMAL`, for its own session only.
 
 ## Run queries
 
@@ -51,7 +47,7 @@ id | customer_id | status | total | created_at
 (2 rows)
 ```
 
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 - `WHERE email ~ '^ada'` works: DBCrust adds a `regexp()` function.
 - Ctrl-C and `--timeout` interrupt the statement inside the engine. If that ends a transaction, the next statement is refused once.
 
@@ -89,7 +85,7 @@ A file your account cannot write is the hard limit.
 
 ## Agents
 
-A SQLite file can be enrolled in the [broker](/dbcrust/user-guide/agent-connections/). SQLite has no roles: the permissions of the file are the boundary. Give the broker a copy that it can read and not write, rather than your live file. On Linux the service cannot see `/home`, so put the file elsewhere.
+A SQLite file can be enrolled in the [broker](/dbcrust/user-guide/agent-connections/). SQLite has no roles: the permissions of the file are the boundary. Give the broker a copy that it can read and not write, rather than your live file. On Linux the service cannot see home directories, `/tmp` or `/var/tmp`: use a directory such as `/srv/dbcrust`.
 
 ## Limits
 

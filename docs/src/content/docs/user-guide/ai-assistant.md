@@ -1,5 +1,5 @@
 ---
-title: Ask for SQL
+title: AI assistant
 description: Turn a question into SQL at the prompt, choose a provider and know what is sent to it.
 ---
 
@@ -9,7 +9,7 @@ Type `??` and a question at the prompt. DBCrust sends the question and your tabl
 ?? top 10 customers by total order value this year
 ```
 
-The assistant is off until you set it up. It is not needed to connect a coding agent: for that, see [Give an agent a database alias](/dbcrust/user-guide/agent-connections/).
+The assistant is off until you set it up. It is not needed to connect an AI agent such as Claude Code: for that, see [Give an AI agent a database alias](/dbcrust/user-guide/agent-connections/).
 
 ## Set it up
 
@@ -40,11 +40,11 @@ Ctrl+C stops an answer.
 
 | `execution_mode` | Behavior |
 |---|---|
-| `confirm` (default) | Always asks. Yes is preselected for a `SELECT`, No for anything else. |
-| `auto_select` | Runs a `SELECT` without asking, asks for the rest |
+| `confirm` (default) | Always asks. Yes is preselected when the SQL looks like a read, No for the rest. |
+| `auto_select` | Runs what looks like a read without asking, asks for the rest |
 | `auto_execute` | Runs everything without asking, writes included |
 
-Change it with `\config set ai.execution_mode auto_select`.
+Change it with `\config set ai.execution_mode auto_select`. DBCrust decides from the text: one `SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `DESCRIBE` or `PRAGMA` without a word that writes. Do not use `auto_execute` on data you cannot lose: the model can write a `DROP`, and it would run.
 
 ### Investigate
 
@@ -58,11 +58,11 @@ Change it with `\config set ai.execution_mode auto_select`.
 
 | Feature | What is sent to the provider |
 |---|---|
-| `??` | Your question, the last exchanges, and the names and types of the columns of up to 50 tables. Never the rows. |
-| `???` | The same, the results of its queries (up to 50 rows each) and query plans |
+| `??` | Your question, the last exchanges, and the definition of up to 50 tables: names, types and default values. On Redis, the definition of a key contains some of its values. |
+| `???` | Your question, the last investigations, the name and version of the database and the names of all its tables. Then what the model asks for: table definitions, query plans and query results, up to 50 rows each. |
 | "Investigate with AI" in [Django](/dbcrust/django/dashboard/) | The same as `???`, the captured SQL, your model definitions and the source lines that sent the queries |
 
-`max_schema_tables`, `agentic_max_rows_per_tool` and `agentic_max_iterations` change these numbers. With [a model on your own machine](#use-a-local-model-or-a-gateway), nothing leaves it.
+`max_schema_tables` changes the number of tables for `??`. `agentic_max_rows_per_tool` and `agentic_max_iterations` change the rows and the steps of `???`. With [a model on your own machine](#use-a-local-model-or-a-gateway), nothing leaves it.
 
 ## Commands
 
@@ -92,7 +92,7 @@ DBCrust uses the first rule that applies. `\ai status` shows the answer.
 1. You are signed in with ChatGPT: the request goes there.
 2. The model has a provider prefix, as in `groq::llama-3.1-70b`: it goes to that provider.
 3. `provider` in the configuration names one.
-4. The model name tells: `claude-…` is Anthropic, `gpt-…` is OpenAI, `gemini-…` is Gemini.
+4. The model name decides: `claude-…` is Anthropic, `gpt-…` is OpenAI, `gemini-…` is Gemini.
 
 **A misspelled prefix is not an error.** The provider is then guessed from the whole name: `typo::gpt-5.1` goes to Ollama, and `gpt-typo::x` to OpenAI. `\ai status` and `\ai model` warn about it.
 
@@ -139,6 +139,6 @@ Do not put a key in the endpoint. If the address looks as if it could hold one (
 2. The [secret store](/dbcrust/user-guide/secret-storage/), as `ai:<provider>`
 3. The places used before 1.0, until you run `dbcrust secrets migrate`
 
-If the store is locked, DBCrust stops and tells you to run `dbcrust secrets unlock`. oMLX and Bedrock can work without a stored key.
+If the store is locked, DBCrust stops and tells you to run `dbcrust secrets unlock`.
 
 Every `[ai]` setting and its default is in the [configuration reference](/dbcrust/reference/configuration-reference/).

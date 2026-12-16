@@ -33,7 +33,7 @@ dbc ./shop.db -o json -c "SELECT id, total FROM orders"
 |---|---|
 | `--read-only` | Refuse statements that could write. `--read-only=false` allows them again when `read_only_default` is on. The `=` is required. |
 | `--timeout SECS` | Stop a statement after this many seconds. `0` means no limit. Default: `query_timeout_seconds`, 30. |
-| `--max-rows N` | The `LIMIT` added to a `SELECT` that has none. `0` adds none. Default: `default_limit`, 100. |
+| `--max-rows N` | Print at most N rows of each result. `0` means no limit. Without this flag, [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) receives `LIMIT 100` (`default_limit`). |
 
 `--read-only` is a check in DBCrust. On some engines the database enforces it too: see [read-only limits](/dbcrust/ai-agents/quickstart/#read-only-limits).
 
@@ -51,7 +51,7 @@ dbc ./shop.db -o json -c "SELECT id, total FROM orders"
 
 | Subcommand | What it does |
 |---|---|
-| `dbcrust agents` | Print the guide that [a coding agent](/dbcrust/ai-agents/quickstart/) reads |
+| `dbcrust agents` | Print the guide that [an AI agent](/dbcrust/ai-agents/quickstart/) reads |
 | `dbcrust config` | Show and change [the configuration](/dbcrust/reference/configuration-reference/) |
 | `dbcrust secrets` | Manage [saved passwords and keys](/dbcrust/user-guide/secret-storage/) |
 | `dbcrust broker` | Give agents [a database alias](/dbcrust/user-guide/agent-connections/) instead of a password |
@@ -84,7 +84,7 @@ A file with one of these names needs its scheme: `dbc sqlite://config`.
 
 ## Broker
 
-These commands run on the side that holds the passwords, in a terminal, by a person. [Give an agent a database alias](/dbcrust/user-guide/agent-connections/) explains the steps.
+These commands run on the side that holds the passwords, in a terminal, by a person. [Give an AI agent a database alias](/dbcrust/user-guide/agent-connections/) explains the steps.
 
 | Command | What it does |
 |---|---|
@@ -97,7 +97,7 @@ These commands run on the side that holds the passwords, in a terminal, by a per
 | `dbcrust broker serve` | Run the broker in the foreground |
 | `dbcrust broker status` | Say if the broker answers. `-o json` for a program. |
 
-An alias has 1 to 63 lowercase letters, digits, `_` or `-`.
+An alias has 1 to 63 characters: lowercase letters, digits, `_` and `-`. It starts with a letter or a digit.
 
 ### Limits of an alias
 
@@ -108,7 +108,7 @@ An alias has 1 to 63 lowercase letters, digits, `_` or `-`.
 | `--max-bytes N` | 8 MiB | 64 MiB |
 | `--allow-writes` | Off | |
 
-`enroll` takes all of them and `--description TEXT`. `policy` takes the first three and `--read-only`. It can only make an alias stricter, so it refuses `--allow-writes`: revoke the alias and enroll it again.
+`enroll` takes all of them and `--description TEXT`. `policy` takes the first three and `--read-only`. It can only make an alias stricter, so it refuses `--allow-writes`: enroll the alias again with the same name.
 
 ### Where the broker keeps its data
 

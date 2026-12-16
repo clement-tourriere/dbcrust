@@ -13,18 +13,18 @@ dbc docker://alice@my-postgres/shop          # another user or database
 
 DBCrust finds the engine from the image, the port from the container, and the user, password and database from its environment. Tab completes container names. In the prompt, `\docker` lists the database containers.
 
-## What is recognised
+## What is recognized
 
 | Engine | Image name contains | Environment variables read |
 |---|---|---|
-| PostgreSQL | `postgres`, `pgvector`, or `pg` as in `timescale/timescaledb:latest-pg16` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` |
-| MySQL, MariaDB | `mysql`, `mariadb` | `MYSQL_USER`, `MYSQL_PASSWORD` or `MYSQL_ROOT_PASSWORD`, `MYSQL_DATABASE` |
+| PostgreSQL | `postgres`, `postgis`, `pgvector`, or `pg` as in `timescale/timescaledb:latest-pg16` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, or `PGUSER`, `PGPASSWORD`, `PGDATABASE` |
+| MySQL, MariaDB | `mysql`, `mariadb`, `percona` | `MYSQL_USER`, `MYSQL_PASSWORD` or `MYSQL_ROOT_PASSWORD`, `MYSQL_DATABASE` |
 | ClickHouse | `clickhouse` | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DB` |
 | MongoDB | `mongo` | `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`, `MONGO_INITDB_DATABASE` |
-| Elasticsearch | `elastic` | `ELASTIC_USERNAME`, `ELASTIC_PASSWORD`, `ELASTIC_INDEX` |
+| Elasticsearch | `elastic` | `ELASTIC_USERNAME`, `ELASTIC_PASSWORD`, `ELASTIC_INDEX`, or the same with `ES_` |
 | Redis, Valkey, KeyDB, Dragonfly | their names | `REDIS_PASSWORD` |
-| SQL Server | `mssql`, `azure-sql-edge` | `MSSQL_SA_PASSWORD` |
-| InfluxDB | `influxdb` | `INFLUXDB_ADMIN_USER`, `INFLUXDB_ADMIN_PASSWORD`, `INFLUXDB_DB`; for version 2 `DOCKER_INFLUXDB_INIT_ADMIN_TOKEN`, `DOCKER_INFLUXDB_INIT_BUCKET` |
+| SQL Server | `mssql`, `azure-sql-edge` | `MSSQL_SA_PASSWORD` or `SA_PASSWORD` |
+| InfluxDB | `influxdb` | `INFLUXDB_ADMIN_USER`, `INFLUXDB_ADMIN_PASSWORD`, `INFLUXDB_DB`; for version 2 `DOCKER_INFLUXDB_INIT_USERNAME`, `DOCKER_INFLUXDB_INIT_ADMIN_TOKEN`, `DOCKER_INFLUXDB_INIT_BUCKET` |
 
 For another image, publish the port and connect with the URL of the engine. Options of the engine go at the end, as in any URL: `docker://my-mssql/master?trustServerCertificate=true`.
 

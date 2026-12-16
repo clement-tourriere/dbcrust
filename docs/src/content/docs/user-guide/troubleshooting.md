@@ -8,7 +8,7 @@ description: Find out what failed, and fix connections, passwords, missing rows 
 Run one small query without the prompt:
 
 ```sh
-dbc postgres://user@localhost/mydb -c "SELECT 1"; echo $?
+dbc postgres://alice@localhost/shop -c "SELECT 1"; echo $?
 ```
 
 | Exit code | What failed | Look at |
@@ -18,6 +18,8 @@ dbc postgres://user@localhost/mydb -c "SELECT 1"; echo $?
 | 4 | `--read-only` refused the statement | [Read-only limits](/dbcrust/ai-agents/quickstart/#read-only-limits) |
 | 124 | The statement was too slow | [Timeouts](#a-query-stops-after-30-seconds) |
 | 2 | The command line | `dbcrust --help` |
+
+`dbcrust-agent` has one more, 5, for an alias that does not exist or a limit of the alias: see [its problems](/dbcrust/user-guide/agent-connections/#fix-a-problem).
 
 These commands show the version, the settings in use and the state of the password store:
 
@@ -32,7 +34,7 @@ dbcrust secrets status
 | You see | Do this |
 |---|---|
 | `connection refused` | Check the host and the port, and that the server is running |
-| A timeout | The server may be behind a bastion. Use [an SSH tunnel](/dbcrust/advanced/ssh-tunneling/). |
+| A timeout | The server may be reachable only through another machine. Use [an SSH tunnel](/dbcrust/advanced/ssh-tunneling/). |
 | A TLS error | Check the certificate options on the page of [your engine](/dbcrust/engines/) |
 | A container is missing | `\docker` lists the containers DBCrust can see. See [Docker](/dbcrust/advanced/docker-integration/). |
 | Old Vault credentials | `\vcr ROLE` gets new ones. See [Vault](/dbcrust/advanced/vault-integration/). |
@@ -41,11 +43,11 @@ DBCrust asks for a password only when the server rejected the login. For `permis
 
 ## It asks for the password every time
 
-Save it: type `\savepass` at the prompt, or save the connection with `\ss shop` and open `session://shop`. On Linux, unlock the store once per login with `dbcrust secrets unlock`.
+Save it: type `\savepass` at the prompt, or save the connection with `\ss shop` and open `session://shop`. On Linux, unlock the store once per login with `dbcrust secrets unlock`. Some containers have no place to remember the passphrase, and DBCrust then [asks each time](/dbcrust/user-guide/secret-storage/#unlock-the-store-on-linux).
 
 ## I get only 100 rows
 
-DBCrust adds `LIMIT 100` to a `SELECT` without a limit. Write your own `LIMIT`, use `--max-rows 0` for one run, or change `default_limit`. With `-o json`, `"truncated":true` says that rows were left out.
+DBCrust adds `LIMIT 100` to [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) without a limit. Write your own `LIMIT`, use `--max-rows 0` for one run, or change `default_limit`. With `-o json`, `"truncated":true` says that rows were left out.
 
 ## A query stops after 30 seconds
 
@@ -57,7 +59,7 @@ That is `query_timeout_seconds`. Use `--timeout 300` for one run, or change the 
 |---|---|
 | It asks which columns to show | `\csthreshold 50`, or `\cs` if you turned that mode on |
 | It forgot columns I need | `\clrcs` |
-| Queries show a plan instead of rows | `\e` |
+| Queries show a plan instead of rows, or a write is refused because EXPLAIN mode is on | `\e` |
 | Completion is slow or wrong | `\a` turns it off and on |
 | Results open in another screen | `\pager` |
 

@@ -30,26 +30,26 @@ dbc docker://my-postgres
 
 ### TLS
 
-`sslmode` is the only TLS option read from the URL.
+The URL takes `sslmode` and `sslrootcert`, the path of a certificate authority (CA) to trust.
 
 | `sslmode` | Meaning |
 |---|---|
 | `disable` | No TLS |
-| `allow`, `prefer` | TLS when both sides can, without checking the certificate. `prefer` is the default |
+| `prefer` | The default. TLS when the server has it, without checking the certificate. Otherwise no TLS |
+| `allow` | No TLS. This driver treats it like `disable` |
 | `require` | TLS or no connection, without checking who issued the certificate |
-| `verify-ca` | The certificate must come from a trusted authority |
+| `verify-ca` | The certificate must come from a trusted CA |
 | `verify-full` | The same, and the host name must match |
 
-Use `verify-full` across a network you do not control. Check the spelling: an unknown value is treated as `prefer`, without a message.
+Use `verify-full` across a network you do not control. Any other value is an error.
 
-Trusted authorities are the public ones built into DBCrust. The authorities installed on your system are not read. For a private authority or a client certificate, set environment variables; `sslrootcert` in the URL has no effect.
+DBCrust trusts the public CAs built into it. It does not read the CAs installed on your system. For a private CA, name its file:
 
 ```bash
-PGSSLROOTCERT=/etc/ssl/company-ca.pem \
-  dbc "postgres://alice@db.example.com/shop?sslmode=verify-full"
+dbc "postgres://alice@db.example.com/shop?sslmode=verify-full&sslrootcert=/etc/ssl/company-ca.pem"
 ```
 
-DBCrust also reads `PGSSLMODE`, `PGSSLCERT`, `PGSSLKEY`, `PGPASSWORD`, `PGAPPNAME` and `PGOPTIONS`, and `PGUSER` when the URL has no user.
+DBCrust also reads `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` (a client certificate), `PGPASSWORD`, `PGAPPNAME` and `PGOPTIONS`, and `PGUSER` when the URL has no user. It does not read `PGHOST`, `PGPORT` or `PGDATABASE`: give a URL.
 
 ## Run queries
 
@@ -61,8 +61,8 @@ UPDATE orders SET status = 'paid' WHERE id = 42;
 COMMIT;
 ```
 
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
-- Ctrl-C and `--timeout` cancel the statement on the server with `pg_cancel_backend`. The session stays open.
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
+- Ctrl-C and `--timeout` cancel the statement on the server with `pg_cancel_backend`, and the session stays open. If the server does not answer within a few seconds, DBCrust drops the connection, with its `SET` values, temporary tables and open transaction.
 - If the connection is lost inside a transaction, the next statement is refused, so it cannot run in autocommit by accident. `COMMIT` on a lost connection is an error.
 
 `\e` shows the plan of a `SELECT` instead of running it, and `\ev` opens a full-screen plan viewer. Plans come from `EXPLAIN (FORMAT JSON)`: the query itself is not run. See [Query plans](/dbcrust/user-guide/advanced-features/#query-plans).
@@ -103,7 +103,7 @@ dbc postgres://alice@db.example.com/shop --read-only
 
 Two checks apply:
 
-1. DBCrust reads each statement and refuses what is not a read: writes, DDL, a CTE that changes data, `SELECT … INTO`, `nextval` and advisory locks. The run exits with code 4.
+1. DBCrust reads each statement and refuses what is not a read: writes, DDL (`CREATE`, `DROP` and so on), a `WITH` that changes data, `SELECT … INTO`, `nextval` and advisory locks. The run exits with code 4.
 2. Every connection starts with `default_transaction_read_only = on`, so PostgreSQL refuses a write that the first check missed.
 
 A function with side effects outside the transaction, called from a `SELECT`, can still act. A role that can only read is the hard limit.
@@ -136,4 +136,4 @@ The broker ignores `~/.pgpass` and sets `statement_timeout` on the server.
 
 - To know whether a result was cut, DBCrust asks for one row more than `--max-rows`. A function with a side effect in such a `SELECT`, for example `nextval()`, runs once more than the rows you see.
 - A transaction opened inside a procedure is not tracked.
-- The plan of a statement that is not a `SELECT` or `WITH` is not available: in EXPLAIN mode such a statement still runs.
+- Only a `SELECT` or a `WITH` has a plan here. In EXPLAIN mode, any other write is refused.

@@ -39,7 +39,7 @@ ROLLBACK;
 ```
 
 - Each statement is one request, and nothing lasts between two of them except an open transaction. The server ends a transaction that stays idle; the next statement then says `the open transaction was lost`, and the server has already rolled it back.
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/). A result is transferred whole before it is shown, and Turso bills the rows read.
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows). A result is transferred whole before it is shown, and Turso bills the rows read.
 - `EXPLAIN` and `\e` show SQLite's query plan.
 - `~` is not available: the server has no regular expressions.
 
@@ -68,7 +68,7 @@ DBCrust still decides. The hard limit is a read-only token: `turso db tokens cre
 
 ## Agents
 
-The broker does not accept libSQL (`unsupported_engine`): it cannot prove that a token is read-only. An agent can use a session with `--read-only` and a read-only token, but then it runs as you and can reach the token. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept libSQL (`unsupported_engine`): it cannot prove that a token is read-only. An agent can use a session with `--read-only` and a read-only token, but then it runs as you and can reach the token. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 

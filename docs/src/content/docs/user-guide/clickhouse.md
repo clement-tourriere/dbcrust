@@ -42,7 +42,7 @@ id | status | total | tags
 (2 rows)
 ```
 
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 - Do not end a statement with `FORMAT …`: DBCrust refuses it. Choose the output with `-o`.
 - `USE`, `SET` and temporary tables do not last until the next statement. Switch database with `\c shop`.
 - Ctrl-C and `--timeout` stop the statement on the server. A failed statement is reported with the server's message and is not run again.

@@ -39,7 +39,7 @@ dbc 'cloudwatch://eu-west-1/aws/lambda/orders?profile=prod-ro&since=15m'
 | `groups` | | More groups, separated by commas. `prefix*` works |
 | `since` | `1h` | Time window of a query that names none |
 | `max_window` | `7d` | The widest window allowed |
-| `max_scan_gb` | No limit | Stop a query that has scanned more than this |
+| `max_scan_gb` | No limit | Stop a running query that has scanned more than this. Not a limit on the bill |
 | `query_timeout` | The configured one, 30 s | Seconds. `0` leaves the 60 minutes of the service |
 | `max_rows` | 1,000 | Rows of a result, at most 10,000 |
 | `max_pages` | 20 | Requests for one listing |
@@ -50,7 +50,7 @@ dbc 'cloudwatch://eu-west-1/aws/lambda/orders?profile=prod-ro&since=15m'
 ## Run queries
 
 :::caution
-Logs Insights bills every gigabyte it scans. Keep the window short, and set `max_scan_gb`.
+Logs Insights bills every gigabyte it scans. Keep the window short. `max_scan_gb` helps, but it is not a cap: DBCrust checks it from time to time, so a query can scan more, or end, before it is stopped.
 :::
 
 ```text
@@ -87,7 +87,7 @@ None of these starts a billed query.
 
 ## Values
 
-The columns are the fields of your query, in your order. A field that a row does not have is `NULL`. A name used twice gets `_2`. `@ptr` is hidden.
+The columns are the fields of your query, in your order. A field that a row does not have is `NULL`. A name used twice gets `_2`. `@ptr` is hidden. A result that reaches `max_rows` has `truncated` set to `true` in JSON, even if there were no more rows.
 
 ## Read-only
 
@@ -110,7 +110,7 @@ Logs often contain personal data and credentials. Read-only does not hide them: 
 
 ## Agents
 
-The broker does not accept CloudWatch Logs (`unsupported_engine`): it cannot prove what IAM allows. An agent can use `dbcrust` directly, but then it runs as you, with your AWS credentials. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept CloudWatch Logs (`unsupported_engine`): it cannot prove what IAM allows. An agent can use `dbcrust` directly, but then it runs as you, with your AWS credentials. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 

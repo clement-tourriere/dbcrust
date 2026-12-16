@@ -1,6 +1,6 @@
 ---
 title: Install the app and connect
-description: Install the desktop app, open a database, keep connections running in the menu bar, and build the app from source.
+description: Install the desktop app, open a database or a file, keep connections running in the menu bar, and build the app from source.
 ---
 
 The desktop app opens the same databases as the command line, and shares its saved connections, passwords, SSH tunnels, Vault setup and saved queries.
@@ -26,21 +26,23 @@ To add one:
 
 1. Press `⌘N` (`Ctrl+N` on Linux and Windows).
 2. Choose an engine and fill in the fields, or use **Paste connection URL…**. A password in the URL is hidden at once.
-3. Choose **Test** to check everything, the login included. It opens and records nothing.
+3. Choose **Test** to check the connection, the login included. It saves nothing and opens no tab.
 4. Choose **Save** to keep the connection, or **Connect** to open it. Connect alone does not save it: you find it under Recent.
+
+No server? Choose SQLite, CSV, Parquet or JSON in step 2, then pick a file on your computer.
 
 ![The form for a new connection](/dbcrust/screenshots/gui-home-new.png)
 
 | Field | What it does |
 |---|---|
-| Name | The name in the list, and in `session://name` on the command line |
+| Name | The name in the list. The command line uses the same name. |
 | Environment | Marks the connection as Local, Development, Staging or Production everywhere it appears |
 | Read-only | Refuses writes, and opens a PostgreSQL or SQLite connection in read-only mode. A lock shows it. |
 | Encryption | The TLS mode and its options |
 
-Passwords are never written to the connection file. DBCrust takes them from [its secret store](/dbcrust/user-guide/secret-storage/), `.pgpass`, `.my.cnf` or the command you configured.
+Passwords are never written with the connection. On macOS, DBCrust keeps them in your keychain. [Passwords and secret storage](/dbcrust/user-guide/secret-storage/) covers the other systems, and the password files of PostgreSQL and MySQL.
 
-Read-only is a check on the text of your statements, plus the server's own mode where there is one. The page of [each engine](/dbcrust/engines/) says what applies.
+Read-only checks the text of your statements, and uses the server's own read-only mode where there is one. The page of [each engine](/dbcrust/engines/) says what applies.
 
 A failed connection says why, with **Retry**, **Edit connection** and **Copy error** next to it. **Cancel** stops an attempt.
 
@@ -50,7 +52,7 @@ The released app has every engine of the released command line. S3, DynamoDB and
 
 ### Containers
 
-Containers come from your current Docker context. DBCrust reads the login from the container and finds a route to it. If none works, **Connection details** shows each route it tried and the line to add to your Compose file. See [Docker containers](/dbcrust/advanced/docker-integration/).
+If you run databases in Docker, they are in the list too. DBCrust reads the login from the container. If it cannot reach one, **Connection details** shows what it tried and what to change. See [Docker containers](/dbcrust/advanced/docker-integration/).
 
 ### Vault
 
@@ -68,7 +70,7 @@ You can keep several connections open. A long query on one does not block the ot
 | `↵` | `Enter` | Connect |
 | `⇧↵` | `Shift+Enter` | Connect read-only |
 | `⌘E` | `Ctrl+E` | Edit |
-| `⌘⌫` | `Ctrl+Backspace` | Remove, after a question |
+| `⌘⌫` | `Ctrl+Backspace` | Remove. It asks you to confirm. |
 | `Esc` | `Esc` | Cancel the attempt, clear the search or close the form |
 
 ## Close the window, keep the connections
@@ -79,11 +81,15 @@ The icon's menu opens the window, a new query or a saved connection, and disconn
 
 Starting DBCrust again shows the window that is already running.
 
-**On Linux**, the desktop must have a tray that supports StatusNotifierItem. KDE Plasma has one, and GNOME needs the AppIndicator extension. Without it, closing the window quits the app. If the tray disappears while the window is hidden, the window comes back after five seconds.
+**On Linux**, the desktop must have a tray for such icons. KDE Plasma has one, and GNOME needs the AppIndicator extension. Without it, closing the window quits the app. If the tray disappears while the window is hidden, the window comes back after five seconds.
 
 **To quit**, press `⌘Q` or `Ctrl+Q`, or use the icon's menu. DBCrust asks first if a query is running or a saved query has changes. It finishes files it is writing, keeps your open queries for the next start, then closes the connections.
 
+Next: [query and inspect results](/dbcrust/desktop/workspace/).
+
 ## Build from source
+
+This is for Linux, Windows and DuckDB. On macOS, the download above is enough.
 
 You need Rust 1.91 or later and a copy of the repository. On macOS that is enough. On Debian or Ubuntu, install these first:
 
@@ -114,5 +120,3 @@ cargo install --path gui --bin dbcrust-gui --locked --features duckdb
 ```
 
 **The window does not open on a Linux machine without a graphics card.** The app needs a Vulkan driver. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
-
-Next: [query and inspect results](/dbcrust/desktop/workspace/).

@@ -54,13 +54,15 @@ In these three program formats:
 - Every value is a string, numbers included. A SQL NULL is `null` in JSON. In CSV it is the engine's own text for NULL, often an empty cell.
 - Values are complete. Nothing is shortened as it is in a table.
 - Only results go to standard output. Messages and errors go to standard error.
-- An empty result still has its columns. A statement with no result, such as `CREATE TABLE`, prints nothing.
+- An empty result still has its columns. A statement with no result, such as `CREATE TABLE`, prints nothing. [A few engines differ](/dbcrust/reference/stability/#exceptions-by-engine): SQL Server, for example, prints a `Rows affected` row.
 
 The exact rules, per type and per engine, are in [Stability](/dbcrust/reference/stability/#machine-readable-output).
 
 ## Get all the rows
 
-A `SELECT` without a limit receives `LIMIT 100`. `truncated` is `true` when rows were left out.
+A plain `SELECT` without a limit receives `LIMIT 100`. A query that starts with `WITH`, contains `count(` or already has the word `limit` is sent as you wrote it.
+
+Use `--max-rows` to choose the number yourself. It then holds for every query, and `truncated` is `true` when rows were left out.
 
 ```sh
 dbc ./shop.db -o json --max-rows 2 -c "SELECT id, total FROM orders"
@@ -70,7 +72,7 @@ dbc ./shop.db -o json --max-rows 2 -c "SELECT id, total FROM orders"
 {"columns":["id","total"],"rows":[["1","49.9"],["2","12.5"]],"row_count":2,"truncated":true}
 ```
 
-`--max-rows 0` removes the limit. `jsonl` ends a shortened result with `{"_truncated":true,"_row_count":2}`, and `csv` warns on standard error. Some engines have [a ceiling of their own](/dbcrust/reference/stability/#results-limits-and-errors).
+`--max-rows 0` removes the limit. `--max-rows` bounds what is printed: the database may still read more to answer. `jsonl` ends a shortened result with `{"_truncated":true,"_row_count":2}`, and `csv` warns on standard error. Some engines have [a ceiling of their own](/dbcrust/reference/stability/#results-limits-and-errors).
 
 A statement also stops after 30 seconds. Use `--timeout 300` for a longer one and `--timeout 0` for no limit.
 

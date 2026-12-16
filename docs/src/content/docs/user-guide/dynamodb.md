@@ -77,7 +77,7 @@ acme     |  1 | {"city":"Paris"} | ["a","b"] |   1.5
 
 - You write key values as text. DBCrust converts them to the type of the key, and refuses a wrong key before it reads anything. Binary keys are base64.
 - After each command, a message on standard error says how much capacity it used, and whether the result was cut.
-- PartiQL has no `LIMIT`. Use `--max-rows` or the `max_rows` option.
+- PartiQL has no `LIMIT`. `--max-rows` bounds the rows printed. To bound what is read, and billed, set `max_rows` and `max_pages` in the URL.
 - In a script file, write one command per line. A `SELECT` may span lines and ends with `;`.
 
 ## Browse
@@ -90,7 +90,7 @@ acme     |  1 | {"city":"Paris"} | ["a","b"] |   1.5
 
 ## Values
 
-The columns are the keys, then every other attribute found in the result. Beyond 200 attributes, the rest goes into one JSON column named `_other`.
+The columns are the keys, then every other attribute found in the result. Beyond 200 attributes, the rest goes into one JSON column named `_other`. When nothing matches, there are no columns.
 
 | Type | You get |
 |---|---|
@@ -121,7 +121,7 @@ Leave `dynamodb:Scan` out to refuse the `scan` command too.
 
 ## Agents
 
-The broker does not accept DynamoDB (`unsupported_engine`): it cannot prove what IAM allows. An agent can use `dbcrust` directly, but then it runs as you, with your AWS credentials. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept DynamoDB (`unsupported_engine`): it cannot prove what IAM allows. An agent can use `dbcrust` directly, but then it runs as you, with your AWS credentials. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 

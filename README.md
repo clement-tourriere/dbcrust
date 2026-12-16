@@ -34,7 +34,7 @@ With Python, `uv tool install dbcrust` installs the command line too, without th
 Every target is a URL or a file path. `dbc` is short for `dbcrust`.
 
 ```bash
-dbc postgres://user@localhost/mydb     # asks for the password if it needs one
+dbc postgres://alice@localhost/shop    # asks for the password if it needs one
 dbc docker://                          # pick a running database container
 dbc ./events.parquet                   # query a file with SQL, nothing to import
 ```
@@ -72,7 +72,7 @@ Accept the invitation to join the `dbcrust-agents` group, then log out and back 
 
 ```bash
 sudo /usr/local/libexec/dbcrust-broker broker enroll prod \
-  postgres://agent_ro@db.internal:5432/app --mode service    # asks for the password
+  postgres://dbcrust_agent@db.example.com:5432/shop --mode service    # asks for the password
 
 claude mcp add dbcrust -- dbcrust-agent mcp
 ```
@@ -104,9 +104,9 @@ This protects you if someone copies your files, not from a program running as yo
 
 ## Also in the box
 
-- **Python:** `dbcrust.quick_query("postgres://user@localhost/mydb", "SELECT 1")` uses the same Rust core. See the [Python API](https://clement-tourriere.github.io/dbcrust/python-api/overview/).
+- **Python:** `dbcrust.quick_query("postgres://alice@localhost/shop", "SELECT 1")` uses the same Rust core. See the [Python API](https://clement-tourriere.github.io/dbcrust/python-api/overview/).
 - **Django:** find N+1 queries and missing `select_related` with the [Django analyzer](https://clement-tourriere.github.io/dbcrust/django-analyzer/).
-- **Built-in AI:** type `?? top customers this year` to get SQL you approve before it runs. It is off until you [set it up](https://clement-tourriere.github.io/dbcrust/user-guide/ai-assistant/).
+- **AI assistant:** type `?? top customers this year` to get SQL you approve before it runs. It is off until you [set it up](https://clement-tourriere.github.io/dbcrust/user-guide/ai-assistant/).
 - **Getting there:** [SSH tunnels](https://clement-tourriere.github.io/dbcrust/advanced/ssh-tunneling/), [HashiCorp Vault](https://clement-tourriere.github.io/dbcrust/advanced/vault-integration/) and [Docker](https://clement-tourriere.github.io/dbcrust/advanced/docker-integration/).
 
 Everything else is in the [documentation](https://clement-tourriere.github.io/dbcrust/). What 1.x keeps stable: [Stability](https://clement-tourriere.github.io/dbcrust/reference/stability/).

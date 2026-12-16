@@ -10,7 +10,7 @@ You can try DBCrust without a database server. If you prefer a window, [install 
 ## Install the command line
 
 <Tabs syncKey="os">
-  <TabItem label="macOS and Linux">
+  <TabItem label="macOS / Linux">
     ```sh
     curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
     ```
@@ -27,7 +27,7 @@ You can try DBCrust without a database server. If you prefer a window, [install 
   </TabItem>
 </Tabs>
 
-`dbc` is short for `dbcrust`. If your terminal cannot find it, open a new one and run `dbc --version`. See [Install and update](/dbcrust/installation/) for other ways to install.
+`dbc` is short for `dbcrust`. Open a new terminal if yours cannot find it. See [Install and update](/dbcrust/installation/) for other ways to install.
 
 ## Run a query
 
@@ -84,7 +84,7 @@ Type `\h` for help and `\q` to quit. This database is in memory, so the table di
 Back in your terminal, choose a command and replace the example names with yours.
 
 ```sh
-dbc postgres://user@localhost/mydb
+dbc postgres://alice@localhost/shop
 dbc ./events.parquet
 dbc docker://
 ```

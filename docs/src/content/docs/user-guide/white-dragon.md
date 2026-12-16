@@ -19,9 +19,12 @@ In your shell:
 
 ```bash
 dbc white-dragon://127.0.0.1:7700
+dbc "white-dragon://search.example.com:443?tls=true"    # HTTPS
 ```
 
-The port defaults to 7700. The server must offer schema API v3 and WDSP v6: an older one is refused. If it wants a user and a password, put both in the URL: DBCrust does not ask for them here.
+- The port defaults to 7700, with plain HTTP. Add `?tls=true` for HTTPS, with the HTTPS port of the server.
+- If the server wants a user and a password, put both in the URL: DBCrust does not ask for them here. Use `?tls=true` then, because plain HTTP sends them unencrypted. They also stay in your shell history.
+- The server must offer version 3 of its schema API and version 6 of its search protocol (WDSP). An older one is refused.
 
 ## Run queries
 
@@ -89,7 +92,7 @@ The server's API only searches, so there is nothing to write with. `--read-only`
 
 ## Agents
 
-The broker does not accept White Dragon. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/) to use it directly.
+The broker does not accept White Dragon. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/) to use it directly.
 
 ## Limits
 

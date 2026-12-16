@@ -43,7 +43,7 @@ dbc "docker://my-influx/telemetry?version=2&org=acme"
 | `rp` | Retention policy, for InfluxQL |
 | `epoch` | Timestamps as numbers instead of text: `ns`, `u`, `ms`, `s`, `m` or `h`, for InfluxQL |
 | `tls`, `ssl` | `true` turns TLS on |
-| `ca_cert` | PEM file of an authority to trust as well |
+| `ca_cert` | PEM file of a certificate authority (CA) to trust as well |
 | `verify_certs=false` | Do not check the certificate. Only for a test server |
 | `max_rows` | Rows read from one result: 10,000 by default, `0` for no limit |
 | `max_bytes` | Bytes read from one result: 64 MiB by default |
@@ -69,8 +69,8 @@ Version 3, SQL:
 SELECT * FROM cpu WHERE time >= now() - interval '1 hour' LIMIT 10
 ```
 
-- In InfluxQL and SQL, a plain `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
-- When a result reaches `max_rows` or `max_bytes`, DBCrust drops the connection and says that the result was cut.
+- In InfluxQL and SQL, a plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
+- When a result reaches `max_rows` or `max_bytes`, DBCrust drops the connection and says that the result was cut. InfluxQL sends rows in blocks of up to 5,000: at `max_bytes`, the block that was not complete is lost, so you can get far fewer rows than fit.
 - Ctrl-C and `--timeout` drop the connection too. The server may finish the query on its own.
 - Only version 3 has query plans.
 
@@ -87,7 +87,7 @@ With Flux, a measurement with no data in the last 30 days does not appear. Set `
 
 ## Values
 
-Every value is text, as the server wrote it. Timestamps are `2026-01-04T10:00:00Z` in versions 1 and 2.
+Every value is text, as the server wrote it. Timestamps are `2026-01-04T10:00:00Z` in versions 1 and 2. When InfluxDB sends no data, JSON has `"columns":[]`.
 
 - **Version 1:** tags of a `GROUP BY` become columns. With several series, a `name` column says which is which.
 - **Version 2:** tables with different columns are joined into one, with `NULL` where a table has no such column. Flux does not tell an empty string from a null.
@@ -115,7 +115,7 @@ The hard limit is the credential: a version 1 user with `GRANT READ ON telemetry
 
 ## Agents
 
-The broker does not accept InfluxDB (`unsupported_engine`): it cannot prove what the credential may do. An agent can use a session with `--read-only` and a read-only credential, but then it runs as you and can reach that credential. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept InfluxDB (`unsupported_engine`): it cannot prove what the credential may do. An agent can use a session with `--read-only` and a read-only credential, but then it runs as you and can reach that credential. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 

@@ -31,11 +31,11 @@ dbc docker://my-mysql
 | URL option | Value |
 |---|---|
 | `ssl-mode` | `DISABLED`, `PREFERRED` (default), `REQUIRED`, `VERIFY_CA` or `VERIFY_IDENTITY` |
-| `ssl-ca`, `ssl-cert`, `ssl-key` | Paths of a private authority, a client certificate and its key |
+| `ssl-ca`, `ssl-cert`, `ssl-key` | Paths of a certificate authority (CA), a client certificate and its key |
 | `socket` | Path of a Unix socket |
 | `charset`, `collation`, `timezone` | Settings of the session |
 
-`PREFERRED` and `REQUIRED` encrypt without checking the certificate. Use `VERIFY_IDENTITY` across a network you do not control. A server with a self-signed certificate then fails with `invalid peer certificate: UnknownIssuer`: pass its authority in `ssl-ca`.
+`PREFERRED` and `REQUIRED` encrypt without checking the certificate. Use `VERIFY_IDENTITY` across a network you do not control. A server with a self-signed certificate then fails with `invalid peer certificate: UnknownIssuer`: pass its CA in `ssl-ca`.
 
 ## Run queries
 
@@ -57,7 +57,7 @@ id | status  | total
 ```
 
 - `\G` is a syntax error. Type `\x` to show one field per line.
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 - The server stops a `SELECT` at the time limit (`max_execution_time`, or `max_statement_time` on MariaDB). For other statements, and for Ctrl-C, DBCrust sends `KILL QUERY` on a second connection.
 - If the connection is lost inside a transaction, the next statement is refused, so it cannot run in autocommit by accident. With no transaction open, DBCrust reconnects and one notice says that session variables, locks and temporary tables are gone.
 
@@ -81,7 +81,7 @@ id | status  | total
 | `JSON` | Compact JSON text |
 | `DECIMAL` | Every digit: `49.90` |
 | `BINARY`, `BLOB` | `\xff00` |
-| `BIT` | `\x05` |
+| `BIT` | The number: `5` |
 | `DATE`, `DATETIME`, `TIMESTAMP` | What MySQL prints, including `0000-00-00` and `2024-05-00`. A fraction shows when it is not zero, without trailing zeros |
 | `TIME` | The full range, `-838:59:59` to `838:59:59` |
 | `NULL` | `null` in JSON, an empty cell in tables and CSV |
@@ -96,7 +96,7 @@ dbc mysql://alice@db.example.com/shop --read-only
 
 Two checks apply:
 
-1. DBCrust reads each statement and refuses writes, DDL and anything it does not recognise as a read. The run exits with code 4.
+1. DBCrust reads each statement and refuses writes, DDL and anything it does not recognize as a read. The run exits with code 4.
 2. The session runs `SET SESSION TRANSACTION READ ONLY`, so the server refuses writes too.
 
 A user that only has `SELECT` is the hard limit.

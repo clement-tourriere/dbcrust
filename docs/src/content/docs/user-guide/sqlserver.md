@@ -27,13 +27,13 @@ dbc "docker://my-mssql/master?trustServerCertificate=true"
 - The port defaults to 1433. Without a database you get the default one of the login.
 - Leave the password out of the URL: DBCrust asks for it and keeps it in its [secret store](/dbcrust/user-guide/secret-storage/).
 - A named instance is written `host%5CINSTANCE`, or `?instance=INSTANCE`. Its port comes from SQL Server Browser (UDP 1434), so do not give a port as well.
-- A container is recognised by its image. DBCrust signs in as `sa` with `MSSQL_SA_PASSWORD`.
+- A container is recognized by its image. DBCrust signs in as `sa` with `MSSQL_SA_PASSWORD` or `SA_PASSWORD`.
 
 ### The certificate
 
 DBCrust checks the server's certificate. A new SQL Server, including the Docker image, has a self-signed one, so the connection is refused and the message lists your choices:
 
-- With your own authority: `?ca_cert=/path/to/ca.pem`.
+- With your own certificate authority (CA): `?ca_cert=/path/to/ca.pem`.
 - With the certificate that SQL Server generates for itself: only `?trustServerCertificate=true` works, because its old format is never accepted.
 
 :::caution
@@ -44,7 +44,7 @@ DBCrust checks the server's certificate. A new SQL Server, including the Docker 
 |---|---|---|
 | `encrypt` | `true` | `true`: TLS for the whole session. `strict`: TLS before anything else (SQL Server 2022 and Azure). `false`: only the sign-in is encrypted |
 | `trustServerCertificate` | `false` | Accept any certificate |
-| `ca_cert` | | PEM or DER file of an authority to trust as well. Not together with `trustServerCertificate` |
+| `ca_cert` | | PEM or DER file of a CA to trust as well. Not together with `trustServerCertificate` |
 | `hostNameInCertificate` | | Name in the certificate, when it is not the host |
 | `application_name` | `dbcrust` | Name shown in `sys.dm_exec_sessions` |
 | `intent` | | `readonly` routes to a readable replica. It does not prevent writes |
@@ -64,11 +64,12 @@ SELECT count(*) FROM #big;
 ```
 
 - End statements with `;`. `GO` belongs to `sqlcmd` and is not understood.
-- A plain `SELECT` gets `TOP (100)` unless it has its own limit. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
-- A batch shows its first result. Other results are dropped with a warning, but every statement of the batch runs.
+- A plain `SELECT` gets `TOP (100)`. One with `TOP`, `OFFSET`, `UNION`, `INTO` or `count(` is sent as you wrote it. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
+- A batch shows its first result. The others are dropped with a warning, and their statements still run. But when the first result goes over `max_rows`, DBCrust cancels the batch: the statements after it may not run.
+- A statement with no result prints one row: `Rows affected`, or `Status` with a message.
 - `USE shop` works and changes the prompt. `\c shop` opens a new session on that database.
 - `EXPLAIN SELECT …` and `\e` return the estimated plan as XML, which SSMS can open. The statement is not run.
-- Ctrl-C and `--timeout` cancel the statement on the server and the session continues. If the server does not answer within 5 seconds, DBCrust drops the connection, and temporary tables and open transactions are lost.
+- Ctrl-C and `--timeout` cancel the statement on the server and the session continues. If the server does not answer within 5 seconds, DBCrust drops the connection, and temporary tables and open transactions are [lost](#limits).
 
 ## Browse
 
@@ -93,9 +94,11 @@ SELECT count(*) FROM #big;
 | `datetime`, `smalldatetime` | `2026-02-28 13:14:15.003`, `2026-02-28 13:14:00` |
 | `datetimeoffset(n)` | Local time and offset: `2026-02-28 13:14:15 +05:30` |
 | `uniqueidentifier` | `6F9619FF-8B86-D011-B42D-00C04FC964FF` |
-| `binary`, `varbinary`, `image` | `0x…`, cut at 1,024 bytes with the total size |
-| Text types, `xml` | The text, cut at 1,000,000 characters with the total size |
+| `binary`, `varbinary`, `image` | `0x…`, cut at 1,024 bytes, also in JSON and CSV |
+| Text types, `xml` | The text, cut at 1,000,000 characters, also in JSON and CSV |
 | `NULL` | `null` in JSON, `NULL` in tables and CSV |
+
+A cell that was cut ends with `… [truncated; 2048 bytes]`, the size of the whole value. `truncated` in JSON counts rows only. To read a long binary value, select it in parts with `SUBSTRING`.
 
 `geography`, `geometry` and `hierarchyid` are not read. Use `.ToString()` or `.STAsText()` in the query.
 
@@ -126,10 +129,11 @@ DENY INSERT, UPDATE, DELETE, EXECUTE, ALTER ON SCHEMA::dbo TO dbcrust_ro;
 
 ## Agents
 
-The broker does not accept SQL Server (`unsupported_engine`): it cannot prove that the login is unable to write. An agent can use a session with `--read-only` and the login above, but then it runs as you and can reach the password. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept SQL Server (`unsupported_engine`): it cannot prove that the login is unable to write. An agent can use a session with `--read-only` and the login above, but then it runs as you and can reach the password. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 
+- **A lost transaction is not noticed.** If the connection drops while a transaction is open, the next statement runs on a new connection, outside any transaction. After a connection error, check what was committed before you write again.
 - Only SQL logins. Windows, Kerberos and Microsoft Entra ID sign-in are not supported, nor are client certificates.
 - A named instance does not work through an SSH tunnel. Use the TCP port of the instance instead.
 - `MultiSubnetFailover`, table-valued parameters, bulk insert and `EXPLAIN ANALYZE` are not supported.

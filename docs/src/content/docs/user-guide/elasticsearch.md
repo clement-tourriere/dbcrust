@@ -41,7 +41,7 @@ ORDER BY commits DESC
 LIMIT 10;
 ```
 
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 - `~` matches a regular expression in Lucene syntax: `WHERE message ~ 'AKIA[0-9A-Z]{16}'`. Lucene has no flag to ignore case, so `~*` and `!~*` are refused.
 - The SQL API cannot return arrays. For `SELECT *`, DBCrust looks at one sample document, leaves out its array and nested fields, and names them in a note. If you still get `Arrays are not supported`, name your fields.
 - `\cs` lets you choose the columns of a wide index.
@@ -82,7 +82,7 @@ DBCrust then accepts only `SELECT`, `SHOW`, `DESCRIBE` and `EXPLAIN` (exit code 
 
 ## Agents
 
-The broker does not accept Elasticsearch. An agent can use a session with `--read-only`, but then it runs as you and can reach the password. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept Elasticsearch. An agent can use a session with `--read-only`, but then it runs as you and can reach the password. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 

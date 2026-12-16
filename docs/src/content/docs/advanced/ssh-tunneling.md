@@ -1,9 +1,9 @@
 ---
 title: Connect through SSH
-description: Reach a database behind a bastion, once or for every host that matches a pattern.
+description: Reach a database behind another machine, once or for every host that matches a pattern.
 ---
 
-DBCrust can open an SSH tunnel before it connects, and close it when you leave. It runs your own `ssh` command, so your keys, agent and `~/.ssh/config` apply.
+When only one machine can reach your database, often called a bastion or jump host, DBCrust can go through it. It opens an SSH tunnel before it connects, and closes it when you leave. It runs your own `ssh` command, so your keys, agent and `~/.ssh/config` apply.
 
 ## Use a tunnel once
 
@@ -25,7 +25,7 @@ DBCrust never asks for anything on behalf of SSH. This must work without a quest
 ssh -o BatchMode=yes alice@bastion.example.com true
 ```
 
-- Only keys are accepted. Load yours in `ssh-agent`, or name it with `IdentityFile` in `~/.ssh/config`. A password written in a tunnel is not used.
+- Only keys are accepted. Load yours in `ssh-agent`, or name it with `IdentityFile` in `~/.ssh/config`. A password written in a tunnel is not used, and DBCrust warns you about it.
 - The connection to the bastion must succeed within 3 seconds.
 - The key of a new host is accepted and remembered. A changed key is refused.
 
@@ -41,7 +41,7 @@ Add patterns to `~/.config/dbcrust/config.toml`. The left side is a regular expr
 
 Every connection to a matching host now uses the tunnel, in the command line, the desktop app and Python. Single quotes keep TOML from reading the backslashes.
 
-Make sure only one pattern matches a host. When several do, any of them may be used.
+When several patterns match a host, the longest one is used. Between two of the same length, the first in alphabetical order.
 
 `--ssh-tunnel` wins over a tunnel saved in a session, and both win over a pattern.
 
@@ -70,7 +70,7 @@ Host prod-bastion
     ProxyJump jump
 ```
 
-The port is the exception: DBCrust uses 22 unless you write it in the tunnel, so a `Port` line in `~/.ssh/config` has no effect. Write `prod-bastion:2222`.
+A port you write in the tunnel, as in `prod-bastion:2222`, wins over the `Port` of `~/.ssh/config`.
 
 ## When it fails
 

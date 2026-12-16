@@ -11,7 +11,7 @@ description: Browse tables, run and cancel queries, copy results, read plans and
 The sidebar lists the tables of every open connection. Press `⌘0` (`Ctrl+0`) and type to filter them.
 
 - Open the arrow of a table to see its columns, types and keys.
-- Double-click a table to inspect it: columns, indexes, constraints, what refers to it, the first rows and its DDL. Click a foreign key to follow it.
+- Double-click a table to inspect it: columns, indexes, constraints, what refers to it, the first rows and its definition (DDL). Click a foreign key to follow it.
 - Right-click for **Select top 100**, **Count rows**, **Generate INSERT**, **Copy DDL** and the rest.
 - Press `⌘R` (`Ctrl+R`) after a change made elsewhere.
 
@@ -47,7 +47,7 @@ Your tabs come back when you start the app again, saved or not. Turn that off in
 - `⌘C` (`Ctrl+C`) copies the selected cell, row or column.
 - **Copy** and **Export** give you CSV, TSV, JSON or Markdown, and say which rows they include.
 
-A `SELECT` without a limit receives the default limit of 100 rows. The bar above the results says so. Write your own `LIMIT`, or change it in **Settings → Queries**.
+A plain `SELECT` without a limit receives [the default limit](/dbcrust/guides/scripts/#get-all-the-rows) of 100 rows. The bar above the results says so. Write your own `LIMIT`, or change it in **Settings → Queries**.
 
 ## Understand query plans
 
@@ -116,7 +116,7 @@ In the editor, `⌃Space` (`Ctrl+Space`) opens completion, and Tab or Enter acce
 
 - **SSH tunnels** edits the host patterns. **Test a host** shows which one a name would use, without connecting. Prefer keys or an agent: a password written in a pattern is stored as plain text and [is not used](/dbcrust/advanced/ssh-tunneling/).
 - **Vault** shows what the credential cache holds, never the passwords, and clears it.
-- **Files** shows where everything is stored, and reads it again after you edited a file by hand.
+- **Files** shows where everything is stored, and reads it again after you edit a file yourself.
 
 Everything is in `~/.config/dbcrust`, or in `DBCRUST_CONFIG_DIR`. The theme, the layout and your open tabs are in `gui_state.toml`. The other files are shared with the command line.
 

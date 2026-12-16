@@ -53,7 +53,7 @@ SELECT * FROM read_csv('customers.csv', header = true);
 
 - DuckDB reads Parquet, CSV and JSON files by name, without a download.
 - The session lasts until you leave, so `SET`, `USE`, temporary tables and transactions last too.
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 - Ctrl-C and `--timeout` interrupt the statement. The session continues.
 - `EXPLAIN` and `\e` show the plan as text. `EXPLAIN ANALYZE` runs the statement and adds times.
 
@@ -91,6 +91,8 @@ dbc 'duckdb://:memory:?ducklake=sqlite:/srv/lake/meta.sqlite&data_path=/srv/lake
 | `BLOB` | Printable characters as they are, the rest as `\xAA` |
 | `LIST`, `ARRAY`, `STRUCT`, `MAP`, `UNION` | JSON text |
 | `NULL` | `null` in JSON, `NULL` in tables and CSV |
+
+A command such as `CREATE` or `SET` prints one `Status` row.
 
 A `UHUGEINT` above 2^127 − 1 prints as a negative number, and a 39-digit `HUGEINT` cannot be read. Cast them to `VARCHAR`.
 

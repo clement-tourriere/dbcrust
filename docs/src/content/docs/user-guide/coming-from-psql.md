@@ -11,8 +11,8 @@ dbc postgres://alice@db.example.com:5432/shop
 
 ## The same as psql
 
-- `\l`, `\c`, `\dt`, `\d table`, `\di`, `\du`, `\x`, `\i`, `\w` and `\q`
-- `-c` and `-f`
+- `\l`, `\c`, `\dt`, `\d table`, `\di`, `\du`, `\x` and `\q`
+- `-c`
 - Passwords from `~/.pgpass`, when you have not saved one in DBCrust
 - SQL goes to the server as you type it, apart from the limit below
 
@@ -23,17 +23,19 @@ dbc postgres://alice@db.example.com:5432/shop
 | `;` ends a statement | Enter runs it. Alt+Enter adds a line. |
 | `\e` opens the editor | `\ed`. Here `\e` turns EXPLAIN mode on. |
 | `\i file` runs the file | `\i file` loads it, then Enter runs it. `-f` runs it at once. |
+| `\w file` saves the last query | `\w file` saves a script from `\ed` or `\i`. Do it before you run the script. |
 | `\?` lists the commands | `\h` |
 | `\dt pattern` filters | `\dt` lists every table |
 | `\copy` to a file | `dbc URL -o csv -c "SELECT …" > file.csv` |
 | `-A -t` for scripts | `-o csv`, `-o json` or `-o jsonl` |
 | `\timing`, `\watch`, `\set`, `\gset`, `\df`, `\dn`, `\dv`, `\!` | Not available. Query `pg_catalog`, or use your shell. |
+| `PGHOST`, `PGPORT` and `PGDATABASE` choose the server | Not used: give a URL. `PGUSER` and `PGPASSWORD` work. |
 | Exit code 2 for a failed connection | 3 |
 | A script continues after an error | It stops at the first one |
 
 Two defaults may surprise you:
 
-- A `SELECT` without a limit receives `LIMIT 100`. Write your own, or set `default_limit` to `0`.
+- A plain `SELECT` without a limit receives [`LIMIT 100`](/dbcrust/guides/scripts/#get-all-the-rows). Write your own, or set `default_limit` to `0`.
 - A statement stops after 30 seconds. Use `--timeout 0` for a long one.
 
 ## From mysql

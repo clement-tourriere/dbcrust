@@ -69,7 +69,7 @@ A path needs no scheme. DBCrust looks at the end of the name:
 | `.db`, `.db3`, `.sqlite`, `.sqlite3` | SQLite |
 | `.duckdb`, `.ddb` | DuckDB |
 
-`.gz` after a CSV or JSON name works too.
+`.gz` after a Parquet, CSV or JSON name works too.
 
 For any other name, write the scheme: `parquet://`, `csv://`, `json://`, `ndjson://` or `sqlite://`. An absolute path then has three slashes, as in `csv:///srv/data/report.txt`. Options and patterns such as `*.parquet` are in [Parquet, CSV and JSON files](/dbcrust/user-guide/file-formats/).
 
@@ -89,5 +89,5 @@ The lists need a terminal. With `--no-input`, or in a script, name what you want
 
 - **Quote the URL** when it contains `?`, `&`, `*` or `\`. Your shell gives these characters another meaning.
 - **Encode special characters** in a user, a password or a path: `@` is `%40`, `/` is `%2F`, `?` is `%3F`, `#` is `%23`, `%` is `%25` and `\` is `%5C`.
-- **Without a scheme**, a name that is not a data file is a PostgreSQL address: `dbc localhost/shop` is `postgres://localhost/shop`. This is why a mistyped file name can end in "failed to lookup address".
-- **A saved password** belongs to the exact address, user, database and TLS choice of the URL.
+- **Without a scheme**, a name that looks like a data file is a file: if it does not exist, DBCrust says so (exit code 3). Any other name is a PostgreSQL address: `dbc localhost/shop` is `postgres://localhost/shop`.
+- **A saved password** belongs to one engine, address, user and database. The TLS mode must match too, when both the URL and the saved entry name one.

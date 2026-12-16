@@ -42,6 +42,10 @@ The assistant sees your models, reads the database and suggests Django fixes. [S
 
 ## Check a file or a query
 
+:::caution
+`--model-query` runs the text as Python, and `--query` runs the SQL on your database, writes included. Do not use them on data you cannot lose, or with text you did not write. Only `--code-file` runs nothing.
+:::
+
 ```sh
 python manage.py dbcrust_analyze --code-file shop/views.py
 python manage.py dbcrust_analyze --model-query "Book.objects.select_related('author')"
@@ -55,8 +59,6 @@ python manage.py dbcrust_analyze --query "SELECT count(*) FROM shop_book"
 | `--query` | **Runs** the SQL on Django's connection, writes included |
 | `--verbose` | Adds advice to each problem |
 | `--all-issues` | Shows all the problems, not only the first 10 |
-
-Do not use `--model-query` or `--query` on data you cannot lose, or with text you did not write.
 
 The exit code is not zero when the query fails, the file is missing or is not valid Python, or the model name is unknown or used twice.
 

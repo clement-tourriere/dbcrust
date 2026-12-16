@@ -17,6 +17,8 @@ Connected! Type \h for help or \q to quit.
 unknown@shop=>
 ```
 
+The prompt shows the user and the database. A SQLite file has no users, so it says `unknown`.
+
 Lines that start with `\` are DBCrust commands. Everything else goes to the database.
 
 ## Run SQL
@@ -39,7 +41,7 @@ id | total
 - Ctrl+C cancels the line you are typing, or the statement that is running.
 
 :::note
-DBCrust adds `LIMIT 100` to a `SELECT` that has no limit. Write your own `LIMIT` to see more, or change `default_limit` with `\config set default_limit 500`. `0` turns it off. `--max-rows` does the same for one run. An update, an insert and DDL are never changed.
+DBCrust adds `LIMIT 100` to [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) that has no limit. Write your own `LIMIT` to see more, or change the number with `\config set default_limit 500`. `0` turns it off. Statements that write, and those that create or drop something, are never changed.
 :::
 
 A statement stops after `query_timeout_seconds` (30 by default). Change it with `--timeout` or in the [configuration](/dbcrust/reference/configuration-reference/). `--timeout 0` turns it off.
@@ -70,9 +72,9 @@ Shift+Tab goes back through the list. `\a` turns completion off and on.
 
 | Type | What happens |
 |---|---|
-| `\ed` | Opens your editor with the last script. Save and close it, then press Enter to run the script. |
+| `\ed` | Opens your editor, with the script you have not run yet if there is one. Save and close it, then press Enter to run the script. |
 | `\i report.sql` | Loads the file. Press Enter to run it, or `\ed` to change it first. |
-| `\w report.sql` | Saves the script you last edited or loaded. It does not save a query typed at the prompt. |
+| `\w report.sql` | Saves the script you edited or loaded. Do it before you run the script: running clears it. A query typed at the prompt is not saved. |
 
 The editor is `$EDITOR`. Without it, DBCrust uses `vim`, then `nano`, or Notepad on Windows. An editor with a window must wait until you close the file, for example `export EDITOR="code --wait"`.
 
@@ -123,6 +125,6 @@ Each connection has its own history. `\hc` clears it. The oldest history files a
 
 ## Change the prompt
 
-`\config` opens a menu of settings. `\config set KEY VALUE` changes one. `\banner` and `\serverinfo` hide the lines at the start. `\setmulti` changes the mark in front of continued lines, from the next start.
+`\config` opens a menu of settings. `\config set KEY VALUE` changes one. `\serverinfo` hides the server lines at the start, and `\banner` adds a banner. `\setmulti` changes the mark in front of continued lines, from the next start.
 
 Next: [read results and query plans](/dbcrust/user-guide/advanced-features/), or [save a query](/dbcrust/guides/saved-queries/).

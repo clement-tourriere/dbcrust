@@ -28,8 +28,8 @@ dbc "redshift://alice@wg.123456789012.eu-west-1.redshift-serverless.amazonaws.co
 
 | URL option | Default | Meaning |
 |---|---|---|
-| `sslmode` | `require` | `require` encrypts without checking the certificate. `verify-ca` and `verify-full` check it; the Amazon authorities are built in. `disable`, `allow` and `prefer` are for an SSH tunnel or a test server |
-| `sslrootcert` | | PEM file of another authority to trust |
+| `sslmode` | `require` | `require` encrypts without checking the certificate. `verify-ca` and `verify-full` check it; the Amazon certificate authorities (CA) are built in. `disable` and `allow` use no TLS, and `prefer` accepts a server without it: keep them for an SSH tunnel or a test server |
+| `sslrootcert` | | PEM file of another CA to trust |
 | `application_name` | `dbcrust` | Name shown in `STV_SESSIONS` |
 
 `redshift+tls://` refuses the three modes that allow plain text.
@@ -38,10 +38,10 @@ dbc "redshift://alice@wg.123456789012.eu-west-1.redshift-serverless.amazonaws.co
 
 All statements of one session share one connection, so `SET`, temporary tables and `BEGIN` … `COMMIT` work as in `psql`.
 
-- A `SELECT` without `LIMIT` returns at most 100 rows. Change it with [`default_limit`](/dbcrust/reference/configuration-reference/).
+- A plain `SELECT` without `LIMIT` returns at most 100 rows. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 - A result is read whole before it is shown, so keep a limit on large tables.
 - Several statements in one string show the first result that has rows.
-- Ctrl-C and `--timeout` cancel the statement on the server. The session continues.
+- Ctrl-C and `--timeout` cancel the statement on the server, and the session continues. If the server does not answer within a few seconds, DBCrust drops the connection, with its temporary tables and open transaction.
 - `EXPLAIN SELECT …` and `\e` show Redshift's text plan. There is no plan viewer and no `EXPLAIN ANALYZE`; for a query that has run, read `SVL_QUERY_REPORT`.
 
 ## Browse
@@ -60,6 +60,8 @@ Redshift tells the encodings and sort key only for schemas on the `search_path`.
 ## Values
 
 Values print as Redshift formats them. `SUPER` is JSON text; `VARBYTE`, `GEOMETRY` and `GEOGRAPHY` are hexadecimal. `NULL` is `null` in JSON and an empty cell in tables and CSV.
+
+A `SELECT` that finds no row prints nothing: DBCrust learns the column names from the first row.
 
 ## Read-only
 
@@ -80,10 +82,11 @@ GRANT SELECT ON ALL TABLES IN SCHEMA sales TO reporting;
 
 ## Agents
 
-The broker does not accept Redshift (`unsupported_engine`), because Redshift has no read-only session to enforce. An agent can use a session with `--read-only` and the user above, but then it runs as you and can reach the password. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept Redshift (`unsupported_engine`), because Redshift has no read-only session to enforce. An agent can use a session with `--read-only` and the user above, but then it runs as you and can reach the password. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 
+- **A lost transaction is not noticed.** If the connection drops while a transaction is open, the next statement runs on a new connection, outside any transaction. After a connection error, check what was committed before you write again.
 - Not supported: IAM sign-in (`GetClusterCredentials`, Serverless `GetCredentials`, Identity Center) and the Data API.
 - Redshift has no arrays, `jsonb` or extensions. Use `SUPER`, `LISTAGG` and `JSON_EXTRACT_PATH_TEXT`.
 - This connector is tested against a simulated server, not against a live cluster.

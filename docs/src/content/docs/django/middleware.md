@@ -30,9 +30,6 @@ If you already have a `LOGGING` setting, add only the `dbcrust.performance` logg
 Open a page of your site. A request with a problem prints a report like this one, shortened here:
 
 ```text
-━━━ DBCrust 🟢 Grade B ━━━ GET /books/ ━━━
-    View: book-list
-
 📊 Queries: 13 │ DB: 0ms │ Total: 11ms │ 13R
 
 🚨 CRITICAL (1)

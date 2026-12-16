@@ -29,20 +29,29 @@ with connect("analytics", timeout=60) as connection:
 |---|---|
 | `database` or `alias` | The name in `DATABASES`; `default` if you leave it out |
 | `timeout` | Seconds before a statement is stopped |
-| `cache_connections` | Keep one connection per thread and reuse it (default `True`) |
+| `cache_connections` | Without `with`, calls in one thread share a connection, which keeps its first `timeout` (default `True`). `with` closes the connection at the end of the block. |
 
 | Function | What it gives |
 |---|---|
-| `connect_all_databases()` | A connection for each name in `DATABASES` |
+| `connect_all_databases()` | A connection for each name in `DATABASES` it can reach. It logs a warning for the others, and raises an error if there is none. |
 | `list_django_databases()` | Each name with its `engine_type` and whether it is `supported` |
 | `get_database_info("default")` | `host`, `port`, `database_name`, `server_type`, `server_version` |
 | `clear_connection_cache()` | Forgets the connections kept for this thread |
 
-`connect()` raises `DjangoConnectionError` when it cannot connect. `UnsupportedDatabaseError` and `DatabaseConfigurationError`, in `dbcrust.django.utils`, are for an engine it does not know and for wrong settings.
+`connect()` raises `DjangoConnectionError` when it cannot connect. `UnsupportedDatabaseError` and `DatabaseConfigurationError`, in `dbcrust.django.utils`, are for an engine or a name in `DATABASES` it does not know, and for wrong settings.
 
 ## Use it in tests
 
-`TestCase` keeps its data in a transaction that is never committed, so DBCrust does not see it. Use `TransactionTestCase`:
+`TestCase` keeps its data in a transaction that is never committed, so DBCrust does not see it. Use `TransactionTestCase`.
+
+With SQLite, Django also keeps the test database in memory, where no other connection can see it. Put it in a file:
+
+```python
+# settings.py
+DATABASES["default"]["TEST"] = {"NAME": BASE_DIR / "test.sqlite3"}
+```
+
+Then:
 
 ```python
 from django.contrib.auth.models import User
@@ -63,6 +72,10 @@ class ActiveUsersTest(TransactionTestCase):
 
 The [AI assistant](/dbcrust/user-guide/ai-assistant/) can answer with your models in view, and suggest Django fixes with the file and line.
 
+:::caution
+Both calls below let the model run read-only queries, so rows can leave your machine. Read [what is sent](/dbcrust/user-guide/ai-assistant/#privacy-notes) first.
+:::
+
 ```python
 from dbcrust.django import ask_ai, analyze
 
@@ -73,7 +86,7 @@ with analyze() as analysis:
 print(analysis.investigate_ai("why are there so many queries?"))
 ```
 
-`ask_ai` sends the question and your models. `investigate_ai` also sends the queries captured in the block and the lines that made them. Both let the model run read-only queries, so rows can leave your machine. Read [what is sent](/dbcrust/user-guide/ai-assistant/#privacy-notes) first.
+`ask_ai` sends the question and your models. `investigate_ai` also sends the queries captured in the block and the lines that made them.
 
 | Argument | Default | Meaning |
 |---|---|---|
@@ -94,3 +107,5 @@ services:
     volumes:
       - ~/.codex:/home/app/.codex:ro   # the home directory of the container's user
 ```
+
+Next: [find N+1 queries](/dbcrust/django-analyzer/) or [watch every request](/dbcrust/django/middleware/).

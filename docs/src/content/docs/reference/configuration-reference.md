@@ -28,11 +28,11 @@ A flag such as `--max-rows` or `--timeout` wins over the file for one run.
 
 | Key | Default | What it does |
 |---|---|---|
-| `default_limit` | `100` | The `LIMIT` added to a `SELECT` that has none. `0` adds none. |
+| `default_limit` | `100` | The `LIMIT` added to [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) that has none. `0` adds none. |
 | `query_timeout_seconds` | `30` | Stops a statement after this many seconds, from 1 to 86,400. For no limit, use `--timeout 0`. |
 | `metadata_timeout_seconds` | `10` | Time limit for each schema lookup made by completion, from 1 to 86,400. `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds. Read when a connection opens. |
 | `read_only_default` | `false` | Starts every run as if you wrote `--read-only` |
-| `explain_mode_default` | `false` | Starts with `\e` on |
+| `explain_mode_default` | `false` | Starts with `\e` on, where the engine has query plans |
 | `test_named_query_before_saving` | `true` | Asks the database to plan a query before `\ns` saves it |
 | `max_recent_connections` | `10` | How many recent connections are kept |
 
@@ -81,8 +81,8 @@ A flag such as `--max-rows` or `--timeout` wins over the file for one run.
 | Key | Default | What it does |
 |---|---|---|
 | `secrets.backend` | `auto` | Where secrets are saved. `auto` is the system keychain on macOS and Windows and an encrypted file on Linux. [The other values](/dbcrust/user-guide/secret-storage/) |
-| `secrets.file_unlock_cache` | `true` | On Linux, remembers the unlocked file until you log out |
-| `vault_credential_process` | empty | Command that prints a Vault token or credentials. It runs only for `vault://` connections. |
+| `secrets.file_unlock_cache` | `true` | On Linux, remembers the unlocked file until you log out, where the kernel has a keyring |
+| `vault_credential_process` | empty | Command that prints a Vault token. It runs when you open a `vault://` connection or type `\vcr ROLE`, if `VAULT_TOKEN` is not set. |
 | `vault_credential_cache_enabled` | `true` | Keeps Vault credentials for the next connection |
 | `vault_cache_renewal_threshold` | `0.25` | Fetches new credentials when less than this part of their life is left. From 0 to 1. |
 | `vault_cache_min_ttl_seconds` | `300` | Does not keep credentials with less time left than this |
@@ -100,7 +100,7 @@ The menu of `dbcrust config` can add a pattern and test a host name against it. 
 
 ## AI assistant
 
-`\ai setup` fills these in. See [Ask for SQL](/dbcrust/user-guide/ai-assistant/).
+`\ai setup` fills these in. See [AI assistant](/dbcrust/user-guide/ai-assistant/).
 
 | Key | Default | What it does |
 |---|---|---|
@@ -114,7 +114,7 @@ The menu of `dbcrust config` can add a pattern and test a host name against it. 
 | `ai.max_tokens` | `4096` | Longest answer |
 | `ai.temperature` | `0.0` | Randomness of the answer |
 | `ai.streaming` | `true` | Shows the answer as it arrives |
-| `ai.max_schema_tables` | `50` | Most tables described to the model |
+| `ai.max_schema_tables` | `50` | Most tables described to the model for a `??` question |
 | `ai.history_length` | `5` | Earlier questions sent again. `0` sends none. |
 | `ai.agentic_max_iterations` | `8` | Most steps of a `???` question |
 | `ai.agentic_max_rows_per_tool` | `50` | Most rows of one `???` step sent to the model |

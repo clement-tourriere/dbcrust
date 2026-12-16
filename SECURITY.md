@@ -55,7 +55,7 @@ These are documented behavior, not vulnerabilities. A report that only restates 
 - **Server-side read-only is not available on every engine.** PostgreSQL and SQLite connections are also hardened on the server side. SQL Server has no session read-only mode. Redshift read-only is a read-only transaction. InfluxDB 1.x does not enforce it at all. This is why the broker enrolls only PostgreSQL, MySQL/MariaDB, SQLite and ClickHouse and, in a build with DuckDB, local DuckDB files read-only.
 - **The broker protects only the passwords it holds.** An agent that runs as you can still use the connections you saved for yourself, and can read anything your account can read. Root can read everything.
 - **`dbcrust broker serve` in same-user mode is for development.** The broker and the agent then run as the same user, so nothing separates them. Use `install-service`.
-- **The secret store protects files at rest.** It does not protect you from a program that runs as you while the store is unlocked.
+- **The secret store protects files at rest.** It does not protect you from a program that runs as you while the store is unlocked. Secrets are erased from memory where possible, not everywhere.
 - **Query results reach your model provider** when an agent or the built-in AI assistant reads them. The built-in assistant also sends schema information to the provider you configured.
 - **The audit log records a hash of each statement**, not its text and not its results.
 - **Commands you configure run as you.** `password_command`, `vault_credential_process`, `$EDITOR` and the pager are run on purpose.
@@ -63,7 +63,7 @@ These are documented behavior, not vulnerabilities. A report that only restates 
 - **Legacy files.** `~/.dbcrust` and old session files may hold passwords saved by 0.x versions. `dbcrust secrets audit` finds them and `dbcrust secrets migrate` moves them.
 - **Accepted dependency advisories** are listed, with the reason, in [`.cargo/audit.toml`](.cargo/audit.toml).
 
-The full threat model is in [Agent connections](https://clement-tourriere.github.io/dbcrust/user-guide/agent-connections/), [Secret storage](https://clement-tourriere.github.io/dbcrust/user-guide/secret-storage/) and [Query from a coding agent](https://clement-tourriere.github.io/dbcrust/ai-agents/quickstart/#read-only-limits).
+The full threat model is in [Agent connections](https://clement-tourriere.github.io/dbcrust/user-guide/agent-connections/), [Secret storage](https://clement-tourriere.github.io/dbcrust/user-guide/secret-storage/) and [Query from an AI agent](https://clement-tourriere.github.io/dbcrust/ai-agents/quickstart/#read-only-limits).
 
 ## Out of scope
 

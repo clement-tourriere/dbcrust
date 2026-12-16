@@ -3,7 +3,7 @@ title: Find slow Django code
 description: Capture the queries of a block of Django code and find N+1 queries, missing indexes and repeated work.
 ---
 
-The analyzer records the queries your code makes, and points at those that cost too much.
+The analyzer records the queries your code makes, and points at those that cost too much. Install it with `uv add dbcrust` or `pip install dbcrust`.
 
 ```python
 from dbcrust.django import analyzer
@@ -16,7 +16,7 @@ results = analysis.get_results()
 print(results.summary)
 ```
 
-The summary starts like this:
+The summary looks like this, shortened here:
 
 ```text
 Django Query Analysis Summary
@@ -37,7 +37,7 @@ To watch every request of your site, use [the middleware](/dbcrust/django/middle
 
 ## Choose the fix yourself
 
-The analyzer finds the repeated query reliably. It is less sure of the remedy: it can print a placeholder such as `prefetch_related('related_field')`, or the line of Django that sent the query instead of yours.
+The analyzer finds the repeated query reliably, and shows the line of your code that sent it. It is less sure of the remedy: when it cannot tell which field the loop reads, it describes both cases and leaves the name to you.
 
 | The loop reads | Use |
 |---|---|

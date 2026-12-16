@@ -30,7 +30,7 @@ dbc file://                       # choose a file of the current directory
 | CSV | `.csv`; `.tsv` and `.tab` are read as tab-separated |
 | JSON | `.json`, `.jsonl`, `.ndjson`: one document, an array of records, or one record per line |
 
-The same files ending in `.gz` work too. DBCrust unpacks them into temporary files when it connects, so you need that much free disk space. They are removed at the end of the session. `.bz2`, `.xz` and `.zst` are not supported.
+The same files ending in `.gz` work too, Parquet included. DBCrust unpacks them into temporary files when it connects, so you need that much free disk space. They are removed at the end of the session. `.bz2`, `.xz` and `.zst` are not supported.
 
 | CSV option | Default | Meaning |
 |---|---|---|
@@ -64,7 +64,7 @@ The error names the first file that does not fit.
 
 ## Run queries
 
-The table has the name of the file: `users.csv` is `users`. With a pattern it has the name of the directory before the first wildcard: `./logs/app-*.csv` is `logs`.
+The table has the name of the file: `users.csv` is `users`. Dots, dashes and spaces become `_`, and a name that starts with a digit gets `_` in front: `my-file.csv` is `my_file`, `users.csv.gz` is `users_csv` and `2024.csv` is `_2024`. `\dt` shows the name. With a pattern it has the name of the directory before the first wildcard: `./logs/app-*.csv` is `logs`.
 
 ```sql
 SELECT date, count(*) AS errors FROM logs WHERE level = 'ERROR' GROUP BY date ORDER BY date;
@@ -131,7 +131,7 @@ These defaults keep a query on a large file from taking over your machine. Set o
 dbc 'parquet:///data/events.parquet?datafusion_max_result_rows=50000'
 ```
 
-A `SELECT` without `LIMIT` is also held to [`default_limit`](/dbcrust/reference/configuration-reference/), 100 rows. A result cut by one of these limits says so, and `truncated` is `true` in JSON.
+A plain `SELECT` without `LIMIT` is also held to [the automatic limit](/dbcrust/guides/scripts/#get-all-the-rows), 100 rows. A result cut by one of these limits says so, and `truncated` is `true` in JSON.
 
 ## Browse
 
@@ -144,6 +144,8 @@ A `SELECT` without `LIMIT` is also held to [`default_limit`](/dbcrust/reference/
 
 A nested value or a list prints as DataFusion text, not JSON: `{name: Ada, address: {city: Paris}}`, `[new, eu]`. Select the fields you need by path when a program reads the result.
 
+`COPY` prints one row: the number of rows it wrote.
+
 ## Read-only
 
 ```bash
@@ -154,10 +156,10 @@ DBCrust then refuses every statement that is not a read, with exit code 4. Witho
 
 ## Agents
 
-The broker does not accept files. An agent can query them directly with `--read-only`, because there is no password to protect: see [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept files. An agent can query them directly with `--read-only`, because there is no password to protect: see [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 
 - A `.json` file that is not one record per line is read once and converted when you connect.
 - Parquet reads only the columns and row groups a query needs. CSV and JSON are read whole for every query, so convert a large CSV file to Parquet if you query it often.
-- `\l` and `\du` have nothing to show.
+- `\l` shows only `datafusion`, and `\du` is an error: a file has no databases and no users.

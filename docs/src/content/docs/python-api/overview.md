@@ -94,8 +94,8 @@ dbcrust.run_cli("sqlite:///shop.db")     # opens the prompt
 
 These work, but [1.x does not promise](/dbcrust/reference/stability/#not-covered) to keep them:
 
-- `connect(host=…, port=…, user=…, password=…, database=…)`. Port 3306 means MySQL and any other port PostgreSQL. A `database` that ends in `.db` means SQLite. Prefer a URL.
+- `connect(host=…, port=…, user=…, password=…, database=…)`. `host` is required. Port 3306 means MySQL and any other port PostgreSQL. Prefer a URL, above all for a file: `connect("sqlite:///shop.db")`.
 - `connection.execute_immediate(sql)`, which runs one statement without a cursor.
 - `version_major`, `version_minor`, `supports_transactions` and `supports_roles` on `get_server_info()`.
 
-With Django, see [Connect with your Django settings](/dbcrust/python-api/django-integration/).
+With Django: [find N+1 queries](/dbcrust/django-analyzer/), [watch every request](/dbcrust/django/middleware/) or [connect with your Django settings](/dbcrust/python-api/django-integration/).

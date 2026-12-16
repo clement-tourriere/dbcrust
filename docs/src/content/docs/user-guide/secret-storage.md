@@ -21,7 +21,7 @@ Leave the password out of the URL. DBCrust first connects without one. If the se
 
 A password you type is saved once it works, without another question. Remove it with `\deletepass`.
 
-A saved password belongs to one target: engine, host, port, database, user and TLS mode. If you point a session at another server, DBCrust refuses to send the password there and asks you again.
+A saved password belongs to one target: engine, host, port, database and user, and the TLS mode when both the saved entry and the connection name one. If you point a session at another server, DBCrust refuses to send the password there and asks you again.
 
 | Command in the prompt | Effect |
 |---|---|
@@ -48,6 +48,8 @@ In the file, every secret is encrypted with AES-256-GCM. The key comes from your
 
 DBCrust asks for the passphrase the first time it saves a secret. Afterwards it asks once for each login session, and keeps the key in the kernel's session keyring until you log out.
 
+Some containers and services have no kernel keyring. Nothing can be remembered there: `dbcrust secrets unlock` says so, and DBCrust asks each time. For a script, use `.pgpass`, `.my.cnf` or [a password command](/dbcrust/guides/sessions/#get-the-password-from-a-command).
+
 Scripts, `--no-input` and the desktop app never ask. They fail with `secret storage is locked`. Run this in a terminal first:
 
 ```bash
@@ -60,12 +62,11 @@ dbcrust secrets unlock
 The passphrase cannot be recovered. If you forget it, delete `secrets.enc` and `secrets_index.toml` in `~/.config/dbcrust/` and type your passwords again.
 :::
 
-## See what is stored
+## Inspect or delete secrets
 
 ```bash
 dbcrust secrets status          # the place, its state and the number of secrets
 dbcrust secrets audit           # passwords left in files, without showing them
-dbcrust secrets delete <ID>     # delete one secret
 ```
 
 `audit` reads these places and changes nothing:
@@ -78,6 +79,12 @@ dbcrust secrets delete <ID>     # delete one secret
 | `.pgpass`, `.my.cnf`, `~/.vault-token` | That they exist, and who can read them |
 
 It exits with 1 if a finding is of high severity, so you can use it in a check. `-o json` prints the same report for a program.
+
+To delete one secret, take its ID from `status`. It asks first:
+
+```bash
+dbcrust secrets delete ai:openai
+```
 
 ## Move old passwords into the store
 

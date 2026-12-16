@@ -1,6 +1,6 @@
 ---
-title: Query from a coding agent
-description: The commands a coding agent should run with DBCrust, the instructions to give it, and what read-only can and cannot stop.
+title: Query from an AI agent
+description: The commands an AI agent should run with DBCrust, the instructions to give it, and what read-only can and cannot stop.
 ---
 
 An agent can reach a database in two ways.
@@ -12,7 +12,7 @@ An agent can reach a database in two ways.
 | Limits | Set by the database owner | Set by the flags of each command |
 | For | Real data | Local files, test databases |
 
-To create an alias, see [Give an agent a database alias](/dbcrust/user-guide/agent-connections/).
+To create an alias, see [Give an AI agent a database alias](/dbcrust/user-guide/agent-connections/).
 
 In both cases the results enter the agent's conversation and go to its model provider. DBCrust itself sends nothing to an AI provider here.
 
@@ -88,7 +88,7 @@ dbcrust session://dev --read-only --no-input --timeout 30 --max-rows 500 -o json
 | `--read-only` | Refuses statements that write. See [its limits](#read-only-limits). |
 | `--no-input` | Fails instead of waiting for a password |
 | `--timeout 30` | Stops a slow statement |
-| `--max-rows 500` | Adds a limit to a `SELECT` that has none |
+| `--max-rows 500` | Prints at most 500 rows of each result |
 | `-o json` | Gives a result a program can read |
 
 `\ddl` prints every table as `CREATE TABLE` text: useful on a small database, long on a large one. A file works the same way: `dbcrust ./orders.csv -o json -c "SELECT …"`.
@@ -101,8 +101,8 @@ To make every connection read-only unless a command says otherwise, run `dbcrust
 
 | Who refuses a write | Engines |
 |---|---|
-| The server or the engine too | PostgreSQL, MySQL and MariaDB (a read-only session), ClickHouse (`readonly=1` on each request), SQLite and DuckDB (the file is opened read-only), libSQL (the server classifies each statement) |
-| Only DBCrust, which reads the text of the statement | MongoDB, Redis, SQL Server, InfluxDB, Redshift, Parquet, CSV and JSON files |
+| The server or the engine too | PostgreSQL, MySQL and MariaDB (a read-only session), ClickHouse (`readonly=1` on each request), SQLite and DuckDB (the file is opened read-only) |
+| Only DBCrust, which reads the text of the statement | MongoDB, Redis, SQL Server, InfluxDB, Redshift, Parquet, CSV and JSON files, and libSQL, where DBCrust also asks the server what the statement is |
 | Nobody needs to: DBCrust has no way to write | Elasticsearch, White Dragon, S3, DynamoDB, CloudWatch Logs |
 
 Even in the first row it is not a wall: a function can act outside the transaction, and the mode is one the session asked for itself. Each [engine page](/dbcrust/engines/) has the exact list of what is accepted.
@@ -124,7 +124,7 @@ With `-o json`, the error is one line on standard error, `{"error":{"code":"…"
 | 1 | The statement failed | Read the message and correct the SQL |
 | 2 | The command line is wrong | Correct the flags |
 | 3 | No connection, or the broker is locked or stopped | Tell the user. Do not retry in a loop. |
-| 4 | Refused as a write | Stop and tell the user. Do not write it another way. |
+| 4 | Refused: a write, DDL such as `CREATE`, or several statements in one call to `dbcrust-agent` | Send one statement at a time. For the rest, stop and tell the user. Do not write it another way. |
 | 5 | Refused by the alias, or no such alias (`dbcrust-agent`) | Look at `list`, then tell the user |
 | 124 | Too slow | Add a filter, or ask for less |
 

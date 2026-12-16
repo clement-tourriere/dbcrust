@@ -35,7 +35,7 @@ If you do not want a token in your environment or in a file, name a command in `
 vault_credential_process = "~/.local/bin/vault-credentials"
 ```
 
-It runs only when you open a `vault://` connection or a session that leads to one. It must print one of these, and nothing else. Messages for you go to standard error.
+It runs when you open a `vault://` connection or a session that leads to one, and when you type `\vcr ROLE`. It does not run when `VAULT_TOKEN` is set. It must print one of these, and nothing else. Messages for you go to standard error.
 
 ```text
 hvs.example
@@ -91,10 +91,11 @@ vault write database/roles/shop-ro \
 
 vault policy write shop-ro - <<'POLICY'
 path "database/creds/shop-ro" { capabilities = ["read"] }
+path "database/config/shop"   { capabilities = ["read"] }
 POLICY
 ```
 
-To choose the role and the database from a list, the policy also needs `list` on `database/config` and `read` on `database/config/*`. Otherwise, write the full URL.
+DBCrust reads `database/config/shop` to learn the address of the server. To choose the role and the database from a list, the policy also needs `list` on `database/config` and `read` on `database/config/*`.
 
 ## When it fails
 
@@ -102,4 +103,4 @@ To choose the role and the database from a list, the policy also needs `list` on
 |---|---|
 | `The VAULT_ADDR environment variable is not set` | Set it, or print it from your credential command |
 | `Vault token not found` | Run `vault login` or set `VAULT_TOKEN` |
-| Permission denied | `vault read database/creds/shop-ro` must work with the same token |
+| Permission denied | `vault read database/creds/shop-ro` and `vault read database/config/shop` must work with the same token |

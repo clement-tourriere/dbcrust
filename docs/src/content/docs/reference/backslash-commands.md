@@ -39,7 +39,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 | `\cs` | Choose columns for every result, or stop |
 | `\csthreshold N` | Offer to choose columns above N columns. Saved. |
 | `\clrcs` | Forget the columns you chose |
-| `\resetview` | Turn off `\x`, `\e` and the chosen columns |
+| `\resetview` | Turn off `\x`, `\e` and the chosen columns. Saved. |
 | `\pager` | Turn the pager on or off |
 | `\cd [MODE]` | Show or set how arrays and JSON are displayed: `full`, `truncated`, `summary` or `viz` |
 | `\cdj` | Turn indented JSON on or off |
@@ -53,7 +53,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 
 | Command | What it does |
 |---|---|
-| `\e` | Show the plan of each `SELECT` instead of its rows, or stop. Other statements still run. |
+| `\e` | Show the plan of each `SELECT` instead of its rows, or stop. While it is on, a statement that cannot be explained is refused. |
 | `\ev` | Open plans in a full-screen viewer, or stop. PostgreSQL, in a terminal. |
 | `\er QUERY` | Print the raw plan of one query |
 | `\ef QUERY` | Print its formatted plan |
@@ -66,7 +66,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 |---|---|
 | `\ed` | Write a query in your editor |
 | `\i FILE` | Load a file. Press Enter on an empty line to run it. |
-| `\w FILE` | Write the script you last edited or loaded to a file |
+| `\w FILE` | Write the script you edited or loaded to a file. Do it before you run the script: running clears it. |
 | `\n` | List saved queries |
 | `\n NAME [ARGUMENTS]` | Run a saved query |
 | `\ns [SCOPE] NAME SQL` | Save a query |
@@ -98,7 +98,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 | `\pgpass`, `\myconf` | Show which `.pgpass` or `.my.cnf` file is used |
 | `\vc` | Show the cached Vault credentials |
 | `\vce` | Show those that expired |
-| `\vcr [ROLE]` | Fetch new Vault credentials |
+| `\vcr ROLE` | Fetch new Vault credentials for a cached role. Without a role, read the cache file again. |
 | `\vcc` | Delete all cached Vault credentials |
 
 See [Passwords and secret storage](/dbcrust/user-guide/secret-storage/) and [Vault](/dbcrust/advanced/vault-integration/).
@@ -117,9 +117,9 @@ See [Passwords and secret storage](/dbcrust/user-guide/secret-storage/) and [Vau
 | `\ddmi COLLECTION INDEX` | Drop an index by name |
 | `\mstats` | Show database statistics |
 
-`--read-only` refuses `\cmi` and `\ddmi`. Examples are in [MongoDB](/dbcrust/user-guide/mongodb/).
+`--read-only` refuses `\cmi` and `\ddmi` with exit code 4. Examples are in [MongoDB](/dbcrust/user-guide/mongodb/).
 
-## Ask for SQL
+## AI assistant
 
 | Command | What it does |
 |---|---|
@@ -131,7 +131,7 @@ See [Passwords and secret storage](/dbcrust/user-guide/secret-storage/) and [Vau
 | `\ai on`, `\ai off`, `\ai toggle` | Turn the assistant on or off |
 | `\ai clear` | Forget the conversation |
 
-A question itself starts with `??`. See [Ask for SQL](/dbcrust/user-guide/ai-assistant/).
+A question itself starts with `??`. See [AI assistant](/dbcrust/user-guide/ai-assistant/).
 
 ## Settings and help
 
@@ -148,7 +148,7 @@ A question itself starts with `??`. See [Ask for SQL](/dbcrust/user-guide/ai-ass
 | `\setmulti TEXT` | Set the text before a continued line, from the next start |
 | `\docker` | List running database containers |
 | `\ps` | Show the connection status |
-| `\h`, `\?`, `\help` | Show the help |
+| `\h` | Show the help |
 | `\q` | Quit |
 
 The keys are in the [configuration reference](/dbcrust/reference/configuration-reference/).

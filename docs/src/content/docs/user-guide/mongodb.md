@@ -95,7 +95,7 @@ db.orders.find({"_id": {"$oid": "507f1f77bcf86cd799439011"}})
 
 `\find <collection> [filter] [projection] [limit]` and `\aggregate <collection> <pipeline>` run the same queries as backslash commands.
 
-Without a limit, `SELECT` and `find` return at most 100 documents. `aggregate` has no default limit: add a `$limit` stage.
+Without a limit of your own, you get at most 100 documents, from a pipeline too. A pipeline that writes is not limited. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
 
 ### Collections, databases and indexes
 
@@ -113,6 +113,8 @@ DROP DATABASE IF EXISTS shop;
 | `\cmi orders status` | Creates an ascending index on one field |
 | `\cmi orders created desc` | The same with a type: `desc`, `text` or `hash` |
 | `\ddmi orders status_1` | Drops an index by name |
+
+With `-o json`, `CREATE` and `DROP` print one row with a message.
 
 The collection must exist. `_id_` cannot be dropped. For compound, unique, partial or TTL indexes use `mongosh`.
 
@@ -150,13 +152,13 @@ When nothing matches and you named no fields, DBCrust cannot know the columns: `
 dbc mongodb://alice@db.example.com/shop --read-only
 ```
 
-DBCrust then refuses `CREATE`, `DROP`, `$out` and `$merge` (exit code 4) and `\cmi` and `\ddmi` (exit code 1). It checks the text only. MongoDB has no read-only session, so a user with the `read` role is the hard limit.
+DBCrust then refuses `CREATE`, `DROP`, `$out`, `$merge`, `\cmi` and `\ddmi`, with exit code 4. It checks the text only. MongoDB has no read-only session, so a user with the `read` role is the hard limit.
 
 Without `--read-only`, `$out` and `$merge` in a pipeline do write to a collection.
 
 ## Agents
 
-The broker does not accept MongoDB. An agent can use a session with `--read-only`, but then it runs as you and can reach the password. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept MongoDB. An agent can use a session with `--read-only`, but then it runs as you and can reach the password. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 

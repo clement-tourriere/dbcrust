@@ -28,7 +28,7 @@ dbc docker://my-redis
 - `alice` is an ACL user. Leave it out for the `default` user.
 - Leave the password out of the URL: DBCrust asks for it when the server wants one, and keeps it in its [secret store](/dbcrust/user-guide/secret-storage/).
 - `rediss://` always checks the certificate and the host name. This cannot be turned off.
-- A container is recognised by its image name. Its password is read from `REDIS_PASSWORD`.
+- A container is recognized by its image name. Its password is read from `REDIS_PASSWORD`.
 
 | URL option | Default | Meaning |
 |---|---|---|
@@ -98,7 +98,7 @@ DBCrust then accepts only the commands on this list. Everything else is refused 
 | Kind | Accepted |
 |---|---|
 | Keys and strings | `GET MGET STRLEN GETRANGE SUBSTR LCS EXISTS TYPE TTL PTTL EXPIRETIME PEXPIRETIME DUMP RANDOMKEY DBSIZE SCAN SORT_RO` |
-| Bitmaps, geo, HyperLogLog | `BITCOUNT BITPOS GETBIT BITFIELD_RO PFCOUNT GEOPOS GEODIST GEOHASH GEOSEARCH GEORADIUS_RO` |
+| Bitmaps, geo, HyperLogLog | `BITCOUNT BITPOS GETBIT BITFIELD_RO PFCOUNT GEOPOS GEODIST GEOHASH GEOSEARCH GEORADIUS_RO GEORADIUSBYMEMBER_RO` |
 | Hashes | `HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HRANDFIELD HSCAN` |
 | Lists | `LRANGE LLEN LINDEX LPOS` |
 | Sets | `SMEMBERS SCARD SISMEMBER SMISMEMBER SRANDMEMBER SINTER SUNION SDIFF SINTERCARD SSCAN` |
@@ -116,9 +116,9 @@ ACL SETUSER dbcrust-ro on >PASSWORD ~* resetchannels -@all +@read -@dangerous +i
 
 ## Agents
 
-The broker does not accept Redis (`unsupported_engine`). An agent can use a session with `--read-only`, but then it runs as you and can reach the password. See [Query from a coding agent](/dbcrust/ai-agents/quickstart/).
+The broker does not accept Redis (`unsupported_engine`). An agent can use a session with `--read-only`, but then it runs as you and can reach the password. See [Query from an AI agent](/dbcrust/ai-agents/quickstart/).
 
 ## Limits
 
 - These commands would change the shared connection and are never sent: `SUBSCRIBE` and the like, `MONITOR`, `SYNC`, `MULTI`, `EXEC`, `WATCH`, `SELECT` (use `\c 3`), `AUTH`, `HELLO`, and `CLIENT REPLY`, `TRACKING` and `CACHING`. Use `redis-cli` for them.
-- Not supported: Redis Cluster, Sentinel, client certificates, a private certificate authority, RESP3 and query plans.
+- Not supported: Redis Cluster, Sentinel, client certificates, a private certificate authority (CA), RESP3 and query plans.

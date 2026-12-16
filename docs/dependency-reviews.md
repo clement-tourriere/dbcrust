@@ -167,7 +167,7 @@ TLS is **rustls on ring only**. The SDK's defaults enable `aws-smithy-runtime/de
 | | |
 |---|---|
 | Cold dev build of the DuckDB crates (no debuginfo) | 4 min 12 s wall, 917 s of user CPU (about 15 CPU-minutes); the figures of the release probe were 2 min 40 s wall / 18 CPU-minutes. Mr Boxington cannot cache the engine's build script, so repeat builds in a shared target directory can redo it: use a dedicated `CARGO_TARGET_DIR` (the CI workflow does) |
-| Dev binary, `standard` → `standard,duckdb` | 58.0 MiB → 165.2 MiB unstripped (+107 MiB), 54.3 MiB → 131.1 MiB stripped (+77 MiB): the dev profile compiles the C++ unoptimised. The release probe measured **+19 MB** stripped (+22.5 MB with Parquet and JSON) |
+| Dev binary, `standard` → `standard,duckdb` | 58.0 MiB → 165.2 MiB unstripped (+107 MiB), 54.3 MiB → 131.1 MiB stripped (+77 MiB): the dev profile compiles the C++ unoptimized. The release probe measured **+19 MB** stripped (+22.5 MB with Parquet and JSON) |
 | Crates in the normal tree | `bundled` 490 → 496 (`duckdb`, `libduckdb-sys`, `dbcrust-driver-duckdb`, `cast`, `fallible-iterator`, `fallible-streaming-iterator`); `standard` 272 → 300, because `standard` carries no Arrow |
 | Lockfile | +19 registry packages: `duckdb`, `libduckdb-sys`, `cast` and the two `fallible-*`; a second `crossterm` (two versions: one for Windows), `rustix` and `linux-raw-sys` (through `comfy-table`, which `duckdb` enables with its terminal feature); and the build-script-only `ureq`, `ureq-proto`, `utf8-zero`, `tar`, `filetime`, `xattr`, `zip`, `nix`, `typed-path`, `zopfli` (used by the non-bundled download mode) |
 

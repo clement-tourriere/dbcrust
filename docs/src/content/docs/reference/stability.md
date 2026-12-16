@@ -67,28 +67,46 @@ These numbers and names keep their meaning. A new error code can be added for a 
 These rules hold for `json`, `jsonl`, `csv` and the Python API, on every engine:
 
 - **A value is a string or null.** A SQL NULL is JSON `null` (Python `None`), in `json` and `jsonl`. An empty string, the text `NULL` and the text `\N` are strings, never NULL. `csv` has no null: it prints the engine's own NULL text.
-- **Values are complete and undecorated.** What the table shows as `JSON (2 elements, depth 2): …`, `[a, b] (2)` or a cut-off vector arrives whole, with no header, count or cut. A ceiling (see below) can leave rows out, and then `truncated` says so.
-- **SQL over files prints lists and structs as Arrow text**, not JSON: `[1, 2]`, `{x: 1}`. Other engines print JSON text for them (see the next rule).
+- **Values are complete and undecorated**, except the [cells SQL Server cuts](#exceptions-by-engine). What the table shows as `JSON (2 elements, depth 2): …`, `[a, b] (2)` or a cut-off vector arrives whole, with no header, count or cut. A ceiling (see below) can leave rows out, and then `truncated` says so.
+- **SQL over files prints lists and structs as Arrow text**, not JSON: `[1, 2]`, `{x: 1}`.
 - **JSON and documents are JSON text**, compact: PostgreSQL `json`/`jsonb`, MySQL `JSON`, an Elasticsearch object, a MongoDB document or array (as MongoDB Extended JSON).
 - **Arrays on PostgreSQL and ClickHouse keep the server's own text form**, so the server can read them back: PostgreSQL `{a,"b,c"}` (several dimensions: `{{1,2},{3,4}}`), ClickHouse `['a','b,c']` (and a tuple `('a',1)`, a map `{'k':'v'}`). A pgvector value is `[1,2,3]`.
 - **MongoDB**: a date alone in a cell is RFC 3339 (`2024-05-06T07:08:09.123Z`, milliseconds only when not zero); an ObjectId alone in a cell is its plain hex; a binary is `{"$binary":{"base64":"…","subType":"00"}}`. A field a document does not have is `null`. Inside a document or array, values are relaxed MongoDB Extended JSON: a date is `{"$date":"2026-01-01T00:00:00Z"}`, numbers are plain.
 
 #### Results, limits and errors
 
-- **A `SELECT` with no row still prints its columns**: `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}`. `csv` prints the header line, `jsonl` nothing. A statement with no result set (DDL, `INSERT`, `UPDATE`, a `WITH … INSERT`, DDL on files) prints nothing in every format: use the exit code. `columns` is `[]` when the engine cannot know the columns: a MongoDB `find` or `SELECT *` that matches nothing.
-- **`truncated` is true** when rows were left out: the automatic limit (`default_limit` or `--max-rows`) was reached and the engine had at least one more row, or the engine's own ceiling stopped it. A `LIMIT` you wrote yourself is never truncation. A result with exactly `--max-rows` rows and nothing behind them is `false`. `--max-rows 0` removes the automatic limit: every row the engine returns is printed.
+- **A `SELECT` with no row still prints its columns**: `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}`. `csv` prints the header line, `jsonl` nothing. A statement with no result set (DDL, `INSERT`, `UPDATE`, a `WITH … INSERT`) prints nothing in every format: use the exit code. [Some engines differ](#exceptions-by-engine).
+- **`--max-rows N` bounds the rows printed** for each result, on every engine. Without it, only [a plain `SELECT`](/dbcrust/guides/scripts/#get-all-the-rows) receives the automatic `default_limit`. `--max-rows 0` removes the limit: every row the engine returns is printed.
+- **`truncated` is true** when rows were left out: one of these limits was reached and there was at least one more row, or the engine's own ceiling stopped the result. A `LIMIT` you wrote yourself is never truncation. A result with exactly `--max-rows` rows and nothing behind them is `false`.
 - **`row_count` is the number of rows printed**, in `json` and in the last `jsonl` line.
 - **Some engines have a ceiling of their own** that `--max-rows 0` does not lift: SQL Server and DuckDB stop at 100,000 rows, Redis and InfluxDB at 10,000, S3, DynamoDB and CloudWatch Logs at 1,000 (the `max_rows` option of the URL). Every result also stops at 32 MiB of output, and a result over files at 16 MiB (`datafusion_max_output_bytes`). A result cut there has `truncated` set. SQL over files reads at most 10,000 rows (`datafusion_max_result_rows`) unless `--max-rows` is `0` or larger than that.
 - **Errors** under `json` and `jsonl`: one line on standard error, `{"error":{"code":"…","message":"…"}}`, a connection error included. The `code` is stable. The `message` is for people and can change. The exception is a command line that does not parse: plain text, exit 2.
 - **Standard output holds results only** (`\ddl` is SQL text). Status sentences (`\x` toggles, `\h`, "No saved sessions") go to standard error under `-o json|jsonl`, and so do logs, in every mode.
-- **Backslash commands.** An empty database listing (`\dt`, `\l`) is an empty result. `\s`, `\n` and `\r` are text for people: under `json` and `jsonl` they go to standard error. `\ddl` prints SQL text. `\d table` is one JSON object (its columns, indexes and constraints, not the rows envelope) only under `json` and `jsonl`. Listings (`\dt`, `\l`, `\du` and the like) print the rows envelope, their cells are never `null`, and their columns differ between engines and can gain new ones.
+- **Backslash commands.** An empty database listing (`\dt`, `\l`) is an empty result. `\s`, `\n` and `\r` are text for people: under `json` and `jsonl` they go to standard error. `\ddl` prints SQL text. `\d table` is one JSON object (its columns, indexes and constraints, in a shape of its own) only under `json` and `jsonl`. Listings (`\dt`, `\l`, `\du` and the like) print the same `{"columns":…,"rows":…}` object as a query, their cells are never `null`, and their columns differ between engines and can gain new ones.
 
 ### One run, one session
 
 - All `-c` and `-f` of one run share one connection, in command-line order. `-c BEGIN -c "INSERT …" -c ROLLBACK` really rolls back on SQLite, MySQL, PostgreSQL, Redshift and SQL Server. On those engines session settings and temporary tables also stay for the whole run. ClickHouse and the other HTTP engines keep no session between statements: a temporary table or a `SET` is gone for the next one.
 - **A run stops at the first failing `-c` or `-f`**, with exactly one error object. Later sources do not run.
-- If the connection is lost while a transaction is open (the server dropped it, or a timeout or Ctrl-C cost the connection, or `SET autocommit=0` was used), the next statement is refused instead of running in autocommit, and `COMMIT` on a lost connection is an error, never a success.
+- On PostgreSQL, MySQL and SQLite, when an open transaction is lost (the server dropped the connection, or a timeout or Ctrl-C ended it), the next statement is refused instead of running in autocommit, and `COMMIT` is an error, never a success. `SET autocommit=0` counts as an open transaction. Redshift and SQL Server [have no such check](#exceptions-by-engine).
 - MySQL gives up connecting or reconnecting after 10 seconds (exit 3).
+
+### Exceptions by engine
+
+The rules above hold, except here:
+
+| Engine | What differs |
+|---|---|
+| [SQL Server](/dbcrust/user-guide/sqlserver/#values) | A statement with no result set prints one row, `Rows affected` or `Status`. A binary value is cut at 1,024 bytes and a text at 1,000,000 characters: the cell says so, `truncated` does not. `truncated` is also `true` when a batch had more results than the one shown. |
+| [SQL Server](/dbcrust/user-guide/sqlserver/#limits) and [Redshift](/dbcrust/user-guide/redshift/#limits) | A transaction lost with its connection is not noticed: the next statement runs on a new connection, in autocommit. |
+| [Redshift](/dbcrust/user-guide/redshift/#values) | A `SELECT` with no row prints nothing, not even its columns. |
+| [MongoDB](/dbcrust/user-guide/mongodb/#values) | `CREATE` and `DROP` print one row with a message. `columns` is `[]` when a `find` or a `SELECT *` matches nothing. |
+| [Files](/dbcrust/user-guide/file-formats/#values) | `COPY` prints one row with the number of rows written. Lists and structs are Arrow text. |
+| [InfluxDB](/dbcrust/user-guide/influxdb/#values) | `columns` is `[]` when InfluxDB sends no data, also after a statement that writes. Versions 2 and 3 do not tell an empty string from a null. |
+| [CloudWatch Logs](/dbcrust/user-guide/cloudwatch-logs/#values) | `truncated` is `true` as soon as a query returns `max_rows` rows, even if there were no more. |
+| [DynamoDB](/dbcrust/user-guide/dynamodb/#values) | `columns` is `[]` when nothing matches. |
+| [S3](/dbcrust/user-guide/s3/#values) | `buckets` can be cut at `max_rows` while `truncated` stays `false`. |
+| [DuckDB](/dbcrust/user-guide/duckdb/#values) | A command such as `CREATE` or `SET` prints one `Status` row. |
 
 ### Connection URLs
 

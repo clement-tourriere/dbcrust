@@ -2,6 +2,9 @@
 title: DBCrust
 description: A database client for the terminal and the desktop, with a broker that lets AI agents query your databases without the passwords.
 template: splash
+prev: false
+next: false
+editUrl: false
 hero:
   title: DBCrust
   tagline: A database client for the terminal and the desktop. Its broker lets AI agents query your databases without ever receiving the passwords.
@@ -30,7 +33,7 @@ Works with PostgreSQL, MySQL and MariaDB, SQLite, ClickHouse, MongoDB, Elasticse
 ## Install the command line
 
 <Tabs syncKey="os">
-  <TabItem label="macOS and Linux">
+  <TabItem label="macOS / Linux">
     ```sh
     curl -fsSL https://clement-tourriere.github.io/dbcrust/install.sh | sh
     ```
@@ -60,7 +63,7 @@ There are [other ways to install](/dbcrust/installation/).
 A target is a URL or a file path. `dbc` is short for `dbcrust`.
 
 ```sh
-dbc postgres://user@localhost/mydb     # asks for the password if it needs one
+dbc postgres://alice@localhost/shop    # asks for the password if it needs one
 dbc docker://                          # pick a running database container
 dbc ./events.parquet                   # query a file with SQL, nothing to import
 ```
@@ -102,7 +105,8 @@ The database role is the real limit: the agent can read all that the role can re
   <LinkCard title="Quick start" description="Install, run a query, connect to your data." href="/dbcrust/quick-start/" />
   <LinkCard title="Coming from psql, mysql or redis-cli" description="What is the same and what differs." href="/dbcrust/user-guide/coming-from-psql/" />
   <LinkCard title="Desktop app" description="Install it and open a connection." href="/dbcrust/user-guide/gui/" />
-  <LinkCard title="Give an agent a database alias" description="The broker, MCP and their limits." href="/dbcrust/user-guide/agent-connections/" />
-  <LinkCard title="Python and Django" description="Run queries from Python, find N+1 queries in Django." href="/dbcrust/python-api/overview/" />
+  <LinkCard title="Give an AI agent a database alias" description="The broker, MCP and their limits." href="/dbcrust/user-guide/agent-connections/" />
+  <LinkCard title="Python" description="Run queries from Python." href="/dbcrust/python-api/overview/" />
+  <LinkCard title="Django" description="Find N+1 queries and slow code." href="/dbcrust/django-analyzer/" />
   <LinkCard title="Upgrade from 0.x" description="What changed in 1.0." href="/dbcrust/reference/upgrading-to-1-0/" />
 </CardGrid>

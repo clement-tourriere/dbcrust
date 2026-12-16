@@ -24,7 +24,7 @@ id | total
 | `\n` | List the saved queries |
 | `\nd name` | Delete one |
 
-Tab completes the names. The [desktop app](/dbcrust/desktop/workspace/) has the same queries. So does the command line, when the call is alone in its `-c`: `dbc ./shop.db -c 'by_status paid'`. With `-f`, or next to other SQL, the name is sent to the database as it is.
+Tab completes the names. The [desktop app](/dbcrust/desktop/workspace/) has the same queries. So does the command line, when the call is alone in its `-c`: `dbc ./shop.db -c 'by_status paid'`. In `-c`, all that follows the name is read as its arguments. With `-f`, the name is sent to the database as it is.
 
 ## Parameters
 
@@ -65,7 +65,7 @@ The flag goes before the name or after the query. If the same name exists in sev
 
 ## When a save or a call fails
 
-**`Query test failed`.** DBCrust checks a new query against the database before it saves it. A parameter the check cannot understand, or a table that does not exist yet, makes it fail. Turn the check off with `\config set test_named_query_before_saving false`.
+**`Query test failed`.** DBCrust checks a new query against the database before it saves it. A parameter the check cannot understand, or a table that does not exist yet, makes it fail. A query with `$@` inside `IN (…)` cannot be checked: DBCrust saves it and says so. Turn the check off with `\config set test_named_query_before_saving false`.
 
 **The name runs as SQL.** A name that is the first word of a statement (`select`, `show`, `insert` and so on) is always SQL. Choose another name.
 

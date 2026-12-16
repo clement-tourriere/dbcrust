@@ -37,7 +37,7 @@ Your choice is remembered for results with the same columns, until you quit.
 | `\cs` | Always ask, whatever the number of columns; again to stop |
 | `\csthreshold 20` | Ask from a larger number of columns (kept in the configuration) |
 | `\clrcs` | Forget the choices |
-| `\resetview` | Put every display toggle back to its default |
+| `\resetview` | Turn off `\x`, `\e` and the chosen columns, for the next starts too |
 
 `column_selection_default_all` starts the list with every column selected.
 
@@ -73,17 +73,15 @@ id | parent | notused | detail
 | Type | What it does |
 |---|---|
 | `\er SELECT …` | The plan as the server writes it |
-| `\ef SELECT …` | The plan with comments and colors |
-| `\ex SELECT … plan.json` | Writes the plan to a file |
+| `\ef SELECT …` | The plan with remarks, in color in a terminal |
+| `\ex SELECT … plan.txt` | Writes the formatted plan to a text file |
 | `\ecopy` | Copies the last plan to the clipboard |
 | `\e` | Turns EXPLAIN mode on and off |
 | `\ev` | Opens plans in a full-screen viewer (PostgreSQL) |
 
 The plan is an estimate. These commands do not run the query, so they show no real times. The [desktop app](/dbcrust/desktop/workspace/) can run a PostgreSQL read and show its times.
 
-:::caution
-EXPLAIN mode covers only statements that start with `SELECT` or `WITH`. An `UPDATE`, a `DELETE` or any other statement still runs.
-:::
+In EXPLAIN mode you see the plan of each `SELECT` and `WITH` instead of its rows. An `UPDATE`, a `DELETE` or any other write is refused. Statements such as `SHOW` still run.
 
 | Engine | What you get |
 |---|---|
@@ -91,6 +89,6 @@ EXPLAIN mode covers only statements that start with `SELECT` or `WITH`. An `UPDA
 | MySQL, MariaDB | JSON plan |
 | SQLite | `EXPLAIN QUERY PLAN` |
 | ClickHouse | `EXPLAIN`; `\er` prints the rewritten query |
-| MongoDB | Not available |
+| MongoDB | Not available: `\e` is refused |
 
 Other engines are described in their own page, from [the engine list](/dbcrust/engines/).
