@@ -3673,8 +3673,13 @@ impl Config {
                 .filter(|r| r.starts_with("./") || r.starts_with("../"))
         };
         if let Some(relative) = relative {
-            let path = relative.split(['?', '#']).next().unwrap_or(relative);
-            return Ok(format!("sqlite:///{}", Self::normalize_sqlite_path(path)?));
+            // the query/fragment stay as they were: they are part of the target
+            let cut = relative.find(['?', '#']).unwrap_or(relative.len());
+            let (path, suffix) = relative.split_at(cut);
+            return Ok(format!(
+                "sqlite:///{}{suffix}",
+                Self::normalize_sqlite_path(path)?
+            ));
         }
         if rest.starts_with('/') && !rest.starts_with("//") && rest != "/:memory:" {
             // sqlite:///abs/x.db -> sqlite:////abs/x.db
@@ -6164,6 +6169,61 @@ mod tests {
         assert_eq!(recent[0].database_type, DatabaseType::PostgreSQL);
         assert!(recent[0].success);
         // No session_name field in the new separated architecture
+    }
+
+    /// Every URL the CLI records (parse → `to_url` → redact → recent list)
+    /// reopens the same target: same path, same options.
+    #[rstest]
+    #[case("sqlite:///tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
+    #[case("sqlite:////tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
+    #[case("sqlite:///tmp/dbc_recent/my%20shop.db", DatabaseType::SQLite)]
+    #[case("sqlite:///tmp/dbc_recent/a%23b%25c.db", DatabaseType::SQLite)]
+    #[case("csv:///tmp/dbc_recent/o.csv?header=true&delimiter=;", DatabaseType::CSV)]
+    #[case("csv:///tmp/dbc_recent/o.csv?delimiter=;&header=true", DatabaseType::CSV)]
+    #[case("csv:///tmp/dbc_recent/o.csv?delimiter=%7C", DatabaseType::CSV)]
+    #[case("csv:///tmp/dbc_recent/a%20b%23c%25d.csv?header=false", DatabaseType::CSV)]
+    #[case("parquet:///tmp/dbc_recent/*.parquet", DatabaseType::Parquet)]
+    fn test_recent_file_urls_reopen_the_same_target(
+        #[case] url: &str,
+        #[case] database_type: DatabaseType,
+    ) {
+        use dbcrust_core::database::ConnectionInfo;
+        let original = ConnectionInfo::parse_url(url).unwrap();
+        // both ways the CLI records: the resolved info, or the URL as typed
+        let resolved =
+            dbcrust_core::password_sanitizer::sanitize_connection_url(&original.to_url());
+        let as_typed = dbcrust_core::password_sanitizer::sanitize_connection_url(url);
+        for recorded in [resolved, as_typed] {
+            let mut config = get_test_config();
+            config
+                .add_recent_connection_auto_display(recorded.clone(), database_type.clone(), true)
+                .unwrap();
+            let stored = config.get_recent_connections()[0]
+                .reconstruct_connection_url()
+                .unwrap();
+            let reopened = ConnectionInfo::parse_url(&stored).unwrap();
+            let note = format!("{url} -> {recorded} -> {stored}");
+            assert_eq!(reopened.file_path, original.file_path, "{note}");
+            assert_eq!(reopened.database_type, original.database_type, "{note}");
+            assert_eq!(reopened.options, original.options, "{note}");
+        }
+    }
+
+    /// A relative SQLite path is stored as the absolute path it meant, with
+    /// its options.
+    #[rstest]
+    fn test_recent_relative_sqlite_keeps_its_options() {
+        let mut config = get_test_config();
+        config
+            .add_recent_connection_auto_display(
+                "sqlite://./recent_rel.db?mode=ro".to_string(),
+                DatabaseType::SQLite,
+                true,
+            )
+            .unwrap();
+        let stored = config.get_recent_connections()[0].connection_url.clone();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(stored, format!("sqlite:///{}/recent_rel.db?mode=ro", cwd.display()));
     }
 
     #[rstest]

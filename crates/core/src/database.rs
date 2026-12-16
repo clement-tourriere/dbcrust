@@ -1110,6 +1110,10 @@ const S3_QUERY_VALUE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHA
     .remove(b'~')
     .remove(b':')
     .remove(b'/');
+/// What ends or changes the path of a file URL (`#` starts a fragment, `?` a
+/// query, `%` an escape).
+const FILE_PATH_RESERVED: &percent_encoding::AsciiSet =
+    &percent_encoding::CONTROLS.add(b'%').add(b'#').add(b'?');
 /// Object-key prefixes in the path: `/` stays, the rest of the reserved set is encoded.
 const S3_PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
@@ -3231,11 +3235,28 @@ impl ConnectionInfo {
             return self.aws_regional_url("cloudwatch");
         }
         if self.database_type.is_file_based() {
-            if let Some(ref file_path) = self.file_path {
-                format!("{}://{}", self.database_type.url_scheme(), file_path)
-            } else {
-                format!("{}://", self.database_type.url_scheme())
+            // The URL must reopen the same file with the same options: the
+            // characters that end a path (`%` `#` `?`) are encoded, the options
+            // come back as a query (sorted, so the text is stable)
+            let mut url = match self.file_path {
+                Some(ref file_path) => format!(
+                    "{}://{}",
+                    self.database_type.url_scheme(),
+                    percent_encoding::utf8_percent_encode(file_path, FILE_PATH_RESERVED)
+                ),
+                None => format!("{}://", self.database_type.url_scheme()),
+            };
+            let mut options: Vec<_> = self.options.iter().collect();
+            options.sort();
+            for (index, (key, value)) in options.into_iter().enumerate() {
+                url.push(if index == 0 { '?' } else { '&' });
+                url.push_str(&format!(
+                    "{}={}",
+                    percent_encoding::utf8_percent_encode(key, S3_QUERY_VALUE),
+                    percent_encoding::utf8_percent_encode(value, S3_QUERY_VALUE),
+                ));
             }
+            url
         } else {
             let mut url = format!("{}://", self.database_type.url_scheme());
 
