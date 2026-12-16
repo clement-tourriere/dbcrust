@@ -68,7 +68,10 @@ pub(crate) fn detail_columns_sql(schema: &str, table: &str) -> String {
 
 pub(crate) fn index_list_sql(schema: &str, table: &str) -> String {
     format!(
-        "SELECT name, \"unique\", origin FROM pragma_index_list({}, {}) ORDER BY seq",
+        "SELECT name, \"unique\", origin, partial, \
+         (SELECT m.sql FROM {}.sqlite_schema m WHERE m.type = 'index' AND m.name = il.name) \
+         FROM pragma_index_list({}, {}) il ORDER BY seq",
+        quote_sql_ident(schema),
         lit(table),
         lit(schema)
     )
@@ -283,7 +286,7 @@ impl MetadataProvider for LibSqlMetadataProvider {
 
         // Round trip 2: the columns of every index
         let index_names: Vec<String> = index_rows.iter().map(|row| text(row, 0)).collect();
-        let index_columns: Vec<Vec<String>> = if index_names.is_empty() {
+        let index_columns: Vec<Vec<Option<String>>> = if index_names.is_empty() {
             Vec::new()
         } else {
             let statements: Vec<String> = index_names
@@ -297,7 +300,8 @@ impl MetadataProvider for LibSqlMetadataProvider {
                     answer
                         .unwrap_or_default()
                         .iter()
-                        .map(|row| text(row, 0))
+                        // NULL for an expression
+                        .map(|row| optional(row, 0))
                         .collect()
                 })
                 .collect()
@@ -310,7 +314,11 @@ impl MetadataProvider for LibSqlMetadataProvider {
             primary_key_indexed |= is_primary;
             indexes.push(IndexInfo {
                 name: text(row, 0),
-                definition: format!("({})", columns_in_index.join(", ")),
+                definition: dbcrust_core::ddl::sqlite_index_definition(
+                    columns_in_index,
+                    text(row, 3) == "1",
+                    optional(row, 4).as_deref(),
+                ),
                 index_type: "btree".to_string(),
                 is_primary,
                 is_unique: text(row, 1) == "1",

@@ -11,62 +11,104 @@ use crate::database::DatabaseType;
 /// Covers standard SQL clauses, constraints, boolean literals, and search
 /// keywords used across the supported engines.
 pub const RESERVED_WORDS: &[&str] = &[
+    "add",
     "all",
     "alter",
+    "analyze",
     "and",
+    "any",
+    "array",
     "as",
     "asc",
+    "authorization",
+    "autoincrement",
+    "begin",
     "between",
+    "both",
     "by",
     "case",
+    "cast",
     "check",
+    "collate",
     "column",
+    "commit",
     "constraint",
     "create",
     "cross",
+    "current_date",
+    "current_time",
+    "current_timestamp",
     "default",
+    "deferrable",
     "delete",
     "desc",
     "distinct",
+    "do",
     "drop",
     "else",
     "end",
+    "escape",
+    "except",
     "exists",
     "false",
+    "fetch",
+    "for",
     "foreign",
     "from",
     "full",
+    "grant",
     "group",
     "having",
+    "if",
     "in",
     "index",
+    "initially",
     "inner",
     "insert",
     "intersect",
     "into",
     "is",
+    "isnull",
     "join",
     "key",
+    "leading",
     "left",
     "like",
     "limit",
+    "localtime",
+    "localtimestamp",
     "match",
+    "natural",
     "not",
+    "nothing",
+    "notnull",
     "null",
     "offset",
     "on",
+    "only",
     "or",
     "order",
     "outer",
+    "placing",
     "primary",
     "query",
+    "raise",
     "references",
+    "returning",
     "right",
+    "rollback",
+    "row",
+    "rows",
     "select",
+    "session_user",
     "set",
+    "some",
     "table",
     "then",
     "to",
+    "trailing",
+    "transaction",
+    "trigger",
     "true",
     "union",
     "unique",
@@ -74,9 +116,11 @@ pub const RESERVED_WORDS: &[&str] = &[
     "user",
     "using",
     "values",
+    "variadic",
     "view",
     "when",
     "where",
+    "window",
     "with",
 ];
 
@@ -140,6 +184,35 @@ pub fn quote_delimiters(db_type: &DatabaseType) -> (char, char) {
     }
 }
 
+/// Whether `ch` is safe inside an *unquoted* name written into a statement.
+///
+/// Narrower than [`is_identifier_char`], which says what a word under the
+/// cursor may contain: in InfluxQL and the SQL engines `net.bytes` is two names
+/// and `prod-orders` a subtraction, so a name that holds one is quoted.
+fn is_bare_name_char(ch: char, db_type: &DatabaseType) -> bool {
+    let extra = match db_type {
+        DatabaseType::InfluxDB
+        | DatabaseType::Elasticsearch
+        | DatabaseType::WhiteDragon
+        | DatabaseType::DynamoDB => ch == '_',
+        _ => is_identifier_char(ch, db_type),
+    };
+    ch.is_ascii_alphanumeric() || (ch.is_ascii() && extra)
+}
+
+/// Whether the engine folds unquoted names to lower case, so that a name with
+/// an upper-case letter only resolves when quoted. DataFusion (files) does.
+fn folds_to_lower_case(db_type: &DatabaseType) -> bool {
+    matches!(
+        db_type,
+        DatabaseType::PostgreSQL
+            | DatabaseType::Redshift
+            | DatabaseType::Parquet
+            | DatabaseType::CSV
+            | DatabaseType::JSON
+    )
+}
+
 /// Whether `identifier` must be quoted for `db_type`.
 pub fn needs_quoting(identifier: &str, db_type: &DatabaseType) -> bool {
     let mut chars = identifier.chars();
@@ -149,16 +222,10 @@ pub fn needs_quoting(identifier: &str, db_type: &DatabaseType) -> bool {
     if !(first.is_ascii_alphabetic() || first == '_') {
         return true;
     }
-    if !identifier
-        .chars()
-        .all(|c| c.is_ascii() && is_identifier_char(c, db_type))
-    {
+    if !identifier.chars().all(|c| is_bare_name_char(c, db_type)) {
         return true;
     }
-    // PostgreSQL and Redshift fold unquoted identifiers to lower case.
-    if matches!(db_type, DatabaseType::PostgreSQL | DatabaseType::Redshift)
-        && identifier.bytes().any(|b| b.is_ascii_uppercase())
-    {
+    if folds_to_lower_case(db_type) && identifier.bytes().any(|b| b.is_ascii_uppercase()) {
         return true;
     }
     is_reserved_word(identifier)
@@ -239,6 +306,25 @@ mod tests {
         // Redshift allows `#` and `$` inside lowercase unquoted identifiers.
         assert!(!needs_quoting("temp#1", &DatabaseType::Redshift));
         assert!(!needs_quoting("col$1", &DatabaseType::Redshift));
+    }
+
+    /// A dot or a dash in a *name* never reaches the statement bare where the
+    /// engine would read a path or a subtraction.
+    #[rstest]
+    #[case(DatabaseType::InfluxDB, "net.bytes_recv", "\"net.bytes_recv\"")]
+    #[case(DatabaseType::WhiteDragon, "cpu.usage", "\"cpu.usage\"")]
+    #[case(DatabaseType::Elasticsearch, "logs.app", "\"logs.app\"")]
+    #[case(DatabaseType::DynamoDB, "prod-orders", "\"prod-orders\"")]
+    #[case(DatabaseType::DynamoDB, "prod.orders", "\"prod.orders\"")]
+    // Not SQL: keys and log groups are plain words of a command
+    #[case(DatabaseType::Redis, "user:1.a-b", "user:1.a-b")]
+    #[case(DatabaseType::S3, "a/b-c.csv", "a/b-c.csv")]
+    fn dotted_and_dashed_names(
+        #[case] engine: DatabaseType,
+        #[case] name: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(quote_identifier(&engine, name), expected);
     }
 
     #[test]
@@ -371,21 +457,21 @@ mod tests {
     #[case(
         DatabaseType::Parquet,
         "OrderItems",
-        "OrderItems",
+        "\"OrderItems\"",
         "\"order items\"",
         "\"a\"\"b\""
     )]
     #[case(
         DatabaseType::CSV,
         "OrderItems",
-        "OrderItems",
+        "\"OrderItems\"",
         "\"order items\"",
         "\"a\"\"b\""
     )]
     #[case(
         DatabaseType::JSON,
         "OrderItems",
-        "OrderItems",
+        "\"OrderItems\"",
         "\"order items\"",
         "\"a\"\"b\""
     )]

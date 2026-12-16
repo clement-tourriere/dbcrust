@@ -1763,8 +1763,12 @@ fn sqlite_draft(detail: &str) -> Draft {
             .unwrap_or(target)
             .to_string();
         let target_upper = target.to_uppercase();
-        let is_virtual =
-            target_upper.starts_with("SUBQUERY") || target_upper.starts_with("CONSTANT ROW");
+        let is_virtual = ["SUBQUERY", "(SUBQUERY", "CONSTANT ROW"]
+            .iter()
+            .any(|prefix| target_upper.starts_with(prefix));
+        // `SCAN docs VIRTUAL TABLE INDEX 0:M1`: the module (FTS5, R*Tree, …)
+        // answers the query with its own index
+        let is_virtual_table = target_upper.contains(" VIRTUAL TABLE INDEX ");
         if !is_virtual {
             draft.relation = Some(table.clone());
         } else {
@@ -1787,6 +1791,10 @@ fn sqlite_draft(detail: &str) -> Draft {
             if is_virtual {
                 draft.title = "Scan".to_string();
                 draft.kind = Some(NodeKind::Subquery);
+                draft.severity = Some(Severity::Neutral);
+            } else if is_virtual_table {
+                draft.title = "Virtual table scan".to_string();
+                draft.kind = Some(NodeKind::Scan);
                 draft.severity = Some(Severity::Neutral);
             } else if upper_using.contains("INDEX") {
                 draft.title = if upper_using.contains("COVERING") {
@@ -3157,5 +3165,19 @@ mod tests {
         assert!(advice.contains("If it is large"), "{advice}");
         assert!(advice.contains("may help"), "{advice}");
         assert!(!advice.starts_with("Add an index"), "{advice}");
+    }
+
+    #[test]
+    fn full_text_and_subquery_scans_are_not_full_table_scans() {
+        for detail in [
+            "SCAN docs VIRTUAL TABLE INDEX 0:M1",
+            "SCAN (subquery-1)",
+            "SCAN SUBQUERY 1",
+        ] {
+            let node = classify_sqlite_detail(detail);
+            assert_eq!(node.severity, Severity::Neutral, "{detail}");
+            assert!(node.warnings.is_empty(), "{detail}");
+        }
+        assert_eq!(classify_sqlite_detail("SCAN t").severity, Severity::Warning);
     }
 }

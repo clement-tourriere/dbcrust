@@ -145,6 +145,24 @@ fn unquote_identifier(text: &str) -> String {
     text.to_string()
 }
 
+/// The definition of a SQLite index: its column list, or the `CREATE INDEX`
+/// text as SQLite stored it when a column list would say something else (a
+/// partial index, or one on an expression, whose columns have no name).
+pub fn sqlite_index_definition(
+    columns: &[Option<String>],
+    partial: bool,
+    stored_sql: Option<&str>,
+) -> String {
+    let stored_sql = stored_sql.map(str::trim).filter(|sql| !sql.is_empty());
+    match stored_sql {
+        Some(sql) if partial || columns.iter().any(Option::is_none) => sql.to_string(),
+        _ => {
+            let names: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
+            format!("({})", names.join(", "))
+        }
+    }
+}
+
 /// Column names of an index, from its `definition` (a full `CREATE INDEX`
 /// statement on PostgreSQL, `(a, b)` elsewhere). Expressions stay verbatim.
 pub fn index_columns(index: &IndexInfo) -> Vec<String> {

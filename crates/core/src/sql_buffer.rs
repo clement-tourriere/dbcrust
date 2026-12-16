@@ -805,6 +805,25 @@ pub fn leading_statement_keyword(sql: &str) -> Option<&str> {
     leading_keyword_inner(sql, true)
 }
 
+/// [`leading_keyword`] for SQLite's own grammar, where block comments do not
+/// nest and `/*!` is a plain comment: `/* a/*.sql */ BEGIN` is `BEGIN` there,
+/// so an engine that tracks transactions must not answer "unknown".
+/// Only for text that SQLite itself will run.
+pub fn leading_keyword_sqlite(sql: &str) -> Option<&str> {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            break;
+        }
+    }
+    word_at_start(rest)
+}
+
 fn leading_keyword_inner(sql: &str, skip_open_parens: bool) -> Option<&str> {
     let mut rest = sql;
     loop {
@@ -823,6 +842,10 @@ fn leading_keyword_inner(sql: &str, skip_open_parens: bool) -> Option<&str> {
             break;
         }
     }
+    word_at_start(rest)
+}
+
+fn word_at_start(rest: &str) -> Option<&str> {
     let first = rest.as_bytes().first()?;
     if !first.is_ascii_alphabetic() {
         return None;

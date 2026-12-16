@@ -106,7 +106,7 @@ fn execute_result(results: Vec<StreamResult>) -> Result<StmtResult, DatabaseErro
 
 /// The first keyword of `sql`, upper-cased, after comments and whitespace.
 fn first_keyword(sql: &str) -> String {
-    dbcrust_core::sql_buffer::leading_keyword(sql)
+    dbcrust_core::sql_buffer::leading_keyword_sqlite(sql)
         .map(str::to_ascii_uppercase)
         .unwrap_or_default()
 }

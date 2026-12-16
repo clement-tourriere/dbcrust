@@ -516,18 +516,38 @@ impl MetadataProvider for SqliteMetadataProvider {
 
             let mut columns_in_index = Vec::new();
             for detail_row in detail_rows {
-                if let Ok(col_name) = detail_row.try_get::<String, _>("name") {
-                    columns_in_index.push(col_name);
-                }
+                // NULL for an expression
+                columns_in_index.push(
+                    detail_row
+                        .try_get::<Option<String>, _>("name")
+                        .unwrap_or(None),
+                );
             }
+            let partial = index_row.try_get::<bool, _>("partial").unwrap_or(false);
+            let stored_sql: Option<String> = if origin == "c" {
+                sqlx::query_scalar(&format!(
+                    "SELECT sql FROM {schema_q}.sqlite_master WHERE type = 'index' AND name = ?"
+                ))
+                .bind(&index_name)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?
+                .flatten()
+            } else {
+                None
+            };
 
             let index_info = IndexInfo {
                 name: index_name.clone(),
-                definition: format!("({})", columns_in_index.join(", ")),
+                definition: dbcrust_core::ddl::sqlite_index_definition(
+                    &columns_in_index,
+                    partial,
+                    stored_sql.as_deref(),
+                ),
                 index_type: "btree".to_string(), // SQLite primarily uses B-tree indexes
                 is_primary,
                 is_unique,
-                predicate: None, // Would need to parse CREATE INDEX statements to get predicates
+                predicate: None, // part of `definition` for a partial index
                 constraint_def: None,
             };
             indexes.push(index_info);
@@ -2102,6 +2122,54 @@ mod tests {
         let pk = items.indexes.iter().find(|i| i.is_primary).unwrap();
         assert_eq!(pk.definition, "(order_id, product_id)");
         assert_eq!(items.indexes.iter().filter(|i| i.is_primary).count(), 1);
+    }
+
+    /// The generated DDL recreates the table in SQLite, with a partial and an
+    /// expression index and with names that are SQLite keywords.
+    #[tokio::test]
+    async fn generated_ddl_runs_again_and_keeps_partial_and_expression_indexes() {
+        let connect = || async {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap()
+        };
+        let pool = connect().await;
+        let partial = "CREATE UNIQUE INDEX one_active ON t (email) WHERE active = 1";
+        let expression = "CREATE INDEX by_lower ON t (lower(email), active)";
+        for statement in [
+            r#"CREATE TABLE t (email TEXT, active INTEGER, "returning" TEXT, "escape" TEXT,
+               "transaction" TEXT, "notnull" TEXT, "isnull" TEXT, "commit" TEXT, "collate" TEXT,
+               "add" TEXT, "autoincrement" TEXT, "deferrable" TEXT, "nothing" TEXT, "if" TEXT)"#,
+            partial,
+            expression,
+            "CREATE INDEX plain ON t (active)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let details = SqliteMetadataProvider::new(pool)
+            .get_table_details("t", Some("main"))
+            .await
+            .unwrap();
+        let definition = |name: &str| {
+            let index = details.indexes.iter().find(|i| i.name == name).unwrap();
+            index.definition.clone()
+        };
+        assert_eq!(definition("one_active"), partial);
+        assert_eq!(definition("by_lower"), expression);
+        assert_eq!(definition("plain"), "(active)");
+
+        let ddl = dbcrust_core::ddl::format_table_ddl(&details, &DatabaseType::SQLite);
+        let copy = connect().await;
+        sqlx::raw_sql(&ddl).execute(&copy).await.expect(&ddl);
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name <> 'plain' ORDER BY name",
+        )
+        .fetch_all(&copy)
+        .await
+        .unwrap();
+        assert_eq!(stored, [expression, partial]);
     }
 
     #[tokio::test]
