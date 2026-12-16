@@ -976,21 +976,27 @@ impl SqliteClient {
         formatted_results.push(vec!["Query Plan Summary:".to_string()]);
         formatted_results.push(vec![format!("  Total Steps: {}", data_rows.len())]);
 
-        // Count different operation types
+        // Count different operation types via the shared classifier
         let mut scan_count = 0;
         let mut index_count = 0;
         let mut join_count = 0;
 
         for row in data_rows {
             if row.len() >= 4 {
-                let detail = &row[3].to_lowercase();
-                if detail.contains("scan") && !detail.contains("index") {
-                    scan_count += 1;
-                } else if detail.contains("index") {
-                    index_count += 1;
-                }
-                if detail.contains("join") || detail.contains("nested loop") {
-                    join_count += 1;
+                let node = dbcrust_core::explain_plan::classify_sqlite_detail(&row[3]);
+                match node.kind {
+                    dbcrust_core::explain_plan::NodeKind::Scan
+                        if node.severity >= dbcrust_core::explain_plan::Severity::Warning =>
+                    {
+                        scan_count += 1;
+                    }
+                    dbcrust_core::explain_plan::NodeKind::IndexScan => {
+                        index_count += 1;
+                    }
+                    dbcrust_core::explain_plan::NodeKind::Join => {
+                        join_count += 1;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1024,7 +1030,7 @@ impl SqliteClient {
         }
     }
 
-    /// Analyze operation detail and add explanatory information
+    /// Analyze operation detail via the shared SQLite plan classifier
     fn analyze_operation_detail(
         &self,
         detail: &str,
@@ -1032,76 +1038,13 @@ impl SqliteClient {
         indent: usize,
     ) {
         let indent_str = "  ".repeat(indent);
-        let detail_lower = detail.to_lowercase();
-
-        // Analyze different types of operations
-        if detail_lower.contains("scan table") {
-            if detail_lower.contains("using index") {
-                if let Some(index_start) = detail.find("using index") {
-                    let index_part = &detail[index_start..];
-                    results.push(vec![format!("{}→ Index-assisted table scan", indent_str)]);
-                    results.push(vec![format!("{}→ {}", indent_str, index_part)]);
-                }
-            } else {
-                results.push(vec![format!("{}→ Full table scan (no index)", indent_str)]);
-                results.push(vec![format!(
-                    "{}→ Performance note: Consider adding an index",
-                    indent_str
-                )]);
-            }
-        } else if detail_lower.contains("search table") {
-            if detail_lower.contains("using index") {
-                results.push(vec![format!("{}→ Index-based table search", indent_str)]);
-                results.push(vec![format!(
-                    "{}→ Efficient: Using index for lookup",
-                    indent_str
-                )]);
-            } else {
-                results.push(vec![format!("{}→ Sequential table search", indent_str)]);
-            }
-        } else if detail_lower.contains("using covering index") {
-            results.push(vec![format!("{}→ Covering index optimization", indent_str)]);
-            results.push(vec![format!(
-                "{}→ Excellent: All columns found in index",
-                indent_str
-            )]);
-        } else if detail_lower.contains("using index") {
-            results.push(vec![format!("{}→ Index utilization", indent_str)]);
-            results.push(vec![format!("{}→ Good: Query can use index", indent_str)]);
-        } else if detail_lower.contains("using temporary b-tree") {
-            results.push(vec![format!(
-                "{}→ Temporary B-tree for sorting",
-                indent_str
-            )]);
-            results.push(vec![format!(
-                "{}→ Note: Creating temp structure for ORDER BY",
-                indent_str
-            )]);
-        } else if detail_lower.contains("using integer primary key") {
-            results.push(vec![format!(
-                "{}→ Using rowid/integer primary key",
-                indent_str
-            )]);
-            results.push(vec![format!(
-                "{}→ Excellent: Most efficient access method",
-                indent_str
-            )]);
-        } else if detail_lower.contains("compound subqueries") {
-            results.push(vec![format!("{}→ Complex subquery processing", indent_str)]);
-        } else if detail_lower.contains("co-routine") {
-            results.push(vec![format!("{}→ Coroutine-based execution", indent_str)]);
-            results.push(vec![format!(
-                "{}→ Note: Processing subquery as coroutine",
-                indent_str
-            )]);
+        let node = dbcrust_core::explain_plan::classify_sqlite_detail(detail);
+        results.push(vec![format!("{}→ {}", indent_str, node.label())]);
+        for warning in &node.warnings {
+            results.push(vec![format!("{}⚠ {}", indent_str, warning)]);
         }
-
-        // Check for potential performance issues
-        if detail_lower.contains("scan") && !detail_lower.contains("index") {
-            results.push(vec![format!(
-                "{}⚠ Performance Warning: Full table scan",
-                indent_str
-            )]);
+        for rec in &node.recommendations {
+            results.push(vec![format!("{}→ {}", indent_str, rec)]);
         }
     }
 
@@ -2935,5 +2878,120 @@ mod tests {
         assert!(empty.rows.is_empty());
 
         std::fs::remove_file(&db_path).ok();
+    }
+
+    /// Real SQLite 3.36+ `EXPLAIN QUERY PLAN` omits `TABLE` (`SCAN users`) and
+    /// emits `USE TEMP B-TREE FOR ORDER BY` (not `USING TEMPORARY B-TREE`).
+    /// Both the CLI performance analyzer (`PerformanceAnalyzer::analyze_sqlite_plan`
+    /// and `SqliteClient::explain_query`) and the shared `PlanModel` (used by
+    /// the desktop app) must classify those real plans consistently.
+    #[tokio::test]
+    async fn test_real_sqlite_explain_query_plan_classification() {
+        use dbcrust_core::explain_plan::{NodeKind, PlanModel, Severity};
+        use dbcrust_core::performance_analyzer::PerformanceLevel;
+
+        let client = SqliteClient::new(ConnectionInfo::parse_url("sqlite://:memory:").unwrap())
+            .await
+            .unwrap();
+        client
+            .execute_query("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)")
+            .await
+            .unwrap();
+        client
+            .execute_query(
+                "CREATE TABLE indexed_users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+            )
+            .await
+            .unwrap();
+        client
+            .execute_query("CREATE INDEX idx_indexed_users_email ON indexed_users(email)")
+            .await
+            .unwrap();
+
+        // 1. Unindexed scan + ORDER BY -> real SQLite emits `SCAN users` and
+        //    `USE TEMP B-TREE FOR ORDER BY`
+        let scan_sql = "SELECT name FROM users WHERE email = 'a@example.com' ORDER BY name";
+        let raw_scan = client.explain_query_raw(scan_sql).await.unwrap();
+        let details: Vec<&str> = raw_scan
+            .iter()
+            .skip(1)
+            .filter_map(|r| r.get(3).map(String::as_str))
+            .collect();
+        assert!(
+            details.iter().any(|d| d.starts_with("SCAN users")),
+            "expected modern SQLite 'SCAN users' wording, got: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("USE TEMP B-TREE FOR ORDER BY")),
+            "expected modern SQLite 'USE TEMP B-TREE FOR ORDER BY', got: {details:?}"
+        );
+
+        let cli_metrics = PerformanceAnalyzer::analyze_sqlite_plan(&raw_scan);
+        assert!(
+            cli_metrics
+                .iter()
+                .any(|m| m.operation_type == "Full table scan"
+                    && m.table_name.as_deref() == Some("users")
+                    && m.performance_level == PerformanceLevel::Critical
+                    && !m.warnings.is_empty()),
+            "CLI analyzer missed modern SQLite full scan: {cli_metrics:?}"
+        );
+        assert!(
+            cli_metrics
+                .iter()
+                .any(|m| m.operation_type == "Temporary B-tree"
+                    && m.performance_level == PerformanceLevel::Warning
+                    && !m.warnings.is_empty()),
+            "CLI analyzer missed modern SQLite temp B-tree: {cli_metrics:?}"
+        );
+
+        let model = PlanModel::from_rows(&DatabaseType::SQLite, &raw_scan);
+        let tree = model.tree().expect("sqlite plan tree");
+        assert_eq!(model.summary.full_scans, 1);
+        assert_eq!(model.summary.warning_count, 2);
+        assert!(tree.nodes.iter().any(|n| n.kind == NodeKind::Scan
+            && n.relation.as_deref() == Some("users")
+            && n.severity == Severity::Warning));
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::Sort && n.severity == Severity::Warning)
+        );
+
+        let formatted = client.explain_query(scan_sql).await.unwrap();
+        let formatted_text: String = formatted
+            .iter()
+            .map(|r| r.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            formatted_text.contains("Full table scan"),
+            "{formatted_text}"
+        );
+        assert!(
+            formatted_text.contains("Table Scans: 1"),
+            "{formatted_text}"
+        );
+
+        // 2. Indexed covering lookup -> Excellent / Good, 0 warnings, 0 full scans
+        let idx_sql = "SELECT email FROM indexed_users WHERE email = 'a@example.com'";
+        let raw_idx = client.explain_query_raw(idx_sql).await.unwrap();
+        let cli_idx = PerformanceAnalyzer::analyze_sqlite_plan(&raw_idx);
+        assert_eq!(cli_idx.len(), 1, "{cli_idx:?}");
+        assert_eq!(cli_idx[0].performance_level, PerformanceLevel::Excellent);
+        assert_eq!(
+            cli_idx[0].index_name.as_deref(),
+            Some("idx_indexed_users_email")
+        );
+        assert!(cli_idx[0].warnings.is_empty());
+
+        let idx_model = PlanModel::from_rows(&DatabaseType::SQLite, &raw_idx);
+        assert_eq!(idx_model.summary.full_scans, 0);
+        assert_eq!(idx_model.summary.warning_count, 0);
+        let idx_node = &idx_model.tree().expect("tree").nodes[0];
+        assert_eq!(idx_node.kind, NodeKind::IndexScan);
+        assert_eq!(idx_node.severity, Severity::Good);
     }
 }

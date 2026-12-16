@@ -14,7 +14,7 @@ pub mod database; // `DatabaseClient`/`MetadataProvider` traits, `ConnectionInfo
 pub mod ddl; // `TableCatalog`, `collect_table_names`, `format_table_ddl` (`\ddl` + AI schema context)
 pub mod docker_target; // `docker://` target parsing/rendering (pure, no daemon access)
 pub mod dynamodb_command; // DynamoDB input language: PartiQL SELECT + typed read-only commands (shared by the DynamoDB driver, the guard and completion)
-pub mod explain_plan; // PostgreSQL EXPLAIN plan tree + parser (UI-independent)
+pub mod explain_plan; // Multi-engine EXPLAIN plan models, parsers & grading (UI-independent)
 pub mod format; // Query-result and metadata rendering
 pub mod geojson_display; // GeoJSON display implementation
 pub mod ident; // Engine-aware SQL identifier quoting, reserved words and default schemas

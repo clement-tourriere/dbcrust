@@ -23,7 +23,7 @@ pub struct PlanState {
 
 impl PlanState {
     pub fn for_raw(raw: &ExplainRaw) -> PlanState {
-        let model = PlanModel::from_raw(raw);
+        let model = explain::from_raw(raw);
         let selected = model.tree().and_then(|t| t.hottest());
         PlanState {
             model: Some(Arc::new(model)),
