@@ -22,8 +22,6 @@ fi
 
 if [ -n "${DBCRUST_DOWNLOAD_URL:-}" ]; then
     ARTIFACT_DOWNLOAD_URL="$DBCRUST_DOWNLOAD_URL"
-elif [ -n "${ARTIFACT_DOWNLOAD_URL:-}" ]; then
-    :
 elif [ "$APP_VERSION" = "latest" ]; then
     ARTIFACT_DOWNLOAD_URL="${INSTALLER_BASE_URL}/${GITHUB_REPO}/releases/latest/download"
 else

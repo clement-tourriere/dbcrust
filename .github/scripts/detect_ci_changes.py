@@ -51,17 +51,6 @@ AWS_CRATE_PREFIXES = (
     "crates/driver-cloudwatch/",
 )
 
-# What the AWS drivers use of the core crate: they are not default members, so
-# no other job would notice a break.
-AWS_CORE_PATHS = frozenset(
-    {
-        "crates/core/src/cloudwatch_command.rs",
-        "crates/core/src/database.rs",
-        "crates/core/src/dynamodb_command.rs",
-        "crates/core/src/s3_command.rs",
-    }
-)
-
 MACOS_CRATE_PREFIXES = (
     "crates/secrets/",
     "crates/broker/",
@@ -244,9 +233,10 @@ def classify_paths(paths: list[str], features_table_changed: bool) -> dict[str, 
                 result[job] = True
             if path.startswith(MACOS_CRATE_PREFIXES):
                 result["macos"] = True
+            # The AWS drivers build on the core crate and are not default
+            # members: no other job would notice a break
             if (
-                path.startswith(AWS_CRATE_PREFIXES)
-                or path in AWS_CORE_PATHS
+                path.startswith((*AWS_CRATE_PREFIXES, "crates/core/"))
                 or path.endswith("/Cargo.toml")
             ):
                 result["aws"] = True

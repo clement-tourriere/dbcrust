@@ -86,17 +86,29 @@ jobs:
       - name: Add swap for the link step
         run: |
           sudo swapoff -a
+          # The build itself needs the room on /: use the runner's second disk if
+          # there is one
           swap=/swapfile-lto
+          if mountpoint -q /mnt &&
+            [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)" ]; then
+            swap=/mnt/swapfile-lto
+          fi
+          echo "LTO_SWAP=$swap" >> "$GITHUB_ENV"
           sudo fallocate -l 16G "$swap"
           sudo chmod 600 "$swap"
           sudo mkswap "$swap"
           sudo swapon "$swap"
           nproc
           free -h
-          df -h /
+          df -h
 
       - name: Build desktop app (gui-release)
         run: cargo build --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release
+
+      - name: Remove the swap
+        run: |
+          sudo swapoff "$LTO_SWAP"
+          sudo rm -f "$LTO_SWAP"
 
       - name: Package .tar.gz and .deb (glibc 2.35 floor)
         env:

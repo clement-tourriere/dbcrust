@@ -11,27 +11,27 @@
 # Native CLI release archives (dbcrust + thin dbc launcher + dbcrust-agent)
 # Measured on x86_64-unknown-linux-gnu with fat LTO: 16,635,765 B (15.87 MiB) -> +10% = 18,299,342 B
 "dbcrust-x86_64-unknown-linux-gnu.tar.gz" = 18_299_342
-"dbcrust-x86_64-unknown-linux-musl.tar.gz" = 0
-"dbcrust-aarch64-unknown-linux-gnu.tar.gz" = 0
-"dbcrust-aarch64-apple-darwin.tar.gz" = 0
-"dbcrust-x86_64-apple-darwin.tar.gz" = 0
-"dbcrust-x86_64-pc-windows-msvc.zip" = 0
+"dbcrust-x86_64-unknown-linux-musl.tar.gz" = 18_633_062
+"dbcrust-aarch64-unknown-linux-gnu.tar.gz" = 17_746_523
+"dbcrust-aarch64-apple-darwin.tar.gz" = 15_533_941
+"dbcrust-x86_64-apple-darwin.tar.gz" = 16_588_417
+"dbcrust-x86_64-pc-windows-msvc.zip" = 16_035_851
 
 # Python sdist & wheels (exact binary archive names above take precedence over globs)
-"dbcrust-*.tar.gz" = 0
-"dbcrust-*-manylinux_*_x86_64.whl" = 0
-"dbcrust-*-manylinux_*_i686.whl" = 0
-"dbcrust-*-manylinux_*_aarch64.whl" = 0
-"dbcrust-*-musllinux_*_x86_64.whl" = 0
-"dbcrust-*-musllinux_*_aarch64.whl" = 0
-"dbcrust-*-macosx_*_arm64.whl" = 0
-"dbcrust-*-macosx_*_x86_64.whl" = 0
-"dbcrust-*-win_amd64.whl" = 0
+"dbcrust-*.tar.gz" = 8_537_127
+"dbcrust-*-manylinux_*_x86_64.whl" = 18_663_543
+"dbcrust-*-manylinux_*_i686.whl" = 22_074_681
+"dbcrust-*-manylinux_*_aarch64.whl" = 18_558_350
+"dbcrust-*-musllinux_*_x86_64.whl" = 18_978_880
+"dbcrust-*-musllinux_*_aarch64.whl" = 18_821_536
+"dbcrust-*-macosx_*_arm64.whl" = 15_903_253
+"dbcrust-*-macosx_*_x86_64.whl" = 16_676_656
+"dbcrust-*-win_amd64.whl" = 16_011_731
 
 # macOS desktop app DMGs (ULMO)
-"DBCrust-macos-arm64.dmg" = 0
-"DBCrust-macos-x86_64.dmg" = 0
-"DBCrust-macos-universal.dmg" = 0
+"DBCrust-macos-arm64.dmg" = 21_091_740
+"DBCrust-macos-x86_64.dmg" = 24_606_665
+"DBCrust-macos-universal.dmg" = 44_369_940
 
 # Linux & Windows desktop app packages
 # Measured on x86_64 Linux with tuned gui-release (fat LTO, opt-level z, drawing crates opt-2):
@@ -39,7 +39,7 @@
 # - DBCrust-linux-amd64.deb:     25,426,732 B (24.25 MiB) -> +10% = 27,969,406 B
 "DBCrust-linux-x86_64.tar.gz" = 35_596_564
 "DBCrust-linux-amd64.deb" = 27_969_406
-"DBCrust-linux-aarch64.tar.gz" = 0
-"DBCrust-linux-arm64.deb" = 0
-"DBCrust-windows-x86_64.zip" = 0
-"DBCrust-windows-x86_64-setup.exe" = 0
+"DBCrust-linux-aarch64.tar.gz" = 33_718_120
+"DBCrust-linux-arm64.deb" = 28_290_346
+"DBCrust-windows-x86_64.zip" = 29_560_650
+"DBCrust-windows-x86_64-setup.exe" = 22_523_099

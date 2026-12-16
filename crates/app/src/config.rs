@@ -627,13 +627,7 @@ impl RecentConnection {
         // S3, DynamoDB: the host of the URL is the bucket or the region, so the
         // generic lookup below would bind the secret to the wrong target
         if self.database_type.is_aws() {
-            let info =
-                dbcrust_core::database::ConnectionInfo::parse_url(original_url).map_err(|e| {
-                    format!(
-                        "Failed to parse recent connection URL '{}': {e}",
-                        dbcrust_core::password_sanitizer::redact_url(original_url)
-                    )
-                })?;
+            let info = self.target_info()?;
             let user = info.username.clone().unwrap_or_default();
             let bucket = info.database.clone().unwrap_or_default();
             let credentials = lookup_connection_credentials(

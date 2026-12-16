@@ -2,8 +2,9 @@
 """Check release artifact sizes against a single budget file and write a summary.
 
 Prints a Markdown table to stdout (and appends it to `$GITHUB_STEP_SUMMARY`
-when set). Fails with exit code 1 if any artifact exceeds a non-zero budget;
-emits a GitHub Actions warning with a suggested +10% budget for artifacts whose
+when set). Fails with exit code 1 if any artifact exceeds a non-zero budget,
+except in a GitHub run that is not for a pull request: a release must not stop
+half-way because a file grew, so there it is a warning. Emits a GitHub Actions warning with a suggested +10% budget for artifacts whose
 budget is 0 or not yet configured.
 """
 
@@ -193,6 +194,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.summary:
             with open(args.summary, "a", encoding="utf-8") as handle:
                 handle.write(markdown + "\n")
+
+    # A tag or a push to main is too late to argue about size
+    if errors and files and os.environ.get("GITHUB_EVENT_NAME", "pull_request") != "pull_request":
+        warnings, errors, code = warnings + errors, [], 0
 
     for warning in warnings:
         print(f"::warning::{warning}", file=sys.stderr)

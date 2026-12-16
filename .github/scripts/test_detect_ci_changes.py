@@ -28,7 +28,7 @@ class ClassifyPathsTests(unittest.TestCase):
                 ["crates/core/src/format.rs"],
                 features_table_changed=False,
             ),
-            {"rust", "compat", "gui", "gui_windows"},
+            {"rust", "compat", "gui", "gui_windows", "aws"},
         )
 
     def test_cli_src_only_pr(self):

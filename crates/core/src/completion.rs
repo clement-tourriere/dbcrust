@@ -1012,23 +1012,13 @@ fn resolve_qualified<'a>(
     db_type: Option<&DatabaseType>,
     path: &[String],
 ) -> QualifiedTarget<'a> {
-    if let [handle] = path {
-        // An alias, or a table named in the statement
-        let by_alias = plan
-            .tables
-            .iter()
-            .find(|r| r.alias.as_deref().is_some_and(|a| eq_ci(a, handle)));
-        let by_name = || {
-            plan.tables
-                .iter()
-                .find(|r| r.alias.is_none() && r.path.last().is_some_and(|n| eq_ci(n, handle)))
+    if let [handle] = path
+        && let Some(reference) = plan.by_handle(handle)
+    {
+        return match resolve_table(tables, db_type, &reference.path) {
+            Some(entry) => QualifiedTarget::Columns(entry),
+            None => QualifiedTarget::Unknown,
         };
-        if let Some(reference) = by_alias.or_else(by_name) {
-            return match resolve_table(tables, db_type, &reference.path) {
-                Some(entry) => QualifiedTarget::Columns(entry),
-                None => QualifiedTarget::Unknown,
-            };
-        }
     }
     if let Some(entry) = resolve_table(tables, db_type, path) {
         return QualifiedTarget::Columns(entry);
@@ -1072,6 +1062,59 @@ impl Plan {
             }
         }
         missing
+    }
+
+    /// The tables this context needs that `tables` does not list: system
+    /// catalogs, temporary or just created tables, aliases. The caller looks
+    /// their columns up by name and adds those that exist to the listing.
+    pub fn unlisted_tables(
+        &self,
+        tables: &[TableEntry],
+        db_type: Option<&DatabaseType>,
+    ) -> Vec<TableEntry> {
+        let wanted: Vec<&TableRef> = match &self.context {
+            Context::Qualified(path) => match path.first().and_then(|h| self.by_handle(h)) {
+                Some(reference) => vec![reference],
+                None => self.tables.iter().collect(),
+            },
+            Context::Columns => self.tables.iter().collect(),
+            Context::InsertColumns => self.tables.iter().take(1).collect(),
+            _ => Vec::new(),
+        };
+        let mut unlisted: Vec<TableEntry> = Vec::new();
+        for reference in wanted.into_iter().take(MAX_TABLES_PER_STATEMENT) {
+            let (schema, name) = match reference.path.as_slice() {
+                [] => continue,
+                [name] if self.ctes.iter().any(|cte| eq_ci(cte, name)) => continue,
+                [name] => (None, name),
+                [.., schema, name] => (Some(schema.clone()), name),
+            };
+            if resolve_table(tables, db_type, &reference.path).is_some() {
+                continue;
+            }
+            let entry = TableEntry {
+                schema,
+                name: name.clone(),
+                kind: TableKind::Table,
+                owner: None,
+            };
+            if !unlisted.contains(&entry) {
+                unlisted.push(entry);
+            }
+        }
+        unlisted
+    }
+
+    /// The table `handle` stands for: an alias first, then a table name.
+    fn by_handle(&self, handle: &str) -> Option<&TableRef> {
+        self.tables
+            .iter()
+            .find(|r| r.alias.as_deref().is_some_and(|a| eq_ci(a, handle)))
+            .or_else(|| {
+                self.tables
+                    .iter()
+                    .find(|r| r.alias.is_none() && r.path.last().is_some_and(|n| eq_ci(n, handle)))
+            })
     }
 
     /// The schema objects whose columns [`suggest`] needs (describe them and
@@ -1571,7 +1614,13 @@ pub fn suggest_with_calls(
                         for column in columns {
                             out.push(
                                 column.name.clone(),
-                                ident(&column.name),
+                                format_column_insert(
+                                    &column.name,
+                                    columns,
+                                    plan,
+                                    schema.db_type,
+                                    &ident,
+                                ),
                                 CandidateKind::Column,
                                 column.data_type.clone(),
                                 false,
@@ -1617,9 +1666,17 @@ fn add_nested_field_candidates(
     path: &[String],
     ident: &dyn Fn(&str) -> String,
 ) {
-    let parent = path.join(".");
+    // `d.user.`: the fields of `user` in the table `d` stands for
+    let aliased = match path {
+        [handle, _, ..] => plan.by_handle(handle),
+        _ => None,
+    };
+    let (parent, references) = match aliased {
+        Some(reference) => (path[1..].join("."), std::slice::from_ref(reference)),
+        None => (path.join("."), plan.tables.as_slice()),
+    };
     let parent_dot = format!("{parent}.");
-    for reference in &plan.tables {
+    for reference in references {
         let Some(entry) = resolve_table(schema.tables, schema.db_type, &reference.path) else {
             continue;
         };
@@ -4963,6 +5020,27 @@ mod tests {
             .collect();
         assert_eq!(by_label.get("price.usd"), Some(&"\"price.usd\""));
         assert_eq!(by_label.get("data.city"), Some(&"data.city"));
+
+        // The same through an alias
+        let (sql, caret) = at_caret("SELECT e.| FROM events e");
+        let plan = analyze(&sql, caret, Some(&parquet)).expect("plan");
+        let inserts: Vec<String> = suggest(&plan, &schema)
+            .into_iter()
+            .map(|c| c.insert)
+            .collect();
+        assert!(inserts.contains(&"data.city".to_string()), "{inserts:?}");
+        assert!(
+            inserts.contains(&"\"price.usd\"".to_string()),
+            "{inserts:?}"
+        );
+        for (sql, fields) in [
+            ("SELECT e.data.| FROM events e", vec!["city", "meta"]),
+            ("SELECT events.data.meta.| FROM events", vec!["tag"]),
+        ] {
+            let (text, caret) = at_caret(sql);
+            let plan = analyze(&text, caret, Some(&parquet)).expect("plan");
+            assert_eq!(labels(&suggest(&plan, &schema)), fields, "{sql}");
+        }
 
         // Unknown alias still offers nothing
         let (sql, caret) = at_caret("SELECT nope.| FROM events");

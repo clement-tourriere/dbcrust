@@ -1268,6 +1268,36 @@ impl SqlCompleter {
             (None, Some((cached_type, tables, _))) if *cached_type == database_type => tables,
             _ => &[],
         };
+
+        // Tables no listing shows (system catalogs, temporary or just created
+        // tables, aliases, or all of them if the listing failed) are asked for
+        // by name; those that have columns join the listing
+        let unlisted = plan.unlisted_tables(catalog, Some(&database_type));
+        let mut found: Vec<TableEntry> = unlisted
+            .into_iter()
+            .filter(|entry| {
+                let lookup = dbcrust_core::ident::table_reference(&database_type, entry);
+                !self.get_columns(&lookup).is_empty()
+            })
+            .collect();
+        if !found.is_empty() {
+            found.extend(
+                extra_tables
+                    .take()
+                    .or_else(|| {
+                        self.prepared_tables
+                            .as_ref()
+                            .map(|(_, tables, _)| tables.clone())
+                    })
+                    .unwrap_or_default(),
+            );
+            extra_tables = Some(found);
+        }
+        let catalog: &[TableEntry] = match (&extra_tables, &self.prepared_tables) {
+            (Some(tables), _) => tables,
+            (None, Some((cached_type, tables, _))) if *cached_type == database_type => tables,
+            _ => &[],
+        };
         let needed_lookups: Vec<(String, String)> = plan
             .needed_tables(catalog, Some(&database_type))
             .into_iter()
@@ -1317,9 +1347,17 @@ impl SqlCompleter {
             suggest_prepared(&plan, &schema, None)
         };
 
+        // Reedline puts the cursor in the wrong place when a span goes past it,
+        // so what follows the cursor stays; a quoted name is replaced whole,
+        // or its closing quote would be there twice
+        let end = if plan.quote.is_some() {
+            plan.replace.end
+        } else {
+            plan.replace.end.min(sql_pos)
+        };
         let span = Span {
             start: plan.replace.start + offset,
-            end: plan.replace.end + offset,
+            end: end + offset,
         };
         let mut suggestions: Vec<Suggestion> = candidates
             .into_iter()
@@ -2477,6 +2515,10 @@ mod tests {
                     (_, "order_items") => &["id", "order_id", "price"],
                     (_, "events.2026") => &["day"],
                     (_, "Orders") => &["Id", "Label"],
+                    (Some("pg_catalog"), "pg_class") | (None, "pg_catalog.pg_class") => {
+                        &["relname"]
+                    }
+                    (_, "scratch") => &["tmp_id"],
                     (_, "order items") | (_, "Order Items") => &["item_id"],
                     (_, "events") if schema.is_none() => &["event_id", "payload"],
                     _ => &[],
@@ -2618,6 +2660,55 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A table that no listing shows is looked up by its name.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn columns_of_an_unlisted_table() {
+            for (db_type, sql, column) in [
+                (
+                    DatabaseType::PostgreSQL,
+                    "SELECT c.| FROM pg_catalog.pg_class c",
+                    "relname",
+                ),
+                (
+                    DatabaseType::PostgreSQL,
+                    "SELECT * FROM scratch WHERE |",
+                    "tmp_id",
+                ),
+                (
+                    DatabaseType::SQLite,
+                    "SELECT s.| FROM scratch s JOIN orders o ON true",
+                    "tmp_id",
+                ),
+                (DatabaseType::MySQL, "INSERT INTO scratch (|", "tmp_id"),
+                // The current database, named, while its tables are listed bare
+                (
+                    DatabaseType::MySQL,
+                    "SELECT o.| FROM shop.orders o",
+                    "status",
+                ),
+            ] {
+                let found = values(db_type, sql);
+                assert!(found.iter().any(|v| v == column), "{sql}: {found:?}");
+            }
+            // A CTE is not a table of the database, a typo has no columns
+            for sql in [
+                "WITH scratch AS (SELECT 1) SELECT s.| FROM scratch s",
+                "SELECT t.| FROM typo t",
+            ] {
+                let found = values(DatabaseType::PostgreSQL, sql);
+                assert!(!found.iter().any(|v| v == "tmp_id"), "{sql}: {found:?}");
+            }
+        }
+
+        /// The word is replaced up to the cursor, never past it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn spans_end_at_the_cursor() {
+            let (line, pos) = at_caret("SELECT * FROM cust|om");
+            let found = completer_for(DatabaseType::SQLite).complete(&line, pos);
+            assert!(!found.is_empty());
+            assert!(found.iter().all(|s| s.span.end == pos));
         }
 
         /// A dot in a SQLite table name is part of the name.

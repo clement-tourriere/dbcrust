@@ -23,8 +23,6 @@ if ($env:DBCRUST_NO_MODIFY_PATH -eq "1") { $NoModifyPath = $true }
 
 $ARTIFACT_DOWNLOAD_URL = if ($env:DBCRUST_DOWNLOAD_URL) {
     $env:DBCRUST_DOWNLOAD_URL
-} elseif ($env:ARTIFACT_DOWNLOAD_URL) {
-    $env:ARTIFACT_DOWNLOAD_URL
 } elseif ($Version -eq "latest") {
     "$INSTALLER_BASE_URL/$GITHUB_REPO/releases/latest/download"
 } else {

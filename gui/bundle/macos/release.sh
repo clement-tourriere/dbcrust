@@ -162,7 +162,15 @@ for variant in "${variants[@]}"; do
         spctl --assess --type execute --verbose=2 "$mount/DBCrust.app"
         spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
     fi
-    hdiutil detach "$mount" >/dev/null
+    # Spotlight or a scanner can hold the volume for a moment
+    for try in 1 2 3 4 5; do
+        hdiutil detach "$mount" >/dev/null && break
+        if [ "$try" -eq 5 ]; then
+            hdiutil detach "$mount" -force >/dev/null
+        else
+            sleep $((try * 2))
+        fi
+    done
     mounted=""
 
     (cd "$out" && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")

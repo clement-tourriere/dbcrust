@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import check_artifact_sizes as mod
 
@@ -80,6 +81,20 @@ class CheckArtifactSizesTests(unittest.TestCase):
             self.assertEqual(warnings, [])
             self.assertEqual(len(errors), 1)
             self.assertIn("OVER BUDGET", markdown)
+
+    def test_over_budget_only_fails_a_pull_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            budget = root / "budgets.toml"
+            budget.write_text('[artifacts]\n"sample.tar.gz" = 1000\n', encoding="utf-8")
+            artifact = root / "sample.tar.gz"
+            artifact.write_bytes(b"x" * 1001)
+            args = ["--budget", str(budget), "--summary", "", str(artifact)]
+            for event, expected in [("pull_request", 1), ("push", 0), ("workflow_dispatch", 0)]:
+                with self.subTest(event=event), mock.patch.dict(
+                    os.environ, {"GITHUB_EVENT_NAME": event}
+                ):
+                    self.assertEqual(mod.main(args), expected)
 
     def test_zero_or_missing_budget_warns_without_failing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
