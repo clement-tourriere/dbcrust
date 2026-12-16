@@ -32,3 +32,14 @@
 "DBCrust-macos-arm64.dmg" = 0
 "DBCrust-macos-x86_64.dmg" = 0
 "DBCrust-macos-universal.dmg" = 0
+
+# Linux & Windows desktop app packages
+# Measured on x86_64 Linux with tuned gui-release (fat LTO, opt-level z, drawing crates opt-2):
+# - DBCrust-linux-x86_64.tar.gz: 32,360,512 B (30.86 MiB) -> +10% = 35,596,564 B
+# - DBCrust-linux-amd64.deb:     25,426,732 B (24.25 MiB) -> +10% = 27,969,406 B
+"DBCrust-linux-x86_64.tar.gz" = 35_596_564
+"DBCrust-linux-amd64.deb" = 27_969_406
+"DBCrust-linux-aarch64.tar.gz" = 0
+"DBCrust-linux-arm64.deb" = 0
+"DBCrust-windows-x86_64.zip" = 0
+"DBCrust-windows-x86_64-setup.exe" = 0

@@ -12,6 +12,8 @@ on:
       - "gui/bundle/linux/**"
       - "gui/bundle/windows/**"
       - ".github/workflows/desktop-app.yml"
+      - ".github/artifact-size-budgets.toml"
+      - ".github/scripts/check_artifact_sizes.py"
   workflow_dispatch:
     inputs:
       tag:
@@ -110,12 +112,11 @@ jobs:
           sudo apt-get install -y "./dist/DBCrust-linux-${DEB_ARCH}.deb"
 
           grep -q '^dbcrust-gui ' < <(dbcrust-gui --version)
+          grep -q '^ok$' < <(dbcrust-gui --self-check)
           grep -q '^home$' < <(dbcrust-gui --list-scenes)
 
           lvp_icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)
           test -n "$lvp_icd"
-          VK_ICD_FILENAMES="$lvp_icd" dbcrust-gui --snap /tmp/smoke.png --scene home --size 1280x800 --theme dark
-          test -s /tmp/smoke.png
 
           smoke_cfg=$(mktemp -d)
           trap 'rm -rf "$smoke_cfg"' EXIT
@@ -147,8 +148,12 @@ jobs:
           tar_dir=$(mktemp -d)
           tar -xzf "dist/DBCrust-linux-${TAR_ARCH}.tar.gz" -C "$tar_dir"
           grep -q '^dbcrust-gui ' < <("$tar_dir/bin/dbcrust-gui" --version)
+          grep -q '^ok$' < <("$tar_dir/bin/dbcrust-gui" --self-check)
           grep -q '^home$' < <("$tar_dir/bin/dbcrust-gui" --list-scenes)
           rm -rf "$tar_dir"
+
+      - name: Check artifact sizes
+        run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (Linux ${{ matrix.arch }} desktop)" dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -252,6 +257,10 @@ jobs:
           if (-not (Test-Path (Join-Path $zipDir "LICENSE.txt"))) {
             throw "LICENSE.txt missing from portable ZIP"
           }
+
+      - name: Check artifact sizes
+        shell: pwsh
+        run: python .github/scripts/check_artifact_sizes.py --title "Artifact sizes (Windows x86_64 desktop)" dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -115,7 +115,7 @@ jobs:
             echo ""
             echo "### Desktop app"
             echo ""
-            echo "- **macOS 13+**, signed and notarized: \`DBCrust-macos-universal.dmg\`"
+            echo "- **macOS 13+**, signed and notarized: \`DBCrust-macos-arm64.dmg\` (Apple Silicon), \`DBCrust-macos-x86_64.dmg\` (Intel), or \`DBCrust-macos-universal.dmg\`"
             echo "- **Linux** (beta): \`DBCrust-linux-amd64.deb\` / \`arm64.deb\`, or the \`.tar.gz\` for other distributions"
             echo "- **Windows** (beta, unsigned): \`DBCrust-windows-x86_64-setup.exe\`, or the portable \`.zip\`"
             echo ""
