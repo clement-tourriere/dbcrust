@@ -838,11 +838,20 @@ impl SqliteClient {
         // The journal mode is the file's own: opening a database must not
         // convert it (WAL adds -wal/-shm files and cannot be undone on a
         // read-only medium), so it is never set here.
-        // Set synchronous mode for better performance while maintaining safety
-        sqlx::query("PRAGMA synchronous = NORMAL")
-            .execute(pool)
+        // `synchronous = NORMAL` is safe against corruption only with a WAL
+        // journal (a power cut may lose the last commits, never the file); in
+        // a rollback-journal database it weakens durability, so it is set
+        // only when the file already is in WAL mode
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(pool)
             .await
             .map_err(db_err)?;
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            sqlx::query("PRAGMA synchronous = NORMAL")
+                .execute(pool)
+                .await
+                .map_err(db_err)?;
+        }
 
         // Enable foreign key constraints
         sqlx::query("PRAGMA foreign_keys = ON")
@@ -1644,6 +1653,33 @@ mod tests {
         assert_eq!(rows[1][0], "delete");
         drop(client);
         assert!(!dir.join("journal.db-wal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `synchronous = NORMAL` only for a file that already is in WAL mode: a
+    /// rollback-journal database keeps SQLite's default (FULL).
+    #[tokio::test]
+    async fn synchronous_normal_only_for_a_wal_file() {
+        let (dir, file) = temp_database("sync");
+        let client = client_for(&file).await;
+        let rows = client.execute_query("PRAGMA synchronous").await.unwrap();
+        assert_eq!(rows[1][0], "2", "rollback journal: FULL");
+        drop(client);
+
+        {
+            // make the file a WAL database, as another tool would have
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", file.display()))
+                .await
+                .unwrap();
+            sqlx::query("PRAGMA journal_mode = WAL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let client = client_for(&file).await;
+        let rows = client.execute_query("PRAGMA synchronous").await.unwrap();
+        assert_eq!(rows[1][0], "1", "WAL: NORMAL");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
