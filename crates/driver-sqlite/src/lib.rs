@@ -608,7 +608,12 @@ impl SqliteClient {
         // powers the translated `~` / `~*` regex operators
         let mut connect_options = SqliteConnectOptions::from_str(&database_url)
             .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?
-            .with_regexp();
+            .with_regexp()
+            // No cached prepared statements: sqlx keeps the column list it
+            // saw when it prepared a text, so after `ALTER TABLE … ADD
+            // COLUMN` the same `SELECT *` read past it and panicked its worker
+            // thread, and a shadowing temp table or an ATTACH went unseen
+            .statement_cache_capacity(0);
 
         // --read-only hardening at connect-options level: the pragma applies
         // to EVERY pooled connection (a post-connect PRAGMA would reach one)
@@ -1439,6 +1444,67 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// Round 4, item 1: the same statement text must mean what it says now,
+    /// after DDL, a shadowing temporary table or an ATTACH.
+    #[tokio::test]
+    async fn the_same_text_after_ddl_a_temp_table_or_an_attach_means_what_it_says_now() {
+        let (dir, file) = temp_database("same_text");
+        let (dir_b, file_b) = temp_database("same_text_b");
+        let mut client = client_for(&file).await;
+        for sql in [
+            "CREATE TABLE t (a INTEGER)",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let select = "SELECT * FROM t";
+        for _ in 0..2 {
+            assert_eq!(client.execute_query(select).await.unwrap()[0], ["a"]);
+        }
+        client
+            .execute_query("ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 7")
+            .await
+            .unwrap();
+        let rows = client.execute_query(select).await.unwrap();
+        assert_eq!(rows[0], ["a", "b"], "the new column is seen");
+        assert_eq!(rows[1], ["1", "7"]);
+
+        // a temporary table shadows the main one
+        client
+            .execute_query("CREATE TEMP TABLE t AS SELECT 'temp' AS c")
+            .await
+            .unwrap();
+        let rows = client.execute_query(select).await.unwrap();
+        assert_eq!(rows[0], ["c"], "the temp table is read now");
+        client.execute_query("DROP TABLE temp.t").await.unwrap();
+        assert_eq!(client.execute_query(select).await.unwrap()[0], ["a", "b"]);
+
+        // ATTACH another file that has its own `t`; `x.t` is addressed by name
+        let attached = {
+            let mut other = client_for(&file_b).await;
+            other
+                .execute_query("CREATE TABLE t AS SELECT 'other' AS o")
+                .await
+                .unwrap();
+            let _ = other.close().await;
+            file_b.to_string_lossy().replace('\'', "''")
+        };
+        client
+            .execute_query(&format!("ATTACH '{attached}' AS x"))
+            .await
+            .unwrap();
+        let qualified = "SELECT * FROM x.t";
+        for _ in 0..2 {
+            assert_eq!(client.execute_query(qualified).await.unwrap()[1], ["other"]);
+        }
+        client.execute_query("DETACH x").await.unwrap();
+        assert!(client.execute_query(qualified).await.is_err());
+        assert_eq!(client.execute_query(select).await.unwrap()[0], ["a", "b"]);
+        let _ = client.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 
     #[tokio::test]
