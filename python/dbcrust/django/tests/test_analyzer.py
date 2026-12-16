@@ -250,6 +250,93 @@ class TestPatternDetector(unittest.TestCase):
         self.assertGreaterEqual(len(count_patterns), 0)
 
 
+    def _lookups(self, count, sql_template, stack=None):
+        queries = [self.create_query("SELECT * FROM shop_order", table_names=["shop_order"])]
+        for i in range(count):
+            q = self.create_query(sql_template % i, table_names=["shop_customer"])
+            if stack is not None:
+                q.stack_trace = stack
+            queries.append(q)
+        return queries
+
+    def test_n_plus_one_without_a_known_field_names_no_field(self):
+        """No field in the SQL: both fixes are described, nothing is invented,
+        at any query count."""
+        for count in (4, 15):
+            queries = self._lookups(
+                count, 'SELECT * FROM shop_customer WHERE "shop_customer"."id" = %d LIMIT 21')
+            n1 = [p for p in PatternDetector(queries).analyze() if p.pattern_type == "n_plus_one"]
+            self.assertEqual(len(n1), 1)
+            text = " ".join([n1[0].description, n1[0].recommendation, n1[0].code_suggestion])
+            self.assertNotIn("related_field", text)
+            self.assertIn("select_related", text)
+            self.assertIn("prefetch_related", text)
+            self.assertEqual(n1[0].specific_fields, [])
+
+    def test_n_plus_one_with_a_known_field_suggests_select_related_at_any_count(self):
+        for count in (4, 15):
+            queries = self._lookups(
+                count, 'SELECT * FROM shop_customer WHERE "shop_customer"."id" = %d LIMIT 21')
+            for q in queries[1:]:
+                q.sql = q.sql.replace('"shop_customer"."id"', '"shop_customer"."customer_id"')
+            n1 = [p for p in PatternDetector(queries).analyze() if p.pattern_type == "n_plus_one"]
+            for p in n1:
+                if p.specific_fields:
+                    self.assertNotIn("prefetch_related", p.description)
+                    self.assertIn("select_related", p.description)
+
+    def test_a_plain_loop_is_not_an_inefficient_count(self):
+        queries = [self.create_query('SELECT "shop_order"."id", "shop_order"."total" FROM "shop_order"',
+                                     table_names=["shop_order"])]
+        patterns = PatternDetector(queries).analyze()
+        self.assertEqual([p for p in patterns if p.pattern_type == "inefficient_count"], [])
+
+    def test_len_of_a_queryset_is_an_inefficient_count(self):
+        q = self.create_query('SELECT "shop_order"."id" FROM "shop_order"', table_names=["shop_order"])
+        q.stack_trace = ["/app/shop/views.py:9 in order_count (n = len(Order.objects.all()))"]
+        patterns = PatternDetector([q]).analyze()
+        self.assertEqual(len([p for p in patterns if p.pattern_type == "inefficient_count"]), 1)
+
+
+class TestReportedLocation(unittest.TestCase):
+    """The reported location is the first frame outside Django/site-packages/dbcrust."""
+
+    @staticmethod
+    def frame(filename, lineno, name, line=""):
+        return type("F", (), {"filename": filename, "lineno": lineno,
+                              "name": name, "line": line})()
+
+    def test_a_related_descriptor_get_is_not_the_location(self):
+        # outermost first, as traceback.extract_stack returns it
+        stack = [
+            self.frame("/app/shop/views.py", 12, "order_list", "for o in orders: o.customer.name"),
+            self.frame("/venv/lib/python3.12/site-packages/django/db/models/fields/related_descriptors.py",
+                       200, "__get__", "rel_obj = self.get_object(instance)"),
+            self.frame("/venv/lib/python3.12/site-packages/django/db/models/fields/related_descriptors.py",
+                       170, "get_object", "return qs.get(self.field.get_reverse_related_filter(instance))"),
+        ]
+        frames = QueryCollector()._extract_meaningful_stack_trace(stack)
+        self.assertTrue(frames[0].startswith("/app/shop/views.py:12"), frames)
+
+    def test_dbcrust_and_site_packages_are_never_primary(self):
+        stack = [
+            self.frame("/app/shop/services.py", 7, "load", "Order.objects.filter(a=1).first()"),
+            self.frame("/venv/lib/python3.12/site-packages/django/db/models/query.py", 1, "first",
+                       "return self.get()"),
+            self.frame("/venv/lib/python3.12/site-packages/dbcrust/django/query_collector.py", 3, "w", ""),
+        ]
+        frames = QueryCollector()._extract_meaningful_stack_trace(stack)
+        self.assertTrue(frames[0].startswith("/app/shop/services.py:7"), frames)
+
+    def test_admin_frames_stay_as_context_when_there_is_no_user_frame(self):
+        stack = [
+            self.frame("/venv/lib/python3.12/site-packages/django/contrib/admin/options.py", 50,
+                       "changelist_view", ""),
+        ]
+        frames = QueryCollector()._extract_meaningful_stack_trace(stack)
+        self.assertIn("django/contrib/admin", frames[0])
+
+
 class TestDjangoRecommendations(unittest.TestCase):
     """Test Django-specific recommendations."""
 

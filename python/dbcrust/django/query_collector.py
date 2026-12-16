@@ -22,6 +22,25 @@ STACK_CAPTURE_LIMIT = 30
 MAX_CAPTURED_QUERIES = 2000
 
 
+#: Django's own packages: a project directory that happens to be called
+#: ``django/`` is not matched, only these sub-packages.
+_DJANGO_PACKAGES = (
+    'apps', 'conf', 'contrib', 'core', 'db', 'dispatch', 'forms', 'http',
+    'middleware', 'shortcuts', 'template', 'templatetags', 'test', 'urls',
+    'utils', 'views',
+)
+
+
+def _is_internal_frame(filename: str) -> bool:
+    """True for a frame in Django, an installed package or dbcrust itself."""
+    path = filename.replace('\\', '/')
+    if '/site-packages/' in path or '/dist-packages/' in path:
+        return True
+    if '/dbcrust/django/' in path:
+        return True
+    return any(f'/django/{package}/' in path for package in _DJANGO_PACKAGES)
+
+
 @dataclass
 class CapturedQuery:
     """Represents a captured database query with metadata."""
@@ -346,7 +365,16 @@ class QueryCollector:
             is_high_relevance = any(pattern in filename for pattern in high_relevance_patterns)
             is_medium_relevance = any(pattern in filename for pattern in medium_relevance_patterns)
 
-            if is_high_relevance or any(pattern in code_line for pattern in orm_patterns):
+            if _is_internal_frame(filename):
+                # Django, site-packages and dbcrust itself are context only:
+                # the reported location is the first frame outside them (an
+                # ORM call made by Django, such as a related-object descriptor
+                # calling .get(), is not where the user's code is)
+                if (is_high_relevance or is_medium_relevance) and len(secondary_frames) < 2:
+                    if frame_info not in [f.split(' (')[0] for f in secondary_frames]:
+                        secondary_frames.append(frame_info)
+
+            elif is_high_relevance or any(pattern in code_line for pattern in orm_patterns):
                 # High relevance: user code or ORM calls
                 if frame_info not in [f.split(' (')[0] for f in primary_frames]:  # Avoid duplicates
                     primary_frames.append(frame_info)

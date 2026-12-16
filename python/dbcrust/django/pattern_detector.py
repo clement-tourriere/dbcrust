@@ -13,6 +13,11 @@ from collections import defaultdict
 from .query_collector import CapturedQuery
 
 
+#: What `_extract_foreign_key_fields` returns when the SQL names no field. A
+#: placeholder, never a name to put in a suggestion.
+UNKNOWN_FIELD = 'related_field'
+
+
 @dataclass
 class DetectedPattern:
     """Represents a detected performance issue pattern."""
@@ -87,8 +92,11 @@ class PatternDetector:
                 # Try to identify the parent table and related table
                 parent_table, related_table = self._identify_related_tables(queries)
 
-                # Extract enhanced context
-                specific_fields = self._extract_foreign_key_fields(queries)
+                # Extract enhanced context. Only a field the SQL really names
+                # counts: the 'related_field' placeholder is not a field
+                specific_fields = [
+                    f for f in self._extract_foreign_key_fields(queries) if f != UNKNOWN_FIELD
+                ]
                 code_locations = self._extract_code_locations(queries)
                 table_context = self._build_table_context(queries)
                 query_examples = [q.sql for q in queries[:2]]  # Show first 2 examples
@@ -105,16 +113,14 @@ class PatternDetector:
                     "n_plus_one", is_user_responsibility, framework_type, specific_fields, len(queries), table_context, code_locations
                 )
 
-                # Determine if this needs select_related or prefetch_related
-                optimization_type = "select_related" if len(queries) < 10 else "prefetch_related"
-
-                # Format field suggestions
-                field_suggestions = ', '.join(f"'{f}'" for f in specific_fields)
+                # How many queries there are says nothing about which method
+                # fits (a ForeignKey is a select_related whatever the count)
+                fix_text = self._n_plus_one_fix_text(specific_fields)
 
                 self.detected_patterns.append(DetectedPattern(
                     pattern_type="n_plus_one",
                     severity="critical",
-                    description=f"N+1 query pattern: {len(queries)} queries on {related_table or 'related table'} - use {optimization_type}({field_suggestions})",
+                    description=f"N+1 query pattern: {len(queries)} queries on {related_table or 'related table'} - {fix_text}",
                     affected_queries=queries,
                     recommendation=recommendation,
                     code_suggestion=code_suggestion,
@@ -436,14 +442,16 @@ class PatternDetector:
     def _is_count_only_pattern(self, query: CapturedQuery) -> bool:
         """Check if query result is only used for counting."""
         # Whether the result is only *used* for counting cannot be inferred
-        # from SQL. The old check (broken operator precedence) flagged every
-        # SELECT without LIMIT; restrict to unfiltered, unlimited full-table
-        # fetches — the only shape where the suspicion is plausible.
+        # from SQL, and a plain loop over a queryset looks exactly like a
+        # count. The evidence is in the call site: the captured frame of the
+        # ORM call sits inside a len(...). Without it nothing is flagged.
         sql_upper = query.sql.upper()
         fetches_everything = 'SELECT *' in sql_upper or 'SELECT "' in query.sql
-        return (fetches_everything
+        if not (fetches_everything
                 and 'WHERE' not in sql_upper
-                and 'LIMIT' not in sql_upper)
+                and 'LIMIT' not in sql_upper):
+            return False
+        return any('len(' in frame for frame in (query.stack_trace or []))
 
     def _fetches_all_fields(self, query: CapturedQuery) -> bool:
         """Check if query fetches all fields (SELECT *)."""
@@ -558,7 +566,7 @@ class PatternDetector:
                         if field not in fields:
                             fields.append(field)
 
-        return fields or ['related_field']
+        return fields or [UNKNOWN_FIELD]
 
     def _extract_code_locations(self, queries: List[CapturedQuery]) -> List[str]:
         """Extract hierarchical code locations with primary and secondary context."""
@@ -734,17 +742,33 @@ class PatternDetector:
             # Other framework - provide general framework advice
             return self._generate_framework_recommendation(pattern_type, framework_type)
 
+    @staticmethod
+    def _n_plus_one_fix_text(known_fields: List[str]) -> str:
+        """The fix for an N+1, named only as far as the SQL says."""
+        if known_fields:
+            return f"use select_related({', '.join(repr(f) for f in known_fields)})"
+        return (
+            "use select_related(<foreign key field>) for a ForeignKey/OneToOne, "
+            "or prefetch_related(<relation>) for a reverse or many-to-many relation"
+        )
+
     def _generate_user_code_recommendation(self, pattern_type: str, specific_fields: List[str],
                                          query_count: int) -> tuple:
         """Generate recommendations for user code issues."""
         if pattern_type == "n_plus_one":
-            optimization_type = "select_related" if query_count < 10 else "prefetch_related"
-            fields_str = ', '.join(f"'{f}'" for f in specific_fields)
-
-            recommendation = f"Use {optimization_type}({fields_str}) to fetch related objects in a single query"
-            code_suggestion = f"queryset.{optimization_type}({fields_str})"
-
-            return recommendation, code_suggestion
+            known = [f for f in specific_fields if f != UNKNOWN_FIELD]
+            if known:
+                fields_str = ', '.join(f"'{f}'" for f in known)
+                return (
+                    f"Use select_related({fields_str}) to fetch related objects in a single query",
+                    f"queryset.select_related({fields_str})",
+                )
+            # The field is not in the SQL: describe both fixes, name nothing
+            return (
+                f"Fetch the related objects together: {self._n_plus_one_fix_text(known)}",
+                "# queryset.select_related('<foreign key field>')   # ForeignKey / OneToOne\n"
+                "# queryset.prefetch_related('<relation>')          # reverse FK / ManyToMany",
+            )
 
         # Add more pattern types as needed
         return "Optimize this query in your code", "# Add optimization here"
@@ -763,7 +787,7 @@ class PatternDetector:
                 fields_str = ', '.join(f"'{f}'" for f in specific_fields)
                 code_suggestion = f"class MyModelAdmin(admin.ModelAdmin):\n    list_select_related = ({fields_str},)\n    # or use raw_id_fields for large datasets"
             else:
-                code_suggestion = "class MyModelAdmin(admin.ModelAdmin):\n    list_select_related = ('related_field',)\n    # or use raw_id_fields = ('related_field',)"
+                code_suggestion = "class MyModelAdmin(admin.ModelAdmin):\n    list_select_related = ('<foreign key field>',)\n    # or use raw_id_fields = ('<foreign key field>',)"
 
             return recommendation, code_suggestion
 
