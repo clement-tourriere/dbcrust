@@ -604,7 +604,11 @@ impl Shared {
                 if failure.running {
                     let stopped = self.stop_query(&query_id).await;
                     tracing::debug!("StopQuery {query_id}: stopped={stopped}");
-                    if let DatabaseError::QueryError(message) = &mut error {
+                    // a timeout is an error of its own kind (exit 124) and
+                    // says the same about the query
+                    if let DatabaseError::QueryError(message) | DatabaseError::Timeout(message) =
+                        &mut error
+                    {
                         if stopped {
                             message.push_str(" (the query was stopped on the server)");
                         } else {

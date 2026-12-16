@@ -921,6 +921,29 @@ async fn ctrl_c_interrupts_a_slow_request() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+/// A request past the query timeout is a `Timeout` error (exit 124, error
+/// code `timeout`), not a plain query error.
+#[tokio::test]
+async fn the_query_timeout_is_a_timeout_error_with_its_own_exit_code() {
+    use dbcrust_core::database::{FailureKind, classify_failure, set_query_timeout_seconds};
+    let server = FakeDynamo::start(with_orders(|_| {
+        let mut reply = Reply::ok(json!({"Items": []}));
+        reply.delay = Some(Duration::from_secs(30));
+        reply
+    }))
+    .await;
+    let client = server.client(Some("Orders"), &[]).await;
+    let before = dbcrust_core::database::query_timeout().map_or(0, |limit| limit.as_secs());
+    set_query_timeout_seconds(1);
+    let started = std::time::Instant::now();
+    let error = client.execute_limited("scan").await.unwrap_err();
+    set_query_timeout_seconds(before);
+    assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+    assert_eq!(classify_failure(&error), FailureKind::Timeout);
+    assert!(error.to_string().contains("timed out after 1s"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
 #[tokio::test]
 async fn metadata_names_the_keys_and_indexes() {
     let server = FakeDynamo::start(with_orders(|_| {

@@ -691,6 +691,13 @@ async fn the_timeout_stops_the_query_too() {
         .await;
     let started = std::time::Instant::now();
     let error = client.execute_limited("fields @message").await.unwrap_err();
+    // a timeout stays a timeout (exit 124, error code `timeout`) whatever is
+    // added to its text
+    assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+    assert_eq!(
+        dbcrust_core::database::classify_failure(&error),
+        dbcrust_core::database::FailureKind::Timeout
+    );
     let text = error.to_string();
     assert!(text.contains("timed out after 1s"), "{text}");
     assert!(
