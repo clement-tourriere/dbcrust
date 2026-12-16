@@ -1552,6 +1552,20 @@ impl Database {
             // "table"/"collection" labels below
             let kinds = provider.get_table_kinds(&tables).await.unwrap_or_default();
 
+            // MySQL and ClickHouse: a typed `USE name` moves the session
+            // without telling the client, so the server is asked which database
+            // is current (the same answer `\d` gives), falling back to the
+            // client's own idea of it
+            let live_database = match database_client.get_connection_info().database_type {
+                dbcrust_core::database::DatabaseType::MySQL => {
+                    current_database_from(&**database_client, "SELECT DATABASE()").await
+                }
+                dbcrust_core::database::DatabaseType::ClickHouse => {
+                    current_database_from(&**database_client, "SELECT currentDatabase()").await
+                }
+                _ => None,
+            };
+
             for table_reference in tables {
                 let conn_info = database_client.get_connection_info();
                 let (explicit_schema, table) = if matches!(
@@ -1585,7 +1599,9 @@ impl Database {
                                 dbcrust_core::database::DatabaseType::MySQL
                                     | dbcrust_core::database::DatabaseType::ClickHouse
                             ) {
-                                return database_client.get_current_database();
+                                return live_database
+                                    .clone()
+                                    .unwrap_or_else(|| database_client.get_current_database());
                             }
                             provider
                                 .default_schema()
@@ -2879,6 +2895,16 @@ fn is_query_explainable(query: &str) -> bool {
         leading_statement_keyword(query).as_deref(),
         Some("select" | "with")
     )
+}
+
+/// The database the server says is current (`SELECT DATABASE()`), when it
+/// answers with a name.
+async fn current_database_from(client: &dyn DatabaseClient, sql: &str) -> Option<String> {
+    let rows = client.execute_query(sql).await.ok()?;
+    rows.get(1)?
+        .first()
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("null"))
+        .cloned()
 }
 
 /// What EXPLAIN mode lets through although it cannot explain it, on top of the

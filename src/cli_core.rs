@@ -3899,6 +3899,35 @@ mod tests {
         assert_eq!(rows.data[1][0], "1");
     }
 
+    /// After a typed `USE`, `\dt` names the database the server says is
+    /// current. Needs a MySQL server: `MYSQL_URL` (skipped without it); creates
+    /// and drops its own database.
+    #[tokio::test]
+    async fn test_dt_names_the_current_mysql_database_after_use() {
+        let Ok(url) = std::env::var("MYSQL_URL") else {
+            return;
+        };
+        let name = format!("dbc_use_{}", std::process::id());
+        let mut core = CliCore::new();
+        let setup = one_shot_args(
+            &url,
+            vec![
+                format!("CREATE DATABASE {name}"),
+                format!("CREATE TABLE {name}.pets (id int)"),
+                format!("USE {name}"),
+                "\\dt".to_string(),
+            ],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let code = core.handle_command_mode(&setup).await.unwrap();
+        let out = core.captured.lock().unwrap().take().unwrap().stdout.join("\n");
+        let cleanup = one_shot_args(&url, vec![format!("DROP DATABASE IF EXISTS {name}")]);
+        let _ = core.handle_command_mode(&cleanup).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(&name) && out.contains("pets"), "{out}");
+    }
+
     /// `\di` is a catalogue query of ours: `--max-rows` and EXPLAIN mode do not
     /// touch it.
     #[tokio::test]

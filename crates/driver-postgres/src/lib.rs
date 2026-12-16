@@ -960,7 +960,14 @@ fn apply_ssl_options(
         };
         connect_options = connect_options.ssl_mode(ssl_mode);
     }
-    if let Some(root_cert) = options.get("sslrootcert") {
+    if options.get("sslrootcert").map(String::as_str) == Some("system") {
+        // libpq 16: `system` is the system trust store, not a file. With no
+        // `sslmode` given libpq then verifies the certificate and the host
+        // name (verify-full); an explicit `sslmode` is kept as it is.
+        if !options.contains_key("sslmode") {
+            connect_options = connect_options.ssl_mode(sqlx::postgres::PgSslMode::VerifyFull);
+        }
+    } else if let Some(root_cert) = options.get("sslrootcert") {
         if let Err(e) = std::fs::File::open(root_cert) {
             return Err(DatabaseError::ConnectionError(format!(
                 "cannot read sslrootcert '{root_cert}': {e}"
@@ -3100,6 +3107,29 @@ mod tests {
         assert_eq!(
             none.get_ssl_mode() as u8,
             sqlx::postgres::PgConnectOptions::new().get_ssl_mode() as u8
+        );
+    }
+
+    #[test]
+    fn sslrootcert_system_is_the_trust_store_not_a_file() {
+        use std::collections::HashMap;
+        let system = HashMap::from([("sslrootcert".to_string(), "system".to_string())]);
+        let built = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &system).unwrap();
+        // no sslmode: libpq implies verify-full, and no root file is set
+        assert_eq!(
+            built.get_ssl_mode() as u8,
+            sqlx::postgres::PgSslMode::VerifyFull as u8
+        );
+        assert!(!format!("{built:?}").contains("system"), "{built:?}");
+        // an explicit sslmode is kept
+        let explicit = HashMap::from([
+            ("sslrootcert".to_string(), "system".to_string()),
+            ("sslmode".to_string(), "require".to_string()),
+        ]);
+        let built = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &explicit).unwrap();
+        assert_eq!(
+            built.get_ssl_mode() as u8,
+            sqlx::postgres::PgSslMode::Require as u8
         );
     }
 
