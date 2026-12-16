@@ -4041,6 +4041,7 @@ mod tests {
 
     /// DDL on a file engine (DataFusion) has no result set: nothing is
     /// printed in any format, no `{"columns":[]}` envelope under json.
+    #[cfg(feature = "files")]
     #[tokio::test]
     async fn test_ddl_on_a_file_prints_nothing() {
         use crate::cli::OutputFormat;
