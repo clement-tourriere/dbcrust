@@ -480,154 +480,22 @@ pub mod parsing_utils {
 
     /// Check if a character is a valid identifier character for the database type
     pub fn is_identifier_char(ch: char, database_type: DatabaseType) -> bool {
-        match database_type {
-            DatabaseType::PostgreSQL => ch.is_alphanumeric() || ch == '_' || ch == '$',
-            DatabaseType::MySQL => ch.is_alphanumeric() || ch == '_' || ch == '$',
-            DatabaseType::SQLite | DatabaseType::LibSql => ch.is_alphanumeric() || ch == '_',
-            DatabaseType::ClickHouse => ch.is_alphanumeric() || ch == '_',
-            DatabaseType::MongoDB => ch.is_alphanumeric() || ch == '_', // MongoDB collection/field names
-            DatabaseType::Elasticsearch => ch.is_alphanumeric() || ch == '_' || ch == '.', // Elasticsearch field names can contain dots
-            DatabaseType::WhiteDragon => ch.is_alphanumeric() || ch == '_' || ch == '.',
-            // Key names such as `user:42:sessions` or `cache.v1-a`
-            DatabaseType::Redis => ch.is_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-'),
-            DatabaseType::SqlServer => ch.is_alphanumeric() || matches!(ch, '_' | '@' | '#' | '$'),
-            DatabaseType::Redshift => ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#'),
-            // Measurements such as `net.bytes_recv`, Flux `schema.measurements`
-            DatabaseType::InfluxDB => ch.is_alphanumeric() || matches!(ch, '_' | '.'),
-            // Keys such as `logs/2026-10/app.log.gz`
-            DatabaseType::S3 => ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/'),
-            // Table names such as `orders-v2.prod`
-            DatabaseType::DynamoDB => ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'),
-            // Log groups such as `/aws/lambda/orders-api`, Insights fields `@message`
-            DatabaseType::CloudWatchLogs => {
-                ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/' | '@' | '#')
-            }
-            DatabaseType::Parquet
-            | DatabaseType::CSV
-            | DatabaseType::JSON
-            | DatabaseType::DuckDB => {
-                ch.is_alphanumeric() || ch == '_' // DataFusion uses similar rules to PostgreSQL
-            }
-        }
+        crate::ident::is_identifier_char(ch, &database_type)
     }
 
     /// Check if an identifier needs quoting for the database type
     pub fn needs_quoting(identifier: &str, database_type: DatabaseType) -> bool {
-        if identifier.is_empty() {
-            return true;
-        }
-
-        let first_char = identifier.chars().next().unwrap();
-        if !first_char.is_alphabetic() && first_char != '_' {
-            return true;
-        }
-        if identifier
-            .chars()
-            .any(|character| !is_identifier_char(character, database_type.clone()))
-        {
-            return true;
-        }
-        // Unquoted PostgreSQL identifiers are folded to lower case.
-        if database_type == DatabaseType::PostgreSQL && identifier.chars().any(char::is_uppercase) {
-            return true;
-        }
-
-        let upper_identifier = identifier.to_uppercase();
-        matches!(
-            upper_identifier.as_str(),
-            "ALL"
-                | "ALTER"
-                | "AND"
-                | "AS"
-                | "ASC"
-                | "BETWEEN"
-                | "BY"
-                | "CASE"
-                | "CREATE"
-                | "CROSS"
-                | "DELETE"
-                | "DESC"
-                | "DISTINCT"
-                | "DROP"
-                | "ELSE"
-                | "END"
-                | "EXISTS"
-                | "FALSE"
-                | "FROM"
-                | "FULL"
-                | "GROUP"
-                | "HAVING"
-                | "IN"
-                | "INNER"
-                | "INSERT"
-                | "INTERSECT"
-                | "INTO"
-                | "IS"
-                | "JOIN"
-                | "LEFT"
-                | "LIKE"
-                | "LIMIT"
-                | "MATCH"
-                | "NOT"
-                | "NULL"
-                | "OFFSET"
-                | "ON"
-                | "OR"
-                | "ORDER"
-                | "OUTER"
-                | "PRIMARY"
-                | "QUERY"
-                | "REFERENCES"
-                | "RIGHT"
-                | "SELECT"
-                | "SET"
-                | "TABLE"
-                | "THEN"
-                | "TRUE"
-                | "UNION"
-                | "UNIQUE"
-                | "UPDATE"
-                | "VALUES"
-                | "VIEW"
-                | "WHEN"
-                | "WHERE"
-                | "WITH"
-        )
+        crate::ident::needs_quoting(identifier, &database_type)
     }
 
-    /// Get the appropriate quote character for identifiers
+    /// Quote an identifier for the database type when needed
     pub fn quote_identifier(identifier: &str, database_type: DatabaseType) -> String {
-        if !needs_quoting(identifier, database_type.clone()) {
-            return identifier.to_string();
-        }
-        let quote = get_quote_char(database_type);
-        let escaped = identifier.replace(quote, &format!("{quote}{quote}"));
-        format!("{quote}{escaped}{quote}")
+        crate::ident::quote_identifier(&database_type, identifier)
     }
 
+    /// Opening quote delimiter for identifiers in the database type
     pub fn get_quote_char(database_type: DatabaseType) -> char {
-        match database_type {
-            DatabaseType::PostgreSQL => '"',
-            DatabaseType::MySQL => '`',
-            DatabaseType::SQLite | DatabaseType::LibSql => '"',
-            DatabaseType::ClickHouse => '`', // ClickHouse uses backticks like MySQL
-            DatabaseType::MongoDB => '"',    // MongoDB uses double quotes for field names
-            DatabaseType::Elasticsearch => '"', // Elasticsearch uses double quotes for field names
-            DatabaseType::WhiteDragon => '"',
-            DatabaseType::Redis => '"', // redis-cli quoting
-            // T-SQL accepts "ident" while QUOTED_IDENTIFIER is ON (the default
-            // of every driver); `]` stays valid inside it, unlike in [ident]
-            DatabaseType::SqlServer => '"',
-            DatabaseType::Redshift => '"',
-            DatabaseType::InfluxDB => '"', // InfluxQL and SQL quote identifiers with "
-            DatabaseType::S3 => '\'',      // keys are quoted like shell words
-            DatabaseType::DynamoDB => '"', // PartiQL quotes names with "
-            DatabaseType::CloudWatchLogs => '\'', // names are quoted like shell words
-            DatabaseType::Parquet
-            | DatabaseType::CSV
-            | DatabaseType::JSON
-            | DatabaseType::DuckDB => '"', // DataFusion uses double quotes
-        }
+        crate::ident::quote_delimiters(&database_type).0
     }
 }
 
@@ -710,17 +578,21 @@ mod tests {
             quote_identifier("order-items", DatabaseType::MySQL),
             "`order-items`"
         );
+        assert_eq!(
+            quote_identifier("OrderItems", DatabaseType::Redshift),
+            "\"OrderItems\""
+        );
     }
 
     #[test]
-    fn test_sql_server_identifiers_quote_with_double_quotes() {
+    fn test_sql_server_identifiers_quote_with_brackets() {
         use parsing_utils::*;
 
         assert_eq!(
             SqlParserFactory::create_parser(DatabaseType::SqlServer).database_type(),
             DatabaseType::PostgreSQL
         );
-        assert_eq!(get_quote_char(DatabaseType::SqlServer), '"');
+        assert_eq!(get_quote_char(DatabaseType::SqlServer), '[');
         assert!(is_identifier_char('@', DatabaseType::SqlServer));
         assert!(is_identifier_char('#', DatabaseType::SqlServer));
         assert!(!needs_quoting("OrderItems", DatabaseType::SqlServer));
@@ -728,8 +600,9 @@ mod tests {
         assert!(needs_quoting("select", DatabaseType::SqlServer));
         assert_eq!(
             quote_identifier("Order Items", DatabaseType::SqlServer),
-            "\"Order Items\""
+            "[Order Items]"
         );
+        assert_eq!(quote_identifier("a]b", DatabaseType::SqlServer), "[a]]b]");
     }
 
     #[test]

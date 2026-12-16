@@ -17,6 +17,7 @@ pub mod dynamodb_command; // DynamoDB input language: PartiQL SELECT + typed rea
 pub mod explain_plan; // PostgreSQL EXPLAIN plan tree + parser (UI-independent)
 pub mod format; // Query-result and metadata rendering
 pub mod geojson_display; // GeoJSON display implementation
+pub mod ident; // Engine-aware SQL identifier quoting, reserved words and default schemas
 pub mod json_display; // JSON display implementation
 pub mod model; // Metadata DTOs (TableDetails, ColumnInfo, …)
 pub mod mongodb_command; // MongoDB shell input language: typed find/aggregate/stats commands (shared by the MongoDB driver, the guard and the \find/\aggregate commands)

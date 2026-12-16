@@ -1,0 +1,487 @@
+//! Engine-aware SQL identifier quoting, reserved words, and default schemas.
+//!
+//! Shared by the CLI (`src/sql_parser_trait.rs`, `\ddl`), the AI schema context
+//! (`ddl`), and the desktop app (`gui/core/src/schema.rs`) so both front ends
+//! produce the same quoted identifiers for every engine.
+
+use crate::database::DatabaseType;
+
+/// SQL keywords that must be quoted when used as an identifier.
+///
+/// Covers standard SQL clauses, constraints, boolean literals, and search
+/// keywords used across the supported engines.
+pub const RESERVED_WORDS: &[&str] = &[
+    "all",
+    "alter",
+    "and",
+    "as",
+    "asc",
+    "between",
+    "by",
+    "case",
+    "check",
+    "column",
+    "constraint",
+    "create",
+    "cross",
+    "default",
+    "delete",
+    "desc",
+    "distinct",
+    "drop",
+    "else",
+    "end",
+    "exists",
+    "false",
+    "foreign",
+    "from",
+    "full",
+    "group",
+    "having",
+    "in",
+    "index",
+    "inner",
+    "insert",
+    "intersect",
+    "into",
+    "is",
+    "join",
+    "key",
+    "left",
+    "like",
+    "limit",
+    "match",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "or",
+    "order",
+    "outer",
+    "primary",
+    "query",
+    "references",
+    "right",
+    "select",
+    "set",
+    "table",
+    "then",
+    "to",
+    "true",
+    "union",
+    "unique",
+    "update",
+    "user",
+    "using",
+    "values",
+    "view",
+    "when",
+    "where",
+    "with",
+];
+
+/// Whether `identifier` is a reserved keyword (ASCII case-insensitive).
+pub fn is_reserved_word(identifier: &str) -> bool {
+    RESERVED_WORDS
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case(identifier))
+}
+
+/// Whether `ch` may appear inside an unquoted identifier for `db_type`.
+pub fn is_identifier_char(ch: char, db_type: &DatabaseType) -> bool {
+    match db_type {
+        DatabaseType::PostgreSQL | DatabaseType::MySQL => {
+            ch.is_alphanumeric() || ch == '_' || ch == '$'
+        }
+        DatabaseType::SQLite
+        | DatabaseType::LibSql
+        | DatabaseType::ClickHouse
+        | DatabaseType::MongoDB
+        | DatabaseType::Parquet
+        | DatabaseType::CSV
+        | DatabaseType::JSON
+        | DatabaseType::DuckDB => ch.is_alphanumeric() || ch == '_',
+        DatabaseType::Elasticsearch | DatabaseType::WhiteDragon | DatabaseType::InfluxDB => {
+            ch.is_alphanumeric() || ch == '_' || ch == '.'
+        }
+        DatabaseType::Redis => ch.is_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-'),
+        DatabaseType::SqlServer => ch.is_alphanumeric() || matches!(ch, '_' | '@' | '#' | '$'),
+        DatabaseType::Redshift => ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#'),
+        DatabaseType::S3 => ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/'),
+        DatabaseType::DynamoDB => ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'),
+        DatabaseType::CloudWatchLogs => {
+            ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/' | '@' | '#')
+        }
+    }
+}
+
+/// Opening and closing quote delimiters for `db_type`.
+pub fn quote_delimiters(db_type: &DatabaseType) -> (char, char) {
+    match db_type {
+        DatabaseType::MySQL | DatabaseType::ClickHouse => ('`', '`'),
+        // T-SQL bracket quoting works regardless of `SET QUOTED_IDENTIFIER`.
+        DatabaseType::SqlServer => ('[', ']'),
+        // Shell-word style quoting for object keys and log-group names.
+        DatabaseType::S3 | DatabaseType::CloudWatchLogs => ('\'', '\''),
+        DatabaseType::PostgreSQL
+        | DatabaseType::SQLite
+        | DatabaseType::LibSql
+        | DatabaseType::MongoDB
+        | DatabaseType::Elasticsearch
+        | DatabaseType::WhiteDragon
+        | DatabaseType::Redis
+        | DatabaseType::Redshift
+        | DatabaseType::InfluxDB
+        | DatabaseType::DynamoDB
+        | DatabaseType::Parquet
+        | DatabaseType::CSV
+        | DatabaseType::JSON
+        | DatabaseType::DuckDB => ('"', '"'),
+    }
+}
+
+/// Whether `identifier` must be quoted for `db_type`.
+pub fn needs_quoting(identifier: &str, db_type: &DatabaseType) -> bool {
+    let mut chars = identifier.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return true;
+    }
+    if !identifier
+        .chars()
+        .all(|c| c.is_ascii() && is_identifier_char(c, db_type))
+    {
+        return true;
+    }
+    // PostgreSQL and Redshift fold unquoted identifiers to lower case.
+    if matches!(db_type, DatabaseType::PostgreSQL | DatabaseType::Redshift)
+        && identifier.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return true;
+    }
+    is_reserved_word(identifier)
+}
+
+/// Quote `identifier` for `db_type` only when needed, escaping any embedded
+/// closing delimiter by doubling it.
+pub fn quote_identifier(db_type: &DatabaseType, identifier: &str) -> String {
+    if !needs_quoting(identifier, db_type) {
+        return identifier.to_string();
+    }
+    let (open, close) = quote_delimiters(db_type);
+    let escaped = identifier.replace(close, &format!("{close}{close}"));
+    format!("{open}{escaped}{close}")
+}
+
+/// The schema objects live in when none is given.
+pub fn is_default_schema(db_type: &DatabaseType, schema: &str) -> bool {
+    match db_type {
+        DatabaseType::PostgreSQL | DatabaseType::Redshift => schema == "public",
+        DatabaseType::SQLite | DatabaseType::DuckDB | DatabaseType::LibSql => schema == "main",
+        DatabaseType::SqlServer => schema == "dbo",
+        DatabaseType::MongoDB | DatabaseType::Elasticsearch => true,
+        // A measurement belongs to the connected database; `"db"."x"` would
+        // name a retention policy in InfluxQL.
+        DatabaseType::InfluxDB => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[test]
+    fn reserved_words_include_both_cli_and_gui_sets() {
+        for word in [
+            "select",
+            "SELECT",
+            "order",
+            "user",
+            "default",
+            "check",
+            "column",
+            "constraint",
+            "foreign",
+            "index",
+            "key",
+            "to",
+            "using",
+            "alter",
+            "between",
+            "false",
+            "intersect",
+            "match",
+            "query",
+            "true",
+            "view",
+            "unique",
+            "primary",
+            "references",
+        ] {
+            assert!(is_reserved_word(word), "{word} should be reserved");
+        }
+        assert!(!is_reserved_word("users"));
+        assert!(!is_reserved_word("order_items"));
+    }
+
+    #[test]
+    fn redshift_and_postgres_quote_uppercase_identifiers() {
+        for engine in [DatabaseType::PostgreSQL, DatabaseType::Redshift] {
+            assert_eq!(quote_identifier(&engine, "orders"), "orders");
+            assert_eq!(quote_identifier(&engine, "Orders"), "\"Orders\"");
+            assert_eq!(quote_identifier(&engine, "orderItems"), "\"orderItems\"");
+            assert_eq!(quote_identifier(&engine, "a\"b"), "\"a\"\"b\"");
+        }
+        // Redshift allows `#` and `$` inside lowercase unquoted identifiers.
+        assert!(!needs_quoting("temp#1", &DatabaseType::Redshift));
+        assert!(!needs_quoting("col$1", &DatabaseType::Redshift));
+    }
+
+    #[test]
+    fn sql_server_uses_brackets_and_doubles_closing_bracket() {
+        let engine = DatabaseType::SqlServer;
+        assert_eq!(quote_delimiters(&engine), ('[', ']'));
+        assert_eq!(quote_identifier(&engine, "OrderItems"), "OrderItems");
+        assert_eq!(quote_identifier(&engine, "Order Items"), "[Order Items]");
+        assert_eq!(quote_identifier(&engine, "a]b"), "[a]]b]");
+        assert_eq!(quote_identifier(&engine, "select"), "[select]");
+        assert_eq!(quote_identifier(&engine, "user"), "[user]");
+        assert!(is_identifier_char('@', &engine));
+        assert!(is_identifier_char('#', &engine));
+        assert!(is_identifier_char('$', &engine));
+    }
+
+    #[rstest]
+    #[case(
+        DatabaseType::PostgreSQL,
+        "OrderItems",
+        "\"OrderItems\"",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::Redshift,
+        "OrderItems",
+        "\"OrderItems\"",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::MySQL,
+        "OrderItems",
+        "OrderItems",
+        "`order items`",
+        "`a``b`"
+    )]
+    #[case(
+        DatabaseType::ClickHouse,
+        "OrderItems",
+        "OrderItems",
+        "`order items`",
+        "`a``b`"
+    )]
+    #[case(
+        DatabaseType::SQLite,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::LibSql,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::DuckDB,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::SqlServer,
+        "OrderItems",
+        "OrderItems",
+        "[order items]",
+        "[a]]b]"
+    )]
+    #[case(
+        DatabaseType::MongoDB,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::Elasticsearch,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::WhiteDragon,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::Redis,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::InfluxDB,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::S3,
+        "OrderItems",
+        "OrderItems",
+        "'order items'",
+        "'a''b'"
+    )]
+    #[case(
+        DatabaseType::DynamoDB,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::CloudWatchLogs,
+        "OrderItems",
+        "OrderItems",
+        "'order items'",
+        "'a''b'"
+    )]
+    #[case(
+        DatabaseType::Parquet,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::CSV,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    #[case(
+        DatabaseType::JSON,
+        "OrderItems",
+        "OrderItems",
+        "\"order items\"",
+        "\"a\"\"b\""
+    )]
+    fn quoting_across_every_engine(
+        #[case] engine: DatabaseType,
+        #[case] mixed_case: &str,
+        #[case] expected_mixed: &str,
+        #[case] expected_spaced: &str,
+        #[case] expected_escaped: &str,
+    ) {
+        assert_eq!(quote_identifier(&engine, "orders"), "orders");
+        assert_eq!(quote_identifier(&engine, mixed_case), expected_mixed);
+        assert_eq!(quote_identifier(&engine, "order items"), expected_spaced);
+        assert!(needs_quoting("select", &engine));
+        assert!(needs_quoting("user", &engine));
+        assert!(needs_quoting("", &engine));
+        assert!(needs_quoting("123col", &engine));
+        assert!(needs_quoting("café", &engine));
+
+        let (_, close) = quote_delimiters(&engine);
+        let embedded = format!("a{close}b");
+        assert_eq!(quote_identifier(&engine, &embedded), expected_escaped);
+    }
+
+    #[test]
+    fn exhaustive_engine_coverage_for_delimiters_and_default_schema() {
+        let all_engines = [
+            DatabaseType::PostgreSQL,
+            DatabaseType::MySQL,
+            DatabaseType::SQLite,
+            DatabaseType::MongoDB,
+            DatabaseType::ClickHouse,
+            DatabaseType::Elasticsearch,
+            DatabaseType::WhiteDragon,
+            DatabaseType::Redis,
+            DatabaseType::SqlServer,
+            DatabaseType::Redshift,
+            DatabaseType::LibSql,
+            DatabaseType::InfluxDB,
+            DatabaseType::S3,
+            DatabaseType::DynamoDB,
+            DatabaseType::CloudWatchLogs,
+            DatabaseType::Parquet,
+            DatabaseType::CSV,
+            DatabaseType::JSON,
+            DatabaseType::DuckDB,
+        ];
+        for engine in &all_engines {
+            // Exhaustive match ensures a newly added DatabaseType fails to compile here
+            // until its quoting behaviour is explicitly reviewed and tested.
+            let expected_delimiters = match engine {
+                DatabaseType::MySQL | DatabaseType::ClickHouse => ('`', '`'),
+                DatabaseType::SqlServer => ('[', ']'),
+                DatabaseType::S3 | DatabaseType::CloudWatchLogs => ('\'', '\''),
+                DatabaseType::PostgreSQL
+                | DatabaseType::SQLite
+                | DatabaseType::MongoDB
+                | DatabaseType::Elasticsearch
+                | DatabaseType::WhiteDragon
+                | DatabaseType::Redis
+                | DatabaseType::Redshift
+                | DatabaseType::LibSql
+                | DatabaseType::InfluxDB
+                | DatabaseType::DynamoDB
+                | DatabaseType::Parquet
+                | DatabaseType::CSV
+                | DatabaseType::JSON
+                | DatabaseType::DuckDB => ('"', '"'),
+            };
+            assert_eq!(quote_delimiters(engine), expected_delimiters);
+            assert!(needs_quoting("select", engine));
+            assert!(!needs_quoting("plain_name", engine));
+        }
+
+        assert!(is_default_schema(&DatabaseType::PostgreSQL, "public"));
+        assert!(!is_default_schema(&DatabaseType::PostgreSQL, "audit"));
+        assert!(is_default_schema(&DatabaseType::Redshift, "public"));
+        assert!(is_default_schema(&DatabaseType::SQLite, "main"));
+        assert!(is_default_schema(&DatabaseType::LibSql, "main"));
+        assert!(is_default_schema(&DatabaseType::DuckDB, "main"));
+        assert!(is_default_schema(&DatabaseType::SqlServer, "dbo"));
+        assert!(!is_default_schema(&DatabaseType::SqlServer, "Sales"));
+        assert!(is_default_schema(&DatabaseType::MongoDB, "any"));
+        assert!(is_default_schema(&DatabaseType::Elasticsearch, "any"));
+        assert!(is_default_schema(&DatabaseType::InfluxDB, "any"));
+        assert!(!is_default_schema(&DatabaseType::MySQL, "public"));
+    }
+
+    #[test]
+    fn dollar_sign_is_only_bare_where_engine_allows_it() {
+        assert!(!needs_quoting("col$1", &DatabaseType::PostgreSQL));
+        assert!(!needs_quoting("col$1", &DatabaseType::MySQL));
+        assert!(!needs_quoting("col$1", &DatabaseType::SqlServer));
+        assert!(!needs_quoting("col$1", &DatabaseType::Redshift));
+        assert!(needs_quoting("col$1", &DatabaseType::SQLite));
+        assert!(needs_quoting("col$1", &DatabaseType::LibSql));
+        assert!(needs_quoting("col$1", &DatabaseType::ClickHouse));
+    }
+}

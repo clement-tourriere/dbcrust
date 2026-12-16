@@ -79,31 +79,7 @@ pub fn parse_database_list(rows: Vec<Vec<String>>) -> Vec<String> {
         .collect()
 }
 
-/// Quote an identifier for `db_type` only when needed (keeps generated SQL
-/// readable): lower-case-safe names stay bare, everything else is quoted
-/// with the engine's quote character, doubling embedded quotes.
-pub fn quote_identifier(db_type: &DatabaseType, identifier: &str) -> String {
-    let backtick = matches!(db_type, DatabaseType::MySQL | DatabaseType::ClickHouse);
-    let brackets = matches!(db_type, DatabaseType::SqlServer);
-    let bare = !identifier.is_empty()
-        && !is_reserved_word(identifier)
-        && identifier.chars().enumerate().all(|(i, c)| {
-            let first_ok = c == '_' || c.is_ascii_alphabetic();
-            let rest_ok = first_ok || c.is_ascii_digit() || c == '$';
-            let case_ok = !matches!(db_type, DatabaseType::PostgreSQL | DatabaseType::Redshift)
-                || !c.is_ascii_uppercase();
-            (if i == 0 { first_ok } else { rest_ok }) && case_ok
-        });
-    if bare {
-        identifier.to_string()
-    } else if backtick {
-        format!("`{}`", identifier.replace('`', "``"))
-    } else if brackets {
-        format!("[{}]", identifier.replace(']', "]]"))
-    } else {
-        format!("\"{}\"", identifier.replace('"', "\"\""))
-    }
-}
+pub use dbcrust_core::ident::{is_default_schema, quote_identifier};
 
 /// `schema.table` reference for generated SQL. The schema is omitted when
 /// it is the engine's default (`public`, `main`) or absent.
@@ -115,85 +91,6 @@ pub fn table_reference(db_type: &DatabaseType, entry: &TableEntry) -> String {
         }
         _ => table,
     }
-}
-
-/// The schema objects live in when none is given.
-pub fn is_default_schema(db_type: &DatabaseType, schema: &str) -> bool {
-    match db_type {
-        DatabaseType::PostgreSQL | DatabaseType::Redshift => schema == "public",
-        DatabaseType::SQLite | DatabaseType::DuckDB | DatabaseType::LibSql => schema == "main",
-        DatabaseType::SqlServer => schema == "dbo",
-        DatabaseType::MongoDB | DatabaseType::Elasticsearch => true,
-        // A measurement belongs to the connected database; `"db"."x"` would
-        // name a retention policy in InfluxQL
-        DatabaseType::InfluxDB => true,
-        _ => false,
-    }
-}
-
-fn is_reserved_word(identifier: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "all",
-        "and",
-        "as",
-        "asc",
-        "by",
-        "case",
-        "check",
-        "column",
-        "constraint",
-        "create",
-        "cross",
-        "default",
-        "delete",
-        "desc",
-        "distinct",
-        "drop",
-        "else",
-        "end",
-        "exists",
-        "foreign",
-        "from",
-        "full",
-        "group",
-        "having",
-        "in",
-        "index",
-        "inner",
-        "insert",
-        "into",
-        "is",
-        "join",
-        "key",
-        "left",
-        "like",
-        "limit",
-        "not",
-        "null",
-        "offset",
-        "on",
-        "or",
-        "order",
-        "outer",
-        "primary",
-        "references",
-        "right",
-        "select",
-        "set",
-        "table",
-        "then",
-        "to",
-        "union",
-        "unique",
-        "update",
-        "user",
-        "using",
-        "values",
-        "when",
-        "where",
-        "with",
-    ];
-    RESERVED.contains(&identifier.to_ascii_lowercase().as_str())
 }
 
 /// Engine catalog/system objects, listed after user objects.
