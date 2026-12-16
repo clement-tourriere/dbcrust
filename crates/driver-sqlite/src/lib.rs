@@ -62,8 +62,9 @@ pub(crate) const LOST_TRANSACTION: &str = "the open transaction was rolled back 
 /// statement whose future was dropped (the app's own backstop) keeps running
 /// on the connection's worker thread, so the guard sets `abort` and the
 /// handler stops that statement at its next tick, with or without a time
-/// limit. The pool clears `abort` when the connection is released, which is
-/// after the abandoned statement ended and before anyone else can take it.
+/// limit. The pool's release hook clears `abort` once the abandoned statement
+/// ended (it queues behind it on the worker) and before anyone else can take
+/// the connection.
 #[derive(Clone)]
 struct StatementClock {
     epoch: std::time::Instant,
@@ -738,22 +739,34 @@ impl SqliteClient {
                 let in_transaction = in_transaction.clone();
                 let lost_transaction = lost_transaction.clone();
                 Box::pin(async move {
-                    clock
-                        .abort
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    if clock
+                    // The pool calls this as soon as the caller lets go of
+                    // the connection, which for a cancelled future is while
+                    // the abandoned statement may still be running on the
+                    // worker. Taking the handle queues behind that statement,
+                    // so `abort` stays set (and keeps stopping it) until it
+                    // is really over; clearing it first let a statement that
+                    // had no deadline run on for ever.
+                    let abandoned = clock.abort.load(std::sync::atomic::Ordering::Relaxed);
+                    let interrupted = clock
                         .check_transaction
-                        .swap(false, std::sync::atomic::Ordering::Relaxed)
-                        && in_transaction.load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                        .swap(false, std::sync::atomic::Ordering::Relaxed);
+                    if abandoned || interrupted {
                         let mut handle = conn.lock_handle().await?;
-                        // SAFETY: the handle is the live connection, locked
-                        let autocommit = unsafe {
-                            libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr())
-                        };
-                        if autocommit != 0 {
-                            in_transaction.store(false, std::sync::atomic::Ordering::Relaxed);
-                            lost_transaction.store(true, std::sync::atomic::Ordering::Relaxed);
+                        clock
+                            .abort
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        if interrupted && in_transaction.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            // SAFETY: the handle is the live connection, locked
+                            let autocommit = unsafe {
+                                libsqlite3_sys::sqlite3_get_autocommit(
+                                    handle.as_raw_handle().as_ptr(),
+                                )
+                            };
+                            if autocommit != 0 {
+                                in_transaction.store(false, std::sync::atomic::Ordering::Relaxed);
+                                lost_transaction.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                     Ok(true)
