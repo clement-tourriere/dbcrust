@@ -1730,6 +1730,14 @@ impl Database {
                 }
                 None => query_with_limit,
             };
+            // A trailing clause the text cannot take a LIMIT after (FETCH FIRST,
+            // FOR UPDATE, ClickHouse FORMAT/SETTINGS) is not rewritten; the cut
+            // is made on the rows instead, with the same one-row probe
+            let client_cut = (auto_limit.is_none()
+                && self.default_limit > 0
+                && self.default_limit < PROBE_LIMIT_CEILING
+                && limit_blocked_by_trailing_clause(&self.get_database_type(), query))
+            .then_some(self.default_limit);
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
             let DisplayRows {
@@ -1755,6 +1763,12 @@ impl Database {
             };
             let mut more_rows = false;
             if let Some(limit) = auto_limit
+                && results.len() > limit + 1
+            {
+                results.truncate(limit + 1);
+                more_rows = true;
+            }
+            if let Some(limit) = client_cut
                 && results.len() > limit + 1
             {
                 results.truncate(limit + 1);
@@ -2785,6 +2799,9 @@ fn add_engine_default_limit(
     query: &str,
     default_limit: usize,
 ) -> String {
+    if limit_blocked_by_trailing_clause(db_type, query) {
+        return query.to_string();
+    }
     match db_type {
         dbcrust_core::database::DatabaseType::SqlServer => add_default_top(query, default_limit),
         dbcrust_core::database::DatabaseType::InfluxDB => {
@@ -2802,6 +2819,89 @@ fn add_engine_default_limit(
         }
         _ => add_default_limit(query, default_limit),
     }
+}
+
+/// The lower-case words of a statement, skipping quoted text (`'…'`, `"…"`,
+/// `` `…` ``) and comments (`-- …`, `/* … */`).
+fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut i = 0;
+    let flush = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word).to_lowercase());
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '-' && next == Some('-') {
+            flush(&mut word, &mut words);
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            flush(&mut word, &mut words);
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if matches!(c, '\'' | '"' | '`') {
+            flush(&mut word, &mut words);
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    // a doubled quote is an escaped quote
+                    if chars.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            i += 1;
+        } else {
+            flush(&mut word, &mut words);
+            i += 1;
+        }
+    }
+    flush(&mut word, &mut words);
+    words
+}
+
+/// Whether a `SELECT` ends in a clause that must come after `LIMIT` (or that a
+/// text `LIMIT` cannot sit before): `FETCH FIRST n ROWS`, `FOR UPDATE` / `FOR
+/// SHARE` / `LOCK IN SHARE MODE`, and on ClickHouse `FORMAT` / `SETTINGS`.
+/// Appending ` LIMIT n` to such a statement is a syntax error, so the limit is
+/// applied to the rows instead (see `client_cut`). Tokens inside quotes or
+/// comments do not count.
+fn limit_blocked_by_trailing_clause(
+    db_type: &dbcrust_core::database::DatabaseType,
+    query: &str,
+) -> bool {
+    if leading_sql_keyword(query).as_deref() != Some("select") {
+        return false;
+    }
+    let tokens = words_outside_quotes_and_comments(query);
+    let has = |word: &str| tokens.iter().any(|t| t == word);
+    if has("limit") {
+        return false;
+    }
+    let clickhouse = matches!(db_type, dbcrust_core::database::DatabaseType::ClickHouse);
+    has("fetch")
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "for" && matches!(w[1].as_str(), "update" | "share" | "no" | "key"))
+        || tokens
+            .windows(3)
+            .any(|w| w[0] == "lock" && w[1] == "in" && w[2] == "share")
+        || (clickhouse && (has("format") || has("settings")))
 }
 
 /// MongoDB shell text without a `.limit()` of its own gets `.limit(n)` (a bare
@@ -3035,6 +3135,7 @@ fn mongo_find_command(
 #[cfg(test)]
 mod limit_and_timeout_tests {
     use super::*;
+    use dbcrust_core::database::DatabaseType;
     use rstest::rstest;
     use std::time::Duration;
 
@@ -3075,6 +3176,46 @@ mod limit_and_timeout_tests {
         assert_eq!(probe_limit(limit, applied), expected);
         if let Some(limit) = probe_limit(limit, applied) {
             assert!(limit.checked_add(1).is_some_and(|n| n <= i64::MAX as usize));
+        }
+    }
+
+    #[rstest]
+    #[case::fetch_first(
+        DatabaseType::PostgreSQL,
+        "SELECT * FROM t ORDER BY a FETCH FIRST 3 ROWS ONLY",
+        true
+    )]
+    #[case::for_update(DatabaseType::MySQL, "SELECT * FROM t WHERE id = 1 FOR UPDATE", true)]
+    #[case::for_share(DatabaseType::PostgreSQL, "select * from t for share", true)]
+    #[case::lock_in_share(DatabaseType::MySQL, "SELECT * FROM t LOCK IN SHARE MODE", true)]
+    #[case::clickhouse_format(DatabaseType::ClickHouse, "SELECT * FROM t FORMAT JSON", true)]
+    #[case::clickhouse_settings(
+        DatabaseType::ClickHouse,
+        "SELECT * FROM t SETTINGS max_threads = 1",
+        true
+    )]
+    #[case::format_elsewhere(DatabaseType::PostgreSQL, "SELECT format('%s', a) FROM t", false)]
+    #[case::plain(DatabaseType::PostgreSQL, "SELECT * FROM t", false)]
+    #[case::own_limit(DatabaseType::PostgreSQL, "SELECT * FROM t LIMIT 3", false)]
+    #[case::in_a_string(
+        DatabaseType::PostgreSQL,
+        "SELECT 'for update', \"fetch\" FROM t -- fetch first",
+        false
+    )]
+    #[case::not_a_select(DatabaseType::PostgreSQL, "UPDATE t SET a = 1 -- for update", false)]
+    fn a_trailing_clause_blocks_the_text_limit(
+        #[case] db_type: DatabaseType,
+        #[case] query: &str,
+        #[case] blocked: bool,
+    ) {
+        assert_eq!(
+            limit_blocked_by_trailing_clause(&db_type, query),
+            blocked,
+            "{query}"
+        );
+        if blocked {
+            // and the text is left alone
+            assert_eq!(add_engine_default_limit(&db_type, query, 5), query);
         }
     }
 
