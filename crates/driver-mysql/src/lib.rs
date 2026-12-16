@@ -15,6 +15,7 @@ use dbcrust_core::options::is_dbcrust_internal_connection_option;
 use dbcrust_core::password_sanitizer::sanitize_connection_url;
 use dbcrust_core::performance_analyzer::PerformanceAnalyzer;
 use dbcrust_core::regex_operators::{RegexTarget, translate_regex_operators};
+use sqlx::mysql::types::MySqlTime;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::types::Decimal;
 use sqlx::{Column, Row};
@@ -1400,10 +1401,19 @@ fn format_complex_value(value: &str, data_type: ComplexDataType) -> String {
 /// callers can decide NULL-ness from the raw value before any formatting.
 fn mysql_value_is_null(row: &MySqlRow, column_index: usize) -> bool {
     use sqlx::ValueRef;
+    use sqlx::{Column, TypeInfo};
 
-    row.try_get_raw(column_index)
+    let is_null = row
+        .try_get_raw(column_index)
         .map(|value_ref| value_ref.is_null())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    // sqlx reports the zero date (`0000-00-00`) as NULL too. It is a value:
+    // only a cell with no bytes at all is SQL NULL.
+    is_null
+        && !(matches!(
+            row.column(column_index).type_info().name(),
+            "DATE" | "DATETIME" | "TIMESTAMP"
+        ) && row.try_get_unchecked::<Vec<u8>, _>(column_index).is_ok())
 }
 
 /// MySQL sets BINARY_FLAG for real binary data (charset 63) and for text in a `_bin`
@@ -1438,15 +1448,23 @@ fn mysql_text<I: sqlx::ColumnIndex<MySqlRow> + Copy>(row: &MySqlRow, index: I) -
 /// Format a MySQL value to string representation
 fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, DatabaseError> {
     use sqlx::TypeInfo;
-    use sqlx::ValueRef;
 
     let column = row.column(column_index);
     let type_info = column.type_info();
 
-    // First, try to get the raw value to check if it's NULL
-    if let Ok(value_ref) = row.try_get_raw(column_index) {
-        if value_ref.is_null() {
-            return Ok("".to_string());
+    // First, check whether the value is NULL
+    if mysql_value_is_null(row, column_index) {
+        return Ok("".to_string());
+    }
+
+    // DATE, DATETIME and TIMESTAMP are printed from the bytes the server sent:
+    // chrono cannot hold what MySQL stores (0000-00-00, 2024-05-00), and a
+    // value it cannot hold must not fail the whole query or turn into NULL.
+    if matches!(type_info.name(), "DATE" | "DATETIME" | "TIMESTAMP") {
+        if let Ok(bytes) = row.try_get_unchecked::<Vec<u8>, _>(column_index) {
+            if let Some(text) = format_mysql_temporal(type_info.name() == "DATE", &bytes) {
+                return Ok(text);
+            }
         }
     }
 
@@ -1531,8 +1549,16 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
         return Ok(val.format("%Y-%m-%d").to_string());
     }
 
-    if let Ok(val) = row.try_get::<chrono::NaiveTime, _>(column_index) {
-        return Ok(val.format("%H:%M:%S").to_string());
+    // TIME is an interval in MySQL (-838:59:59 to 838:59:59, with fractional
+    // seconds), not a time of day: `NaiveTime` cannot hold most of that range.
+    if let Ok(val) = row.try_get::<MySqlTime, _>(column_index) {
+        return Ok(format_mysql_time(
+            val.sign().is_negative(),
+            val.hours(),
+            val.minutes(),
+            val.seconds(),
+            val.microseconds(),
+        ));
     }
 
     // Binary-flagged columns: real binary data or `_bin` text (date/time and numeric
@@ -1579,13 +1605,86 @@ fn format_mysql_value(row: &MySqlRow, column_index: usize) -> Result<String, Dat
             ))),
         },
         _ => {
-            // Final fallback: return a descriptive message for unknown types
-            Ok(format!(
-                "[MySQL {} type - conversion not implemented]",
+            // A cell must not become descriptive text that looks like data:
+            // fail the query and say which column. What reaches here is what
+            // sqlx cannot decode at all (for example a zero date such as
+            // 0000-00-00); selecting it as text still works.
+            Err(DatabaseError::QueryError(format!(
+                "Unable to decode a {} value at column {column_index}; \
+                 select it as text (CAST(<column> AS CHAR))",
                 type_info.name()
-            ))
+            )))
         }
     }
+}
+
+/// A DATE, DATETIME or TIMESTAMP value the way MySQL prints it, from the
+/// bytes of the binary protocol (a length byte of 0, 4, 7 or 11, then
+/// nothing for the zero date, else year, month and day, then the time of day,
+/// then the microseconds), or the text of the text protocol. Zero and partial dates
+/// (`0000-00-00`, `2024-05-00`) are printed as stored, and a fraction is
+/// shown when there is one, without trailing zeros (the column's declared
+/// precision is not known here). `None` for bytes that are neither.
+fn format_mysql_temporal(date_only: bool, bytes: &[u8]) -> Option<String> {
+    // Binary protocol: the first byte is the length of what follows.
+    let binary = match bytes.split_first() {
+        Some((&length, rest))
+            if matches!(length, 0 | 4 | 7 | 11) && usize::from(length) == rest.len() =>
+        {
+            Some(rest)
+        }
+        _ => None,
+    };
+    let bytes = binary.unwrap_or(bytes);
+    let (year, month, day, hour, minute, second, micros) = match bytes.len() {
+        _ if binary.is_some() && bytes.is_empty() => (0, 0, 0, 0, 0, 0, 0),
+        4 | 7 | 11 if binary.is_some() => {
+            let year = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let (hour, minute, second) = match bytes.len() {
+                4 => (0, 0, 0),
+                _ => (bytes[4], bytes[5], bytes[6]),
+            };
+            let micros = match bytes.len() {
+                11 => u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]),
+                _ => 0,
+            };
+            (year, bytes[2], bytes[3], hour, minute, second, micros)
+        }
+        _ => {
+            // Text protocol: already what MySQL prints.
+            let text = std::str::from_utf8(bytes).ok()?;
+            return text
+                .starts_with(|c: char| c.is_ascii_digit())
+                .then(|| text.to_string());
+        }
+    };
+    let mut text = format!("{year:04}-{month:02}-{day:02}");
+    if !date_only {
+        text.push_str(&format!(" {hour:02}:{minute:02}:{second:02}"));
+        if micros != 0 {
+            text.push_str(format!(".{micros:06}").trim_end_matches('0'));
+        }
+    }
+    Some(text)
+}
+
+/// A `TIME` value the way MySQL prints it: `[-]HH:MM:SS[.ffffff]`, hours
+/// padded to two digits (three for 100-838), fraction without trailing zeros.
+fn format_mysql_time(
+    negative: bool,
+    hours: u32,
+    minutes: u8,
+    seconds: u8,
+    microseconds: u32,
+) -> String {
+    let mut text = format!(
+        "{}{hours:02}:{minutes:02}:{seconds:02}",
+        if negative { "-" } else { "" }
+    );
+    if microseconds != 0 {
+        text.push_str(format!(".{microseconds:06}").trim_end_matches('0'));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -1593,6 +1692,59 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use sqlx::{MySql, Type};
+
+    #[rstest]
+    #[case(true, &[0], "0000-00-00")]
+    #[case(false, &[0], "0000-00-00 00:00:00")]
+    #[case(true, &[4, 0xe8, 0x07, 5, 0], "2024-05-00")]
+    #[case(true, &[4, 0xe8, 0x07, 0, 0], "2024-00-00")]
+    #[case(true, &[4, 0xe8, 0x07, 2, 29], "2024-02-29")]
+    #[case(false, &[4, 0xe8, 0x07, 5, 6], "2024-05-06 00:00:00")]
+    #[case(false, &[7, 0xe8, 0x07, 5, 6, 7, 8, 9], "2024-05-06 07:08:09")]
+    #[case(false, &[11, 0xe8, 0x07, 5, 0, 10, 11, 12, 0x20, 0xa1, 0x07, 0], "2024-05-00 10:11:12.5")]
+    #[case(false, &[11, 0xe8, 0x07, 1, 2, 3, 4, 5, 0x40, 0xe2, 0x01, 0], "2024-01-02 03:04:05.123456")]
+    #[case(false, &[11, 0xe8, 0x07, 5, 6, 7, 8, 9, 1, 0, 0, 0], "2024-05-06 07:08:09.000001")]
+    #[case(false, b"2024-05-00 01:02:03.250", "2024-05-00 01:02:03.250")]
+    #[case(true, b"0000-00-00", "0000-00-00")]
+    fn dates_are_printed_from_the_raw_value(
+        #[case] date_only: bool,
+        #[case] bytes: &[u8],
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            format_mysql_temporal(date_only, bytes).as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn unknown_date_bytes_are_not_guessed() {
+        assert_eq!(format_mysql_temporal(true, &[1, 2, 3]), None);
+        assert_eq!(format_mysql_temporal(false, &[0xff; 9]), None);
+    }
+
+    #[rstest]
+    #[case(false, 0, 0, 0, 0, "00:00:00")]
+    #[case(false, 12, 5, 9, 0, "12:05:09")]
+    #[case(false, 838, 59, 59, 0, "838:59:59")]
+    #[case(true, 838, 59, 59, 0, "-838:59:59")]
+    #[case(true, 1, 2, 3, 0, "-01:02:03")]
+    #[case(false, 1, 2, 3, 500_000, "01:02:03.5")]
+    #[case(false, 1, 2, 3, 123_456, "01:02:03.123456")]
+    #[case(true, 0, 0, 0, 1, "-00:00:00.000001")]
+    fn time_is_printed_like_mysql(
+        #[case] negative: bool,
+        #[case] hours: u32,
+        #[case] minutes: u8,
+        #[case] seconds: u8,
+        #[case] micros: u32,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            format_mysql_time(negative, hours, minutes, seconds, micros),
+            expected
+        );
+    }
 
     #[rstest]
     #[case(b"edge_sys".as_slice(), "edge_sys")]
@@ -1681,5 +1833,147 @@ mod tests {
             assert!(!func.is_empty());
             assert!(func.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         }
+    }
+
+    // ---- live server (MYSQL_URL) ------------------------------------------
+    //
+    // `MYSQL_URL=mysql://root@127.0.0.1:3306/test cargo test -p
+    // dbcrust-driver-mysql`; skipped when unset. The tests create and drop
+    // their own `dbcrust_live_*` tables.
+
+    async fn live_client() -> Option<MySqlClient> {
+        let url = std::env::var("MYSQL_URL").ok()?;
+        let info = ConnectionInfo::parse_url(&url).expect("MYSQL_URL parses");
+        Some(MySqlClient::new(info).await.expect("MYSQL_URL connects"))
+    }
+
+    /// Values of the first column of `sql`, `None` for SQL NULL.
+    async fn live_column(client: &MySqlClient, sql: &str) -> Vec<Option<String>> {
+        client
+            .execute_query_structured(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect()
+    }
+
+    fn some(values: &[&str]) -> Vec<Option<String>> {
+        values.iter().map(|v| Some(v.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn live_zero_and_partial_dates_print_the_way_mysql_prints_them() {
+        let Some(client) = live_client().await else {
+            eprintln!("skipping: MYSQL_URL is not set");
+            return;
+        };
+        // Zero and partial dates can only be stored with the zero-date modes
+        // off, in a session of their own.
+        let setup = [
+            "DROP TABLE IF EXISTS dbcrust_live_dates",
+            "CREATE TABLE dbcrust_live_dates (id INT, d DATE, dt DATETIME, dt6 DATETIME(6), \
+             ts TIMESTAMP NULL, ts6 TIMESTAMP(6) NULL)",
+        ];
+        let pool = client.pool.clone();
+        for statement in setup {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("SET SESSION sql_mode = ''")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO dbcrust_live_dates VALUES \
+             (1, '2024-00-00', '2024-05-00 00:00:00', '2024-05-00 10:11:12.5', '2024-01-02 03:04:05', '2024-01-02 03:04:05.123456'), \
+             (2, '2024-05-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00.000000', '0000-00-00 00:00:00', '0000-00-00 00:00:00.000000'), \
+             (3, '0000-00-00', '2024-05-06 07:08:09', '2024-05-06 07:08:09.000001', NULL, NULL), \
+             (4, '2024-02-29', NULL, NULL, NULL, NULL)",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        drop(connection);
+
+        let d = live_column(&client, "SELECT d FROM dbcrust_live_dates ORDER BY id").await;
+        assert_eq!(
+            d,
+            vec![
+                Some("2024-00-00".into()),
+                Some("2024-05-00".into()),
+                Some("0000-00-00".into()),
+                Some("2024-02-29".into())
+            ]
+        );
+        let dt = live_column(&client, "SELECT dt FROM dbcrust_live_dates ORDER BY id").await;
+        assert_eq!(
+            dt,
+            vec![
+                Some("2024-05-00 00:00:00".into()),
+                Some("0000-00-00 00:00:00".into()),
+                Some("2024-05-06 07:08:09".into()),
+                None
+            ]
+        );
+        let dt6 = live_column(&client, "SELECT dt6 FROM dbcrust_live_dates ORDER BY id").await;
+        assert_eq!(
+            dt6,
+            vec![
+                Some("2024-05-00 10:11:12.5".into()),
+                Some("0000-00-00 00:00:00".into()),
+                Some("2024-05-06 07:08:09.000001".into()),
+                None
+            ]
+        );
+        let ts = live_column(&client, "SELECT ts FROM dbcrust_live_dates ORDER BY id").await;
+        assert_eq!(
+            ts,
+            vec![
+                Some("2024-01-02 03:04:05".into()),
+                Some("0000-00-00 00:00:00".into()),
+                None,
+                None
+            ]
+        );
+        let ts6 = live_column(&client, "SELECT ts6 FROM dbcrust_live_dates ORDER BY id").await;
+        assert_eq!(
+            ts6,
+            vec![
+                Some("2024-01-02 03:04:05.123456".into()),
+                Some("0000-00-00 00:00:00".into()),
+                None,
+                None
+            ]
+        );
+
+        // One partial date in a wide row must not fail the whole query.
+        let all = client
+            .execute_query_structured("SELECT * FROM dbcrust_live_dates ORDER BY id")
+            .await
+            .expect("a partial date does not fail the query");
+        assert_eq!(all.rows.len(), 4);
+
+        sqlx::query("DROP TABLE dbcrust_live_dates")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_time_covers_the_whole_mysql_range() {
+        let Some(client) = live_client().await else {
+            return;
+        };
+        assert_eq!(
+            live_column(
+                &client,
+                "SELECT CAST('838:59:59' AS TIME) UNION ALL SELECT CAST('-838:59:59' AS TIME) \
+                 UNION ALL SELECT CAST('01:02:03.5' AS TIME(1)) UNION ALL SELECT CAST('12:00:00' AS TIME)"
+            )
+            .await,
+            some(&["838:59:59", "-838:59:59", "01:02:03.5", "12:00:00"])
+        );
     }
 }

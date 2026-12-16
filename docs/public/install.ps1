@@ -136,7 +136,7 @@ function Download-And-Install {
     Expand-Archive -Path $archiveFile -DestinationPath $tempDir -Force
     
     # Install binaries
-    Install-Binaries -SourceDir $tempDir -Binaries @("dbcrust.exe", "dbc.exe")
+    Install-Binaries -SourceDir $tempDir -Binaries @("dbcrust.exe", "dbc.exe", "dbcrust-agent.exe")
     
     # Cleanup
     Remove-Item $tempDir -Recurse -Force

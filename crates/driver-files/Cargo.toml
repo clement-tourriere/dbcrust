@@ -17,13 +17,21 @@ dbcrust-core = { workspace = true }
 async-trait = { workspace = true }
 # Feature set (parquet, sql, expressions) is in `[workspace.dependencies]`
 datafusion = { workspace = true }
+# Gzip-compressed inputs are decompressed here (DataFusion's own compression
+# suite stays disabled); pure-Rust backend, already in the lockfile.
+flate2 = { workspace = true }
 futures-util = { workspace = true }
+# Matching `*`, `?`, `[…]` and `**` against directory entries
+glob = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true, features = ["std"] }
+# Encoded `file:` URLs, so no file name is read as a pattern a second time
+url = { workspace = true }
 
 [dev-dependencies]
+rstest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

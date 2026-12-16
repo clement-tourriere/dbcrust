@@ -271,6 +271,9 @@ pub enum CommandResult {
     Continue,
     Output(String),
     Error(String),
+    /// `\s <name>`: the CLI must open the saved session and switch to it. Carries
+    /// only the session name; the CLI resolves credentials and tunnels itself.
+    ConnectSession(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EnumIter, Display)]
@@ -1183,35 +1186,37 @@ impl CommandParser {
             }
             "mstats" => Ok(Command::MongoStats),
             "find" => {
-                // Parse collection [filter] [projection] [limit]
-                let parts: Vec<&str> = args.split_whitespace().collect();
-                if parts.is_empty() {
+                // `<collection> [filter] [projection] [limit]`: the filter and
+                // projection are JSON objects that may contain spaces.
+                if args.trim().is_empty() {
                     return Err(CommandError::MissingArgument("collection name".to_string()));
                 }
-                let collection = parts[0].to_string();
-                let filter = parts.get(1).map(|s| s.to_string());
-                let projection = parts.get(2).map(|s| s.to_string());
-                let limit = parts.get(3).and_then(|s| s.parse::<i64>().ok());
+                let find = dbcrust_core::mongodb_command::parse_find_arguments(args)
+                    .map_err(|e| CommandError::InvalidSyntax(e.to_string()))?;
                 Ok(Command::MongoFind {
-                    collection,
-                    filter,
-                    projection,
-                    limit,
+                    collection: find.collection.to_string(),
+                    filter: find.filter.map(str::to_string),
+                    projection: find.projection.map(str::to_string),
+                    limit: find.limit,
                 })
             }
             "aggregate" => {
-                // Parse collection pipeline
-                let parts: Vec<&str> = args.splitn(2, ' ').collect();
-                if parts.len() < 2 {
+                // `<collection> <pipeline>`: the pipeline is one JSON array
+                let (collection, rest) = args
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((args.trim(), ""));
+                if collection.is_empty() || rest.trim().is_empty() {
                     return Err(CommandError::MissingArgument(
                         "collection and aggregation pipeline".to_string(),
                     ));
                 }
-                let collection = parts[0].to_string();
-                let pipeline = parts[1].to_string();
+                let (collection, pipeline, _writes) =
+                    dbcrust_core::mongodb_command::parse_aggregate_arguments(args)
+                        .map_err(|e| CommandError::InvalidSyntax(e.to_string()))?;
                 Ok(Command::MongoAggregate {
-                    collection,
-                    pipeline,
+                    collection: collection.to_string(),
+                    pipeline: pipeline.to_string(),
                 })
             }
             "search" => {
@@ -1673,10 +1678,11 @@ impl CommandExecutor for Command {
                     }
                 };
 
-                match config.save_session_from_connection_info_with_password_command(
+                match config.save_session_with_ssh_tunnel(
                     name,
                     connection_info,
                     password_command.as_deref(),
+                    db.ssh_tunnel_settings(),
                 ) {
                     Ok(_) => {
                         let suffix = if password_command.is_some() {
@@ -1704,15 +1710,15 @@ impl CommandExecutor for Command {
             },
 
             Command::ConnectSession { name } => {
-                // This would require full connection logic - for now show available info
-                match config.get_session(name) {
-                    Some(session) => Ok(CommandResult::Output(format!(
-                        "Session '{}' found: {}@{}:{}/{}",
-                        name, session.user, session.host, session.port, session.dbname
-                    ))),
-                    None => Ok(CommandResult::Error(format!(
+                // Switching engines needs the front end's full connect flow
+                // (password management, tunnels, Docker, Vault), so only
+                // check that the session exists and hand its name back.
+                if config.get_session(name).is_some() {
+                    Ok(CommandResult::ConnectSession(name.clone()))
+                } else {
+                    Ok(CommandResult::Error(format!(
                         "Session '{name}' not found. Use \\s to list available sessions."
-                    ))),
+                    )))
                 }
             }
 
@@ -2407,7 +2413,9 @@ impl CommandExecutor for Command {
                 }
 
                 let cached_creds = config.list_cached_vault_credentials();
-                if cached_creds.is_empty() {
+                if let Some(lock) = config.vault_cache_lock() {
+                    Ok(CommandResult::Output(lock.status_message()))
+                } else if cached_creds.is_empty() {
                     Ok(CommandResult::Output(
                         "No vault credentials cached.".to_string(),
                     ))
@@ -2423,12 +2431,11 @@ impl CommandExecutor for Command {
                         let remaining_hours = remaining_seconds / 3600;
                         let remaining_mins = (remaining_seconds % 3600) / 60;
 
-                        let status = if now >= creds.expire_time {
-                            "EXPIRED"
-                        } else if remaining_seconds < config.vault_cache_min_ttl_seconds as i64 {
-                            "EXPIRING SOON"
-                        } else {
-                            "VALID"
+                        // The same decision an ordinary lookup makes
+                        let status = match config.vault_cache_status_at(creds, now) {
+                            crate::config::VaultCacheStatus::Expired => "EXPIRED",
+                            crate::config::VaultCacheStatus::ExpiringSoon => "EXPIRING SOON",
+                            crate::config::VaultCacheStatus::Valid => "VALID",
                         };
 
                         output.push_str(&format!(
@@ -2452,10 +2459,14 @@ impl CommandExecutor for Command {
             Command::VaultCacheRefresh { role } => {
                 match role {
                     Some(role_key) => {
-                        // Force refresh specific role - would need to implement role-specific refresh
-                        Ok(CommandResult::Output(format!(
-                            "Force refresh for role '{role_key}' not yet implemented."
-                        )))
+                        match crate::vault_client::refresh_cached_role(config, role_key.trim())
+                            .await
+                        {
+                            Ok(message) => Ok(CommandResult::Output(message)),
+                            Err(e) => Ok(CommandResult::Error(format!(
+                                "Failed to refresh Vault credentials: {e}"
+                            ))),
+                        }
                     }
                     None => {
                         // Reload from file
@@ -2796,8 +2807,8 @@ impl CommandExecutor for Command {
                     .create_mongo_index(collection, field, index_type.as_deref())
                     .await
                 {
-                    Ok(_) => Ok(CommandResult::Output(format!(
-                        "Index created successfully on collection '{collection}' field '{field}'"
+                    Ok(name) => Ok(CommandResult::Output(format!(
+                        "Index '{name}' created on collection '{collection}' field '{field}'"
                     ))),
                     Err(e) => Ok(CommandResult::Error(format!("Failed to create index: {e}"))),
                 }
@@ -4559,6 +4570,70 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    // Spaces inside the JSON, a projection and a limit
+    #[case(
+        r#"\find users {"name": "Ada Lovelace", "age": {"$gt": 3}} {"name": 1} 5"#,
+        "users",
+        Some(r#"{"name": "Ada Lovelace", "age": {"$gt": 3}}"#),
+        Some(r#"{"name": 1}"#),
+        Some(5)
+    )]
+    #[case(
+        r#"\find users {"a": 1} 7"#,
+        "users",
+        Some(r#"{"a": 1}"#),
+        None,
+        Some(7)
+    )]
+    #[case(r#"\find users 7"#, "users", None, None, Some(7))]
+    fn test_mongodb_find_arguments(
+        #[case] input: &str,
+        #[case] collection: &str,
+        #[case] filter: Option<&str>,
+        #[case] projection: Option<&str>,
+        #[case] limit: Option<i64>,
+    ) {
+        assert_eq!(
+            CommandParser::parse(input).unwrap(),
+            Command::MongoFind {
+                collection: collection.to_string(),
+                filter: filter.map(str::to_string),
+                projection: projection.map(str::to_string),
+                limit,
+            }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(r#"\find users {"a": 1"#)] // unbalanced
+    #[case(r#"\find users {"a": 1} {"b": 1} {"c": 1}"#)] // third object
+    #[case(r#"\find users {"a": 1} 0"#)] // limit 0 means unlimited in MongoDB
+    #[case(r#"\find users {"a": 1} ten"#)] // not a number
+    #[case(r#"\find users {"a": 1} 5 6"#)] // leftover text
+    #[case(r#"\find users [1]"#)] // not an object
+    #[case(r#"\find us..ers"#)] // empty collection segment
+    #[case(r#"\aggregate orders {"$match": {}}"#)] // not an array
+    #[case(r#"\aggregate orders [{"$match": {}, "$sort": {}}]"#)] // two stages in one document
+    #[case(r#"\aggregate orders [1]"#)]
+    fn test_mongodb_bad_find_and_aggregate_arguments_are_rejected(#[case] input: &str) {
+        assert!(
+            matches!(
+                CommandParser::parse(input),
+                Err(CommandError::InvalidSyntax(_))
+            ),
+            "{input} was accepted"
+        );
+    }
+
+    #[test]
+    fn test_mongodb_aggregate_without_a_pipeline_is_missing_argument() {
+        assert!(matches!(
+            CommandParser::parse("\\aggregate orders"),
+            Err(CommandError::MissingArgument(_))
+        ));
+    }
+
     #[test]
     fn test_mongodb_error_cases() {
         // Missing collection name for describe
@@ -4811,6 +4886,48 @@ mod tests {
             .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
             .await
             .expect("command runs")
+    }
+
+    /// `\\s <name>` hands the CLI a typed switch request (no text sentinel) for
+    /// a saved session and reports an unknown one as an error.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn test_connect_session_returns_typed_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch.db");
+        std::fs::File::create(&path).unwrap();
+        let database = Database::from_url(&format!("sqlite://{}", path.display()), None, None)
+            .await
+            .expect("sqlite database");
+        let database = Arc::new(Mutex::new(database));
+        let mut config = DbCrustConfig::default();
+        let info = dbcrust_core::database::ConnectionInfo::parse_url(&format!(
+            "sqlite://{}",
+            path.display()
+        ))
+        .unwrap();
+        config
+            .save_session_from_connection_info("typed_switch", &info)
+            .unwrap();
+        let mut script = String::new();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut prompt = DbPrompt::new("user".to_string(), "switch.db".to_string());
+
+        let found = Command::ConnectSession {
+            name: "typed_switch".to_string(),
+        }
+        .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
+        .await
+        .unwrap();
+        assert!(matches!(&found, CommandResult::ConnectSession(name) if name == "typed_switch"));
+
+        let missing = Command::ConnectSession {
+            name: "no_such_session".to_string(),
+        }
+        .execute(&database, &mut config, &mut script, &interrupt, &mut prompt)
+        .await
+        .unwrap();
+        assert!(matches!(&missing, CommandResult::Error(message) if message.contains("not found")));
     }
 
     #[allow(dead_code)] // unused in a build that has every add-on

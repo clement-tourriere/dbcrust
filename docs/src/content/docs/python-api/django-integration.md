@@ -164,6 +164,10 @@ print(a.investigate_ai("why are there so many queries here?"))
 
 Both run the agent in read-only mode (writes, DDL, and known side-effecting statements are rejected — best-effort, not a hard sandbox; use a read-only role or replica for hard enforcement) and reuse your `\ai setup` configuration. The dashboard's **🤖 Investigate with AI** button wraps the same flow for a captured request — see [Dashboard](/dbcrust/django/dashboard/#investigate-with-ai).
 
+### Plan advice for expensive sorts
+
+When an `EXPLAIN (ANALYZE, FORMAT JSON)` plan contains a slow `Sort` node (over 50 ms), the analyzer reads the plan's `Sort Key` and suggests an index only when the sort is on **plain columns** (`created_at DESC`, `o.id`): the suggestion lists those columns, in order, as `models.Index(fields=[...])` using the *column* names (for a ForeignKey column such as `author_id`, use the field name `author`). When any key is an expression (`lower(name)`, `a + b`, a cast) the advice says so and names no columns — a plain column index would not remove that sort — and when the plan carries no `Sort Key` at all, the advice points at the `ORDER BY` without inventing columns.
+
 ## 📊 Real-World Examples
 
 ### Data Analysis with Django Models

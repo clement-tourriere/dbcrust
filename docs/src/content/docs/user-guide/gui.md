@@ -7,9 +7,15 @@ DBCrust ships a native desktop app built with [Rune](https://github.com/anomalyc
 
 ![The DBCrust desktop app: schema explorer, SQL editor and results grid](/dbcrust/screenshots/gui-query.png)
 
-## Build and run
+## Install on macOS
 
-The app is built from source for now. You need a Rust toolchain ([rustup](https://rustup.rs/)); on Linux also install the libraries Rune builds against, for example on Debian/Ubuntu `sudo apt install libxkbcommon-dev libwayland-dev`, plus `libxkbcommon-x11-0` and a Vulkan driver to open the window. Without mise installed, run the same tasks with the repository's `./bin/mise` wrapper, e.g. `./bin/mise run gui:dev`.
+Download [DBCrust-macos-universal.dmg](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg), open it and drag DBCrust to Applications. It runs on Apple Silicon and Intel Macs with macOS 13 or later, and is signed and notarized by Apple. The app does not update itself: download the new version the same way.
+
+macOS may ask two things the first time: access to your local network, to reach databases on it, and access to the `dbcrust.store` keychain item, when the password was saved by the CLI.
+
+## Build from source
+
+On Linux and Windows, build the app yourself for now. You need a Rust toolchain ([rustup](https://rustup.rs/)); on Linux also install the libraries Rune builds against, for example on Debian/Ubuntu `sudo apt install libxkbcommon-dev libwayland-dev`, plus `libxkbcommon-x11-0` and a Vulkan driver to open the window. Without mise installed, run the same tasks with the repository's `./bin/mise` wrapper, e.g. `./bin/mise run gui:dev`.
 
 ```bash
 mise run gui:dev        # run the app (dev build, optimised dependencies)
@@ -207,7 +213,7 @@ Press `⌘K` (`Ctrl+K`) to search, fuzzily, every command, open tab, connection 
 
 - **General:** reopen unsaved queries at launch (when off, query text is not saved to disk).
 - **Appearance:** System, Light or Dark (follows the OS by default), and the editor's font size. The app barely animates: switching tabs, pages and results, opening and closing menus and changing the theme happen at once, the command palette and dialogs fade in over a tenth of a second and close at once, and the sidebar slides once. With Reduce Motion on in the system settings, even that fade and slide are replaced by an immediate change.
-- **Queries:** default row limit, query timeout and schema timeout, shared with the CLI; statement separators (`;` and blank lines between `SELECT` queries, or `;` only).
+- **Queries:** default row limit, query timeout and schema timeout (`metadata_timeout_seconds`: the desktop app waits for at least 60 seconds per schema request, longer if you set more; applied to connections opened afterwards), shared with the CLI; statement separators (`;` and blank lines between `SELECT` queries, or `;` only).
 - **Saved queries:** every saved query, in every scope (see below).
 - **Connections:** open new connections read-only, how many recent connections to keep, and **Clear recent connections…**. Saved connections are managed on the Connections page.
 - **SSH tunnels:** host patterns and their SSH servers (see below).
