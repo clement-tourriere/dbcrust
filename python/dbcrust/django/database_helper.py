@@ -43,7 +43,7 @@ def connect(
     Args:
         database: Database alias from Django DATABASES (default: 'default')
         alias: Alternative parameter name for database (for compatibility)
-        timeout: Connection timeout in seconds
+        timeout: Query timeout in seconds for each statement (None = the configured query_timeout_seconds, 0 = none)
         auto_commit: Enable auto-commit mode
         cache_connections: Cache connections per thread (default: True)
         **kwargs: Additional connection parameters
@@ -130,7 +130,7 @@ def connect_all_databases(
     Connect to all configured Django databases.
 
     Args:
-        timeout: Connection timeout for all databases
+        timeout: Query timeout in seconds for each statement, for all databases
         auto_commit: Auto-commit mode for all databases
         **kwargs: Additional connection parameters
 
