@@ -112,7 +112,7 @@ impl PostgreSQLMetadataProvider {
     ) -> Result<Vec<ColumnInfo>, DatabaseError> {
         let schema_name = schema.unwrap_or("public");
 
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 a.attname as column_name,
@@ -222,7 +222,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<IndexInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 i.relname as index_name,
@@ -271,7 +271,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<ForeignKeyInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 c.conname as constraint_name,
@@ -308,7 +308,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<CheckConstraintInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 c.conname as constraint_name,
@@ -377,7 +377,7 @@ impl PostgreSQLMetadataProvider {
             "#
         );
 
-        let rows = sqlx::query(&query)
+        let rows = unnamed_query(&query)
             .bind(schema)
             .fetch_all(&self.pool)
             .await
@@ -408,7 +408,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<ReferencedByInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 n.nspname as referencing_schema,
@@ -451,7 +451,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
     async fn get_schemas(&self) -> Result<Vec<String>, DatabaseError> {
         debug!("[PostgreSQLMetadataProvider::get_schemas] Starting query");
 
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT nspname as schema_name
             FROM pg_namespace
@@ -480,7 +480,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
         );
 
         let query = if let Some(schema_name) = schema {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT n.nspname as schema_name, c.relname as table_name
                 FROM pg_class c
@@ -492,7 +492,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
             )
             .bind(schema_name)
         } else {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT n.nspname as schema_name, c.relname as table_name
                 FROM pg_class c
@@ -548,7 +548,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
 
         let schema_name = schema.unwrap_or("public");
 
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT a.attname as column_name
             FROM pg_attribute a
@@ -583,7 +583,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
         );
 
         let query = if let Some(schema_name) = schema {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT p.proname as routine_name
                 FROM pg_proc p
@@ -595,7 +595,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
             )
             .bind(schema_name)
         } else {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT p.proname as routine_name
                 FROM pg_proc p
@@ -896,6 +896,36 @@ enum CancelReason {
     TimedOut(std::time::Duration),
 }
 
+/// `sqlx::query` that never leaves a prepared statement on the connection.
+///
+/// With `statement_cache_capacity(0)` sqlx 0.8 still gives every persistent
+/// query a *named* server-side statement and never closes it (the cache that
+/// would evict it is off), so a long session grew `pg_prepared_statements`
+/// without bound. A non-persistent query uses the unnamed statement, which
+/// the next Parse replaces. Every query of this driver goes through here.
+fn unnamed_query(sql: &str) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(sql).persistent(false)
+}
+
+/// Close the named statements sqlx prepared on `conn` (`sqlx_s_<n>`, only
+/// `describe` makes them now). A user's own `PREPARE` is never touched.
+async fn close_sqlx_statements(conn: &mut sqlx::PgConnection) {
+    let names: Vec<String> = match unnamed_query(
+        "SELECT name FROM pg_prepared_statements WHERE name LIKE 'sqlx\\_s\\_%'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    {
+        Ok(rows) => rows.iter().filter_map(|r| r.try_get(0).ok()).collect(),
+        Err(_) => return,
+    };
+    for name in names {
+        // a name from the server, quoted as an identifier
+        let sql = format!("DEALLOCATE \"{}\"", name.replace('"', "\"\""));
+        let _ = unnamed_query(&sql).execute(&mut *conn).await;
+    }
+}
+
 /// PostgreSQL database client implementation
 pub struct PostgreSQLClient {
     pool: PgPool,
@@ -1077,6 +1107,7 @@ impl PostgreSQLClient {
                 .await
                 .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .persistent(false)
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
@@ -1103,7 +1134,7 @@ impl PostgreSQLClient {
         let mut cancel_expired = false;
 
         let result = {
-            let query_fut = sqlx::query(sql).fetch_all(&mut *conn);
+            let query_fut = unnamed_query(sql).fetch_all(&mut *conn);
             tokio::pin!(query_fut);
 
             loop {
@@ -1138,7 +1169,7 @@ impl PostgreSQLClient {
                             // acquire timeout before the grace period starts
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(3),
-                                sqlx::query("SELECT pg_cancel_backend($1)")
+                                unnamed_query("SELECT pg_cancel_backend($1)")
                                     .bind(backend_pid)
                                     .execute(&self.pool),
                             )
@@ -1363,7 +1394,11 @@ impl PostgreSQLClient {
         let Some(conn) = session.conn.as_mut() else {
             return Vec::new();
         };
-        match (&mut **conn).describe(sql).await {
+        let described = (&mut **conn).describe(sql).await;
+        // `describe` prepares a named statement whatever the cache says
+        // (sqlx 0.8 has no non-persistent describe): close what it left
+        close_sqlx_statements(conn).await;
+        match described {
             Ok(description) => description
                 .columns()
                 .iter()
@@ -1486,7 +1521,7 @@ impl DatabaseClient for PostgreSQLClient {
 
         match tokio::time::timeout(
             timeout_duration,
-            sqlx::query(&explain_sql).fetch_all(&self.pool),
+            unnamed_query(&explain_sql).fetch_all(&self.pool),
         )
         .await
         {
@@ -1566,7 +1601,7 @@ impl DatabaseClient for PostgreSQLClient {
 
     async fn is_connected(&self) -> bool {
         // Try a simple query to check if connection is still alive
-        (sqlx::query("SELECT 1").fetch_one(&self.pool).await).is_ok()
+        (unnamed_query("SELECT 1").fetch_one(&self.pool).await).is_ok()
     }
 
     async fn close(&mut self) -> Result<(), DatabaseError> {
@@ -1579,7 +1614,7 @@ impl DatabaseClient for PostgreSQLClient {
 
         // Query PostgreSQL version
         let version_query = "SELECT version()";
-        let version_row = sqlx::query(version_query)
+        let version_row = unnamed_query(version_query)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| {
@@ -1602,7 +1637,7 @@ impl DatabaseClient for PostgreSQLClient {
         );
 
         // Try to get additional server information (non-critical, don't fail if these queries fail)
-        if let Ok(uptime_row) = sqlx::query(
+        if let Ok(uptime_row) = unnamed_query(
             "SELECT EXTRACT(EPOCH FROM (now() - pg_postmaster_start_time())) AS uptime_seconds",
         )
         .fetch_one(&self.pool)
@@ -1617,7 +1652,7 @@ impl DatabaseClient for PostgreSQLClient {
         }
 
         if let Ok(settings_row) =
-            sqlx::query("SELECT setting FROM pg_settings WHERE name = 'max_connections'")
+            unnamed_query("SELECT setting FROM pg_settings WHERE name = 'max_connections'")
                 .fetch_one(&self.pool)
                 .await
         {
@@ -1780,7 +1815,15 @@ fn handle_custom_postgresql_type(
                         "Failed to get raw bytes for array type '{type_name}': {e}"
                     ))
                 })?;
-                return format_binary_array(bytes).map_err(|message| {
+                let element = match row
+                    .columns()
+                    .get(column_index)
+                    .map(|c| c.type_info().kind())
+                {
+                    Some(sqlx::postgres::PgTypeKind::Array(element)) => Some(element),
+                    _ => None,
+                };
+                return format_binary_array_of(bytes, element).map_err(|message| {
                     DatabaseError::QueryError(format!(
                         "Cannot decode a value of type {type_name}: {message}"
                     ))
@@ -2142,15 +2185,147 @@ fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String
             _ => Err(wrong("INTERVAL")),
         },
         1266 => format_timetz_binary(bytes),
+        // INET / CIDR: family (2 = IPv4, 3 = IPv6), prefix bits, is_cidr, the
+        // address length, then the address
+        869 | 650 => match bytes {
+            [family, bits, _is_cidr, length, address @ ..]
+                if usize::from(*length) == address.len() =>
+            {
+                let ip = match (*family, address) {
+                    (2, [a, b, c, d]) => Some(std::net::IpAddr::from([*a, *b, *c, *d])),
+                    (3, address) if address.len() == 16 => <[u8; 16]>::try_from(address)
+                        .ok()
+                        .map(std::net::IpAddr::from),
+                    _ => None,
+                };
+                ip.and_then(|ip| IpNetwork::new(ip, *bits).ok())
+                    .map(|network| format_network(network, oid == 650))
+                    .ok_or_else(|| wrong("INET"))
+            }
+            _ => Err(wrong("INET")),
+        },
+        // MACADDR / MACADDR8
+        829 | 774 if bytes.len() == if oid == 829 { 6 } else { 8 } => Ok(bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")),
+        829 | 774 => Err(wrong("MACADDR")),
         _ => return None,
     })
+}
+
+/// One element (or record field) by its OID and, when known, the type the
+/// server reported for it. The built-in types decode by OID; the rest by what
+/// the type is: an enum is its label (the binary form is the label's text), a
+/// domain is its base type, a composite is a record of typed fields, an
+/// array nests, `citext` is text. What remains is an error that names the
+/// way out; raw bytes are never shown as data.
+fn format_typed_element(
+    oid: u32,
+    info: Option<&sqlx::postgres::PgTypeInfo>,
+    bytes: &[u8],
+) -> Result<String, String> {
+    use sqlx::postgres::PgTypeKind;
+    if let Some(decoded) = format_binary_element(oid, bytes) {
+        return decoded;
+    }
+    let unknown = || {
+        let name = info.map_or_else(|| format!("OID {oid}"), |i| i.name().to_string());
+        format!(
+            "arrays of this element type ({name}) are not decoded by dbcrust; \
+             cast the column to text (`col::text`) to see the value"
+        )
+    };
+    let Some(info) = info else {
+        return Err(unknown());
+    };
+    match info.kind() {
+        PgTypeKind::Enum(_) => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "enum element is not valid UTF-8".to_string()),
+        PgTypeKind::Domain(base) => {
+            let base_oid = base.oid().map_or(0, |oid| oid.0);
+            format_typed_element(base_oid, Some(base), bytes)
+        }
+        PgTypeKind::Composite(fields) => format_binary_record(bytes, fields),
+        PgTypeKind::Array(inner) => format_binary_array_of(bytes, Some(inner)),
+        _ if info.name().eq_ignore_ascii_case("citext") => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "citext element is not valid UTF-8".to_string()),
+        _ => Err(unknown()),
+    }
+}
+
+/// A composite value in the binary format printed as PostgreSQL's record text
+/// `(1,"a b",)`: a field count, then per field its type OID and a length
+/// (`-1` = NULL, printed as nothing) with the bytes.
+fn format_binary_record(
+    bytes: &[u8],
+    fields: &[(String, sqlx::postgres::PgTypeInfo)],
+) -> Result<String, String> {
+    let short = || "composite value is truncated".to_string();
+    let int = |at: usize| -> Result<i32, String> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(short)
+    };
+    let count = usize::try_from(int(0)?).map_err(|_| short())?;
+    let mut at = 4;
+    let mut out = String::from("(");
+    for index in 0..count {
+        if index > 0 {
+            out.push(',');
+        }
+        let oid = u32::try_from(int(at)?).map_err(|_| short())?;
+        let length = int(at + 4)?;
+        at += 8;
+        if length < 0 {
+            continue; // NULL: nothing between the commas
+        }
+        let end = at.checked_add(length as usize).ok_or_else(short)?;
+        let value = bytes.get(at..end).ok_or_else(short)?;
+        at = end;
+        let text = format_typed_element(oid, fields.get(index).map(|(_, info)| info), value)?;
+        // record_out: quote an empty value or one with a delimiter, quote,
+        // backslash, parenthesis or whitespace; a quote or backslash doubles
+        if text.is_empty()
+            || text.contains(['(', ')', ',', '"', '\\'])
+            || text.contains(char::is_whitespace)
+        {
+            out.push('"');
+            for c in text.chars() {
+                if c == '"' || c == '\\' {
+                    out.push(c);
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(&text);
+        }
+    }
+    out.push(')');
+    Ok(out)
 }
 
 /// A binary array of any dimensions, printed the way PostgreSQL prints one
 /// (`{{1,2},{3,4}}`, `{a,NULL,"b c"}`). An element type without a decoder is an
 /// error that says how to get the value as text: raw bytes are never shown as
 /// data.
+#[cfg(test)]
 fn format_binary_array(bytes: &[u8]) -> Result<String, String> {
+    format_binary_array_of(bytes, None)
+}
+
+/// [`format_binary_array`] knowing the element's type as the server reported
+/// it (`element`): enum labels, a domain's base type and a composite's fields
+/// are known there, which is what lets those elements print.
+fn format_binary_array_of(
+    bytes: &[u8],
+    element: Option<&sqlx::postgres::PgTypeInfo>,
+) -> Result<String, String> {
     fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], String> {
         let end = at
             .checked_add(n)
@@ -2169,6 +2344,7 @@ fn format_binary_array(bytes: &[u8]) -> Result<String, String> {
         at: &mut usize,
         dims: &[usize],
         oid: u32,
+        element_type: Option<&sqlx::postgres::PgTypeInfo>,
         out: &mut String,
     ) -> Result<(), String> {
         out.push('{');
@@ -2177,19 +2353,14 @@ fn format_binary_array(bytes: &[u8]) -> Result<String, String> {
                 out.push(',');
             }
             if dims.len() > 1 {
-                render(bytes, at, &dims[1..], oid, out)?;
+                render(bytes, at, &dims[1..], oid, element_type, out)?;
                 continue;
             }
             match int(bytes, at)? {
                 -1 => out.push_str("NULL"),
                 length if length >= 0 => {
-                    let element = take(bytes, at, length as usize)?;
-                    let text = format_binary_element(oid, element).ok_or_else(|| {
-                        format!(
-                            "arrays of this element type (OID {oid}) are not decoded by dbcrust; \
-                             cast the column to text (`col::text`) to see the value"
-                        )
-                    })??;
+                    let value = take(bytes, at, length as usize)?;
+                    let text = format_typed_element(oid, element_type, value)?;
                     out.push_str(&quote_array_element(&text));
                 }
                 length => return Err(format!("array element length {length} is invalid")),
@@ -2222,7 +2393,7 @@ fn format_binary_array(bytes: &[u8]) -> Result<String, String> {
         return Ok("{}".to_string());
     }
     let mut out = String::new();
-    render(bytes, &mut at, &dims, oid, &mut out)?;
+    render(bytes, &mut at, &dims, oid, element, &mut out)?;
     Ok(out)
 }
 
@@ -2654,21 +2825,10 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
                         Ok(None) => Ok("".to_string()),
                         Err(_) => {
-                            // Last resort: try to get raw bytes and format
-                            match row.try_get::<Option<Vec<u8>>, _>(column_index) {
-                                Ok(Some(bytes)) => {
-                                    // Try to interpret as UTF-8 string
-                                    match String::from_utf8(bytes.clone()) {
-                                        Ok(s) => Ok(s),
-                                        Err(_) => Ok(format!("\\x{}", hex::encode(bytes))),
-                                    }
-                                }
-                                Ok(None) => Ok("".to_string()),
-                                Err(e) => Err(DatabaseError::QueryError(format!(
-                                    "Failed to decode array type '{}': {}",
-                                    t, e
-                                ))),
-                            }
+                            // No built-in decoder for the element (enum,
+                            // domain, composite, extension type): the typed
+                            // binary array decoder, never raw bytes as data
+                            handle_custom_postgresql_type(row, column_index, type_name)
                         }
                     }
                 }
@@ -3680,7 +3840,7 @@ mod tests {
             eprintln!("Skipping: could not connect to database");
             return;
         };
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             "SELECT '192.168.1.1'::inet AS a, '192.168.1.5/24'::inet AS b, \
              '192.168.1.0/24'::cidr AS c, '10.0.0.1/32'::cidr AS d, '::1'::inet AS e, \
              '2001:db8::/32'::cidr AS f, NULL::cidr AS g, \
@@ -3731,7 +3891,7 @@ mod tests {
             eprintln!("Skipping: could not connect to database");
             return;
         };
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             "SELECT '12:34:56+02'::timetz AS a, '08:00:00-03:30'::timetz AS b, \
              '12:34:56.5+05:30'::timetz AS c, NULL::timetz AS d, '24:00:00+00'::timetz AS e, \
              ARRAY['01:00:00+01'::timetz, NULL, '02:00:00-04'::timetz] AS f",
@@ -4160,6 +4320,132 @@ mod tests {
                 "{e}"
             ),
         }
+    }
+
+    /// A `SELECT *` must not fail because one column is an array of a type
+    /// with no built-in decoder: enum, domain, composite and extension
+    /// (citext) elements, network types, NULL elements and nested arrays all
+    /// print exactly as the server prints them (`expr::text`).
+    #[tokio::test]
+    async fn live_arrays_of_enum_domain_composite_and_network_types_print() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS v1c_arr",
+            "DROP TYPE IF EXISTS v1c_pt",
+            "DROP DOMAIN IF EXISTS v1c_dom",
+            "DROP TYPE IF EXISTS v1c_mood",
+            "CREATE TYPE v1c_mood AS ENUM ('happy', 'sad', 'in love')",
+            "CREATE DOMAIN v1c_dom AS text",
+            "CREATE TYPE v1c_pt AS (x int, label text, m v1c_mood, tags text[])",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let have_citext = client
+            .execute_query("CREATE EXTENSION IF NOT EXISTS citext")
+            .await
+            .is_ok();
+        let mut cases = vec![
+            "ARRAY['happy','sad']::v1c_mood[]",
+            "ARRAY['happy',NULL,'in love']::v1c_mood[]",
+            "ARRAY[ARRAY['happy','sad'],ARRAY['sad','in love']]::v1c_mood[]",
+            "'{}'::v1c_mood[]",
+            "ARRAY['a','b c',NULL,'']::v1c_dom[]",
+            "ARRAY['10.0.0.1','::1','10.0.0.0/8','2001:db8::/32']::inet[]",
+            "ARRAY['10.0.0.0/8','::/0']::cidr[]",
+            "ARRAY['08:00:2b:01:02:03']::macaddr[]",
+            "ARRAY['08:00:2b:01:02:03:04:05']::macaddr8[]",
+            "ARRAY[ROW(1,'a b','happy',ARRAY['q','r s'])::v1c_pt, NULL, ROW(NULL,'x,y\"z',NULL,NULL)::v1c_pt]",
+            "ARRAY[ROW(1,'p','sad',NULL)::v1c_pt]",
+        ];
+        if have_citext {
+            cases.push("ARRAY['Abc','b c',NULL]::citext[]");
+        }
+        for expr in cases {
+            let expected = client
+                .execute_query(&format!("SELECT ({expr})::text AS t"))
+                .await
+                .unwrap()[1][0]
+                .clone();
+            let got = client
+                .execute_query(&format!("SELECT {expr} AS a"))
+                .await
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got[1][0], expected, "{expr}");
+        }
+
+        // one such column does not take the whole row with it
+        for sql in [
+            "CREATE TABLE v1c_arr (id int, moods v1c_mood[], addrs inet[], note text)",
+            "INSERT INTO v1c_arr VALUES (1, '{happy,sad}', '{10.0.0.1}', 'n')",
+            "INSERT INTO v1c_arr VALUES (2, NULL, NULL, 'm')",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let rows = client
+            .execute_query("SELECT * FROM v1c_arr ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["1", "{happy,sad}", "{10.0.0.1}", "n"]);
+        assert_eq!(rows[2], ["2", "", "", "m"]);
+        for sql in [
+            "DROP TABLE v1c_arr",
+            "DROP TYPE v1c_pt",
+            "DROP DOMAIN v1c_dom",
+            "DROP TYPE v1c_mood",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+    }
+
+    /// With `statement_cache_capacity(0)` sqlx 0.8 still names a prepared
+    /// statement per query and never closes it: a long session grew
+    /// `pg_prepared_statements` without bound. No query of the session
+    /// connection (statements and the `describe` behind column names) may
+    /// leave one behind.
+    #[tokio::test]
+    async fn live_the_session_leaves_no_prepared_statements_behind() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        async fn prepared(client: &PostgreSQLClient) -> i64 {
+            client
+                .execute_query("SELECT count(*)::text FROM pg_prepared_statements")
+                .await
+                .unwrap()[1][0]
+                .parse::<i64>()
+                .unwrap()
+        }
+        let before = prepared(&client).await;
+        for n in 0..50 {
+            client
+                .execute_query(&format!("SELECT {n} AS a, 'x' AS b"))
+                .await
+                .unwrap();
+        }
+        // a statement with no rows goes through `describe` for its columns
+        for n in 0..10 {
+            client
+                .execute_query(&format!("SELECT {n} AS a WHERE false"))
+                .await
+                .unwrap();
+        }
+        let after = prepared(&client).await;
+        assert_eq!(
+            after,
+            before,
+            "{} prepared statements left on the session after 60 queries",
+            after - before
+        );
     }
 
     /// Round 4, item 1: the same statement text must mean what it says NOW.

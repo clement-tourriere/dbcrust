@@ -87,7 +87,8 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   MongoDB documents) arrives whole and undecorated in `json`, `jsonl`, `csv`
   and Python. An engine with its own array syntax keeps the server's own text
   form, complete, so the server can read it back: PostgreSQL `{a,"b,c"}` (a
-  multi-dimensional array by its dimensions, `{{1,2},{3,4}}`),
+  multi-dimensional array by its dimensions, `{{1,2},{3,4}}`; arrays of
+  enums, domains, composites, `citext` and `inet`/`cidr`/`macaddr` print the same way),
   ClickHouse `['a','b,c']` (a tuple `('a',1)`, a map `{'k':'v'}`), a pgvector
   `[1,2,3]`. The files engine (Parquet, CSV, JSON) prints Arrow's own text,
   not JSON: a list `[1, 2]`, a struct `{x: 1}`. JSON documents and the other

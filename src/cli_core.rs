@@ -2004,7 +2004,10 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements(sql)
+            crate::sql_buffer::split_statements_for(
+                sql,
+                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
+            )
         } else {
             vec![sql.to_string()]
         };
@@ -3005,7 +3008,10 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements(sql)
+            crate::sql_buffer::split_statements_for(
+                sql,
+                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
+            )
         } else {
             vec![sql.to_string()]
         };
@@ -4204,6 +4210,7 @@ mod tests {
 
     /// DDL on a file engine (DataFusion) has no result set: nothing is
     /// printed in any format, no `{"columns":[]}` envelope under json.
+    #[cfg(feature = "files")]
     #[tokio::test]
     async fn test_ddl_on_a_file_prints_nothing() {
         use crate::cli::OutputFormat;
@@ -4227,6 +4234,102 @@ mod tests {
             assert!(out.stdout.is_empty(), "{format:?}: {out:?}");
             assert!(out.stderr.is_empty(), "{format:?}: {out:?}");
         }
+    }
+
+    /// A statement that is only a MySQL executable comment is content on
+    /// MySQL (the server runs `START TRANSACTION`), so the INSERT after it is
+    /// inside the transaction and the ROLLBACK undoes it, for `-c` and `-f`.
+    /// Gated on `MYSQL_URL` (a live server), like the driver's own live tests.
+    #[tokio::test]
+    async fn test_mysql_executable_comment_statement_starts_a_transaction() {
+        use crate::cli::OutputFormat;
+        let Ok(url) = std::env::var("MYSQL_URL") else {
+            return;
+        };
+        let url = url.trim_end_matches('/').to_string();
+        // an own database: the URL may name none
+        let admin = |sql: &str| {
+            let mut args = one_shot_args(&url, vec![sql.to_string()]);
+            args.no_input = true;
+            args
+        };
+        let mut core = CliCore::new();
+        core.run_overrides.format = OutputFormat::Json;
+        core.handle_database_connection(&admin("SELECT 1"))
+            .await
+            .unwrap();
+        for sql in [
+            "DROP DATABASE IF EXISTS v1c_exec",
+            "CREATE DATABASE v1c_exec",
+            "CREATE TABLE v1c_exec.k (i INT) ENGINE=InnoDB",
+        ] {
+            assert_eq!(
+                core.handle_command_mode(&admin(sql)).await.unwrap(),
+                0,
+                "{sql}"
+            );
+        }
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("tx.sql");
+        std::fs::write(
+            &script,
+            "/*!50000 START TRANSACTION */;\nINSERT INTO v1c_exec.k VALUES (2);\nROLLBACK;\n",
+        )
+        .unwrap();
+        let mut by_c = one_shot_args(
+            &url,
+            vec![
+                "/*!50000 START TRANSACTION */".into(),
+                "INSERT INTO v1c_exec.k VALUES (1)".into(),
+                "ROLLBACK".into(),
+            ],
+        );
+        by_c.no_input = true;
+        let mut by_f = one_shot_args(&url, Vec::new());
+        by_f.file = vec![script.display().to_string()];
+        for (what, args) in [("-c", by_c), ("-f", by_f)] {
+            let mut run = CliCore::new();
+            run.run_overrides.format = OutputFormat::Json;
+            run.handle_database_connection(&args).await.unwrap();
+            assert_eq!(run.handle_command_mode(&args).await.unwrap(), 0, "{what}");
+        }
+
+        let mut check = CliCore::new();
+        check.run_overrides.format = OutputFormat::Json;
+        let count = admin("SELECT count(*) AS n FROM v1c_exec.k");
+        check.handle_database_connection(&count).await.unwrap();
+        *check.captured.lock().unwrap() = Some(CapturedOutput::default());
+        assert_eq!(check.handle_command_mode(&count).await.unwrap(), 0);
+        let out = check.captured.lock().unwrap().take().unwrap();
+        let _ = core
+            .handle_command_mode(&admin("DROP DATABASE IF EXISTS v1c_exec"))
+            .await;
+        assert!(
+            out.stdout.iter().any(|line| line.contains(r#"[["0"]]"#)),
+            "rows survived the ROLLBACK: {out:?}"
+        );
+    }
+
+    /// Where the engine does not run executable comments, a statement of only
+    /// that is still skipped as a comment, and the script runs.
+    #[tokio::test]
+    async fn test_sqlite_executable_comment_statement_is_still_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("exec.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE a (i INTEGER)".into(),
+                "/*!50000 START TRANSACTION */".into(),
+                "INSERT INTO a VALUES (1)".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
     }
 
     /// A write that merely starts with `WITH` has no result set: nothing is

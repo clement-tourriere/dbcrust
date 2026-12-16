@@ -161,7 +161,10 @@ pub fn split_cursor_script(info: Option<&ConnectionInfo>, script: &str) -> Vec<S
         {
             vec![script.to_string()]
         }
-        _ => crate::sql_buffer::split_statements(script),
+        _ => crate::sql_buffer::split_statements_for(
+            script,
+            crate::sql_buffer::runs_executable_comments(Some(&info.database_type)),
+        ),
     }
 }
 
