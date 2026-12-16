@@ -86,11 +86,14 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 - A value the table view decorates (JSON, arrays, vectors, GeoJSON,
   MongoDB documents) arrives whole and undecorated in `json`, `jsonl`, `csv`
   and Python. An engine with its own array syntax keeps the server's own text
-  form, complete, so the server can read it back: PostgreSQL `{a,"b,c"}`,
+  form, complete, so the server can read it back: PostgreSQL `{a,"b,c"}` (a
+  multi-dimensional array by its dimensions, `{{1,2},{3,4}}`),
   ClickHouse `['a','b,c']` (a tuple `('a',1)`, a map `{'k':'v'}`), a pgvector
   `[1,2,3]`. JSON documents and engines without an array syntax give JSON
   text: MySQL JSON as compact JSON; a MongoDB array or document as MongoDB
-  Extended JSON (`{"$date":"…"}`, `{"$oid":"…"}` and
+  Extended JSON, relaxed (`{"$date":"2026-01-01T00:00:00Z"}` for the years
+  1970–9999, `$numberLong` outside; ints and doubles are plain numbers;
+  `{"$oid":"…"}` and
   `{"$binary":{"base64":"…","subType":"00"}}` inside a document). A MongoDB
   value on its own in a cell is plain: a date is RFC 3339
   (`2024-05-06T07:08:09.123Z`), an ObjectId its hex (`65a1b2c3d4e5f60718293a4b`),
@@ -98,17 +101,33 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
 - A SELECT that finds no row still prints its columns:
   `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}` (`csv`: the
   header line, `jsonl`: nothing). A statement with no result set (DDL, INSERT,
-  ClickHouse included) prints nothing.
+  ClickHouse and DataFusion included; also a `WITH … INSERT/UPDATE/DELETE`
+  without `RETURNING`) prints nothing.
 - `truncated:true` means rows were left out: the automatic `--max-rows` limit
   was reached **and the engine had at least one more row** (the statement runs
-  with one row of headroom to know), or the output guards dropped rows (10k
-  rows / 32MB). A statement with its own `LIMIT` is never marked truncated by
-  `--max-rows`, and a result with exactly `--max-rows` rows and nothing behind
-  them is `truncated:false`. Rows returned are the same either way.
+  with one row of headroom to know), or the engine's own ceiling cut the result
+  (its `max_rows` option on SQL Server, DuckDB, Redis, InfluxDB, S3, DynamoDB,
+  CloudWatch Logs; `datafusion_max_result_rows` / `datafusion_max_output_bytes`
+  on files), or the 32 MiB output budget dropped rows. A statement with its own
+  `LIMIT` is never marked truncated by `--max-rows`, and a result with exactly
+  `--max-rows` rows and nothing behind them is `truncated:false`.
+- `row_count` is the number of rows in `rows`, always. `json`, `jsonl` and `csv`
+  have **no row cap of their own** (the 10,000-row cap is the table's): with
+  `--max-rows 0` every row is printed, 12,000 of them too. What bounds the
+  process then is the 32 MiB output budget (a result past it is cut and said so)
+  and, in the files engine, `datafusion_max_output_bytes` (16 MiB); cells are
+  complete in these formats (the files engine's 2,048-character cut is the
+  table's) and its "dbcrust truncated" notice is never a row of the data. For
+  the files engine `--max-rows 0` (or a limit above `datafusion_max_result_rows`)
+  lifts that row ceiling.
+- `-o csv` has no place for `truncated`: when the result was cut it prints one
+  warning line on stderr (`warning: the csv output is incomplete: …`). Python
+  gives `result.truncated` / `cursor.truncated` and a `UserWarning`.
 - `-o jsonl` → one `{"col":"value"}` object per row; on truncation the final
-  line is `{"_truncated":true,"_row_count":N}`.
+  line is `{"_truncated":true,"_row_count":N}` (N = the rows printed above it).
 - Errors (under `-o json|jsonl`) are a single JSON line, the last one on
-  stderr (plain-text diagnostics may precede it):
+  stderr (plain-text diagnostics may precede it, except a connection failure,
+  which is that one line only):
   `{"error":{"code":"…","message":"…"}}`, with these codes:
 
   | `code` | Exit | Meaning |
@@ -134,8 +153,17 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   the connection is lost while a transaction is open (a timeout or Ctrl-C that
   costs it, the server dropping it, `SET autocommit=0` counts as open) the next
   statement is refused instead of being run in autocommit; `COMMIT` on a lost
-  connection is an error, never a success. MySQL gives up connecting or
-  reconnecting after 10 s (exit 3).
+  connection is an error, never a success. Every spelling counts as an open
+  transaction on MySQL (`# comment` or `/*!50000 START TRANSACTION */` before
+  it, `COMMIT AND CHAIN`, `SET autocommit='OFF'`). SQLite rolls the **whole**
+  transaction back when a write inside it is interrupted (timeout, Ctrl-C): the
+  next statement is refused once with "the open transaction was rolled back …
+  the statement was not run" and the session then goes on in autocommit. MySQL
+  gives up connecting or reconnecting after 10 s (exit 3); when it had to
+  replace a healthy connection it prints one stderr notice (session variables,
+  locks and temporary tables are gone). After `USE db` / `\c db` the same
+  statement text means the new database on every engine (no stale prepared
+  statements), also when the current database was dropped under the connection.
 
 ## Exit codes
 
@@ -159,8 +187,13 @@ trustworthy output — treat it as failed.
 
 - `--read-only` — rejects statements that could write (DML/DDL, writing
   PRAGMAs, `SELECT … INTO`, sequence bumps, `$out`/`$merge` Mongo stages, …)
-  plus connect-level hardening on SQLite (`query_only`) and PostgreSQL
-  (`default_transaction_read_only`). Best-effort textual guard: for hard
+  plus connect-level hardening on SQLite (`query_only`, and the file is
+  opened read-only) and PostgreSQL (`default_transaction_read_only`). A
+  PRAGMA is judged by the broker's allowlist on the lexed statement: a read
+  name bare (`PRAGMA table_info(t)` with the argument it takes), never a call
+  that sets (`query_only(0)`, `user_version(7)`, `journal_mode(wal)`,
+  `writable_schema(1)`), however it is quoted, prefixed or hidden behind
+  comments or `EXPLAIN`; the same on libSQL. Best-effort textual guard: for hard
   guarantees connect with a read-only database role. `--read-only=false`
   overrides a `read_only_default = true` config.
 - `--timeout SECS` — per-run query timeout (0 disables): a statement still
@@ -175,8 +208,9 @@ trustworthy output — treat it as failed.
   pipeline) and a bare collection name (0 disables, as does any value past
   9223372036854775807; default 100); a statement whose tail takes no LIMIT
   (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `SETTINGS`) is cut on the rows
-  instead. A ClickHouse statement with its own `FORMAT` is refused: remove it
-  and pick the output with `-o`. `truncated:true` in `-o json|jsonl` says rows were
+  instead. A ClickHouse statement with a trailing `FORMAT <name>` clause is
+  refused: remove it and pick the output with `-o` (a column or alias that is
+  merely called `format` is fine). `truncated:true` in `-o json|jsonl` says rows were
   cut. The one extra row it fetches to know can have side effects
   (`nextval()`).
 - `--no-input` — never open an interactive prompt; fail fast with a hint
