@@ -102,22 +102,72 @@ fn is_single_statement(upper: &str) -> bool {
     !upper.split(';').skip(1).any(|rest| !rest.trim().is_empty())
 }
 
+/// The verdict on a SQLite `PRAGMA` statement, judged on the lexed text so
+/// comments, quoting and spacing cannot change it, also behind `EXPLAIN
+/// [QUERY PLAN]` (SQLite applies the setting of a pragma while compiling it,
+/// so an explained `PRAGMA query_only(0)` still takes effect). `None` when
+/// the text is no PRAGMA. A text that cannot be lexed but mentions PRAGMA is
+/// refused.
+fn sqlite_pragma_verdict(query: &str) -> Option<Result<(), String>> {
+    sqlite_pragma_statement(query, |body| {
+        classify_pragma(body).map_err(|refusal| refusal.reason)
+    })
+}
+
+/// [`sqlite_pragma_verdict`] with the judging of the one statement's tokens
+/// after `PRAGMA` left to `judge`.
+fn sqlite_pragma_statement(
+    query: &str,
+    judge: impl FnOnce(&[Token]) -> Result<(), String>,
+) -> Option<Result<(), String>> {
+    let tokens = match lex(query, Dialect::Sqlite) {
+        Ok(tokens) => tokens,
+        Err(refusal) => {
+            return query
+                .to_ascii_uppercase()
+                .contains("PRAGMA")
+                .then_some(Err(refusal.reason));
+        }
+    };
+    let at = pragma_start(&tokens)?;
+    let end = tokens
+        .iter()
+        .position(|t| t.is_punct(';'))
+        .unwrap_or(tokens.len());
+    // one statement only: nothing but `;` after the first one
+    if tokens[end..].iter().any(|t| !t.is_punct(';')) {
+        return Some(Err(
+            "multi-statement PRAGMA batches are not allowed".to_string()
+        ));
+    }
+    Some(judge(&tokens[at + 1..end]))
+}
+
+/// Index of the `PRAGMA` word of a statement that is one: the first word, or
+/// the first after `EXPLAIN` / `EXPLAIN QUERY PLAN`.
+fn pragma_start(tokens: &[Token]) -> Option<usize> {
+    let mut i = 0usize;
+    if tokens.first()?.is_word("EXPLAIN") {
+        i = 1;
+        if tokens.get(1).is_some_and(|t| t.is_word("QUERY"))
+            && tokens.get(2).is_some_and(|t| t.is_word("PLAN"))
+        {
+            i = 3;
+        }
+    }
+    tokens.get(i)?.is_word("PRAGMA").then_some(i)
+}
+
 fn check_sql(query: &str) -> Result<(), String> {
     let trimmed = query.trim();
     let upper = trimmed.to_uppercase();
 
-    // PRAGMA gets a finer rule than the agent guard: the read forms
-    // (`PRAGMA name`, `PRAGMA name(arg)`) are allowed, the write form
-    // (`PRAGMA name = value`) is not.
-    if upper.starts_with("PRAGMA") {
-        if !is_single_statement(&upper) {
-            return Err("multi-statement PRAGMA batches are not allowed".to_string());
-        }
-        return if trimmed.contains('=') {
-            Err("PRAGMA assignments modify database state".to_string())
-        } else {
-            Ok(())
-        };
+    // PRAGMA gets a finer rule than the agent guard: the broker's allowlist
+    // (a read name bare, a read name with the argument it takes), judged on
+    // the lexed statement. `PRAGMA query_only(0)` is a call, not an
+    // assignment, and turns the session's own read-only switch off.
+    if let Some(verdict) = sqlite_pragma_verdict(trimmed) {
+        return verdict;
     }
 
     if !is_read_only_sql(trimmed) {
@@ -195,30 +245,18 @@ const LIBSQL_READ_PRAGMAS: &[&str] = &[
 fn check_libsql(query: &str) -> Result<(), String> {
     let trimmed = query.trim();
     let upper = trimmed.to_uppercase();
-    if let Some(pragma) = upper.strip_prefix("PRAGMA") {
-        if !is_single_statement(&upper) {
-            return Err("multi-statement PRAGMA batches are not allowed".to_string());
-        }
-        if trimmed.contains('=') {
-            return Err("PRAGMA assignments modify database state".to_string());
-        }
-        let name = pragma
-            .trim_start()
-            .split(|c: char| c == '(' || c == ';' || c.is_whitespace())
-            .next()
-            .unwrap_or_default()
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        return if LIBSQL_READ_PRAGMAS.contains(&name.as_str()) {
+    // a PRAGMA is judged like SQLite's (a read name bare, a read name with the
+    // argument it takes), and must be on this shorter list as well
+    if let Some(verdict) = sqlite_pragma_statement(trimmed, |body| {
+        classify_pragma(body).map_err(|refusal| refusal.reason)?;
+        let name = pragma_name(body).map(|(name, _)| name).unwrap_or_default();
+        if LIBSQL_READ_PRAGMAS.contains(&name.to_ascii_uppercase().as_str()) {
             Ok(())
         } else {
-            Err(format!(
-                "PRAGMA {} is not on the read-only allowlist",
-                name.to_lowercase()
-            ))
-        };
+            Err(format!("PRAGMA {name} is not on the read-only allowlist"))
+        }
+    }) {
+        return verdict;
     }
     check_sql(query)?;
     if let Some(word) = upper
@@ -2165,9 +2203,10 @@ fn classify_explain(tokens: &[Token], dialect: Dialect) -> Result<StatementClass
     })
 }
 
-fn classify_pragma(tokens: &[Token]) -> Result<(), Refusal> {
-    let refuse = |why: &str| Err(Refusal::new(RefusalKind::Ddl, why.to_string()));
-    // [schema.]name
+/// `[schema.]name` at the start of the tokens after `PRAGMA`: the name,
+/// lowercased, and what follows it. `None` for a quoted or missing name
+/// (SQLite takes `PRAGMA "query_only"(0)` too, so it is not guessed).
+fn pragma_name(tokens: &[Token]) -> Option<(String, &[Token])> {
     let mut i = 0usize;
     let mut name = tokens
         .get(i)
@@ -2180,10 +2219,14 @@ fn classify_pragma(tokens: &[Token]) -> Result<(), Refusal> {
             .and_then(Token::word)
             .map(str::to_ascii_lowercase);
     }
-    let Some(name) = name else {
+    name.map(|name| (name, &tokens[i + 1..]))
+}
+
+fn classify_pragma(tokens: &[Token]) -> Result<(), Refusal> {
+    let refuse = |why: &str| Err(Refusal::new(RefusalKind::Ddl, why.to_string()));
+    let Some((name, rest)) = pragma_name(tokens) else {
         return refuse("PRAGMA statement not recognised");
     };
-    let rest = &tokens[i + 1..];
     match rest.first() {
         None => {
             if SQLITE_READ_PRAGMAS.contains(&name.as_str())
@@ -2286,6 +2329,96 @@ mod tests {
                 "{sql} on {db_type:?}"
             );
         }
+    }
+
+    /// Round 4, item 14 (security): a PRAGMA is a call as well as an
+    /// assignment, and the guard must not be argued out of its own switch.
+    /// `PRAGMA query_only(0)` turned `--read-only` off, and
+    /// `PRAGMA user_version(7)` then wrote the file.
+    #[rstest]
+    #[case::query_only_off("PRAGMA query_only(0)", false)]
+    #[case::query_only_off_spaced("PRAGMA main.query_only (0)", false)]
+    #[case::query_only_off_quoted(r#"PRAGMA "query_only"(0)"#, false)]
+    #[case::query_only_off_single_quoted("PRAGMA 'query_only'(0)", false)]
+    #[case::query_only_off_bracketed("PRAGMA [query_only](0)", false)]
+    #[case::query_only_assign("PRAGMA query_only = 0", false)]
+    #[case::query_only_assign_off("pragma query_only=OFF", false)]
+    #[case::query_only_read("PRAGMA query_only", false)]
+    #[case::user_version_write("PRAGMA user_version(7)", false)]
+    #[case::user_version_assign("PRAGMA user_version = 7", false)]
+    #[case::journal_mode_call("PRAGMA journal_mode(wal)", false)]
+    #[case::journal_mode_call_schema("PRAGMA main.journal_mode(delete)", false)]
+    #[case::writable_schema("PRAGMA writable_schema(1)", false)]
+    #[case::writable_schema_assign("PRAGMA writable_schema = ON", false)]
+    #[case::foreign_keys_call("PRAGMA foreign_keys(0)", false)]
+    #[case::synchronous("PRAGMA synchronous(0)", false)]
+    #[case::wal_checkpoint("PRAGMA wal_checkpoint(TRUNCATE)", false)]
+    #[case::incremental_vacuum("PRAGMA incremental_vacuum(10)", false)]
+    #[case::comment_before("/* x */ PRAGMA query_only(0)", false)]
+    #[case::line_comment_before("-- x\nPRAGMA query_only(0)", false)]
+    #[case::comment_inside("PRAGMA /* x */ query_only /* y */ (0)", false)]
+    #[case::explain_pragma("EXPLAIN PRAGMA query_only(0)", false)]
+    #[case::explain_query_plan_pragma("EXPLAIN QUERY PLAN PRAGMA query_only(0)", false)]
+    #[case::second_statement("PRAGMA table_info(t); PRAGMA query_only(0)", false)]
+    #[case::second_statement_after_select("SELECT 1; PRAGMA query_only(0)", false)]
+    #[case::unterminated("PRAGMA query_only(0) /* x", false)]
+    #[case::read_bare("PRAGMA journal_mode", true)]
+    #[case::read_bare_schema("PRAGMA main.user_version", true)]
+    #[case::read_bare_lower("pragma foreign_keys", true)]
+    #[case::read_table_info("PRAGMA table_info(users)", true)]
+    #[case::read_table_info_quoted(r#"PRAGMA table_info("users")"#, true)]
+    #[case::read_index_list("PRAGMA main.index_list('t');", true)]
+    #[case::read_after_comment("/* x */ PRAGMA table_info(t)", true)]
+    #[case::read_explained("EXPLAIN QUERY PLAN SELECT 1", true)]
+    fn test_sqlite_pragmas_are_judged_by_the_allowlist(#[case] sql: &str, #[case] allowed: bool) {
+        assert_eq!(
+            check_read_only(sql, &DatabaseType::SQLite).is_ok(),
+            allowed,
+            "{sql}"
+        );
+    }
+
+    /// Remote libSQL: the same call-form rule, on its shorter list.
+    #[rstest]
+    #[case("PRAGMA query_only(0)", false)]
+    #[case("PRAGMA journal_mode(wal)", false)]
+    #[case("PRAGMA user_version(7)", false)]
+    #[case("PRAGMA foreign_keys(0)", false)]
+    #[case("PRAGMA main.query_only (0)", false)]
+    #[case(r#"PRAGMA "query_only"(0)"#, false)]
+    #[case("/* x */ PRAGMA query_only(0)", false)]
+    #[case("EXPLAIN PRAGMA query_only(0)", false)]
+    #[case("PRAGMA wal_checkpoint", false)]
+    #[case("PRAGMA incremental_vacuum(10)", false)]
+    #[case("PRAGMA table_info(t); PRAGMA query_only(0)", false)]
+    #[case("PRAGMA journal_mode", true)]
+    #[case("PRAGMA user_version", true)]
+    #[case("PRAGMA table_info(users)", true)]
+    #[case("/* x */ PRAGMA index_list(t)", true)]
+    fn test_libsql_pragmas_are_judged_by_the_allowlist(#[case] sql: &str, #[case] allowed: bool) {
+        assert_eq!(
+            check_read_only(sql, &DatabaseType::LibSql).is_ok(),
+            allowed,
+            "{sql}"
+        );
+    }
+
+    /// DuckDB's allowlist is by name, so a call form of a name off the list is
+    /// refused too (checked for the same hole).
+    #[rstest]
+    #[case("PRAGMA threads(1)", false)]
+    #[case("PRAGMA memory_limit('1GB')", false)]
+    #[case("PRAGMA enable_verification", false)]
+    #[case(r#"PRAGMA "threads"(1)"#, false)]
+    #[case("PRAGMA /* x */ threads(1)", false)]
+    #[case("PRAGMA database_size", true)]
+    #[case("PRAGMA table_info('t')", true)]
+    fn test_duckdb_pragmas_are_judged_by_name(#[case] sql: &str, #[case] allowed: bool) {
+        assert_eq!(
+            check_read_only(sql, &DatabaseType::DuckDB).is_ok(),
+            allowed,
+            "{sql}"
+        );
     }
 
     #[rstest]

@@ -609,6 +609,12 @@ pub struct SqliteClient {
 
 impl SqliteClient {
     pub async fn new(connection_info: ConnectionInfo) -> Result<Self, DatabaseError> {
+        let read_only = connection_read_only(&connection_info.options);
+        Self::open(connection_info, read_only).await
+    }
+
+    /// [`Self::new`] with the read-only decision made by the caller.
+    async fn open(connection_info: ConnectionInfo, read_only: bool) -> Result<Self, DatabaseError> {
         debug!("[SqliteClient::new] Creating SQLite client");
 
         // Get the database file path
@@ -669,13 +675,18 @@ impl SqliteClient {
 
         // --read-only hardening at connect-options level: the pragma applies
         // to EVERY pooled connection (a post-connect PRAGMA would reach one)
-        let read_only = connection_read_only(&connection_info.options);
         if read_only {
             connect_options = connect_options.pragma("query_only", "ON");
         }
-        // Credential-broker connections additionally open the file read-only
-        // (the OS refuses writes even if query_only were somehow cleared)
-        if read_only && is_hardened_connection(&connection_info.options) {
+        // The file itself is opened read-only too (SQLITE_OPEN_READONLY): the
+        // engine refuses writes even if `query_only` were somehow cleared
+        // (`PRAGMA query_only(0)` does that). Credential-broker connections
+        // always; others when the file exists (a missing file is not created
+        // read-only, and an in-memory database has no file)
+        if read_only
+            && (is_hardened_connection(&connection_info.options)
+                || (!in_memory && connect_options.get_filename().exists()))
+        {
             connect_options = connect_options.read_only(true);
         }
 
@@ -1615,6 +1626,54 @@ mod tests {
         let _ = client.close().await;
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Round 4, item 14 (second barrier): under `--read-only` the file is
+    /// opened read-only, so even `PRAGMA query_only(0)` (which the textual
+    /// guard also refuses) leaves the file unwritable.
+    #[tokio::test]
+    async fn a_read_only_session_cannot_write_the_file_even_with_query_only_cleared() {
+        let (dir, file) = temp_database("ro_file");
+        {
+            let writer = client_for(&file).await;
+            writer
+                .execute_query("CREATE TABLE t (a INTEGER)")
+                .await
+                .unwrap();
+            writer
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+        }
+        let info = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(file.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let client = SqliteClient::open(info, true).await.unwrap();
+        assert_eq!(client.execute_query("SELECT a FROM t").await.unwrap()[1], ["1"]);
+        // what the guard would refuse, sent straight to the driver
+        let _ = client.execute_query("PRAGMA query_only(0)").await;
+        let error = client
+            .execute_query("INSERT INTO t VALUES (2)")
+            .await
+            .expect_err("the file is read-only");
+        assert!(error.to_string().to_lowercase().contains("readonly")
+            || error.to_string().to_lowercase().contains("read-only"), "{error}");
+        let _ = client.execute_query("PRAGMA user_version(7)").await;
+        drop(client);
+        let reader = client_for(&file).await;
+        assert_eq!(reader.execute_query("SELECT a FROM t").await.unwrap()[1], ["1"]);
+        assert_eq!(
+            reader.execute_query("PRAGMA user_version").await.unwrap()[1],
+            ["0"],
+            "the file was not written"
+        );
+        // a missing file is not created by a read-only open, and an in-memory
+        // database is still one
+        let memory = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
+        assert!(SqliteClient::open(memory, true).await.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
