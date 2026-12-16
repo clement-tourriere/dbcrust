@@ -489,7 +489,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "metadata_timeout_seconds",
         label: "Metadata timeout (seconds)",
-        help: "Timeout for metadata/autocomplete queries (default: 10)",
+        help: "Time limit for each schema lookup made by autocomplete (default: 10); \\d, \\dt, the schema browser and the desktop app wait at least 60 seconds. Applies to the next connection",
         kind: FieldKind::UInt {
             min: 1,
             max: 86_400,
@@ -519,7 +519,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "vault_cache_renewal_threshold",
         label: "Vault renewal threshold",
-        help: "Renew credentials when this fraction of TTL remains (default: 0.25)",
+        help: "Fetch fresh credentials at the next connection once less than this fraction of a renewable lease remains (default: 0.25)",
         kind: FieldKind::Float { min: 0.0, max: 1.0 },
         section: ConfigSection::Vault,
         sensitive: false,
@@ -532,7 +532,7 @@ static SCHEMA: &[FieldSpec] = &[
     FieldSpec {
         path: "vault_cache_min_ttl_seconds",
         label: "Vault minimum TTL (seconds)",
-        help: "Don't cache credentials with TTL below this (default: 300)",
+        help: "Don't cache or reuse a lease with fewer seconds left than this (default: 300)",
         kind: FieldKind::UInt {
             min: 0,
             max: 31_536_000,

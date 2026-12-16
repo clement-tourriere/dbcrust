@@ -215,6 +215,8 @@ codegen-units = 1 # Maximize performance
 dbcrust-secrets = { workspace = true, features = ["test-mode", "test-support"] }
 # Fixtures (`testkit`) the end-to-end tests share with the broker crate's own
 dbcrust-broker = { workspace = true, features = ["test-support"] }
+# The fake catalog the completion tests stall (see `dbcrust-app`'s `test-support`)
+dbcrust-app = { workspace = true, features = ["test-support"] }
 rstest = { workspace = true }
 # The broker's test fixtures seed a SQLite database directly and its end-to-end
 # tests (gated on DATABASE_URL) talk to PostgreSQL; the clients themselves live

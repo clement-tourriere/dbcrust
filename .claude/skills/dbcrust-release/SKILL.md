@@ -77,4 +77,4 @@ git push origin main
 git push origin "v$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
 ```
 
-Then wait for `.github/workflows/release.yml` and verify `gh release view <tag>`. There is also a `bump-version.yml` workflow (manual `workflow_dispatch`) that performs the bump and tag push entirely in CI if a local bump is not possible (note: CI bumps are not GPG-signed).
+Then wait for `.github/workflows/release.yml` and verify `gh release view <tag>`.

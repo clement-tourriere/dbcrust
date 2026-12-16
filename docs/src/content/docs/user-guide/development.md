@@ -563,3 +563,18 @@ The project uses [Commitizen](https://commitizen-tools.github.io/commitizen/) fo
 cz commit    # interactive commit
 cz bump      # bump version based on commit history
 ```
+
+## Releasing
+
+There is one release path, run by a maintainer on a machine with their GPG key: the `dbcrust-release` helper.
+
+```bash
+bash .claude/skills/dbcrust-release/scripts/release.sh                      # next version from the commit history
+bash .claude/skills/dbcrust-release/scripts/release.sh --increment major    # e.g. 0.40.0 → 1.0.0
+```
+
+It requires a clean `main` that is in sync with `origin`, runs `mise run check` and the Commitizen preview (`mise run release:dry-run`), then `mise run release`, which uses `.cz.toml` to update the manifests, both lockfiles and `CHANGELOG.md` and to create the **GPG-signed** commit and tag. It pushes `main` and the `v*` tag and waits for the **Release** workflow.
+
+The tag push is what starts `.github/workflows/release.yml` (binaries, GitHub Release, and PyPI for stable tags). There is deliberately no CI workflow that bumps the version: a tag pushed by a workflow with the default `GITHUB_TOKEN` does not start other workflows, and a CI bump would skip the helper's checks and the signature. The macOS app workflow is separate and also starts from the tag.
+
+To recover a failed release, re-run the failed jobs of that run rather than publishing again. If you have to dispatch **Release** by hand, select the matching tag as the ref **and** enter the same tag in the `tag` input: the release notes are generated from the checkout of the dispatched ref.

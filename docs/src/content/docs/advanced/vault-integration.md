@@ -175,12 +175,14 @@ DBCrust intelligently caches Vault credentials to improve performance and reduce
 
 ### How Caching Works
 
-1. **First connection**: DBCrust fetches credentials from Vault
+1. **First connection**: DBCrust requests credentials from Vault and records the lease Vault returned (lease id, `lease_duration`, `renewable`). Nothing is invented: a lease without an id or a duration is used for that connection but never cached.
 2. **Encryption**: Credentials encrypted with AES-256-GCM using a key derived from your Vault token (the cache is only as strong as the protection of that token)
-3. **Storage**: Cached in `~/.config/dbcrust/vault_credentials.enc`
-4. **Reuse**: Subsequent connections use cached credentials if still valid
-5. **Renewal**: Automatically refreshes when approaching expiration
-6. **Security**: Cache is tied to your Vault token - invalid if token changes
+3. **Storage**: Cached in `~/.config/dbcrust/vault_credentials.enc` (written atomically, mode `0600`)
+4. **Reuse**: Subsequent connections reuse the cached credentials while the server's lease is valid, has at least `vault_cache_min_ttl_seconds` left and, for renewable leases, is not due for renewal. The expiry is never extended.
+5. **Renewal**: A renewable lease with less than `vault_cache_renewal_threshold` of its duration left is replaced by **fresh credentials at the next connection**. DBCrust sends no renewal request and runs no background worker; a failing request is an error, never a stale fallback.
+6. **Security**: The cache file is encrypted with a key derived from your Vault token. After a new `vault login` (or with a credential process that returns a new token each run) the old file no longer opens; the next `vault://` connection that Vault accepts starts a fresh cache and replaces the file, so only the old entries are lost. Any other unreadable cache (a newer version's file, malformed content, an I/O error) is left untouched, never deleted or overwritten; use `\vcc` to clear it. `\vcr <role>` cannot select from a cache the current token cannot open and says so.
+
+Caches written by older versions kept lease ids and TTLs DBCrust had made up. Those entries stay listed (`\vc`) but are treated as expired and are replaced on demand by a real lease.
 
 ### Cache Configuration
 
@@ -189,10 +191,11 @@ DBCrust intelligently caches Vault credentials to improve performance and reduce
 [vault]
 vault_credential_cache_enabled = true
 
-# Renew credentials when 25% of TTL remains
+# Fetch fresh credentials at the next connection once less than 25% of a
+# renewable lease remains
 vault_cache_renewal_threshold = 0.25
 
-# Only cache credentials with at least 5 minutes TTL
+# Only cache and reuse leases with at least 5 minutes left
 vault_cache_min_ttl_seconds = 300
 ```
 
@@ -205,8 +208,12 @@ vault_cache_min_ttl_seconds = 300
 # Clear all cached credentials
 \vcc
 
-# Force refresh specific role credentials
-\vcr app-readonly
+# Force fresh credentials for one cached role (name or mount/database/role)
+\vcr reader
+\vcr database/orders/reader
+
+# Reload the cache from disk without contacting Vault
+\vcr
 
 # Show expired credentials
 \vce
@@ -214,22 +221,12 @@ vault_cache_min_ttl_seconds = 300
 
 **Example cache status output:**
 ```
-Vault Credential Cache Status:
-=============================
-
-app-readonly@database/postgres-prod:
-  ✅ Valid until: 2024-01-15 16:30:00 UTC (45 minutes remaining)
-  📍 Database: postgres-prod
-  🔄 Will renew at: 2024-01-15 16:18:45 UTC
-
-app-writer@database/postgres-main:
-  ⚠️  Expires soon: 2024-01-15 14:45:00 UTC (5 minutes remaining)
-  📍 Database: postgres-main
-  🔄 Auto-renewal in progress...
-
-Cache file: ~/.config/dbcrust/vault_credentials.enc (2.1 KB)
-Encryption: AES-256-GCM
+Vault credential cache status (showing 2 entries):
+  database/postgres-prod/app-readonly (v-token-app-readonly-x) - 0h45m remaining - VALID
+  database/postgres-main/app-writer (v-token-app-writer-y) - 0h5m remaining - EXPIRING SOON
 ```
+
+`EXPIRED`, `EXPIRING SOON` and `VALID` are the decision an ordinary connection makes: `EXPIRING SOON` entries are replaced by fresh credentials at the next connection (no renewal runs in the background). `\vce` lists only entries past their actual expiry.
 
 ## 🏗️ Vault Setup
 
@@ -553,9 +550,6 @@ Monitor Vault integration health:
 
 # Check credential cache status
 \vc
-
-# Test credential renewal
-\vcr app-readonly
 ```
 
 ## 🛡️ Security Best Practices
