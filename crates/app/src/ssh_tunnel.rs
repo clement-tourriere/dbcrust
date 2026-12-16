@@ -61,7 +61,7 @@ pub struct SSHTunnel {
     ssh_user: String,
     ssh_key: Option<PathBuf>,
     ssh_host: String,
-    ssh_port: u16,
+    ssh_port: Option<u16>,
     tunnel_process: Arc<Mutex<Option<tokio::process::Child>>>,
 }
 
@@ -86,6 +86,9 @@ impl SSHTunnel {
             return Err(SSHTunnelError::ConfigError(
                 "SSH host is required".to_string(),
             ));
+        }
+        if let Some(warning) = ignored_password_warning(conn_config) {
+            eprintln!("{warning}");
         }
         self.ssh_port = conn_config.ssh_port;
         self.ssh_user = conn_config.ssh_username.clone().unwrap_or_default();
@@ -124,8 +127,9 @@ impl SSHTunnel {
             cmd.arg(key_path);
         }
 
-        cmd.arg("-p");
-        cmd.arg(self.ssh_port.to_string());
+        // `-p` only for a port the user gave: without it ssh reads `Port` from
+        // ~/.ssh/config, which `-p 22` would override
+        cmd.args(port_args(self.ssh_port));
 
         let ssh_target = if self.ssh_user.is_empty() {
             self.ssh_host.clone()
@@ -145,7 +149,7 @@ impl SSHTunnel {
 
         // Create a user-friendly representation of the SSH command for debug output
         let ssh_command_str = format!(
-            "ssh -L{}:{}:{} -N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=accept-new -o PasswordAuthentication=no -o LogLevel=ERROR {}{} -p {}",
+            "ssh -L{}:{}:{} -N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=accept-new -o PasswordAuthentication=no -o LogLevel=ERROR {}{}{}",
             self.local_port,
             self.remote_host,
             self.remote_port,
@@ -155,7 +159,9 @@ impl SSHTunnel {
                 String::new()
             },
             ssh_target,
-            self.ssh_port
+            port_args(self.ssh_port)
+                .iter()
+                .fold(String::new(), |acc, arg| format!("{acc} {arg}"))
         );
 
         // Log that we're initiating the SSH tunnel
@@ -290,6 +296,7 @@ impl SSHTunnel {
                         self.remote_port,
                         ssh_target_display,
                         self.ssh_port
+                            .map_or_else(|| "default".to_string(), |port| port.to_string())
                     );
                     return Ok(self.local_port);
                 }
@@ -427,7 +434,7 @@ impl Default for SSHTunnel {
             ssh_user: String::new(),
             ssh_key: None,
             ssh_host: String::new(),
-            ssh_port: 22,
+            ssh_port: None,
             tunnel_process: Arc::new(Mutex::new(None)),
         }
     }
@@ -452,6 +459,21 @@ impl Drop for SSHTunnel {
     }
 }
 
+/// `-p <port>` for an explicit port, nothing otherwise.
+fn port_args(port: Option<u16>) -> Vec<String> {
+    port.map(|port| vec!["-p".to_string(), port.to_string()])
+        .unwrap_or_default()
+}
+
+/// The one warning for a password in a tunnel target (`user:pw@host`): ssh is
+/// run with `BatchMode=yes` and `PasswordAuthentication=no`, so it is never
+/// used. The password itself is never printed.
+fn ignored_password_warning(config: &SSHTunnelConfig) -> Option<&'static str> {
+    config.ssh_password.as_ref().map(|_| {
+        "warning: the password in the SSH tunnel target is ignored (tunnels use keys or ssh-agent, never a password)"
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,7 +484,7 @@ mod tests {
         SSHTunnelConfig {
             enabled: true,
             ssh_host: "localhost".to_string(),
-            ssh_port: 2222,
+            ssh_port: Some(2222),
             ssh_username: Some("testuser".to_string()),
             ssh_password: None,
             ssh_key_path: None,
@@ -557,7 +579,7 @@ mod tests {
     #[ignore]
     async fn test_establish_and_stop_tunnel(mut basic_tunnel_config: SSHTunnelConfig) {
         basic_tunnel_config.ssh_host = "localhost".to_string();
-        basic_tunnel_config.ssh_port = 2222;
+        basic_tunnel_config.ssh_port = Some(2222);
 
         let mut tunnel = SSHTunnel::new().unwrap();
 
@@ -596,5 +618,21 @@ mod tests {
             tunnel.tunnel_process.lock().unwrap().is_none(),
             "Tunnel process should be None after stop, even on failure"
         );
+    }
+
+    #[test]
+    fn dash_p_is_passed_only_for_an_explicit_port() {
+        assert!(port_args(None).is_empty());
+        assert_eq!(port_args(Some(22)), ["-p", "22"]);
+        assert_eq!(port_args(Some(2222)), ["-p", "2222"]);
+    }
+
+    #[test]
+    fn a_tunnel_password_is_warned_about_without_being_printed() {
+        let mut config = basic_tunnel_config();
+        assert!(ignored_password_warning(&config).is_none());
+        config.ssh_password = Some("hunter2".to_string());
+        let warning = ignored_password_warning(&config).unwrap();
+        assert!(warning.contains("ignored") && !warning.contains("hunter2"));
     }
 }

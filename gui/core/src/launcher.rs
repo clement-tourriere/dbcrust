@@ -1665,6 +1665,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
+            exact_path: false,
         }
     }
 

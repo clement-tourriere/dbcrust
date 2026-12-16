@@ -1433,7 +1433,9 @@ impl DataFusionClient {
     ) -> Option<String> {
         use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 
-        if array.is_null(row_idx) {
+        // A NullArray (an untyped `SELECT NULL`) has no validity bitmap, so
+        // `is_null` says false for it although every cell is NULL
+        if array.data_type() == &DataType::Null || array.is_null(row_idx) {
             return None;
         }
 
@@ -2184,6 +2186,30 @@ mod tests {
         assert_eq!(
             display[3],
             vec!["NULL".to_string(), "9".to_string(), String::new()]
+        );
+    }
+
+    /// An untyped `NULL` literal (Arrow's Null type has no validity bitmap)
+    /// is SQL NULL in the structured result, not the text "NULL".
+    #[tokio::test]
+    async fn an_untyped_null_literal_is_sql_null() {
+        let mut file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        use std::io::Write;
+        writeln!(file, "id\n1").unwrap();
+        file.flush().unwrap();
+        let connection_info = ConnectionInfo {
+            database_type: DatabaseType::CSV,
+            file_path: Some(file.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let client = DataFusionClient::new(connection_info).await.unwrap();
+        let structured = client
+            .execute_query_structured("SELECT NULL AS n, 'NULL' AS t, 1 AS a")
+            .await
+            .unwrap();
+        assert_eq!(
+            structured.rows,
+            vec![vec![None, Some("NULL".to_string()), Some("1".to_string())]]
         );
     }
 

@@ -611,6 +611,11 @@ impl ComplexDataDisplay for ArrayDisplayAdapter {
         let len = self.elements.len();
         let trunc_len = config.truncation_length;
 
+        // An empty array is `[]`, not `[] (0)` (as in the full mode)
+        if len == 0 {
+            return "[]".to_string();
+        }
+
         if len <= trunc_len * 2 + 3 {
             let elements: Vec<String> = self
                 .elements
@@ -928,5 +933,17 @@ mod tests {
         assert_eq!(truncate_str_bytes("ééé", 3), "é");
         assert_eq!(truncate_str_bytes("日本語", 4), "日"); // 3 bytes per char
         assert_eq!(truncate_str_bytes("🦀🦀", 5), "🦀"); // 4 bytes per char
+    }
+
+    #[test]
+    fn an_empty_array_is_brackets_in_every_mode() {
+        let config = ComplexDisplayConfig::default();
+        let adapter = ArrayDisplayAdapter::new(Vec::new());
+        assert_eq!(adapter.format_truncated(&config), "[]");
+        assert_eq!(adapter.format_full(&config), "[]");
+        assert_eq!(adapter.format(&config), "[]");
+        // a non-empty one keeps its element count
+        let two = ArrayDisplayAdapter::new(vec!["a".to_string(), "b".to_string()]);
+        assert!(two.format_truncated(&config).starts_with("[a, b]"));
     }
 }

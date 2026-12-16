@@ -1175,3 +1175,38 @@ async fn live_a_cancel_during_the_ping_does_not_leave_an_answer_for_the_next_sta
         assert_eq!(scalar(&client, "SELECT 43").await, "43");
     }
 }
+
+/// `\d` names the real database (not `default`), `\er` gives the plan whole
+/// (not the display placeholder) and an index listing is rows of indexes.
+#[tokio::test]
+async fn live_table_details_name_the_database_and_the_raw_plan_is_whole() {
+    let _live = LIVE.lock().await;
+    let Some(client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    fresh_table(&client, "v1l_meta").await;
+    let database = scalar(&client, "SELECT DATABASE()").await;
+
+    let details = client
+        .get_metadata_provider()
+        .get_table_details("v1l_meta", None)
+        .await
+        .unwrap();
+    assert_eq!(details.schema, database);
+
+    let plan = client
+        .explain_query_raw("SELECT * FROM v1l_meta")
+        .await
+        .unwrap();
+    assert_eq!(plan[0], ["EXPLAIN"]);
+    assert!(
+        plan[1][0].starts_with('{') && plan[1][0].ends_with('}'),
+        "{}",
+        plan[1][0]
+    );
+    assert!(!plan[1][0].contains("(size:"), "{}", plan[1][0]);
+    assert!(serde_json::from_str::<serde_json::Value>(&plan[1][0]).is_ok());
+
+    client.execute_query("DROP TABLE v1l_meta").await.unwrap();
+}

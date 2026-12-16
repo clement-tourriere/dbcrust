@@ -50,7 +50,7 @@ agent runs as the user and the password path is the user's own.
 | URL | Connects to |
 |---|---|
 | `postgres://user:pass@host:5432/db` | PostgreSQL (`mysql://`, `clickhouse://`, `mongodb://`, `elasticsearch://` likewise) |
-| `sqlite:///path/to.db`, `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database) |
+| `sqlite:////abs/to.db` (`sqlite:///name.db`: that absolute path, else `name.db` in the current directory), `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database; `?mode=ro` opens the file read-only, `mode=rw` is the default, other modes are an error) |
 | `./data.csv` `./data.parquet` `./data.json` | SQL over files via DataFusion (globs: `'parquet:///data/*.parquet'`) |
 | `session://name` | saved session — the password comes from the secret store (OS keychain, or a passphrase-encrypted file on Linux; locked = fails fast, never prompts); best option for agents |
 | `docker://container/db` | database running in a Docker container |
@@ -90,8 +90,9 @@ subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
   multi-dimensional array by its dimensions, `{{1,2},{3,4}}`; arrays of
   enums, domains, composites, `citext` and `inet`/`cidr`/`macaddr` print the same way),
   ClickHouse `['a','b,c']` (a tuple `('a',1)`, a map `{'k':'v'}`), a pgvector
-  `[1,2,3]`. JSON documents and engines without an array syntax give JSON
-  text: MySQL JSON as compact JSON; a MongoDB array or document as MongoDB
+  `[1,2,3]`. The files engine (Parquet, CSV, JSON) prints Arrow's own text,
+  not JSON: a list `[1, 2]`, a struct `{x: 1}`. JSON documents and the other
+  engines give JSON text: MySQL JSON as compact JSON; a MongoDB array or document as MongoDB
   Extended JSON, relaxed (`{"$date":"2026-01-01T00:00:00Z"}` for the years
   1970–9999, `$numberLong` outside; ints and doubles are plain numbers;
   `{"$oid":"…"}` and
@@ -209,7 +210,11 @@ trustworthy output — treat it as failed.
   pipeline) and a bare collection name (0 disables, as does any value past
   9223372036854775807; default 100); a statement whose tail takes no LIMIT
   (`FETCH FIRST`, `FOR UPDATE`, ClickHouse `SETTINGS`) is cut on the rows
-  instead. A ClickHouse statement with a trailing `FORMAT <name>` clause is
+  instead. An **explicit** `--max-rows N` also bounds what the text is not
+  rewritten for (a grouped `count(`, a `WITH … SELECT`, DynamoDB PartiQL, a
+  non-SELECT with a result): the result is cut after the fetch to `N` rows and
+  `truncated:true` says so; without the flag those keep the engine's own
+  bound. A statement's own top-level `LIMIT` (not one inside a CTE or subquery) still wins. A ClickHouse statement with a trailing `FORMAT <name>` clause is
   refused: remove it and pick the output with `-o` (a column or alias that is
   merely called `format` is fine). `truncated:true` in `-o json|jsonl` says rows were
   cut. The one extra row it fetches to know can have side effects

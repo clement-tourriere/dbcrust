@@ -1384,7 +1384,23 @@ fn operation_error(context: &str, error: mongodb::error::Error) -> DatabaseError
             "query timed out after {secs}s and was stopped by the server"
         ));
     }
+    if is_text_index_missing(&error) {
+        return DatabaseError::QueryError(
+            "this collection has no text index, so $text / \\search cannot run: create one with \\cmi <collection> <field> text"
+                .to_string(),
+        );
+    }
     DatabaseError::QueryError(format!("{context}: {error}"))
+}
+
+/// `IndexNotFound` (code 27) for a `$text` query: the collection has no text
+/// index. The server's own answer carries a raw document buffer, not a sentence.
+fn is_text_index_missing(error: &mongodb::error::Error) -> bool {
+    matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::Command(command)
+            if command.code == 27 && command.message.contains("text index")
+    )
 }
 
 /// `CommandNotSupportedOnView`
@@ -2378,6 +2394,25 @@ mod tests {
         )
         .expect("a command error document");
         mongodb::error::Error::from(mongodb::error::ErrorKind::Command(command))
+    }
+
+    /// A `$text` query on a collection without a text index is one sentence,
+    /// not the server's raw buffer.
+    #[test]
+    fn a_missing_text_index_is_one_readable_sentence() {
+        let error = {
+            let command: mongodb::error::CommandError = mongodb::bson::deserialize_from_document(
+                doc! { "code": 27, "codeName": "IndexNotFound", "errmsg": "text index required for $text query" },
+            )
+            .unwrap();
+            mongodb::error::Error::from(mongodb::error::ErrorKind::Command(command))
+        };
+        let text = operation_error("Failed to execute find", error).to_string();
+        assert!(
+            text.contains("no text index") && text.contains("\\cmi"),
+            "{text}"
+        );
+        assert!(!text.contains("RawDocumentBuf"), "{text}");
     }
 
     /// `MaxTimeMSExpired` (code 50), the answer to `maxTimeMS`, is a timeout

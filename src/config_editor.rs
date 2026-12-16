@@ -407,10 +407,13 @@ fn tunnel_test(config: &Config) -> Result<Nav, String> {
     if resolve {
         match config.get_ssh_tunnel_for_host(&host) {
             Some(tunnel) => println!(
-                "  Tunnel: {}@{}:{}{}",
+                "  Tunnel: {}@{}{}{}",
                 tunnel.ssh_username.as_deref().unwrap_or("(current user)"),
                 tunnel.ssh_host,
-                tunnel.ssh_port,
+                tunnel
+                    .ssh_port
+                    .map(|port| format!(":{port}"))
+                    .unwrap_or_default(),
                 if tunnel.ssh_password.is_some() {
                     "  (password: ***)"
                 } else {

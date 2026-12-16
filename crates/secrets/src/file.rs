@@ -220,6 +220,11 @@ impl std::fmt::Debug for KeySource {
 
 /// Keeps a derived key between runs so a login session unlocks once.
 pub trait UnlockCache: Send + Sync {
+    /// Whether a key kept here is still there for the next `dbcrust` process
+    /// (the kernel keyring) or only for this one (process memory).
+    fn outlives_the_process(&self) -> bool {
+        true
+    }
     fn load(&self, store_id: &str) -> Option<Zeroizing<Vec<u8>>>;
     fn store(&self, store_id: &str, key: &[u8]);
     fn clear(&self, store_id: &str);
@@ -245,6 +250,10 @@ impl ProcessUnlockCache {
 
 #[cfg(any(test, not(target_os = "linux")))]
 impl UnlockCache for ProcessUnlockCache {
+    fn outlives_the_process(&self) -> bool {
+        false
+    }
+
     fn load(&self, store_id: &str) -> Option<Zeroizing<Vec<u8>>> {
         self.keys
             .lock()
@@ -276,14 +285,20 @@ pub struct KeyutilsUnlockCache;
 #[cfg(target_os = "linux")]
 impl KeyutilsUnlockCache {
     const SERVICE: &'static str = "dbcrust.unlock";
+    /// The availability probe never shares a name with a cached key.
+    const PROBE_SERVICE: &'static str = "dbcrust.unlock.probe";
 
+    /// One key per store. No explicit target: with keyring's keyutils store
+    /// the *target is the key's description* (the session keyring is always
+    /// the one used), so a fixed target would give every store, and the
+    /// probe, one and the same key.
     fn entry(store_id: &str) -> Option<keyring::Entry> {
-        keyring::Entry::new_with_target("session", Self::SERVICE, store_id).ok()
+        keyring::Entry::new(Self::SERVICE, store_id).ok()
     }
 
     /// True when the kernel keyring accepts a write+read+delete round trip.
     pub fn is_available() -> bool {
-        let Some(entry) = Self::entry("probe") else {
+        let Some(entry) = keyring::Entry::new(Self::PROBE_SERVICE, "probe").ok() else {
             return false;
         };
         let works = entry.set_secret(b"probe").is_ok()
@@ -307,6 +322,10 @@ impl UnlockCache for KeyutilsUnlockCache {
 
     fn clear(&self, store_id: &str) {
         if let Some(entry) = Self::entry(store_id) {
+            let _ = entry.delete_credential();
+        }
+        // 0.x releases kept every store's key under one fixed name
+        if let Ok(entry) = keyring::Entry::new_with_target("session", Self::SERVICE, store_id) {
             let _ = entry.delete_credential();
         }
     }
@@ -866,10 +885,38 @@ impl SecretBackend for PassphraseFileBackend {
     }
 
     fn unlock(&self) -> Result<(), SecretError> {
-        match self.load()? {
-            Some(file) => self.unlock_existing(&file.header).map(|_| ()),
-            None => Ok(()),
+        let Some(file) = self.load()? else {
+            return Ok(());
+        };
+        let key = self.unlock_existing(&file.header)?;
+        // The point of `unlock` is the next process: say so when the key
+        // could not be kept for it, instead of claiming success
+        let store_id = file.header.store_id();
+        let Some(cache) = &self.unlock_cache else {
+            return Err(SecretError::Unavailable(
+                "nothing could be cached (no unlock cache is available here: the kernel keyring \
+                 is missing, or secrets.file_unlock_cache is off), so every run asks for the passphrase"
+                    .to_string(),
+            ));
+        };
+        if !cache.outlives_the_process() {
+            return Err(SecretError::Unavailable(
+                "nothing could be cached (this platform keeps the unlock key in process memory \
+                 only, which ends with this command), so every run asks for the passphrase"
+                    .to_string(),
+            ));
         }
+        let kept = cache
+            .load(&store_id)
+            .is_some_and(|bytes| bytes.as_slice() == &key[..]);
+        if !kept {
+            return Err(SecretError::Unavailable(
+                "nothing could be cached (the kernel keyring refused the unlock key), \
+                 so every run asks for the passphrase"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<(), SecretError> {
@@ -1175,6 +1222,111 @@ mod tests {
                 .put("conn:a", "pw")
                 .unwrap_err();
         assert!(err.is_locked(), "{err:?}");
+    }
+
+    /// `unlock` without anywhere to keep the key says so, and keeps nothing.
+    #[test]
+    fn unlock_without_a_cache_says_nothing_could_be_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        passphrase_backend(dir.path(), "correct horse")
+            .put("conn:a", "pw")
+            .unwrap();
+        let backend = passphrase_backend(dir.path(), "correct horse");
+        let err = backend.unlock().unwrap_err();
+        assert!(err.to_string().contains("nothing could be cached"), "{err}");
+        // a cache that only lives as long as this process cannot serve the next one
+        let cache: Arc<dyn UnlockCache> = Arc::new(ProcessUnlockCache::default());
+        let backend =
+            passphrase_backend(dir.path(), "correct horse").with_unlock_cache(Some(cache));
+        let err = backend.unlock().unwrap_err();
+        assert!(err.to_string().contains("process memory"), "{err}");
+        // a cache that outlives it and keeps the key: success
+        #[derive(Default)]
+        struct Persistent(std::sync::Mutex<Option<Vec<u8>>>);
+        impl UnlockCache for Persistent {
+            fn load(&self, _: &str) -> Option<Zeroizing<Vec<u8>>> {
+                self.0.lock().unwrap().clone().map(Zeroizing::new)
+            }
+            fn store(&self, _: &str, key: &[u8]) {
+                *self.0.lock().unwrap() = Some(key.to_vec());
+            }
+            fn clear(&self, _: &str) {}
+        }
+        let backend = passphrase_backend(dir.path(), "correct horse")
+            .with_unlock_cache(Some(Arc::new(Persistent::default())));
+        backend.unlock().unwrap();
+    }
+
+    /// `lock` also removes the key a 0.x release cached under its fixed name.
+    /// Real kernel keyring: opt in with `DBCRUST_TEST_KEYCHAIN=1`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_removes_the_key_cached_by_0x_releases() {
+        if std::env::var("DBCRUST_TEST_KEYCHAIN").as_deref() != Ok("1")
+            || !KeyutilsUnlockCache::is_available()
+        {
+            return;
+        }
+        let id = format!("test-legacy-{}", std::process::id());
+        let legacy =
+            keyring::Entry::new_with_target("session", KeyutilsUnlockCache::SERVICE, &id).unwrap();
+        legacy.set_secret(&[5u8; 32]).unwrap();
+        assert!(legacy.get_secret().is_ok());
+        KeyutilsUnlockCache.clear(&id);
+        assert!(legacy.get_secret().is_err());
+    }
+
+    /// A cache that accepts nothing is reported, not claimed as success.
+    #[test]
+    fn unlock_with_a_cache_that_keeps_nothing_is_an_error() {
+        struct Forgetful;
+        impl UnlockCache for Forgetful {
+            fn load(&self, _: &str) -> Option<Zeroizing<Vec<u8>>> {
+                None
+            }
+            fn store(&self, _: &str, _: &[u8]) {}
+            fn clear(&self, _: &str) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        passphrase_backend(dir.path(), "correct horse")
+            .put("conn:a", "pw")
+            .unwrap();
+        let backend = passphrase_backend(dir.path(), "correct horse")
+            .with_unlock_cache(Some(Arc::new(Forgetful)));
+        let err = backend.unlock().unwrap_err();
+        assert!(err.to_string().contains("nothing could be cached"), "{err}");
+    }
+
+    /// The availability probe shares nothing with a cached key (it used to
+    /// overwrite it and then delete it). Real kernel keyring: opt in with
+    /// `DBCRUST_TEST_KEYCHAIN=1`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_availability_probe_never_changes_a_cached_key() {
+        if std::env::var("DBCRUST_TEST_KEYCHAIN").as_deref() != Ok("1")
+            || !KeyutilsUnlockCache::is_available()
+        {
+            return;
+        }
+        let cache = KeyutilsUnlockCache;
+        let id_a = format!("test-a-{}", std::process::id());
+        let id_b = format!("test-b-{}", std::process::id());
+        cache.store(&id_a, &[7u8; 32]);
+        cache.store(&id_b, &[9u8; 32]);
+        assert!(KeyutilsUnlockCache::is_available());
+        assert_eq!(
+            cache.load(&id_a).as_deref().map(|v| v.as_slice()),
+            Some(&[7u8; 32][..])
+        );
+        // one key per store
+        assert_eq!(
+            cache.load(&id_b).as_deref().map(|v| v.as_slice()),
+            Some(&[9u8; 32][..])
+        );
+        cache.clear(&id_a);
+        assert!(cache.load(&id_a).is_none());
+        assert!(cache.load(&id_b).is_some());
+        cache.clear(&id_b);
     }
 
     #[test]
