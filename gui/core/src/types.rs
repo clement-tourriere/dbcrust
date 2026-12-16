@@ -110,6 +110,9 @@ pub struct ConnectionSummary {
     pub session_name: Option<String>,
     /// Opened read-only (hardened + guarded).
     pub read_only: bool,
+    /// The command line's session identifier (`ConnectionInfo::session_identifier`):
+    /// what a session-scoped saved query is stored under.
+    pub query_scope: Option<String>,
 }
 
 impl ConnectionSummary {
@@ -306,6 +309,7 @@ mod tests {
             label: "db".into(),
             session_name: None,
             read_only: false,
+            query_scope: None,
         }
     }
 

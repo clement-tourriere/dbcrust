@@ -1085,6 +1085,70 @@ pub enum CandidateKind {
     Alias,
     Function,
     Keyword,
+    /// A saved query, called by name (`dbcrust_core::named_query`).
+    SavedQuery,
+}
+
+/// A saved query offered at the start of a statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallCandidate<'a> {
+    pub name: &'a str,
+    /// `Signature::hint()`: `<$1> <$2>`, empty when it takes no arguments.
+    pub hint: String,
+}
+
+/// A call being written: the saved query's name and the line it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallLine<'a> {
+    pub name: &'a str,
+    /// The caret's own line, as a byte range of the text (without the `\n`).
+    pub line: Range<usize>,
+}
+
+/// The call the caret is writing the arguments of (`table_size |`), where
+/// `known` says which names are saved queries: the place for its argument
+/// hint instead of a list of SQL words.
+///
+/// Only the caret's own line counts: the call is on it, the caret is past
+/// the name, and the call leads its statement, perhaps after other calls (a
+/// block of one call per line). `cnt`, a blank line, then `sel|` is `sel`
+/// being typed, not `cnt`'s argument.
+pub fn call_before_caret<'a>(
+    index: &'a StatementIndex,
+    caret: usize,
+    known: &dyn Fn(&str) -> bool,
+) -> Option<CallLine<'a>> {
+    use dbcrust_core::named_query::{is_reserved, parse_call};
+    let text = index.text();
+    let caret = floor_boundary(text, caret);
+    let scope = scope_in(index, caret);
+    let from = scope.start.min(caret);
+    let line_start = text[from..caret].rfind('\n').map_or(from, |n| from + n + 1);
+    let lead = text[line_start..caret].trim_start();
+    let name = &lead[..lead.find(char::is_whitespace)?];
+    if name.is_empty() || name.starts_with("--") || is_reserved(name) || !known(name) {
+        return None;
+    }
+    // What comes before on the way from the statement's start: comments, and
+    // calls of the same block; a blank line or any SQL means this line is
+    // inside SQL that merely starts with a word that is also a name.
+    let prior = crate::statements::strip_leading_comments(&text[from..line_start]);
+    for line in prior.lines().map(str::trim) {
+        if line.is_empty() {
+            return None;
+        }
+        if line.starts_with("--") {
+            continue;
+        }
+        if !parse_call(line).is_some_and(|(n, _)| known(n)) {
+            return None;
+        }
+    }
+    let end = text[caret..].find('\n').map_or(text.len(), |n| caret + n);
+    Some(CallLine {
+        name,
+        line: line_start..end,
+    })
 }
 
 /// A column offered for completion (from a described table).
@@ -1254,7 +1318,7 @@ fn kind_priority(context: &Context, kind: CandidateKind, system: bool) -> i32 {
             Alias => 5,
             Function => 4,
             Keyword => 3,
-            Table | View | Cte | Schema => 1,
+            Table | View | Cte | Schema | SavedQuery => 1,
         },
         Context::Clause | Context::StatementStart => match kind {
             Keyword => 5,
@@ -1411,6 +1475,17 @@ pub fn suggest_prepared(
     schema: &SchemaView<'_>,
     names: Option<&CompletionNames>,
 ) -> Vec<Candidate> {
+    suggest_with_calls(plan, schema, names, &[])
+}
+
+/// [`suggest_prepared`] that also offers `calls` (saved queries) where a
+/// statement starts.
+pub fn suggest_with_calls(
+    plan: &Plan,
+    schema: &SchemaView<'_>,
+    names: Option<&CompletionNames>,
+    calls: &[CallCandidate<'_>],
+) -> Vec<Candidate> {
     let dialect = Dialect::of(schema.db_type);
     let mut out = Collector {
         prefix: &plan.prefix,
@@ -1431,6 +1506,27 @@ pub fn suggest_prepared(
     match &plan.context {
         Context::StatementStart => {
             add_keywords(&mut out, statement_start_keywords(dialect), &plan.prefix);
+            // On an empty statement the saved queries come before the
+            // keywords; once something is typed, `sel` is still `SELECT`.
+            out.bonus = if plan.prefix.is_empty() { 5 } else { 3 };
+            for call in calls {
+                if !dbcrust_core::named_query::is_callable_name(call.name) {
+                    continue;
+                }
+                let (insert, detail) = if call.hint.is_empty() {
+                    (call.name.to_string(), "saved query".to_string())
+                } else {
+                    (format!("{} ", call.name), format!("saved · {}", call.hint))
+                };
+                out.push(
+                    call.name.to_string(),
+                    insert,
+                    CandidateKind::SavedQuery,
+                    detail,
+                    false,
+                );
+            }
+            out.bonus = 0;
         }
         Context::Clause => {
             add_keywords(&mut out, clause_keywords(dialect), &plan.prefix);
@@ -2338,6 +2434,148 @@ mod tests {
                 columns: &columns,
             },
         )
+    }
+
+    // ---- saved queries ----
+
+    fn with_calls(marked: &str) -> Vec<Candidate> {
+        let plan = plan(marked);
+        let tables = shop();
+        let columns = shop_columns();
+        let calls = [
+            CallCandidate {
+                name: "is_django_migration_applied",
+                hint: "<$1> <$2>".into(),
+            },
+            CallCandidate {
+                name: "select_users",
+                hint: String::new(),
+            },
+            CallCandidate {
+                name: "count_people",
+                hint: String::new(),
+            },
+            CallCandidate {
+                name: "select",
+                hint: String::new(),
+            },
+        ];
+        suggest_with_calls(
+            &plan,
+            &SchemaView {
+                db_type: Some(&DatabaseType::SQLite),
+                tables: &tables,
+                columns: &columns,
+            },
+            None,
+            &calls,
+        )
+    }
+
+    #[test]
+    fn an_empty_statement_lists_the_saved_queries_before_the_keywords() {
+        let found = with_calls("|");
+        let first_keyword = found
+            .iter()
+            .position(|c| c.kind == CandidateKind::Keyword)
+            .unwrap();
+        let last_saved = found
+            .iter()
+            .rposition(|c| c.kind == CandidateKind::SavedQuery)
+            .unwrap();
+        assert!(last_saved < first_keyword, "{:?}", labels(&found));
+        assert!(
+            !labels(&found).contains(&"select"),
+            "a reserved name is never offered"
+        );
+    }
+
+    #[test]
+    fn typing_sel_still_completes_the_keyword_first() {
+        let found = with_calls("sel|");
+        assert_eq!(found[0].label, "SELECT", "{:?}", labels(&found));
+        assert!(labels(&found).contains(&"select_users"));
+        assert!(
+            found.iter().position(|c| c.label == "select_users")
+                > found.iter().position(|c| c.label == "SELECT")
+        );
+    }
+
+    #[test]
+    fn a_saved_query_with_parameters_inserts_its_name_and_a_space() {
+        let found = with_calls("is_dj|");
+        assert_eq!(found.len(), 1, "{:?}", labels(&found));
+        let call = &found[0];
+        assert_eq!(call.kind, CandidateKind::SavedQuery);
+        assert_eq!(call.detail, "saved · <$1> <$2>");
+        assert_eq!(call.insert, "is_django_migration_applied ");
+    }
+
+    #[test]
+    fn a_saved_query_without_parameters_inserts_the_bare_name() {
+        let found = with_calls("count_p|");
+        assert_eq!(found[0].insert, "count_people");
+        assert_eq!(found[0].detail, "saved query");
+        // Typed in full, it is not offered again.
+        assert!(with_calls("count_people|").is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case("select |")]
+    #[case("select * from |")]
+    #[case("select * from orders where |")]
+    #[case("select * from orders where status = |")]
+    fn saved_queries_are_offered_only_where_a_statement_starts(#[case] marked: &str) {
+        assert!(
+            with_calls(marked)
+                .iter()
+                .all(|c| c.kind != CandidateKind::SavedQuery),
+            "{marked}"
+        );
+    }
+
+    fn call_line(marked: &str) -> Option<(String, String)> {
+        let caret = marked.find('|').unwrap();
+        let text = marked.replacen('|', "", 1);
+        let index = StatementIndex::new(
+            &text,
+            SplitConfig::new(
+                StatementSeparators::default(),
+                Some(&DatabaseType::SQLite),
+                false,
+            ),
+        );
+        let known = |name: &str| matches!(name, "is_django_migration_applied" | "cnt" | "app");
+        call_before_caret(&index, caret, &known)
+            .map(|c| (c.name.to_string(), text[c.line].to_string()))
+    }
+
+    #[rstest::rstest]
+    #[case("is_django_migration_applied |", Some(("is_django_migration_applied", "is_django_migration_applied ")))]
+    #[case("is_django_migration_applied a|", Some(("is_django_migration_applied", "is_django_migration_applied a")))]
+    #[case("is_django_migration_applied|", None)]
+    #[case("is_dj|", None)]
+    #[case("unknown_name |", None)]
+    #[case("select 1; cnt |", Some(("cnt", "cnt ")))]
+    #[case("-- note\ncnt |", Some(("cnt", "cnt ")))]
+    #[case("cnt a\napp x |", Some(("app", "app x ")))]
+    // The caret's own line only: a call above never speaks for the line below.
+    #[case("cnt\n\nsel|", None)]
+    #[case("cnt\nsel|", None)]
+    #[case("cnt\n\n\nsel |", None)]
+    #[case("select a,\n\ncnt |", None)]
+    #[case("select\n  cnt |", None)]
+    // A caret before the end of the line still has the whole line.
+    #[case("app x |y z", Some(("app", "app x y z")))]
+    fn the_caret_past_a_call_name_finds_its_saved_query(
+        #[case] marked: &str,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        assert_eq!(
+            call_line(marked),
+            expected.map(|(a, b)| (a.to_string(), b.to_string())),
+            "{marked}"
+        );
     }
 
     // ---- prepared requests ----

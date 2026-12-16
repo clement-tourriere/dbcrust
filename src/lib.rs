@@ -17,7 +17,7 @@ pub mod highlighter;
 pub mod history_manager; // Per-session command history management
 pub mod log_filter; // `tracing` filter strings (genai always off)
 pub mod logging;
-pub mod named_queries;
+pub use dbcrust_core::named_query as named_queries;
 pub mod pager;
 pub mod prompt;
 #[cfg(feature = "explain-tui")]

@@ -64,6 +64,70 @@ enum ScanEvent {
     Newline,
     /// A MySQL/MariaDB executable comment opens: `/*!…*/`, `/*M!…*/`.
     ExecutableComment,
+    /// A character read while inside something other than plain SQL, and
+    /// what it is inside of (a closing quote counts as inside).
+    Inside(Region),
+}
+
+/// What a byte of SQL text belongs to ([`byte_regions`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    /// Plain SQL (an opening quote or comment marker included).
+    Code,
+    /// A `'…'` string.
+    String,
+    /// A PostgreSQL `E'…'` string (a backslash escapes).
+    EscapeString,
+    /// A `"…"` identifier.
+    DoubleQuoted,
+    /// A backtick identifier.
+    Backtick,
+    /// A `--` or `/* */` comment.
+    Comment,
+    /// The body of a `$$…$$` or `$tag$…$tag$` string.
+    DollarBody,
+}
+
+impl LexState {
+    fn region(&self) -> Region {
+        match self {
+            LexState::Normal => Region::Code,
+            LexState::SingleQuote => Region::String,
+            LexState::EscapeQuote => Region::EscapeString,
+            LexState::DoubleQuote => Region::DoubleQuoted,
+            LexState::Backtick => Region::Backtick,
+            LexState::LineComment | LexState::BlockComment(_) => Region::Comment,
+            LexState::DollarQuote(_) => Region::DollarBody,
+        }
+    }
+}
+
+/// The [`Region`] of every byte of `input` (one entry per byte), from the
+/// same state machine that splits statements.
+pub fn byte_regions(input: &str) -> Vec<Region> {
+    let mut regions = vec![Region::Code; input.len()];
+    let mut set = vec![false; input.len()];
+    scan_events(input, |at, event| {
+        let region = match event {
+            ScanEvent::Inside(region) => region,
+            ScanEvent::Code(_) | ScanEvent::Newline | ScanEvent::Semicolon => Region::Code,
+            ScanEvent::ExecutableComment => return,
+        };
+        if let Some(c) = input[at..].chars().next() {
+            for i in at..at + c.len_utf8() {
+                regions[i] = region;
+                set[i] = true;
+            }
+        }
+    });
+    // A byte the lexer read ahead (the second quote of `''`, the escaped
+    // character after a backslash) belongs with the byte before it.
+    for i in 1..regions.len() {
+        if !set[i] && regions[i - 1] != Region::Code {
+            regions[i] = regions[i - 1];
+        }
+    }
+    regions
 }
 
 /// Scan `input`, invoking `on_statement_sep` with the byte index of every
@@ -88,6 +152,8 @@ fn scan_events(input: &str, mut on: impl FnMut(usize, ScanEvent)) -> LexState {
                 ';' => on(i, ScanEvent::Semicolon),
                 _ => on(i, ScanEvent::Code(c)),
             }
+        } else {
+            on(i, ScanEvent::Inside(state.region()));
         }
         match &state {
             LexState::Normal => match c {
@@ -140,7 +206,9 @@ fn scan_events(input: &str, mut on: impl FnMut(usize, ScanEvent)) -> LexState {
                     if opened {
                         // Consume the tag and the closing '$' of the opener
                         for _ in 0..=tag.chars().count() {
-                            chars.next();
+                            if let Some((at, _)) = chars.next() {
+                                on(at, ScanEvent::Inside(Region::DollarBody));
+                            }
                         }
                         state = LexState::DollarQuote(tag);
                     }
@@ -406,6 +474,17 @@ const SMART_REGION_LIMIT: usize = 256 * 1024;
 /// understood by the parser's statement entry point, so a region holding one
 /// stays whole.
 pub fn split_statement_spans_with(buffer: &str, mode: SplitMode) -> Vec<StatementSpan> {
+    split_statement_spans_calls(buffer, mode, &|_| false)
+}
+
+/// [`split_statement_spans_with`] where a blank-line-separated piece may also
+/// be a saved-query call: `is_call` is asked for the text of each piece
+/// (which is not SQL, so the parser would refuse it).
+pub fn split_statement_spans_calls(
+    buffer: &str,
+    mode: SplitMode,
+    is_call: &dyn Fn(&str) -> bool,
+) -> Vec<StatementSpan> {
     // Regions between top-level `;`
     let mut regions: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut start = 0usize;
@@ -428,7 +507,7 @@ pub fn split_statement_spans_with(buffer: &str, mode: SplitMode) -> Vec<Statemen
         let range = trim_range(buffer, start, end);
         let pieces = match mode {
             SplitMode::Semicolons => None,
-            SplitMode::Smart(dialect) => infer_pieces(buffer, &range, dialect),
+            SplitMode::Smart(dialect) => infer_pieces(buffer, &range, dialect, is_call),
         }
         .unwrap_or_else(|| vec![range]);
         let last = pieces.len() - 1;
@@ -510,7 +589,15 @@ struct RegionFacts {
     executable_comment: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread's lexer has read a region for blank lines.
+    static REGION_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn region_facts(text: &str) -> RegionFacts {
+    #[cfg(test)]
+    REGION_SCANS.with(|n| n.set(n.get() + 1));
     let mut facts = RegionFacts::default();
     let mut depth = 0usize;
     let mut line_start = 0usize;
@@ -532,7 +619,7 @@ fn region_facts(text: &str) -> RegionFacts {
             line_blank = true;
         }
         ScanEvent::ExecutableComment => facts.executable_comment = true,
-        ScanEvent::Semicolon => {}
+        ScanEvent::Semicolon | ScanEvent::Inside(_) => {}
     });
     facts
 }
@@ -541,6 +628,116 @@ fn region_facts(text: &str) -> RegionFacts {
 /// line, a `;` included, would be part of it).
 pub fn ends_in_line_comment(text: &str) -> bool {
     scan(text, |_| {}) == LexState::LineComment
+}
+
+/// How [`without_comments`] reads comments, which differ by engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommentStyle {
+    /// `#` starts a comment (MySQL, ClickHouse).
+    pub hash: bool,
+    /// `--` is a comment only when followed by a blank or the end (MySQL).
+    pub dash_needs_blank: bool,
+}
+
+/// `text` with its comments (`--`, `#` where the engine has it, `/* */`)
+/// taken out, each replaced by a space and the line breaks it held; strings,
+/// quoted names and dollar-quoted bodies are kept as they are. A comment is
+/// recognised more narrowly than any engine would: `None` ("cannot tell")
+/// when anything could make an engine read the text differently than this
+/// does — a backslash, an executable comment (`/*!`, `/*M!`), a block comment
+/// holding `/*`, an unterminated string or comment. One pass, nothing
+/// quadratic.
+pub fn without_comments(text: &str, style: CommentStyle) -> Option<String> {
+    if text.contains('\\') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut copied = 0; // text[copied..i] is pending copy
+    let flush = |out: &mut String, copied: &mut usize, to: usize| {
+        out.push_str(&text[*copied..to]);
+        *copied = to;
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                loop {
+                    let at = text[i..].find(quote as char)? + i;
+                    i = at + 1;
+                    if bytes.get(i) == Some(&quote) {
+                        i += 1; // doubled: still inside
+                    } else {
+                        break;
+                    }
+                }
+            }
+            b'$' => {
+                // `$tag$ … $tag$` (an empty tag or [A-Za-z_][A-Za-z0-9_]*)
+                let tag_len = bytes[i + 1..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(k, b)| {
+                        if *k == 0 {
+                            b.is_ascii_alphabetic() || **b == b'_'
+                        } else {
+                            b.is_ascii_alphanumeric() || **b == b'_'
+                        }
+                    })
+                    .count();
+                if bytes.get(i + 1 + tag_len) == Some(&b'$') {
+                    let opener = &text[i..i + tag_len + 2];
+                    let body = i + tag_len + 2;
+                    i = text[body..].find(opener)? + body + opener.len();
+                } else {
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && (!style.dash_needs_blank
+                    || text[i + 2..].chars().next().is_none_or(char::is_whitespace)) =>
+            {
+                flush(&mut out, &mut copied, i);
+                let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+                out.push(' ');
+                i = end;
+                copied = end;
+            }
+            b'#' if style.hash => {
+                flush(&mut out, &mut copied, i);
+                let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+                out.push(' ');
+                i = end;
+                copied = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                if matches!(bytes.get(i + 2), Some(b'!')) || text[i + 2..].starts_with("M!") {
+                    return None;
+                }
+                let body = i + 2;
+                let end = text[body..].find("*/")? + body;
+                if text[body..end].contains("/*") {
+                    return None;
+                }
+                flush(&mut out, &mut copied, i);
+                out.push(' ');
+                out.extend(text[i..end + 2].chars().filter(|c| *c == '\n'));
+                i = end + 2;
+                copied = i;
+            }
+            _ => i += 1,
+        }
+    }
+    flush(&mut out, &mut copied, text.len());
+    Some(out)
+}
+
+/// Whether the lexer ends `text` in plain code: no string, quoted name,
+/// comment or dollar-quoted body is left open, so whatever is appended after
+/// it is read as SQL again.
+pub fn ends_in_code(text: &str) -> bool {
+    scan(text, |_| {}) == LexState::Normal
 }
 
 /// Whether `text` has a blank line outside strings, comments and parentheses
@@ -622,26 +819,28 @@ fn is_plain_read_query(statement: &Statement) -> bool {
     check.plain
 }
 
-/// The pieces `range` (a region of `buffer` holding a blank line) is cut
-/// into, or `None` when it stays whole. See [`split_statement_spans_with`].
-fn infer_pieces(
-    buffer: &str,
-    range: &std::ops::Range<usize>,
-    dialect: SqlDialect,
-) -> Option<Vec<std::ops::Range<usize>>> {
-    if range.len() > SMART_REGION_LIMIT {
-        return None;
-    }
-    let text = &buffer[range.clone()];
-    let facts = region_facts(text);
-    if facts.blank_lines.is_empty() || facts.executable_comment {
-        return None;
-    }
-    if parse_single(text, dialect).is_some() {
-        return None;
-    }
+/// What a region holding blank lines is, once some of its paragraphs are calls
+/// to saved queries (see [`judge_paragraphs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParagraphVerdict {
+    /// No paragraph is entirely calls (or the region is too large, has no blank
+    /// line or holds an executable comment): nothing to decide here.
+    NoCalls,
+    /// Every other paragraph is a complete read query or a call: these are
+    /// the statements, each a call or a read.
+    Split(Vec<std::ops::Range<usize>>),
+    /// Another paragraph is not a complete statement (`select a,` … `from t`):
+    /// the whole region is one SQL statement.
+    OneStatement,
+    /// Another paragraph is a complete statement that is not a read
+    /// (`delete from users`): it may not run next to a call.
+    Refused,
+}
 
-    // Cut at every blank line at once
+/// The paragraphs of `text` (cut at blank lines) as non-empty ranges, with a
+/// comment-only paragraph joined to the one after it (one that ends the text
+/// is dropped).
+fn paragraphs(text: &str, facts: &RegionFacts) -> Vec<std::ops::Range<usize>> {
     let mut cuts = Vec::new();
     let mut pos = 0usize;
     for blank in &facts.blank_lines {
@@ -650,8 +849,7 @@ fn infer_pieces(
     }
     cuts.push(pos..text.len());
 
-    let mut pieces: Vec<std::ops::Range<usize>> = Vec::new();
-    // Where the comment-only pieces waiting for their query start
+    let mut out = Vec::new();
     let mut comments_from: Option<usize> = None;
     for cut in cuts {
         let piece = trim_range(text, cut.start, cut.end);
@@ -662,12 +860,115 @@ fn infer_pieces(
             comments_from.get_or_insert(piece.start);
             continue;
         }
+        let from = comments_from.take().unwrap_or(piece.start);
+        out.push(from..piece.end);
+    }
+    out
+}
+
+/// The blank-line paragraphs of `range` (a region of `buffer`) judged when at
+/// least one of them is entirely calls (`is_call`). Only then: without a call
+/// the answer is [`ParagraphVerdict::NoCalls`] and the region is left to the
+/// ordinary rules of [`split_statement_spans_with`].
+///
+/// With a call among them, a paragraph that is neither a call nor SQL on its
+/// own decides: complete reads and calls split into statements; a complete
+/// statement that is not a read refuses; an incomplete one (`select a,`) keeps
+/// the region as one SQL statement, in which a line like `count_people` is
+/// whatever SQL makes of it.
+pub fn judge_paragraphs(
+    buffer: &str,
+    range: &std::ops::Range<usize>,
+    dialect: SqlDialect,
+    is_call: &dyn Fn(&str) -> bool,
+) -> ParagraphVerdict {
+    if range.len() > SMART_REGION_LIMIT {
+        return ParagraphVerdict::NoCalls;
+    }
+    let text = &buffer[range.clone()];
+    judge_with(text, range.start, &region_facts(text), dialect, is_call)
+}
+
+/// [`judge_paragraphs`] over the text and the facts the caller already has,
+/// so that a region is read by the lexer once.
+fn judge_with(
+    text: &str,
+    start: usize,
+    facts: &RegionFacts,
+    dialect: SqlDialect,
+    is_call: &dyn Fn(&str) -> bool,
+) -> ParagraphVerdict {
+    if facts.blank_lines.is_empty() || facts.executable_comment {
+        return ParagraphVerdict::NoCalls;
+    }
+    let paragraphs = paragraphs(text, facts);
+    // A paragraph that goes on with a statement (`order by id`) is not a call
+    // when text came before it, whatever saved queries are named.
+    let calls: Vec<bool> = paragraphs
+        .iter()
+        .enumerate()
+        .map(|(at, p)| {
+            let piece = &text[p.clone()];
+            !(at > 0 && crate::named_query::continues_sql(piece)) && is_call(piece)
+        })
+        .collect();
+    if !calls.iter().any(|c| *c) {
+        return ParagraphVerdict::NoCalls;
+    }
+    let mut incomplete = false;
+    for (p, call) in paragraphs.iter().zip(&calls) {
+        if *call {
+            continue;
+        }
+        match parse_single(&text[p.clone()], dialect) {
+            Some(statement) if is_plain_read_query(&statement) => {}
+            Some(_) => return ParagraphVerdict::Refused,
+            None => incomplete = true,
+        }
+    }
+    if incomplete || paragraphs.len() < 2 {
+        return ParagraphVerdict::OneStatement;
+    }
+    ParagraphVerdict::Split(
+        paragraphs
+            .into_iter()
+            .map(|p| (start + p.start)..(start + p.end))
+            .collect(),
+    )
+}
+
+/// The pieces `range` (a region of `buffer` holding a blank line) is cut
+/// into, or `None` when it stays whole. See [`split_statement_spans_with`].
+/// The region is lexed once, whether or not saved queries exist.
+fn infer_pieces(
+    buffer: &str,
+    range: &std::ops::Range<usize>,
+    dialect: SqlDialect,
+    is_call: &dyn Fn(&str) -> bool,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    if range.len() > SMART_REGION_LIMIT {
+        return None;
+    }
+    let text = &buffer[range.clone()];
+    let facts = region_facts(text);
+    if facts.blank_lines.is_empty() || facts.executable_comment {
+        return None;
+    }
+    match judge_with(text, range.start, &facts, dialect, is_call) {
+        ParagraphVerdict::Split(pieces) => return Some(pieces),
+        ParagraphVerdict::OneStatement | ParagraphVerdict::Refused => return None,
+        ParagraphVerdict::NoCalls => {}
+    }
+    if parse_single(text, dialect).is_some() {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    for piece in paragraphs(text, &facts) {
         let statement = parse_single(&text[piece.clone()], dialect)?;
         if !is_plain_read_query(&statement) {
             return None;
         }
-        let from = comments_from.take().unwrap_or(piece.start);
-        pieces.push((range.start + from)..(range.start + piece.end));
+        pieces.push((range.start + piece.start)..(range.start + piece.end));
     }
     (pieces.len() >= 2).then_some(pieces)
 }
@@ -675,6 +976,26 @@ fn infer_pieces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ordinary SQL (no saved query at all) is lexed once per region, not
+    /// once to look for calls and again to look for blank lines.
+    #[test]
+    fn a_region_is_lexed_once_whatever_is_asked() {
+        let sql = "select 1\n\nselect 2";
+        for is_call in [(&(|_: &str| false)) as &dyn Fn(&str) -> bool, &|p: &str| {
+            p.trim() == "count_people"
+        }] {
+            let before = REGION_SCANS.with(|n| n.get());
+            let spans =
+                split_statement_spans_calls(sql, SplitMode::Smart(SqlDialect::PostgreSql), is_call);
+            assert_eq!(spans.len(), 2);
+            assert_eq!(REGION_SCANS.with(|n| n.get()) - before, 1);
+        }
+        let sql = "select 1\n\nselect 2\n\nselect 3";
+        let before = REGION_SCANS.with(|n| n.get());
+        split_statement_spans_calls(sql, SplitMode::Smart(SqlDialect::PostgreSql), &|_| false);
+        assert_eq!(REGION_SCANS.with(|n| n.get()) - before, 1);
+    }
 
     #[test]
     fn complete_simple_statements() {
@@ -812,6 +1133,174 @@ mod tests {
         assert!(!is_buffer_complete(r"SELECT E'a\'"));
         assert!(is_buffer_complete(r"SELECT E'a\''"));
         assert!(is_buffer_complete(r"SELECT 'a\'"));
+    }
+
+    // ----- Saved-query calls as pieces -----
+
+    fn is_a_call(piece: &str) -> bool {
+        crate::named_query::parse_call_block(piece, &|name| {
+            matches!(name, "table_size" | "count_people")
+        })
+        .is_some()
+    }
+
+    fn with_calls(buffer: &str, mode: SplitMode) -> Vec<&str> {
+        split_statement_spans_calls(buffer, mode, &is_a_call)
+            .into_iter()
+            .map(|span| &buffer[span.range])
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case("select 1\n\ntable_size users", vec!["select 1", "table_size users"])]
+    #[case("table_size users\n\nselect 2", vec!["table_size users", "select 2"])]
+    #[case("select 1\n\ntable_size users\n\nselect 2", vec!["select 1", "table_size users", "select 2"])]
+    #[case("count_people\n\ntable_size users", vec!["count_people", "table_size users"])]
+    #[case(
+        "-- how big\ntable_size users\n\nselect 2",
+        vec!["-- how big\ntable_size users", "select 2"]
+    )]
+    fn a_call_is_a_piece_between_blank_lines(#[case] buffer: &str, #[case] want: Vec<&str>) {
+        assert_eq!(
+            with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+            want
+        );
+    }
+
+    /// A saved query named like a clause does not turn the rest of a statement
+    /// into a piece of its own; alone in its region it is still a piece.
+    #[test]
+    fn a_clause_after_other_text_is_never_a_call_piece() {
+        let is_call = |piece: &str| {
+            crate::named_query::parse_call_block(piece, &|n| {
+                matches!(n, "order" | "where" | "count_people")
+            })
+            .is_some()
+        };
+        let pieces = |buffer: &str| {
+            split_statement_spans_calls(buffer, SplitMode::Smart(SqlDialect::Generic), &is_call)
+                .len()
+        };
+        assert_eq!(pieces("select * from people\n\norder by id"), 1);
+        assert_eq!(pieces("select * from people\n\n-- by id\nORDER by id"), 1);
+        assert_eq!(pieces("delete from t\n\nwhere id = 1"), 1);
+        assert_eq!(pieces("count_people\n\nwhere id = 1"), 1);
+        assert_eq!(pieces("order 1 2\n\nselect 2"), 2);
+        assert_eq!(pieces("select 1\n\ncount_people"), 2);
+    }
+
+    #[test]
+    fn calls_change_nothing_without_a_call_check_or_in_semicolon_mode() {
+        let buffer = "select 1\n\ntable_size users";
+        assert_eq!(smart(buffer, SqlDialect::Generic), vec![buffer]);
+        assert_eq!(with_calls(buffer, SplitMode::Semicolons), vec![buffer]);
+    }
+
+    #[test]
+    fn an_unfinished_query_beside_a_call_stays_whole() {
+        let buffer = "select a\nfrom\n\ntable_size users";
+        assert_eq!(
+            with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+            vec![buffer]
+        );
+    }
+
+    #[test]
+    fn a_valid_statement_with_a_blank_line_stays_whole_even_with_a_call_name() {
+        // `count_people` is a saved name, but here it is a column: the region
+        // parses as one statement.
+        let buffer = "select a,\n\ncount_people\nfrom t";
+        assert_eq!(
+            with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+            vec![buffer]
+        );
+    }
+
+    fn verdict(buffer: &str) -> ParagraphVerdict {
+        verdict_in(buffer, SqlDialect::Generic)
+    }
+
+    fn verdict_in(buffer: &str, dialect: SqlDialect) -> ParagraphVerdict {
+        judge_paragraphs(buffer, &(0..buffer.len()), dialect, &is_a_call)
+    }
+
+    /// `select 1` / blank / `count_people` also parses as ONE statement
+    /// (`count_people` is an alias), which is why the old check kept it whole.
+    #[test]
+    fn a_call_after_a_blank_line_is_a_statement_beside_a_complete_read() {
+        for buffer in [
+            "select 1\n\ncount_people",
+            "select 1\n\ncount_people\n\nselect 2",
+            "count_people\n\nselect * from t",
+        ] {
+            assert!(
+                matches!(verdict(buffer), ParagraphVerdict::Split(_)),
+                "{buffer:?}"
+            );
+        }
+        assert!(parses_as_single_statement(
+            "select 1\n\ncount_people",
+            SqlDialect::Generic
+        ));
+        assert_eq!(
+            with_calls(
+                "select 1\n\ncount_people",
+                SplitMode::Smart(SqlDialect::Generic)
+            ),
+            vec!["select 1", "count_people"]
+        );
+    }
+
+    #[test]
+    fn a_call_after_a_blank_line_beside_a_write_is_refused_and_not_split() {
+        for buffer in [
+            "delete from users\n\ncount_people",
+            "count_people\n\ndelete from users",
+            "select 1\n\ncount_people\n\ninsert into t values (1)",
+            "begin\n\ncount_people",
+        ] {
+            assert_eq!(verdict(buffer), ParagraphVerdict::Refused, "{buffer:?}");
+            assert_eq!(
+                with_calls(buffer, SplitMode::Smart(SqlDialect::Generic)),
+                vec![buffer],
+                "{buffer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_between_the_halves_of_a_statement_is_one_statement() {
+        // (`select a,` and `from t` are each complete statements to the
+        // generic dialect, so the engines' own dialects are used.)
+        for dialect in [
+            SqlDialect::PostgreSql,
+            SqlDialect::Sqlite,
+            SqlDialect::MySql,
+        ] {
+            for buffer in [
+                "select a,\n\ncount_people\n\nfrom t",
+                "select a\nfrom\n\ncount_people",
+            ] {
+                assert_eq!(
+                    verdict_in(buffer, dialect),
+                    ParagraphVerdict::OneStatement,
+                    "{buffer:?} {dialect:?}"
+                );
+                assert_eq!(with_calls(buffer, SplitMode::Smart(dialect)), vec![buffer]);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_call_paragraph_the_verdict_leaves_everything_alone() {
+        for buffer in [
+            "select 1\n\nselect 2",
+            "delete from users\n\nselect 2",
+            "select a,\n\ncount_people\nfrom t",
+            "select 1",
+        ] {
+            assert_eq!(verdict(buffer), ParagraphVerdict::NoCalls, "{buffer:?}");
+        }
     }
 
     // ----- Smart splitting -----

@@ -428,7 +428,7 @@ pub fn request_disconnect(s: &mut App, ids: Vec<ConnectionId>) {
 /// ⌘⌥T: switch between light and dark (the mode becomes explicit).
 pub fn toggle_theme(s: &mut App, tx: &mut Tx) {
     let dark_now = s.dark(s.system_dark.get());
-    tx.color_motion(rune::tok::motion::CALM);
+    tx.color_motion(rune::Spring::NONE);
     s.prefs.change(|g| {
         g.theme_mode = if dark_now {
             ThemeModeSetting::Light
