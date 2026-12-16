@@ -6,7 +6,7 @@ Run `dbcrust agents` for the installed guide. Use only a target the user authori
 
 ## Broker and MCP
 
-Use `dbcrust-agent list` to see aliases, access and limits. For an authorized alias called app, use `dbcrust-agent tables app`, then `dbcrust-agent describe app public.orders` if that table exists. Send one statement per call with `dbcrust-agent query app -o json -c "SELECT 1 AS ok"`. `dbcrust-agent explain app -c "SELECT 1 AS ok"` shows the plan.
+Use `dbcrust-agent list` to see aliases, access and limits. For an authorized alias called prod, use `dbcrust-agent tables prod`, then `dbcrust-agent describe prod public.orders` if that table exists. Send one statement per call with `dbcrust-agent query prod -o json -c "SELECT 1 AS ok"`. `dbcrust-agent explain prod -c "SELECT 1 AS ok"` shows the plan.
 
 The MCP server is `dbcrust-agent mcp`. Its tools are list_connections, list_tables, describe_table, query and explain. Stop on a refusal. Do not switch to a direct connection to bypass it.
 

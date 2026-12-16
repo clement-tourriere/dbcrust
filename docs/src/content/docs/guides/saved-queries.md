@@ -69,6 +69,6 @@ The flag goes before the name or after the query. If the same name exists in sev
 
 **The name runs as SQL.** A name that is the first word of a statement (`select`, `show`, `insert` and so on) is always SQL. Choose another name.
 
-**A call inside a longer script is refused.** A call must be a statement of its own. DBCrust refuses text in which a call is stuck to a statement that writes, because it cannot tell where one ends.
+**A call inside a longer script is refused**, at the prompt and in the desktop app. A call must be a statement of its own. DBCrust refuses text in which a call is stuck to a statement that writes, because it cannot tell where one ends.
 
 The queries are in `named_queries.toml`, next to the [configuration file](/dbcrust/reference/configuration-reference/).

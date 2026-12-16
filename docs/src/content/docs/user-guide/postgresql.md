@@ -136,4 +136,4 @@ The broker ignores `~/.pgpass` and sets `statement_timeout` on the server.
 
 - To know whether a result was cut, DBCrust asks for one row more than `--max-rows`. A function with a side effect in such a `SELECT`, for example `nextval()`, runs once more than the rows you see.
 - A transaction opened inside a procedure is not tracked.
-- Only a `SELECT` or a `WITH` has a plan here. In EXPLAIN mode, any other write is refused.
+- Only a `SELECT` or a `WITH` has a plan here. In EXPLAIN mode, other statements that write are refused.

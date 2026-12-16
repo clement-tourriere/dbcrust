@@ -116,6 +116,6 @@ Set `DBCRUST_PASSFILE` to read another file. A file that other users can read is
 - **Copied files:** someone who gets a backup or your dotfiles cannot read your passwords.
 - **A wrong server:** a saved password is never sent to another target.
 
-It does not protect you from a program that runs as you while the store is open. On any system, such a program can simply run `dbcrust`. This includes a coding agent. To let an agent query a database without access to the password, use the [broker](/dbcrust/user-guide/agent-connections/).
+It does not protect you from a program that runs as you while the store is open. On any system, such a program can simply run `dbcrust`. This includes an AI agent. To let an agent query a database without access to the password, use the [broker](/dbcrust/user-guide/agent-connections/).
 
 The cached Vault credentials in `vault_credentials.enc` are separate. Their key comes from your Vault token, so whoever can read the token can read them.

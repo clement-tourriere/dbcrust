@@ -43,7 +43,7 @@ DBCrust asks for a password only when the server rejected the login. For `permis
 
 ## It asks for the password every time
 
-Save it: type `\savepass` at the prompt, or save the connection with `\ss shop` and open `session://shop`. On Linux, unlock the store once per login with `dbcrust secrets unlock`. Some containers have no place to remember the passphrase, and DBCrust then [asks each time](/dbcrust/user-guide/secret-storage/#unlock-the-store-on-linux).
+DBCrust normally saves a password you type once it works. If it did not, type `\savepass` at the prompt. On Linux, unlock the store once per login with `dbcrust secrets unlock`. Some containers have no place to remember the passphrase, and DBCrust then [asks each time](/dbcrust/user-guide/secret-storage/#unlock-the-store-on-linux).
 
 ## I get only 100 rows
 

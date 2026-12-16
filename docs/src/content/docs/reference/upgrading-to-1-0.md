@@ -115,7 +115,7 @@ Some engines have a ceiling of their own that `--max-rows 0` does not lift, and 
 
 - `\er` and `\config show|get` print rows under `-o json|jsonl|csv`.
 - Under `-o json|jsonl`, status sentences (`\x`, `\h`, "No saved sessions") go to standard error, and an empty database listing (`\dt`, `\l`) is an empty result. `\s`, `\n` and `\r` are text for people: under `json` and `jsonl` they go to standard error too. `\ddl` prints SQL text, and `\d table` is JSON only under `json` and `jsonl`. Standard output holds results only.
-- With `\e` on, a statement that cannot be explained is refused. 0.x ran it.
+- With `\e` on, a write that cannot be explained is refused. 0.x ran it.
 - A connection error under `json` or `jsonl` is one JSON line on standard error. A command line that does not parse (unknown flag, bad value) is the exception: plain text, exit 2.
 - Logs go to standard error in every mode, and the slow-statement warning of the SQL driver (which printed your SQL) is off unless you ask for debug logs.
 - A value a driver cannot decode is an error that names the column. SQLite and MySQL used to print `[... conversion not implemented]` in the cell, PostgreSQL `?error?`. Select it as text (`CAST(col AS TEXT)`) to see it.

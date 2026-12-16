@@ -53,7 +53,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 
 | Command | What it does |
 |---|---|
-| `\e` | Show the plan of each `SELECT` instead of its rows, or stop. While it is on, a statement that cannot be explained is refused. |
+| `\e` | Show the plan of each `SELECT` instead of its rows, or stop. While it is on, a write is refused. |
 | `\ev` | Open plans in a full-screen viewer, or stop. PostgreSQL, in a terminal. |
 | `\er QUERY` | Print the raw plan of one query |
 | `\ef QUERY` | Print its formatted plan |
