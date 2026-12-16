@@ -12,7 +12,7 @@
 }
 
 /* Links in text: the high-contrast accent, always underlined */
-.sl-markdown-content a:not(:where(.not-content *)) {
+.sl-markdown-content a:not(:where(.not-content *, .sl-link-card *)) {
   color: var(--sl-color-accent-high);
   text-decoration: underline;
   text-underline-offset: 0.15em;
@@ -40,6 +40,13 @@
   .sl-markdown-content table:not(:where(.not-content *)) {
     display: block;
     overflow-x: auto;
+  }
+  .sl-markdown-content td:first-child {
+    min-width: 9.5rem;
+  }
+  .sl-markdown-content td:first-child code {
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 }
 
