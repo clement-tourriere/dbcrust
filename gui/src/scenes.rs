@@ -39,6 +39,8 @@ pub const SCENE_NAMES: &[&str] = &[
     "saved-call",
     "saved-complete",
     "saved-edit",
+    "secrets-unlock",
+    "secrets-create",
 ];
 
 pub const SCENES: &[(&str, fn(&mut App))] = &[

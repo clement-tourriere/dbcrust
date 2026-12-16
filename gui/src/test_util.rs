@@ -2,6 +2,7 @@
 //! one of the demo scenes and element lookups by key.
 
 use crate::app::{self, App};
+use rune::text::TextSystem;
 use rune::{Env, Runtime};
 use std::sync::Arc;
 
@@ -13,7 +14,9 @@ pub(crate) fn scene_runtime(name: &str, size: (f32, f32), scale: f32, dark: bool
         .find(|(n, _)| *n == name)
         .unwrap_or_else(|| panic!("no scene named {name}"));
     build(&mut state);
-    let mut rt = Runtime::new(
+    let mut text = TextSystem::new(crate::theme::FONTS, crate::theme::FAMILIES);
+    text.set_respect_user_font_smoothing(false);
+    let mut rt = Runtime::with_text(
         state,
         crate::shell::view,
         size,
@@ -21,6 +24,7 @@ pub(crate) fn scene_runtime(name: &str, size: (f32, f32), scale: f32, dark: bool
             system_dark: dark,
             scale,
         },
+        text,
     );
     rt.poll = Some(app::poll);
     rt.state.tasks.set_waker(Arc::new(|| {}));
