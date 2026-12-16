@@ -64,6 +64,11 @@ class TestNPlusOneDirection(unittest.TestCase):
                 editor.delete_model(model)
 
     def detect(self, run):
+        found = [p for p in self.report(run) if p.pattern_type == "n_plus_one"]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def report(self, run):
         with CaptureQueriesContext(connection) as captured:
             run()
         queries = [
@@ -74,9 +79,7 @@ class TestNPlusOneDirection(unittest.TestCase):
             )
             for q in captured.captured_queries
         ]
-        found = [p for p in PatternDetector(queries).analyze() if p.pattern_type == "n_plus_one"]
-        self.assertEqual(len(found), 1, [q.sql for q in queries])
-        return found[0]
+        return PatternDetector(queries).analyze()
 
     def test_forward_foreign_key_is_select_related_without_a_made_up_name(self):
         pattern = self.detect(lambda: [b.author.name for b in Book.objects.all()])
@@ -93,6 +96,17 @@ class TestNPlusOneDirection(unittest.TestCase):
         self.assertNotIn("select_related", pattern.description)
         self.assertIn("nplus_book", pattern.description)
         self.assertEqual(pattern.specific_fields, [])
+
+    def test_no_other_finding_contradicts_the_prefetch_related_advice(self):
+        loops = {
+            "reverse": lambda: [list(a.book_set.all()) for a in Author.objects.all()],
+            "many to many": lambda: [list(b.tags.all()) for b in Book.objects.all()],
+            "already prefetched": lambda: list(Author.objects.prefetch_related("book_set")),
+        }
+        for name, run in loops.items():
+            with self.subTest(name):
+                kinds = [p.pattern_type for p in self.report(run)]
+                self.assertNotIn("missing_select_related", kinds)
 
     def test_many_to_many_is_prefetch_related(self):
         pattern = self.detect(lambda: [list(b.tags.all()) for b in Book.objects.all()])

@@ -398,6 +398,12 @@ class PatternDetector:
         normalized = re.sub(r'["`]', '', query2.sql.upper())
         if not re.search(r'\b\w+_ID\b\s*(=|IN\b)', normalized):
             return False
+        # ``t.x_id = N`` reads the rows that point at a parent (or a join table):
+        # prefetch_related, and ``x_id IN (…)`` is prefetch_related at work. Only
+        # a lookup by the row's own ``id`` can become a select_related join
+        relation = self._classify_relation([query2])
+        if relation is None or relation['kind'] != 'forward':
+            return False
         # Check if queries are close in time (within 10ms)
         time_diff = abs((query2.timestamp - query1.timestamp).total_seconds())
         return time_diff < 0.01
