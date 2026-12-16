@@ -1037,38 +1037,7 @@ fn map_query(mut url: String, mut change: impl FnMut(&str, &str) -> Option<Strin
 
 // ── Bare paths → URLs ──────────────────────────────────────────────────
 
-/// Engine (and default options) for a data file, judged by extension the way
-/// the CLI does (compression suffixes ignored).
-pub fn detect_file_engine(path: &str) -> Option<(DatabaseType, Vec<(&'static str, &'static str)>)> {
-    let file_name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    let mut name = file_name.as_str();
-    for suffix in [".gz", ".gzip", ".bz2", ".xz", ".zst"] {
-        if let Some(stripped) = name.strip_suffix(suffix) {
-            name = stripped;
-            break;
-        }
-    }
-    let ends = |extensions: &[&str]| extensions.iter().any(|ext| name.ends_with(ext));
-    if ends(&[".parquet", ".parq"]) {
-        Some((DatabaseType::Parquet, vec![]))
-    } else if ends(&[".csv"]) {
-        Some((DatabaseType::CSV, vec![]))
-    } else if ends(&[".tsv", ".tab"]) {
-        Some((DatabaseType::CSV, vec![("delimiter", "\t")]))
-    } else if ends(&[".json", ".jsonl", ".ndjson"]) {
-        Some((DatabaseType::JSON, vec![]))
-    } else if ends(&[".sqlite", ".sqlite3", ".db", ".db3"]) {
-        Some((DatabaseType::SQLite, vec![]))
-    } else if ends(&[".duckdb", ".ddb"]) {
-        Some((DatabaseType::DuckDB, vec![]))
-    } else {
-        None
-    }
-}
+pub use dbcrust_core::database::detect_file_engine;
 
 /// `~` → home, relative → anchored at `cwd`.
 pub fn resolve_file_path(path: &str, home: Option<&str>, cwd: Option<&str>) -> String {

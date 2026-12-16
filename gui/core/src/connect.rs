@@ -410,14 +410,7 @@ impl Drop for ReadOnlyRequest {
 /// A short label: the database (file name for files), plus the host when
 /// it is not local.
 pub(crate) fn default_label(db_type: &DatabaseType, database: &str, host: &str) -> String {
-    let database = if matches!(
-        db_type,
-        DatabaseType::SQLite
-            | DatabaseType::Parquet
-            | DatabaseType::CSV
-            | DatabaseType::JSON
-            | DatabaseType::DuckDB
-    ) {
+    let database = if db_type.is_file_based() {
         std::path::Path::new(database)
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -833,5 +826,39 @@ mod tests {
             assert_eq!(ConnectPhase::from(docker), connect);
             assert_eq!(connect.label(), label);
         }
+    }
+
+    #[tokio::test]
+    async fn bare_tsv_path_normalizes_and_queries_tab_separated_columns_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("events.tsv");
+        std::fs::write(&tsv_path, "id\tlabel\n1\talpha\n2\tbeta\n").unwrap();
+
+        let bare = tsv_path.to_string_lossy().to_string();
+        let url = crate::url_builder::normalize_target(&bare, None, None);
+        assert!(url.ends_with("?delimiter=%09"), "{url}");
+
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        assert_eq!(
+            info.options.get("delimiter").map(String::as_str),
+            Some("\t")
+        );
+
+        let config = Config::default();
+        let mut db = Database::from_url_with_config(&url, &config, None, None, FrontendMode::Gui)
+            .await
+            .unwrap();
+        let rows = db
+            .execute_query("SELECT id, label FROM events ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["id".to_string(), "label".to_string()],
+                vec!["1".to_string(), "alpha".to_string()],
+                vec!["2".to_string(), "beta".to_string()],
+            ]
+        );
     }
 }

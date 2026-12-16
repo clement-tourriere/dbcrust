@@ -1446,44 +1446,7 @@ impl CliCore {
     pub(crate) fn detect_file_database_type(
         path: &str,
     ) -> Option<(DatabaseType, Vec<(&'static str, &'static str)>)> {
-        let file_name = Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path)
-            .to_ascii_lowercase();
-
-        let mut logical_name = file_name.as_str();
-        for compression_suffix in [".gz", ".gzip", ".bz2", ".xz", ".zst"] {
-            if let Some(stripped) = logical_name.strip_suffix(compression_suffix) {
-                logical_name = stripped;
-                break;
-            }
-        }
-
-        if logical_name.ends_with(".parquet") || logical_name.ends_with(".parq") {
-            Some((DatabaseType::Parquet, vec![]))
-        } else if logical_name.ends_with(".csv") {
-            Some((DatabaseType::CSV, vec![]))
-        } else if logical_name.ends_with(".tsv") || logical_name.ends_with(".tab") {
-            Some((DatabaseType::CSV, vec![("delimiter", "%09")]))
-        } else if logical_name.ends_with(".json")
-            || logical_name.ends_with(".jsonl")
-            || logical_name.ends_with(".ndjson")
-        {
-            Some((DatabaseType::JSON, vec![]))
-        } else if logical_name.ends_with(".sqlite")
-            || logical_name.ends_with(".sqlite3")
-            || logical_name.ends_with(".db")
-            || logical_name.ends_with(".db3")
-        {
-            Some((DatabaseType::SQLite, vec![]))
-        } else if logical_name.ends_with(".duckdb") || logical_name.ends_with(".ddb") {
-            // Always inferred: a build without the connector then answers
-            // "DuckDB support is not compiled in" instead of guessing PostgreSQL
-            Some((DatabaseType::DuckDB, vec![]))
-        } else {
-            None
-        }
+        crate::database::detect_file_engine(path)
     }
 
     fn supported_file_extensions() -> &'static str {
@@ -1518,7 +1481,14 @@ impl CliCore {
 
         for (key, value) in default_params {
             if !Self::query_has_parameter(query, key) {
-                params.push(format!("{key}={value}"));
+                const QUERY_VALUE_ENCODE: &percent_encoding::AsciiSet =
+                    &percent_encoding::NON_ALPHANUMERIC
+                        .remove(b'-')
+                        .remove(b'_')
+                        .remove(b'.')
+                        .remove(b'~');
+                let encoded = percent_encoding::utf8_percent_encode(value, QUERY_VALUE_ENCODE);
+                params.push(format!("{key}={encoded}"));
             }
         }
 
@@ -6110,6 +6080,41 @@ mod tests {
             Some("ro")
         );
         assert!(login.connection_info.use_tls);
+    }
+
+    #[cfg(feature = "files")]
+    #[tokio::test]
+    async fn test_cli_bare_tsv_file_opens_and_splits_on_tab_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("people.tsv");
+        std::fs::write(&tsv_path, "id\tname\n1\tAlice\n2\tBob\n").unwrap();
+
+        let bare = tsv_path.to_string_lossy().to_string();
+        let url = CliCore::build_file_url_from_path(&bare).expect("tsv URL");
+        assert!(
+            url.ends_with("?delimiter=%09"),
+            "CLI URL must percent-encode tab delimiter: {url}"
+        );
+
+        let mut core = CliCore::new();
+        core.handle_database_connection(&one_shot_args(&bare, vec![]))
+            .await
+            .unwrap();
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT id, name FROM people ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["id".to_string(), "name".to_string()],
+                vec!["1".to_string(), "Alice".to_string()],
+                vec!["2".to_string(), "Bob".to_string()],
+            ]
+        );
     }
 }
 

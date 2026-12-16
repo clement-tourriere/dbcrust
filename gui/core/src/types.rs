@@ -122,14 +122,7 @@ impl ConnectionSummary {
 
     /// File-backed engines have no host/port/user.
     pub fn is_file_based(&self) -> bool {
-        matches!(
-            self.db_type,
-            DatabaseType::SQLite
-                | DatabaseType::Parquet
-                | DatabaseType::CSV
-                | DatabaseType::JSON
-                | DatabaseType::DuckDB
-        )
+        self.db_type.is_file_based()
     }
 
     /// Where this connection points, for subtitles and the status bar:

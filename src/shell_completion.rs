@@ -148,7 +148,7 @@ fn path_candidates(url_prefix: &str, typed: &str) -> Vec<Candidate<'static>> {
             if path.is_dir() {
                 return Some(Candidate::new(format!("{url_prefix}{dir}{name}/")));
             }
-            let (database_type, _) = crate::cli_core::CliCore::detect_file_database_type(name)?;
+            let (database_type, _) = crate::database::detect_file_engine(name)?;
             if !crate::drivers::is_compiled(&database_type) {
                 return None;
             }
