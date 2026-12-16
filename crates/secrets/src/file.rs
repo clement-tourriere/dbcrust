@@ -1268,8 +1268,8 @@ mod tests {
             return;
         }
         let id = format!("test-legacy-{}", std::process::id());
-        let legacy = keyring::Entry::new_with_target("session", KeyutilsUnlockCache::SERVICE, &id)
-            .unwrap();
+        let legacy =
+            keyring::Entry::new_with_target("session", KeyutilsUnlockCache::SERVICE, &id).unwrap();
         legacy.set_secret(&[5u8; 32]).unwrap();
         assert!(legacy.get_secret().is_ok());
         KeyutilsUnlockCache.clear(&id);

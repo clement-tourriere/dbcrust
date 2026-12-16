@@ -674,10 +674,19 @@ mod tests {
         let stored = strip_url_secrets(url);
         assert!(!stored.contains(CANARY), "{url} -> {stored}");
         // the rest of the URL is still there
-        assert!(stored.starts_with(url.split('?').next().unwrap()), "{stored}");
+        assert!(
+            stored.starts_with(url.split('?').next().unwrap()),
+            "{stored}"
+        );
         let mut options = HashMap::from([
-            ("ducklake".to_string(), "postgres://lake:Cnry-7f3a9@db/lake".to_string()),
-            ("catalog".to_string(), "postgres:dbname=x password=Cnry-7f3a9".to_string()),
+            (
+                "ducklake".to_string(),
+                "postgres://lake:Cnry-7f3a9@db/lake".to_string(),
+            ),
+            (
+                "catalog".to_string(),
+                "postgres:dbname=x password=Cnry-7f3a9".to_string(),
+            ),
             ("data_path".to_string(), "s3://bucket/lake/".to_string()),
         ]);
         scrub_options_for_storage(&mut options);

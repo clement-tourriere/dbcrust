@@ -168,7 +168,10 @@ mod tests {
     )]
     #[case("postgres:dbname=x PASSWD=hunter2", "must not carry a password")]
     #[case("postgres://lake:hunter2@db/lake", "must not carry a password")]
-    #[case("postgres:postgresql://lake:hunter2@db:5432/lake?sslmode=require", "must not carry a password")]
+    #[case(
+        "postgres:postgresql://lake:hunter2@db:5432/lake?sslmode=require",
+        "must not carry a password"
+    )]
     fn bad_catalogs_are_refused(#[case] catalog: &str, #[case] expected: &str) {
         let error = attach_statements(&info(&[]), catalog)
             .unwrap_err()

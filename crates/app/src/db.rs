@@ -2913,9 +2913,9 @@ async fn current_database_from(client: &dyn DatabaseClient, sql: &str) -> Option
 fn is_harmless_unexplainable(query: &str) -> bool {
     let words = dbcrust_core::sql_buffer::words_outside_quotes_and_comments(query);
     match words.first().map(String::as_str) {
-        Some("desc" | "describe" | "table" | "use" | "begin" | "commit" | "rollback" | "values") => {
-            true
-        }
+        Some(
+            "desc" | "describe" | "table" | "use" | "begin" | "commit" | "rollback" | "values",
+        ) => true,
         Some("start") => words.get(1).map(String::as_str) == Some("transaction"),
         _ => false,
     }

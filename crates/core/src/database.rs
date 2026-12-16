@@ -1353,6 +1353,45 @@ fn relative_path_as_typed(url_str: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// `sqlite:///shop.db` (exactly three slashes, no dot segment): the two files
+/// it can mean, the absolute `/shop.db` and `shop.db` in the current
+/// directory. Four slashes, `sqlite://./x`, `:memory:` and every other scheme
+/// have one meaning only (`None`).
+pub fn sqlite_three_slash_paths(url_str: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let head = url_str.get(.."sqlite:///".len())?;
+    if !head.eq_ignore_ascii_case("sqlite:///") {
+        return None;
+    }
+    let rest = &url_str["sqlite:///".len()..];
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let decoded = percent_encoding::percent_decode_str(&rest[..end])
+        .decode_utf8_lossy()
+        .into_owned();
+    if decoded.is_empty()
+        || decoded.starts_with('/')
+        || decoded.starts_with("./")
+        || decoded.starts_with("../")
+        || decoded == ":memory:"
+    {
+        return None;
+    }
+    let absolute = std::path::PathBuf::from(format!("/{decoded}"));
+    let relative = std::env::current_dir().ok()?.join(&decoded);
+    Some((absolute, relative))
+}
+
+/// The error for `sqlite:///shop.db` when neither file exists: it names both.
+pub fn sqlite_three_slash_not_found(url_str: &str) -> Option<String> {
+    let (absolute, relative) = sqlite_three_slash_paths(url_str)?;
+    (!absolute.exists() && !relative.exists()).then(|| {
+        format!(
+            "SQLite file not found: tried '{}' and '{}' (sqlite:///name is absolute, then relative to the current directory; use sqlite:////abs/path or sqlite://./name to be exact)",
+            absolute.display(),
+            relative.display()
+        )
+    })
+}
+
 /// The in-memory DuckDB database spelled as a path.
 pub const DUCKDB_MEMORY_PATH: &str = ":memory:";
 
@@ -2663,11 +2702,16 @@ impl ConnectionInfo {
                 // sqlite:////absolute/path -> /absolute/path (absolute)
                 path[1..].to_string()
             } else {
-                // sqlite:///absolute/path — a single leading slash is an
-                // absolute path (URI semantics, like file://), regardless of
-                // which directory it points into. Use sqlite://./path for
-                // relative paths.
-                path.to_string()
+                // sqlite:///shop.db — the SQLAlchemy / dj-database-url
+                // convention: absolute, but a file that is missing there and
+                // present in the current directory is that one (v0.40.0).
+                // `sqlite:////abs` and bare `/abs` paths stay strictly absolute.
+                match sqlite_three_slash_paths(url_str) {
+                    Some((absolute, relative)) if !absolute.exists() && relative.exists() => {
+                        relative.to_string_lossy().into_owned()
+                    }
+                    _ => path.to_string(),
+                }
             };
 
             // The url crate percent-encodes the path (e.g. spaces become %20)
@@ -5606,6 +5650,65 @@ mod tests {
     fn test_sqlite_relative_paths_stay_relative(#[case] url: &str, #[case] path: &str) {
         let info = ConnectionInfo::parse_url(url).unwrap();
         assert_eq!(info.file_path.as_deref(), Some(path));
+    }
+
+    /// `sqlite:///shop.db` is absolute by the URI rule, and the file in the
+    /// current directory when only that one exists (v0.40.0, SQLAlchemy /
+    /// dj-database-url). Four slashes and `./` are exact.
+    #[test]
+    fn test_sqlite_three_slashes_fall_back_to_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("dbc_three_slash_{}.db", std::process::id());
+        let local = cwd.join(&name);
+        std::fs::write(&local, b"").unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _remove = Remove(local.clone());
+
+        let path_of = |url: &str| ConnectionInfo::parse_url(url).unwrap().file_path.unwrap();
+        // only the current directory has it: that file (as an absolute path)
+        assert_eq!(
+            path_of(&format!("sqlite:///{name}")),
+            local.to_string_lossy()
+        );
+        assert_eq!(
+            path_of(&format!("sqlite:///{name}?mode=ro")),
+            local.to_string_lossy()
+        );
+        assert!(sqlite_three_slash_not_found(&format!("sqlite:///{name}")).is_none());
+        // four slashes and a dot are exact: no fallback, and no error here
+        assert_eq!(path_of(&format!("sqlite:////{name}")), format!("/{name}"));
+        assert_eq!(path_of(&format!("sqlite://./{name}")), format!("./{name}"));
+        assert!(sqlite_three_slash_paths(&format!("sqlite:////{name}")).is_none());
+        // neither exists: the path stays absolute and the message names both
+        let missing = format!("{name}.nope");
+        assert_eq!(
+            path_of(&format!("sqlite:///{missing}")),
+            format!("/{missing}")
+        );
+        let message = sqlite_three_slash_not_found(&format!("sqlite:///{missing}")).unwrap();
+        assert!(message.contains(&format!("'/{missing}'")), "{message}");
+        assert!(
+            message.contains(&cwd.join(&missing).display().to_string()),
+            "{message}"
+        );
+        // the absolute file wins when it exists too
+        let both =
+            std::env::temp_dir().join(format!("dbc_three_slash_abs_{}.db", std::process::id()));
+        std::fs::write(&both, b"").unwrap();
+        let rel_to_root = both.to_string_lossy().trim_start_matches('/').to_string();
+        assert_eq!(
+            path_of(&format!("sqlite:///{rel_to_root}")),
+            both.to_string_lossy()
+        );
+        std::fs::remove_file(&both).unwrap();
+        // not for DuckDB, not for :memory:
+        assert!(sqlite_three_slash_paths("duckdb:///x.db").is_none());
+        assert!(sqlite_three_slash_paths("sqlite:///:memory:").is_none());
     }
 
     #[rstest]

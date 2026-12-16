@@ -50,7 +50,7 @@ agent runs as the user and the password path is the user's own.
 | URL | Connects to |
 |---|---|
 | `postgres://user:pass@host:5432/db` | PostgreSQL (`mysql://`, `clickhouse://`, `mongodb://`, `elasticsearch://` likewise) |
-| `sqlite:///path/to.db`, `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database) |
+| `sqlite:////abs/to.db` (`sqlite:///name.db`: that absolute path, else `name.db` in the current directory), `./file.db`, `sqlite://:memory:` | SQLite (`:memory:` = a throw-away in-memory database) |
 | `./data.csv` `./data.parquet` `./data.json` | SQL over files via DataFusion (globs: `'parquet:///data/*.parquet'`) |
 | `session://name` | saved session — the password comes from the secret store (OS keychain, or a passphrase-encrypted file on Linux; locked = fails fast, never prompts); best option for agents |
 | `docker://container/db` | database running in a Docker container |
@@ -214,7 +214,7 @@ trustworthy output — treat it as failed.
   rewritten for (a grouped `count(`, a `WITH … SELECT`, DynamoDB PartiQL, a
   non-SELECT with a result): the result is cut after the fetch to `N` rows and
   `truncated:true` says so; without the flag those keep the engine's own
-  bound. A statement's own `LIMIT` still wins. A ClickHouse statement with a trailing `FORMAT <name>` clause is
+  bound. A statement's own top-level `LIMIT` (not one inside a CTE or subquery) still wins. A ClickHouse statement with a trailing `FORMAT <name>` clause is
   refused: remove it and pick the output with `-o` (a column or alias that is
   merely called `format` is fine). `truncated:true` in `-o json|jsonl` says rows were
   cut. The one extra row it fetches to know can have side effects

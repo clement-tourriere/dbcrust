@@ -1599,7 +1599,14 @@ impl CliCore {
         // `scheme:////path`, which `Url::parse` treats as a network path.
         let trimmed = resolved.trim_start_matches('/');
         let encoded_path = utf8_percent_encode(trimmed, FILE_PATH_ENCODE_SET).to_string();
-        let url = format!("{}:///{}", database_type.url_scheme(), encoded_path);
+        // `sqlite:///x` may fall back to the current directory; a path typed
+        // as a path is exactly that file, so SQLite gets the four-slash form
+        let slashes = if database_type == DatabaseType::SQLite {
+            "////"
+        } else {
+            "///"
+        };
+        let url = format!("{}:{slashes}{}", database_type.url_scheme(), encoded_path);
 
         Self::append_file_query_parameters(url, query, default_params)
     }
@@ -1784,6 +1791,9 @@ impl CliCore {
         let (full_url_str, saved_ssh_tunnel) =
             self.handle_special_url_schemes(full_url_str).await?;
         let ssh_tunnel_config = explicit_ssh_tunnel_config.or(saved_ssh_tunnel.as_ref());
+        if let Some(message) = crate::database::sqlite_three_slash_not_found(&full_url_str) {
+            return Err(CliError::ConnectionError(message));
+        }
 
         // Handle vault URLs
         if full_url_str.starts_with("vault://") {
@@ -3921,7 +3931,14 @@ mod tests {
         core.handle_database_connection(&setup).await.unwrap();
         *core.captured.lock().unwrap() = Some(CapturedOutput::default());
         let code = core.handle_command_mode(&setup).await.unwrap();
-        let out = core.captured.lock().unwrap().take().unwrap().stdout.join("\n");
+        let out = core
+            .captured
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .stdout
+            .join("\n");
         let cleanup = one_shot_args(&url, vec![format!("DROP DATABASE IF EXISTS {name}")]);
         let _ = core.handle_command_mode(&cleanup).await;
         assert_eq!(code, 0, "{out}");
@@ -3953,7 +3970,14 @@ mod tests {
             *core.captured.lock().unwrap() = Some(CapturedOutput::default());
             let args = one_shot_args(&url, vec!["\\di".into()]);
             assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
-            let out = core.captured.lock().unwrap().take().unwrap().stdout.join("\n");
+            let out = core
+                .captured
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .stdout
+                .join("\n");
             for name in ["i_a", "i_b", "i_c"] {
                 assert!(out.contains(name), "explain={explain}: {out}");
             }
@@ -4737,6 +4761,103 @@ mod tests {
         let mut check = CliCore::new();
         check.handle_database_connection(&args_a).await.unwrap();
         assert_eq!(marker_of(&mut check).await, "a");
+    }
+
+    /// `sqlite:///shop.db` (v0.40.0, SQLAlchemy): the file in the current
+    /// directory when it is not at `/shop.db`; an error naming both when
+    /// neither exists; `sqlite:////shop.db` and a bare `/shop.db` stay strictly
+    /// absolute. A session or recent entry written by 0.40.0 (`/shop.db`)
+    /// reopens the same way, and what is recorded now is the resolved path.
+    #[tokio::test]
+    async fn test_sqlite_three_slash_url_falls_back_to_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("dbc_three_slash_cli_{}", std::process::id());
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _remove = Remove(cwd.join(format!("{name}.db")));
+        let mut core = CliCore::new();
+        sqlite_marker_db(&mut core, &cwd, &name, None).await;
+
+        async fn marker_through(url: &str) -> Result<String, CliError> {
+            let mut core = CliCore::new();
+            core.handle_database_connection(&one_shot_args(url, vec![]))
+                .await?;
+            Ok(marker_of(&mut core).await)
+        }
+
+        // the relative form opens the file in the current directory
+        let relative = format!("sqlite:///{name}.db");
+        assert_eq!(marker_through(&relative).await.unwrap(), name);
+        // ... and the recent connection is the resolved absolute path
+        let resolved = format!("sqlite:///{}", cwd.join(format!("{name}.db")).display());
+        assert!(
+            CliCore::new()
+                .config
+                .get_recent_connections()
+                .iter()
+                .any(|recent| recent.connection_url == resolved),
+            "no recent connection {resolved}"
+        );
+
+        // neither file exists: the error names both candidates
+        let missing = format!("sqlite:///{name}_missing.db");
+        let error = marker_through(&missing).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("'/{name}_missing.db'")), "{error}");
+        assert!(
+            error.contains(&cwd.join(format!("{name}_missing.db")).display().to_string()),
+            "{error}"
+        );
+
+        // four slashes and a bare absolute path are exact
+        assert!(
+            marker_through(&format!("sqlite:////{name}.db"))
+                .await
+                .is_err()
+        );
+        assert!(marker_through(&format!("/{name}.db")).await.is_err());
+
+        // a session saved by 0.40.0 for sqlite:///shop.db holds `/shop.db`
+        let session = format!("three-slash-{name}");
+        let old_entry = ConnectionInfo::parse_url(&format!("sqlite:////{name}.db")).unwrap();
+        assert_eq!(
+            old_entry.file_path.as_deref(),
+            Some(format!("/{name}.db").as_str())
+        );
+        core.config
+            .save_session_from_connection_info(&session, &old_entry)
+            .unwrap();
+        assert_eq!(
+            core.config
+                .get_session(&session)
+                .unwrap()
+                .file_path
+                .as_deref(),
+            Some(format!("/{name}.db").as_str())
+        );
+        assert_eq!(
+            marker_through(&format!("session://{session}"))
+                .await
+                .unwrap(),
+            name
+        );
+        // a session saved now keeps the absolute path of the resolved file
+        let now = ConnectionInfo::parse_url(&relative).unwrap();
+        core.config
+            .save_session_from_connection_info(&session, &now)
+            .unwrap();
+        assert_eq!(
+            core.config
+                .get_session(&session)
+                .unwrap()
+                .file_path
+                .as_deref(),
+            Some(cwd.join(format!("{name}.db")).to_string_lossy().as_ref())
+        );
+        core.config.delete_session(&session).unwrap();
     }
 
     /// A failed switch (unknown session, unreachable target) keeps the old
