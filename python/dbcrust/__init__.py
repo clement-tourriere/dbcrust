@@ -21,6 +21,7 @@ from dbcrust._internal import (  # ty: ignore[unresolved-import]
     DbcrustError,
     DbcrustConnectionError,
     DbcrustCommandError,
+    DbcrustTimeoutError,
     DbcrustConfigError,
     DbcrustArgumentError
 )
@@ -38,6 +39,7 @@ from .connector import (
     connect,
     Connection,
     Cursor,
+    DbcrustNotSupportedError,
     quick_query,
     quick_script
 )
@@ -87,6 +89,8 @@ __all__ = [
     "DbcrustError",
     "DbcrustConnectionError",
     "DbcrustCommandError",
+    "DbcrustTimeoutError",
+    "DbcrustNotSupportedError",
     "DbcrustConfigError",
     "DbcrustArgumentError"
 ]

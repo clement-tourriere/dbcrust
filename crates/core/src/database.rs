@@ -15,8 +15,17 @@ use url::Url;
 /// the global complex-display config).
 static QUERY_TIMEOUT_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30);
 
+/// The longest query timeout that is kept as it is: ten years. A longer one
+/// (`--timeout 18446744073709551615`, Python `timeout=1e20`) is "no practical
+/// limit" and is clamped here, because `Instant + Duration` and the arithmetic
+/// of every driver overflow long before `u64::MAX` seconds.
+pub const MAX_QUERY_TIMEOUT_SECONDS: u64 = 10 * 365 * 24 * 3600;
+
 pub fn set_query_timeout_seconds(seconds: u64) {
-    QUERY_TIMEOUT_SECONDS.store(seconds, std::sync::atomic::Ordering::Relaxed);
+    QUERY_TIMEOUT_SECONDS.store(
+        seconds.min(MAX_QUERY_TIMEOUT_SECONDS),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// How a failed statement or command ended, for the exit code and the JSON
@@ -215,6 +224,33 @@ impl fmt::Display for DatabaseType {
 }
 
 impl DatabaseType {
+    /// The stable, lower-case name of the engine family (its URL scheme),
+    /// frozen for Python's `Connection.database_type` and
+    /// `get_server_info().database_type`: never a Rust `Debug` name.
+    pub fn family_name(&self) -> &'static str {
+        match self {
+            Self::PostgreSQL => "postgres",
+            Self::SQLite => "sqlite",
+            Self::MySQL => "mysql",
+            Self::ClickHouse => "clickhouse",
+            Self::MongoDB => "mongodb",
+            Self::Elasticsearch => "elasticsearch",
+            Self::WhiteDragon => "white-dragon",
+            Self::Redis => "redis",
+            Self::SqlServer => "mssql",
+            Self::Redshift => "redshift",
+            Self::LibSql => "libsql",
+            Self::InfluxDB => "influxdb",
+            Self::S3 => "s3",
+            Self::DynamoDB => "dynamodb",
+            Self::CloudWatchLogs => "cloudwatch",
+            Self::Parquet => "parquet",
+            Self::CSV => "csv",
+            Self::JSON => "json",
+            Self::DuckDB => "duckdb",
+        }
+    }
+
     /// The AWS-SDK connectors: no host unless a custom endpoint is given, no
     /// port, credentials that are often ambient (profile, SSO, role), and a
     /// secret binding that includes the region and the transport.
@@ -3594,6 +3630,53 @@ pub trait DatabaseClient: Send + Sync {
 
     /// Get server information including version details
     async fn get_server_info(&self) -> Result<ServerInfo, DatabaseError>;
+}
+
+#[cfg(test)]
+mod family_name_tests {
+    use super::*;
+    use strum::IntoEnumIterator;
+
+    /// The names Python callers compare against: a new engine needs a new
+    /// line here, a changed name is a breaking change.
+    #[test]
+    fn family_names_are_frozen() {
+        let expected = [
+            "postgres",
+            "sqlite",
+            "mysql",
+            "clickhouse",
+            "mongodb",
+            "elasticsearch",
+            "white-dragon",
+            "redis",
+            "mssql",
+            "redshift",
+            "libsql",
+            "influxdb",
+            "s3",
+            "dynamodb",
+            "cloudwatch",
+            "parquet",
+            "csv",
+            "json",
+            "duckdb",
+        ];
+        let actual: Vec<&str> = DatabaseType::iter().map(|t| t.family_name()).collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// A timeout of "forever" is clamped, not stored as `u64::MAX` seconds
+    /// (which overflows `Instant + Duration` in the drivers).
+    #[test]
+    fn an_enormous_timeout_is_clamped() {
+        let before = QUERY_TIMEOUT_SECONDS.load(std::sync::atomic::Ordering::Relaxed);
+        set_query_timeout_seconds(u64::MAX);
+        let kept = query_timeout().expect("a limit that big is still a limit");
+        assert_eq!(kept.as_secs(), MAX_QUERY_TIMEOUT_SECONDS);
+        assert!(std::time::Instant::now().checked_add(kept).is_some());
+        set_query_timeout_seconds(before);
+    }
 }
 
 #[cfg(test)]

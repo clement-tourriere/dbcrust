@@ -16,9 +16,19 @@ from dbcrust._internal import (  # ty: ignore[unresolved-import]
     PyResultSet,
     DbcrustConnectionError,
     DbcrustCommandError,
+    DbcrustTimeoutError,
     DbcrustConfigError,
     DbcrustArgumentError
 )
+
+
+class DbcrustNotSupportedError(DbcrustCommandError, NotImplementedError):
+    """
+    The operation does not exist on a DBCrust connection (``rollback()``).
+
+    A ``DbcrustCommandError``, so ``except DbcrustError`` catches it; also a
+    ``NotImplementedError``, which callers of earlier releases caught.
+    """
 
 
 def connect(
@@ -211,7 +221,7 @@ class Connection:
         comply would corrupt data. Use your framework's transaction
         management (e.g. django.db.transaction.atomic) for atomicity.
         """
-        raise NotImplementedError(
+        raise DbcrustNotSupportedError(
             "DBCrust connections are autocommit-only; rollback cannot undo "
             "already-committed statements. Use django.db.transaction.atomic "
             "(or your framework's equivalent) for transactional behavior."

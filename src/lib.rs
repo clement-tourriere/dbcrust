@@ -160,9 +160,9 @@ impl PyServerInfo {
         match feature.to_lowercase().as_str() {
             "transactions" => self.supports_transactions,
             "roles" => self.supports_roles,
-            "json" => matches!(self.database_type.as_str(), "PostgreSQL" | "MySQL"),
-            "schemas" => matches!(self.database_type.as_str(), "PostgreSQL" | "MySQL"),
-            "stored_procedures" => matches!(self.database_type.as_str(), "PostgreSQL" | "MySQL"),
+            "json" => matches!(self.database_type.as_str(), "postgres" | "mysql"),
+            "schemas" => matches!(self.database_type.as_str(), "postgres" | "mysql"),
+            "stored_procedures" => matches!(self.database_type.as_str(), "postgres" | "mysql"),
             _ => false,
         }
     }
@@ -211,20 +211,34 @@ pub struct PyCursor {
     timeout: Option<f64>,
 }
 
+/// Puts the process-wide query timeout back when dropped, also when the
+/// statement panics (the setting must never stay at one connection's value).
+#[cfg(feature = "python")]
+struct RestoreQueryTimeout(u64);
+
+#[cfg(feature = "python")]
+impl Drop for RestoreQueryTimeout {
+    fn drop(&mut self) {
+        crate::database::set_query_timeout_seconds(self.0);
+    }
+}
+
 /// Run `f` with the query timeout set to `timeout` seconds (rounded up to a
-/// whole second; 0 means none), then put the previous setting back. `None`
-/// leaves the process-wide setting alone. The setting is process-wide, like
-/// `--timeout`, so two connections running queries at the same moment share it.
+/// whole second; 0 means none; a huge value is clamped to ten years), then put
+/// the previous setting back, even if `f` panics. `None` leaves the setting
+/// alone. The setting is process-wide, like `--timeout`: two connections
+/// running statements at the same moment from different threads share it, so
+/// give every connection of such a program the same `timeout=`.
 #[cfg(feature = "python")]
 fn with_query_timeout<T>(timeout: Option<f64>, f: impl FnOnce() -> T) -> T {
     let Some(seconds) = timeout else {
         return f();
     };
-    let previous = crate::database::query_timeout().map_or(0, |limit| limit.as_secs());
+    let _restore =
+        RestoreQueryTimeout(crate::database::query_timeout().map_or(0, |limit| limit.as_secs()));
+    // `as` saturates: NaN is 0 (checked on entry), 1e20 is u64::MAX
     crate::database::set_query_timeout_seconds(seconds.ceil() as u64);
-    let result = f();
-    crate::database::set_query_timeout_seconds(previous);
-    result
+    f()
 }
 
 // Define custom Python exceptions
@@ -252,6 +266,13 @@ create_exception!(
     DbcrustCommandError,
     DbcrustError,
     "Command execution error"
+);
+#[cfg(feature = "python")]
+create_exception!(
+    _internal,
+    DbcrustTimeoutError,
+    DbcrustCommandError,
+    "A statement ran past the query timeout"
 );
 #[cfg(feature = "python")]
 create_exception!(
@@ -312,6 +333,7 @@ pub fn _internal(_py: Python<'_>, m: Bound<'_, PyModule>) -> PyResult<()> {
         _py.get_type::<DbcrustConnectionError>(),
     )?;
     m.add("DbcrustCommandError", _py.get_type::<DbcrustCommandError>())?;
+    m.add("DbcrustTimeoutError", _py.get_type::<DbcrustTimeoutError>())?;
     m.add("DbcrustConfigError", _py.get_type::<DbcrustConfigError>())?;
     m.add(
         "DbcrustArgumentError",
@@ -373,12 +395,7 @@ impl PyDatabase {
                 let mut db = self.inner.lock().await;
                 db.execute_query(query).await
             })
-            .map_err(|e| {
-                DbcrustCommandError::new_err(format!(
-                    "Query execution failed: {}",
-                    crate::password_sanitizer::redact_error(&e)
-                ))
-            })?;
+            .map_err(|e| statement_error("Query execution failed", &*e))?;
 
         Python::attach(|py| Ok(results.into_pyobject(py)?.into_any().unbind()))
     }
@@ -520,14 +537,34 @@ impl PyConfig {
     }
 }
 
+/// A failed statement as the Python exception for what it is: a statement that
+/// ran past the query timeout is a [`DbcrustTimeoutError`] (a
+/// `DbcrustCommandError` too), anything else a plain `DbcrustCommandError`.
+#[cfg(feature = "python")]
+fn statement_error(context: &str, error: &(dyn std::error::Error + 'static)) -> PyErr {
+    let message = format!(
+        "{context}: {}",
+        crate::password_sanitizer::redact_error(&error)
+    );
+    match crate::database::classify_failure(error) {
+        crate::database::FailureKind::Timeout => DbcrustTimeoutError::new_err(message),
+        _ => DbcrustCommandError::new_err(message),
+    }
+}
+
+/// The configured `query_timeout_seconds` (0 = none), the default for a
+/// connection that was given no `timeout=`.
+#[cfg(feature = "python")]
+fn configured_timeout_seconds() -> f64 {
+    config::Config::load().query_timeout_seconds as f64
+}
+
 /// The error for `auto_commit=False` (the message avoids the word the Python
 /// wrapper uses to tell connection failures from argument errors).
 #[cfg(feature = "python")]
 fn auto_commit_refused() -> PyErr {
     DbcrustArgumentError::new_err(
-        "auto_commit=False is not supported: DBCrust commits every statement as it runs. \
-         Send BEGIN and COMMIT as statements, or use your framework's transaction handling, \
-         if you need a transaction",
+        "auto_commit=False is not supported: DBCrust commits every statement as it runs",
     )
 }
 
@@ -565,6 +602,10 @@ impl PyConnection {
                 "timeout must be a number of seconds, 0 or more (got {seconds})"
             )));
         }
+
+        // Without `timeout=`, the configured `query_timeout_seconds` (the CLI
+        // reads it at startup; a library caller never went through that)
+        let timeout = timeout.or_else(|| Some(configured_timeout_seconds()));
 
         let db_instance = rt_arc
             .block_on(async {
@@ -650,7 +691,11 @@ impl PyConnection {
 
         Ok(PyServerInfo {
             version: server_info.server_version,
-            database_type: server_info.server_type,
+            // the same stable name as `Connection.database_type`
+            database_type: self
+                .database_type
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), |t| t.family_name().to_string()),
             supports_transactions: server_info.supports_transactions,
             supports_roles: server_info.supports_roles,
             version_major: server_info.version_major.map(|v| v as u32),
@@ -666,12 +711,7 @@ impl PyConnection {
                 db.execute_query_with_info_no_column_selection(query).await
             })
         })
-        .map_err(|e| {
-            DbcrustCommandError::new_err(format!(
-                "Query execution failed: {}",
-                crate::password_sanitizer::redact_error(&e)
-            ))
-        })?;
+        .map_err(|e| statement_error("Query execution failed", &*e))?;
 
         // One set: its header, and its rows with NULL cells as None
         let set = CursorSet::from_display(crate::database::DisplayRows {
@@ -707,8 +747,8 @@ impl PyConnection {
     #[getter]
     pub fn database_type(&self) -> String {
         match &self.database_type {
-            Some(db_type) => format!("{:?}", db_type),
-            None => "Unknown".to_string(),
+            Some(db_type) => db_type.family_name().to_string(),
+            None => "unknown".to_string(),
         }
     }
 
@@ -742,12 +782,7 @@ impl PyCursor {
                     .await
             })
         })
-        .map_err(|e| {
-            DbcrustCommandError::new_err(format!(
-                "{context}: {}",
-                crate::password_sanitizer::redact_error(&e)
-            ))
-        })?;
+        .map_err(|e| statement_error(context, &*e))?;
         Ok(CursorSet::from_display(crate::database::DisplayRows {
             rows: display.data,
             nulls: display.nulls,
@@ -858,16 +893,37 @@ impl PyRow {
         })
     }
 
-    /// Get data by column name (if column names are available)
-    pub fn get(&self, column_name: &str) -> PyResult<Option<&str>> {
-        if let Some(pos) = self
+    /// Get data by column name: the value (`None` for a SQL NULL). A column
+    /// the row does not have raises `KeyError`, unless a default is given
+    /// (`row.get("x", None)`), which is returned instead — so a typo never
+    /// reads as a NULL.
+    #[pyo3(signature = (column_name, *default))]
+    pub fn get(
+        &self,
+        py: Python<'_>,
+        column_name: &str,
+        default: &Bound<'_, pyo3::types::PyTuple>,
+    ) -> PyResult<Py<PyAny>> {
+        if default.len() > 1 {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "get() takes at most 2 arguments ({} given)",
+                default.len() + 1
+            )));
+        }
+        match self
             .column_names
             .iter()
             .position(|name| name == column_name)
         {
-            Ok(self.data.get(pos).and_then(|s| s.as_deref()))
-        } else {
-            Ok(None)
+            Some(pos) => {
+                let value = self.data.get(pos).and_then(|s| s.as_deref());
+                Ok(value.into_pyobject(py)?.into_any().unbind())
+            }
+            None if default.len() == 1 => Ok(default.get_item(0)?.unbind()),
+            None => Err(pyo3::exceptions::PyKeyError::new_err(format!(
+                "no column named {column_name:?} (columns: {})",
+                self.column_names.join(", ")
+            ))),
         }
     }
 
@@ -1274,6 +1330,92 @@ pub async fn run_interactive_cli(url: &str) -> Result<(), Box<dyn std::error::Er
 #[cfg(all(test, feature = "python", feature = "sqlite"))]
 mod cursor_tests {
     use super::*;
+
+    /// `PyRow.get(column)` as Python sees it: the value, or `KeyError`.
+    fn row_get(row: &PyRow, column: &str) -> PyResult<Option<String>> {
+        Python::attach(|py| {
+            let none = pyo3::types::PyTuple::empty(py);
+            row.get(py, column, &none)?.extract::<Option<String>>(py)
+        })
+    }
+
+    /// An unknown column raises `KeyError` instead of reading as NULL; an
+    /// explicit default is returned for it, and a NULL column is still None.
+    #[test]
+    fn row_get_raises_key_error_for_an_unknown_column() {
+        let (_dir, mut cursor) = sqlite_cursor();
+        cursor.execute("SELECT NULL AS n, 7 AS seven").unwrap();
+        let row = cursor.fetchone().unwrap().unwrap();
+        assert_eq!(row_get(&row, "n").unwrap(), None);
+        assert_eq!(row_get(&row, "seven").unwrap().as_deref(), Some("7"));
+        let error = row_get(&row, "sevn").unwrap_err();
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<pyo3::exceptions::PyKeyError>(py));
+            // with a default
+            let default = pyo3::types::PyTuple::new(py, ["fallback"]).unwrap();
+            let value = row.get(py, "sevn", &default).unwrap();
+            assert_eq!(value.extract::<String>(py).unwrap(), "fallback");
+        });
+    }
+
+    /// A statement past the timeout raises `DbcrustTimeoutError`, which is a
+    /// `DbcrustCommandError` too; any other failure is a plain
+    /// `DbcrustCommandError`.
+    #[test]
+    fn a_timeout_is_its_own_exception_class() {
+        let (_dir, connection) = connect_file("timeout_class.db", Some(1.0));
+        let slow = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
+                    SELECT count(*) FROM r WHERE n < 0";
+        let error = connection.execute_immediate(slow).err().expect("timed out");
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<DbcrustTimeoutError>(py), "{error}");
+            assert!(error.is_instance_of::<DbcrustCommandError>(py), "{error}");
+        });
+        let mut cursor = connection.cursor().unwrap();
+        let error = cursor.execute(slow).expect_err("timed out");
+        Python::attach(|py| assert!(error.is_instance_of::<DbcrustTimeoutError>(py), "{error}"));
+        let error = connection
+            .execute_immediate("SELEC nonsense")
+            .err()
+            .expect("syntax error");
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<DbcrustCommandError>(py));
+            assert!(!error.is_instance_of::<DbcrustTimeoutError>(py));
+        });
+    }
+
+    /// Without `timeout=` a connection uses the configured
+    /// `query_timeout_seconds`; an explicit 0 means none; absurd values do
+    /// not panic and the process-wide setting is restored afterwards.
+    #[test]
+    fn the_default_timeout_is_the_configured_one() {
+        let default = config::Config::load().query_timeout_seconds as f64;
+        let (_dir, connection) = connect_file("default_timeout.db", None);
+        assert_eq!(connection.timeout, Some(default));
+        let (_dir, connection) = connect_file("zero_timeout.db", Some(0.0));
+        assert_eq!(connection.timeout, Some(0.0));
+
+        for huge in [1e20, f64::MAX] {
+            let (_dir, connection) = connect_file("huge_timeout.db", Some(huge));
+            let rows = connection.execute_immediate("SELECT 1 AS one").unwrap();
+            assert_eq!(rows.row_count, 1);
+        }
+        assert_eq!(
+            crate::database::query_timeout().map(|d| d.as_secs()),
+            Some(default as u64).filter(|seconds| *seconds > 0)
+        );
+    }
+
+    /// The setting comes back even when the statement panics.
+    #[test]
+    fn the_timeout_is_restored_after_a_panic() {
+        let before = crate::database::query_timeout();
+        let unwound = std::panic::catch_unwind(|| {
+            with_query_timeout(Some(3.0), || panic!("boom"));
+        });
+        assert!(unwound.is_err());
+        assert_eq!(crate::database::query_timeout(), before);
+    }
     /// A cursor over a real (empty) SQLite file; the file lives as long as the guard.
     fn sqlite_cursor() -> (tempfile::TempDir, PyCursor) {
         // The bindings build with `extension-module`, which has no
@@ -1306,8 +1448,9 @@ mod cursor_tests {
         let row = cursor.fetchone().unwrap().unwrap();
         assert_eq!(first.columns(), vec!["a"]);
         assert_eq!(row.columns(), vec!["b", "c"]);
-        assert_eq!(row.get("c").unwrap(), Some("4"));
-        assert_eq!(row.get("a").unwrap(), None);
+        assert_eq!(row_get(&row, "c").unwrap().as_deref(), Some("4"));
+        // A column of the other set is not a NULL: it is an unknown column
+        assert!(row_get(&row, "a").is_err());
         assert_eq!(row.__getitem__(1).unwrap(), Some("4"));
         assert_eq!(cursor.fetchmany(None).unwrap().len(), 0);
     }
@@ -1322,12 +1465,12 @@ mod cursor_tests {
         assert_eq!(cursor.results.set_count(), 2);
         assert_eq!(cursor.description(), vec!["a"]);
         let first = cursor.fetchone().unwrap().unwrap();
-        assert_eq!(first.get("a").unwrap(), Some("1"));
+        assert_eq!(row_get(&first, "a").unwrap().as_deref(), Some("1"));
         assert!(cursor.nextset().unwrap());
         assert_eq!(cursor.description(), vec!["b", "c"]);
         let row = cursor.fetchone().unwrap().unwrap();
-        assert_eq!(row.get("c").unwrap(), Some("4"));
-        assert_eq!(first.get("a").unwrap(), Some("1"));
+        assert_eq!(row_get(&row, "c").unwrap().as_deref(), Some("4"));
+        assert_eq!(row_get(&first, "a").unwrap().as_deref(), Some("1"));
         assert!(!cursor.nextset().unwrap());
     }
 
@@ -1409,8 +1552,8 @@ mod cursor_tests {
             vec![None, Some(""), Some("NULL"), Some("\\N"), Some("0")]
         );
         assert_eq!(row.__getitem__(0).unwrap(), None);
-        assert_eq!(row.get("n").unwrap(), None);
-        assert_eq!(row.get("e").unwrap(), Some(""));
+        assert_eq!(row_get(&row, "n").unwrap().as_deref(), None);
+        assert_eq!(row_get(&row, "e").unwrap().as_deref(), Some(""));
     }
 
     fn connect_file(name: &str, timeout: Option<f64>) -> (tempfile::TempDir, PyConnection) {
@@ -1512,7 +1655,7 @@ mod cursor_tests {
     #[test]
     fn database_type_is_the_engine_in_use() {
         let (_dir, connection) = connect_file("type.db", None);
-        assert_eq!(connection.database_type(), "SQLite");
+        assert_eq!(connection.database_type(), "sqlite");
 
         Python::initialize();
         let dir = tempfile::tempdir().unwrap();
@@ -1520,10 +1663,10 @@ mod cursor_tests {
         std::fs::write(&csv, "a,b\n1,2\n").unwrap();
         let connection =
             PyConnection::new(&format!("csv://{}", csv.display()), None, None).unwrap();
-        assert_eq!(connection.database_type(), "CSV");
+        assert_eq!(connection.database_type(), "csv");
 
         let memory = PyConnection::new("sqlite://:memory:", None, None).unwrap();
-        assert_eq!(memory.database_type(), "SQLite");
+        assert_eq!(memory.database_type(), "sqlite");
         let rows = memory.execute_immediate("SELECT 1 AS one").unwrap();
         assert_eq!(rows.row_count, 1);
     }

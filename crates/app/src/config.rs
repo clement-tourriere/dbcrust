@@ -2144,7 +2144,7 @@ impl Config {
                                         }
                                     }
                                     if !migrated_connections.is_empty() {
-                                        println!(
+                                        eprintln!(
                                             "📦 Migrating {} recent connections to separate file",
                                             migrated_connections.len()
                                         );
@@ -2181,7 +2181,7 @@ impl Config {
                                         }
                                     }
                                     if !migrated_sessions.is_empty() {
-                                        println!(
+                                        eprintln!(
                                             "📦 Migrating {} saved sessions to separate file",
                                             migrated_sessions.len()
                                         );
@@ -2328,7 +2328,7 @@ impl Config {
                                         "Warning: Could not backup corrupted config: {backup_err}"
                                     );
                                 } else {
-                                    println!(
+                                    eprintln!(
                                         "Backed up corrupted config to: {}",
                                         backup_path.display()
                                     );
@@ -2374,7 +2374,7 @@ impl Config {
                                                 unescaped_pattern,
                                                 tunnel_config.to_string(),
                                             );
-                                            println!(
+                                            eprintln!(
                                                 "Preserved SSH tunnel pattern: {pattern} -> {}",
                                                 dbcrust_core::password_sanitizer::sanitize_ssh_tunnel_string(
                                                     tunnel_config
@@ -4263,6 +4263,32 @@ fn ensure_config_dir(config_path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod no_stdout_tests {
+    /// Loading and recovering the configuration may only write to standard
+    /// error: stdout is the caller's data (`-o json`, a library user's own
+    /// output), and `Config::load` runs inside every connection.
+    #[test]
+    fn config_never_writes_to_stdout() {
+        let source = include_str!("config.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod no_stdout_tests")
+            .next()
+            .unwrap();
+        let offenders: Vec<&str> = production
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                !line.starts_with("//")
+                    && (line.contains("println!(") || line.contains("print!("))
+                    && !line.contains("eprintln!(")
+                    && !line.contains("eprint!(")
+            })
+            .collect();
+        assert!(offenders.is_empty(), "stdout writes: {offenders:#?}");
+    }
 }
 
 #[cfg(test)]
