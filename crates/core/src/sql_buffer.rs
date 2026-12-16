@@ -314,7 +314,14 @@ pub fn is_buffer_complete(buffer: &str) -> bool {
 }
 
 /// True if `segment` contains anything besides whitespace and comments.
-fn has_sql_content(segment: &str) -> bool {
+///
+/// `executable_comments`: whether a MySQL/MariaDB executable comment
+/// (`/*!50000 START TRANSACTION */`, `/*M! … */`) counts as content. On MySQL
+/// the server runs its body, so a segment holding only one is a statement
+/// (dropping it would silently lose a `START TRANSACTION` or a `SET`); on
+/// every other engine it is an ordinary comment and a segment of only that is
+/// skipped as before. The splitter cannot see the engine, so each caller says.
+fn has_sql_content(segment: &str, executable_comments: bool) -> bool {
     let mut content = false;
     let mut state = LexState::Normal;
     let mut chars = segment.chars().peekable();
@@ -327,6 +334,14 @@ fn has_sql_content(segment: &str) -> bool {
                 }
                 '/' if matches!(chars.peek(), Some('*')) => {
                     chars.next();
+                    if executable_comments {
+                        let mut ahead = chars.clone();
+                        let first = ahead.next();
+                        if first == Some('!') || (first == Some('M') && ahead.next() == Some('!')) {
+                            content = true;
+                            break;
+                        }
+                    }
                     state = LexState::BlockComment(1);
                 }
                 c if c.is_whitespace() => {}
@@ -365,10 +380,27 @@ fn has_sql_content(segment: &str) -> bool {
 /// semicolons are dropped; whitespace/comment-only segments are skipped.
 /// A buffer with no top-level `;` comes back as a single statement.
 pub fn split_statements(buffer: &str) -> Vec<String> {
-    split_statement_spans(buffer)
+    split_statements_for(buffer, true)
+}
+
+/// [`split_statements`] for an engine that does (`true`) or does not
+/// (`false`) run MySQL executable comments; see [`runs_executable_comments`].
+pub fn split_statements_for(buffer: &str, executable_comments: bool) -> Vec<String> {
+    split_statement_spans_for(buffer, executable_comments)
         .into_iter()
         .map(|span| buffer[span].to_string())
         .collect()
+}
+
+/// Whether the engine runs `/*!…*/` and `/*M!…*/` comments as SQL: MySQL and
+/// MariaDB do (one `DatabaseType`), nothing else does. An unknown engine
+/// (`None`) is treated as MySQL, the safe side: a comment-only statement sent
+/// to another engine is a harmless no-op, a dropped `START TRANSACTION` is not.
+pub fn runs_executable_comments(database_type: Option<&crate::database::DatabaseType>) -> bool {
+    matches!(
+        database_type,
+        None | Some(crate::database::DatabaseType::MySQL)
+    )
 }
 
 /// Byte ranges of the statements [`split_statements`] would return, in
@@ -376,6 +408,15 @@ pub fn split_statements(buffer: &str) -> Vec<String> {
 /// terminating `;`, so `&buffer[range]` equals the matching
 /// `split_statements` entry.
 pub fn split_statement_spans(buffer: &str) -> Vec<std::ops::Range<usize>> {
+    split_statement_spans_for(buffer, true)
+}
+
+/// [`split_statement_spans`] for an engine that does or does not run MySQL
+/// executable comments ([`runs_executable_comments`]).
+pub fn split_statement_spans_for(
+    buffer: &str,
+    executable_comments: bool,
+) -> Vec<std::ops::Range<usize>> {
     fn trimmed(buffer: &str, start: usize, end: usize) -> std::ops::Range<usize> {
         let segment = &buffer[start..end];
         let leading = segment.len() - segment.trim_start().len();
@@ -387,13 +428,13 @@ pub fn split_statement_spans(buffer: &str) -> Vec<std::ops::Range<usize>> {
     let mut start = 0usize;
 
     scan(buffer, |sep_idx| {
-        if has_sql_content(&buffer[start..sep_idx]) {
+        if has_sql_content(&buffer[start..sep_idx], executable_comments) {
             spans.push(trimmed(buffer, start, sep_idx));
         }
         start = sep_idx + 1; // ';' is one byte
     });
 
-    if has_sql_content(&buffer[start..]) {
+    if has_sql_content(&buffer[start..], executable_comments) {
         spans.push(trimmed(buffer, start, buffer.len()));
     }
 
@@ -494,6 +535,13 @@ pub fn split_statement_spans_calls(
     });
     regions.push((start, buffer.len(), None));
 
+    // The splitter has the dialect only in smart mode; a plain-semicolon split
+    // and the generic grammar do not know the engine, so they keep an
+    // executable comment (see `has_sql_content`).
+    let executable_comments = match mode {
+        SplitMode::Semicolons => true,
+        SplitMode::Smart(dialect) => matches!(dialect, SqlDialect::MySql | SqlDialect::Generic),
+    };
     let mut spans = Vec::new();
     for (n, (region_start, end, terminator)) in regions.into_iter().enumerate() {
         let start = if n == 0 {
@@ -501,7 +549,7 @@ pub fn split_statement_spans_calls(
         } else {
             skip_trailing_comment(buffer, region_start, end)
         };
-        if !has_sql_content(&buffer[start..end]) {
+        if !has_sql_content(&buffer[start..end], executable_comments) {
             continue;
         }
         let range = trim_range(buffer, start, end);
@@ -856,7 +904,9 @@ fn paragraphs(text: &str, facts: &RegionFacts) -> Vec<std::ops::Range<usize>> {
         if piece.is_empty() {
             continue;
         }
-        if !has_sql_content(&text[piece.clone()]) {
+        // Only reached for text without an executable comment (the caller
+        // returns early on one), so the flag cannot matter.
+        if !has_sql_content(&text[piece.clone()], false) {
             comments_from.get_or_insert(piece.start);
             continue;
         }
@@ -1214,6 +1264,62 @@ mod tests {
         let before = REGION_SCANS.with(|n| n.get());
         split_statement_spans_calls(sql, SplitMode::Smart(SqlDialect::PostgreSql), &|_| false);
         assert_eq!(REGION_SCANS.with(|n| n.get()) - before, 1);
+    }
+
+    #[rstest::rstest]
+    #[case("/*!50000 START TRANSACTION */", true, 1)]
+    #[case(
+        "/*!50000 START TRANSACTION */;INSERT INTO t VALUES (1);ROLLBACK",
+        true,
+        3
+    )]
+    #[case("/*M! SET sql_mode = '' */; SELECT 1", true, 2)]
+    #[case("-- note\n/*!40101 SET NAMES utf8 */", true, 1)]
+    #[case("/* ordinary */; SELECT 1", true, 1)]
+    // an engine that does not run executable comments keeps skipping them
+    #[case("/*!50000 START TRANSACTION */", false, 0)]
+    #[case(
+        "/*!50000 START TRANSACTION */;INSERT INTO t VALUES (1);ROLLBACK",
+        false,
+        2
+    )]
+    #[case("/*M! SET sql_mode = '' */; SELECT 1", false, 1)]
+    fn an_executable_comment_alone_is_a_statement_where_the_engine_runs_it(
+        #[case] script: &str,
+        #[case] executable: bool,
+        #[case] count: usize,
+    ) {
+        assert_eq!(split_statements_for(script, executable).len(), count);
+        // the default (engine unknown) is the MySQL reading
+        if executable {
+            assert_eq!(split_statements(script).len(), count);
+        }
+    }
+
+    #[test]
+    fn the_engine_decides_whether_an_executable_comment_is_content() {
+        use crate::database::DatabaseType;
+        assert!(runs_executable_comments(None));
+        assert!(runs_executable_comments(Some(&DatabaseType::MySQL)));
+        for other in [
+            DatabaseType::PostgreSQL,
+            DatabaseType::SQLite,
+            DatabaseType::ClickHouse,
+            DatabaseType::Redshift,
+            DatabaseType::LibSql,
+            DatabaseType::SqlServer,
+        ] {
+            assert!(!runs_executable_comments(Some(&other)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_smart_splitter_keeps_an_executable_comment_for_mysql_only() {
+        let sql = "/*!50000 START TRANSACTION */;\nINSERT INTO t VALUES (1)";
+        let count = |dialect| split_statement_spans_with(sql, SplitMode::Smart(dialect)).len();
+        assert_eq!(count(SqlDialect::MySql), 2);
+        assert_eq!(count(SqlDialect::PostgreSql), 1);
+        assert_eq!(count(SqlDialect::Sqlite), 1);
     }
 
     #[test]
