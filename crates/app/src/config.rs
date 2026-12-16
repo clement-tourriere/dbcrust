@@ -427,11 +427,13 @@ pub fn save_connection_password(
         .map(|_| ())
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct SSHTunnelConfig {
     pub enabled: bool,
     pub ssh_host: String,
-    pub ssh_port: u16,
+    /// `None` = no `-p`: ssh uses its own `Port` (~/.ssh/config), then 22
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
     pub ssh_username: Option<String>,
     pub ssh_password: Option<String>,
     pub ssh_key_path: Option<String>,
@@ -450,19 +452,6 @@ impl std::fmt::Debug for SSHTunnelConfig {
             )
             .field("ssh_key_path", &self.ssh_key_path)
             .finish()
-    }
-}
-
-impl Default for SSHTunnelConfig {
-    fn default() -> Self {
-        SSHTunnelConfig {
-            enabled: false,
-            ssh_host: String::new(),
-            ssh_port: 22,
-            ssh_username: None,
-            ssh_password: None,
-            ssh_key_path: None,
-        }
     }
 }
 
@@ -2931,6 +2920,8 @@ impl Config {
                 .push_str("# Automatically open SSH tunnels for hosts matching these patterns\n");
             content.push_str("# Format: \"regex_pattern\" = \"user@ssh_host:port\"\n");
             content.push_str("# Supports command substitution with backticks: \"pattern\" = \"user@`command`\"\n");
+            content.push_str("# When several patterns match a host, the longest pattern wins, then the alphabetically first\n");
+            content.push_str("# Without a :port, ssh uses the Port of ~/.ssh/config (else 22); a password in the target is ignored\n");
             content.push_str("# ================================================================================\n\n");
             content.push_str("[ssh_tunnel_patterns]\n");
             if self.ssh_tunnel_patterns.is_empty() {
@@ -3521,7 +3512,7 @@ impl Config {
                     let hp_parts: Vec<&str> = host_port.split(':').collect();
                     ssh_config.ssh_host = hp_parts[0].to_string();
                     if let Ok(port) = hp_parts[1].parse::<u16>() {
-                        ssh_config.ssh_port = port;
+                        ssh_config.ssh_port = Some(port);
                     }
                 } else {
                     ssh_config.ssh_host = host_port.to_string();
@@ -3533,7 +3524,7 @@ impl Config {
                 let parts: Vec<&str> = ssh_tunnel_str.split(':').collect();
                 ssh_config.ssh_host = parts[0].to_string();
                 if let Ok(port) = parts[1].parse::<u16>() {
-                    ssh_config.ssh_port = port;
+                    ssh_config.ssh_port = Some(port);
                 }
             } else {
                 ssh_config.ssh_host = ssh_tunnel_str.to_string();
@@ -3602,8 +3593,12 @@ impl Config {
         Ok(result)
     }
 
+    /// The tunnel for `host`. When several patterns match, the longest pattern
+    /// wins, then the alphabetically first (the map's own order is random).
     pub fn get_ssh_tunnel_for_host(&self, host: &str) -> Option<SSHTunnelConfig> {
-        for (pattern, tunnel_config) in &self.ssh_tunnel_patterns {
+        let mut patterns: Vec<(&String, &String)> = self.ssh_tunnel_patterns.iter().collect();
+        patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        for (pattern, tunnel_config) in patterns {
             if let Ok(regex) = Regex::new(pattern) {
                 if regex.is_match(host) {
                     // Check if tunnel_config contains command syntax with backticks
@@ -3639,13 +3634,45 @@ impl Config {
 
         // Make the relative path absolute based on current directory
         let current_dir = std::env::current_dir()?;
-        let absolute_path = current_dir.join(path);
+        // (`components` drops the `.` segments: `/cwd/./x.db` is `/cwd/x.db`)
+        let absolute_path: std::path::PathBuf = current_dir.join(path).components().collect();
 
         // Try to canonicalize, fall back to the absolute path if that fails (e.g., file doesn't exist)
         match absolute_path.canonicalize() {
             Ok(canonical) => Ok(canonical.to_string_lossy().to_string()),
             Err(_) => Ok(absolute_path.to_string_lossy().to_string()),
         }
+    }
+
+    /// A SQLite URL as stored in the recent list: always the absolute path
+    /// (`sqlite:////abs/x.db`). `sqlite:///abs/x.db` is already absolute (it
+    /// used to be joined to the current directory a second time), `./x.db` and
+    /// `../x.db` are resolved against it, anything else (`:memory:`, other
+    /// schemes) is kept as typed.
+    fn normalize_sqlite_recent_url(connection_url: String) -> Result<String, Box<dyn Error>> {
+        let Some(rest) = connection_url.strip_prefix("sqlite://") else {
+            return Ok(connection_url);
+        };
+        let relative = if rest.starts_with("./") || rest.starts_with("../") {
+            Some(rest)
+        } else {
+            rest.strip_prefix('/')
+                .filter(|r| r.starts_with("./") || r.starts_with("../"))
+        };
+        if let Some(relative) = relative {
+            // the query/fragment stay as they were: they are part of the target
+            let cut = relative.find(['?', '#']).unwrap_or(relative.len());
+            let (path, suffix) = relative.split_at(cut);
+            return Ok(format!(
+                "sqlite:///{}{suffix}",
+                Self::normalize_sqlite_path(path)?
+            ));
+        }
+        if rest.starts_with('/') && !rest.starts_with("//") && rest != "/:memory:" {
+            // sqlite:///abs/x.db -> sqlite:////abs/x.db
+            return Ok(format!("sqlite:///{rest}"));
+        }
+        Ok(connection_url)
     }
 
     // Helper function to generate display name from connection URL
@@ -3729,17 +3756,9 @@ impl Config {
         success: bool,
     ) -> Result<(), Box<dyn Error>> {
         // Normalize SQLite URLs to use absolute paths
-        let normalized_url = if database_type.is_file_based()
-            && connection_url.starts_with("sqlite:///")
-            && !connection_url.starts_with("sqlite:////")
-        {
-            // sqlite:///path (3 slashes) = relative path that needs normalization
-            let relative_path = connection_url.strip_prefix("sqlite:///").unwrap_or("");
-            let normalized_path = Self::normalize_sqlite_path(relative_path)?;
-            format!("sqlite:///{normalized_path}")
+        let normalized_url = if database_type.is_file_based() {
+            Self::normalize_sqlite_recent_url(connection_url)?
         } else {
-            // sqlite:////path (4 slashes) = absolute path, keep as is
-            // or non-SQLite URLs, keep as is
             connection_url
         };
 
@@ -3785,17 +3804,9 @@ impl Config {
         success: bool,
     ) -> Result<(), Box<dyn Error>> {
         // Normalize SQLite URLs to use absolute paths
-        let normalized_url = if database_type.is_file_based()
-            && connection_url.starts_with("sqlite:///")
-            && !connection_url.starts_with("sqlite:////")
-        {
-            // sqlite:///path (3 slashes) = relative path that needs normalization
-            let relative_path = connection_url.strip_prefix("sqlite:///").unwrap_or("");
-            let normalized_path = Self::normalize_sqlite_path(relative_path)?;
-            format!("sqlite:///{normalized_path}")
+        let normalized_url = if database_type.is_file_based() {
+            Self::normalize_sqlite_recent_url(connection_url)?
         } else {
-            // sqlite:////path (4 slashes) = absolute path, keep as is
-            // or non-SQLite URLs, keep as is
             connection_url
         };
 
@@ -6065,8 +6076,36 @@ mod tests {
         let tunnel = tunnel_config.unwrap();
         assert_eq!(tunnel.ssh_host, "192.168.1.100");
         assert_eq!(tunnel.ssh_username, Some("user".to_string()));
-        assert_eq!(tunnel.ssh_port, 22);
+        assert_eq!(tunnel.ssh_port, None);
         assert!(tunnel.enabled);
+    }
+
+    #[rstest]
+    fn test_overlapping_tunnel_patterns_pick_the_longest_then_alphabetical() {
+        let mut config = get_test_config();
+        config.ssh_tunnel_patterns.clear();
+        for (pattern, target) in [
+            (".*", "u@catch-all"),
+            ("db\\..*", "u@short"),
+            ("db\\.prod\\..*", "u@longest"),
+            ("a.*", "u@second"),
+            (".*b", "u@first"),
+        ] {
+            config
+                .ssh_tunnel_patterns
+                .insert(pattern.to_string(), target.to_string());
+        }
+        for _ in 0..20 {
+            // `a.*` and `.*b` are equally long: the alphabetically first wins
+            let tunnel = config.get_ssh_tunnel_for_host("ab").unwrap();
+            assert_eq!(tunnel.ssh_host, "first");
+            let tunnel = config.get_ssh_tunnel_for_host("db.prod.zzz").unwrap();
+            assert_eq!(tunnel.ssh_host, "longest");
+            let tunnel = config.get_ssh_tunnel_for_host("db.test").unwrap();
+            assert_eq!(tunnel.ssh_host, "short");
+            let tunnel = config.get_ssh_tunnel_for_host("elsewhere").unwrap();
+            assert_eq!(tunnel.ssh_host, "catch-all");
+        }
     }
 
     #[rstest]
@@ -6087,7 +6126,7 @@ mod tests {
         let tunnel = tunnel_config.unwrap();
         assert_eq!(tunnel.ssh_host, "10.200.29.189");
         assert_eq!(tunnel.ssh_username, Some("app".to_string()));
-        assert_eq!(tunnel.ssh_port, 22);
+        assert_eq!(tunnel.ssh_port, None);
         assert!(tunnel.enabled);
     }
 
@@ -6117,6 +6156,73 @@ mod tests {
         assert_eq!(recent[0].database_type, DatabaseType::PostgreSQL);
         assert!(recent[0].success);
         // No session_name field in the new separated architecture
+    }
+
+    /// Every URL the CLI records (parse → `to_url` → redact → recent list)
+    /// reopens the same target: same path, same options.
+    #[rstest]
+    #[case("sqlite:///tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
+    #[case("sqlite:////tmp/dbc_recent/shop.db", DatabaseType::SQLite)]
+    #[case("sqlite:///tmp/dbc_recent/my%20shop.db", DatabaseType::SQLite)]
+    #[case("sqlite:///tmp/dbc_recent/a%23b%25c.db", DatabaseType::SQLite)]
+    #[case(
+        "csv:///tmp/dbc_recent/o.csv?header=true&delimiter=;",
+        DatabaseType::CSV
+    )]
+    #[case(
+        "csv:///tmp/dbc_recent/o.csv?delimiter=;&header=true",
+        DatabaseType::CSV
+    )]
+    #[case("csv:///tmp/dbc_recent/o.csv?delimiter=%7C", DatabaseType::CSV)]
+    #[case(
+        "csv:///tmp/dbc_recent/a%20b%23c%25d.csv?header=false",
+        DatabaseType::CSV
+    )]
+    #[case("parquet:///tmp/dbc_recent/*.parquet", DatabaseType::Parquet)]
+    fn test_recent_file_urls_reopen_the_same_target(
+        #[case] url: &str,
+        #[case] database_type: DatabaseType,
+    ) {
+        use dbcrust_core::database::ConnectionInfo;
+        let original = ConnectionInfo::parse_url(url).unwrap();
+        // both ways the CLI records: the resolved info, or the URL as typed
+        let resolved =
+            dbcrust_core::password_sanitizer::sanitize_connection_url(&original.to_url());
+        let as_typed = dbcrust_core::password_sanitizer::sanitize_connection_url(url);
+        for recorded in [resolved, as_typed] {
+            let mut config = get_test_config();
+            config
+                .add_recent_connection_auto_display(recorded.clone(), database_type.clone(), true)
+                .unwrap();
+            let stored = config.get_recent_connections()[0]
+                .reconstruct_connection_url()
+                .unwrap();
+            let reopened = ConnectionInfo::parse_url(&stored).unwrap();
+            let note = format!("{url} -> {recorded} -> {stored}");
+            assert_eq!(reopened.file_path, original.file_path, "{note}");
+            assert_eq!(reopened.database_type, original.database_type, "{note}");
+            assert_eq!(reopened.options, original.options, "{note}");
+        }
+    }
+
+    /// A relative SQLite path is stored as the absolute path it meant, with
+    /// its options.
+    #[rstest]
+    fn test_recent_relative_sqlite_keeps_its_options() {
+        let mut config = get_test_config();
+        config
+            .add_recent_connection_auto_display(
+                "sqlite://./recent_rel.db?mode=ro".to_string(),
+                DatabaseType::SQLite,
+                true,
+            )
+            .unwrap();
+        let stored = config.get_recent_connections()[0].connection_url.clone();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            stored,
+            format!("sqlite:///{}/recent_rel.db?mode=ro", cwd.display())
+        );
     }
 
     #[rstest]
@@ -6405,7 +6511,8 @@ mod tests {
         );
         assert!(result.is_ok());
 
-        // Test the problematic case from the user's report: sqlite:///test_data/test_sample.db (3 slashes = relative)
+        // sqlite:///test_data/test_sample.db is the absolute path /test_data/...
+        // (it used to be joined to the current directory a second time)
         let result = config.add_recent_connection_auto_display(
             "sqlite:///test_data/test_sample.db".to_string(),
             DatabaseType::SQLite,
@@ -6413,7 +6520,20 @@ mod tests {
         );
         assert!(result.is_ok());
 
-        // Test absolute path case: sqlite:////absolute/path (4 slashes = absolute, should be kept as is)
+        // `./x.db` and `../x.db` are stored as the absolute path they name
+        for relative in ["sqlite://./here_test.db", "sqlite:///../dotdot_test.db"] {
+            assert!(
+                config
+                    .add_recent_connection_auto_display(
+                        relative.to_string(),
+                        DatabaseType::SQLite,
+                        true
+                    )
+                    .is_ok()
+            );
+        }
+
+        // Absolute path case: sqlite:////absolute/path (4 slashes, kept as is)
         let result = config.add_recent_connection_auto_display(
             "sqlite:////tmp/absolute_test.db".to_string(),
             DatabaseType::SQLite,
@@ -6422,36 +6542,34 @@ mod tests {
         assert!(result.is_ok());
 
         let recent = config.get_recent_connections();
+        let url_of = |needle: &str| {
+            recent
+                .iter()
+                .find(|r| {
+                    r.database_type == DatabaseType::SQLite && r.connection_url.contains(needle)
+                })
+                .unwrap()
+                .connection_url
+                .clone()
+        };
 
-        // Find the sqlite:///test_data/test_sample.db connection (3 slashes = relative, should be normalized to 4 slashes)
-        let sqlite_relative = recent
-            .iter()
-            .find(|r| {
-                r.database_type == DatabaseType::SQLite
-                    && r.connection_url.contains("test_sample.db")
-            })
-            .unwrap();
-        assert!(sqlite_relative.connection_url.starts_with("sqlite:///"));
-        // Should be normalized to absolute path with 4 slashes total: sqlite:////absolute/path
-        let path_part = sqlite_relative
-            .connection_url
-            .strip_prefix("sqlite://")
-            .unwrap();
-        assert!(path_part.starts_with("//")); // This indicates 4 slashes total
-        assert!(path_part.ends_with("test_data/test_sample.db"));
-
-        // Find the sqlite:////tmp/absolute_test.db connection (4 slashes = absolute, should be unchanged)
-        let sqlite_absolute = recent
-            .iter()
-            .find(|r| {
-                r.database_type == DatabaseType::SQLite
-                    && r.connection_url.contains("absolute_test.db")
-            })
-            .unwrap();
         assert_eq!(
-            sqlite_absolute.connection_url,
+            url_of("test_sample.db"),
+            "sqlite:////test_data/test_sample.db"
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            url_of("here_test.db"),
+            format!("sqlite:///{}/here_test.db", cwd.display())
+        );
+        assert_eq!(
+            url_of("dotdot_test.db"),
+            format!("sqlite:///{}/../dotdot_test.db", cwd.display())
+        );
+        assert_eq!(
+            url_of("absolute_test.db"),
             "sqlite:////tmp/absolute_test.db"
-        ); // Should be unchanged
+        );
 
         // Test that non-SQLite databases are not affected
         let postgres_connection_info = ConnectionInfo {
@@ -8023,7 +8141,7 @@ role_name = "reader"
         let tunnel = SSHTunnelConfig {
             enabled: true,
             ssh_host: "jump".to_string(),
-            ssh_port: 22,
+            ssh_port: Some(22),
             ssh_username: Some("me".to_string()),
             ssh_password: Some(CANARY.to_string()),
             ssh_key_path: None,

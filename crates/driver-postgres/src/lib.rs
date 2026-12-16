@@ -112,7 +112,7 @@ impl PostgreSQLMetadataProvider {
     ) -> Result<Vec<ColumnInfo>, DatabaseError> {
         let schema_name = schema.unwrap_or("public");
 
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 a.attname as column_name,
@@ -222,7 +222,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<IndexInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 i.relname as index_name,
@@ -271,7 +271,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<ForeignKeyInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 c.conname as constraint_name,
@@ -308,7 +308,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<CheckConstraintInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 c.conname as constraint_name,
@@ -377,7 +377,7 @@ impl PostgreSQLMetadataProvider {
             "#
         );
 
-        let rows = sqlx::query(&query)
+        let rows = unnamed_query(&query)
             .bind(schema)
             .fetch_all(&self.pool)
             .await
@@ -408,7 +408,7 @@ impl PostgreSQLMetadataProvider {
         table: &str,
         schema: &str,
     ) -> Result<Vec<ReferencedByInfo>, DatabaseError> {
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT
                 n.nspname as referencing_schema,
@@ -451,7 +451,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
     async fn get_schemas(&self) -> Result<Vec<String>, DatabaseError> {
         debug!("[PostgreSQLMetadataProvider::get_schemas] Starting query");
 
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT nspname as schema_name
             FROM pg_namespace
@@ -480,7 +480,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
         );
 
         let query = if let Some(schema_name) = schema {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT n.nspname as schema_name, c.relname as table_name
                 FROM pg_class c
@@ -492,7 +492,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
             )
             .bind(schema_name)
         } else {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT n.nspname as schema_name, c.relname as table_name
                 FROM pg_class c
@@ -548,7 +548,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
 
         let schema_name = schema.unwrap_or("public");
 
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             r#"
             SELECT a.attname as column_name
             FROM pg_attribute a
@@ -583,7 +583,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
         );
 
         let query = if let Some(schema_name) = schema {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT p.proname as routine_name
                 FROM pg_proc p
@@ -595,7 +595,7 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
             )
             .bind(schema_name)
         } else {
-            sqlx::query(
+            unnamed_query(
                 r#"
                 SELECT p.proname as routine_name
                 FROM pg_proc p
@@ -896,6 +896,36 @@ enum CancelReason {
     TimedOut(std::time::Duration),
 }
 
+/// `sqlx::query` that never leaves a prepared statement on the connection.
+///
+/// With `statement_cache_capacity(0)` sqlx 0.8 still gives every persistent
+/// query a *named* server-side statement and never closes it (the cache that
+/// would evict it is off), so a long session grew `pg_prepared_statements`
+/// without bound. A non-persistent query uses the unnamed statement, which
+/// the next Parse replaces. Every query of this driver goes through here.
+fn unnamed_query(sql: &str) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(sql).persistent(false)
+}
+
+/// Close the named statements sqlx prepared on `conn` (`sqlx_s_<n>`, only
+/// `describe` makes them now). A user's own `PREPARE` is never touched.
+async fn close_sqlx_statements(conn: &mut sqlx::PgConnection) {
+    let names: Vec<String> = match unnamed_query(
+        "SELECT name FROM pg_prepared_statements WHERE name LIKE 'sqlx\\_s\\_%'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    {
+        Ok(rows) => rows.iter().filter_map(|r| r.try_get(0).ok()).collect(),
+        Err(_) => return,
+    };
+    for name in names {
+        // a name from the server, quoted as an identifier
+        let sql = format!("DEALLOCATE \"{}\"", name.replace('"', "\"\""));
+        let _ = unnamed_query(&sql).execute(&mut *conn).await;
+    }
+}
+
 /// PostgreSQL database client implementation
 pub struct PostgreSQLClient {
     pool: PgPool,
@@ -903,6 +933,42 @@ pub struct PostgreSQLClient {
     current_database: String,
     metadata_provider: PostgreSQLMetadataProvider,
     session: tokio::sync::Mutex<SessionState>,
+}
+
+/// `sslmode` and `sslrootcert` from the URL. An unknown `sslmode` is an error
+/// naming the accepted values (it used to become `prefer` in silence, which
+/// turns a typo like `verify_full` into an unverified connection); no value
+/// keeps sqlx's default. A `sslrootcert` that cannot be read is an error here,
+/// not a TLS failure at the first query.
+fn apply_ssl_options(
+    mut connect_options: sqlx::postgres::PgConnectOptions,
+    options: &std::collections::HashMap<String, String>,
+) -> Result<sqlx::postgres::PgConnectOptions, DatabaseError> {
+    if let Some(sslmode) = options.get("sslmode") {
+        let ssl_mode = match sslmode.as_str() {
+            "disable" => sqlx::postgres::PgSslMode::Disable,
+            "allow" => sqlx::postgres::PgSslMode::Allow,
+            "prefer" => sqlx::postgres::PgSslMode::Prefer,
+            "require" => sqlx::postgres::PgSslMode::Require,
+            "verify-ca" => sqlx::postgres::PgSslMode::VerifyCa,
+            "verify-full" => sqlx::postgres::PgSslMode::VerifyFull,
+            other => {
+                return Err(DatabaseError::ConnectionError(format!(
+                    "unknown sslmode '{other}': use one of disable, allow, prefer, require, verify-ca, verify-full"
+                )));
+            }
+        };
+        connect_options = connect_options.ssl_mode(ssl_mode);
+    }
+    if let Some(root_cert) = options.get("sslrootcert") {
+        if let Err(e) = std::fs::File::open(root_cert) {
+            return Err(DatabaseError::ConnectionError(format!(
+                "cannot read sslrootcert '{root_cert}': {e}"
+            )));
+        }
+        connect_options = connect_options.ssl_root_cert(root_cert);
+    }
+    Ok(connect_options)
 }
 
 impl PostgreSQLClient {
@@ -977,19 +1043,7 @@ impl PostgreSQLClient {
             connect_options = connect_options.options(server_options);
         }
 
-        // Handle SSL mode from options
-        if let Some(sslmode) = connection_info.options.get("sslmode") {
-            let ssl_mode = match sslmode.as_str() {
-                "disable" => sqlx::postgres::PgSslMode::Disable,
-                "allow" => sqlx::postgres::PgSslMode::Allow,
-                "prefer" => sqlx::postgres::PgSslMode::Prefer,
-                "require" => sqlx::postgres::PgSslMode::Require,
-                "verify-ca" => sqlx::postgres::PgSslMode::VerifyCa,
-                "verify-full" => sqlx::postgres::PgSslMode::VerifyFull,
-                _ => sqlx::postgres::PgSslMode::Prefer, // Default
-            };
-            connect_options = connect_options.ssl_mode(ssl_mode);
-        }
+        connect_options = apply_ssl_options(connect_options, &connection_info.options)?;
 
         // No cached prepared statements: the server refuses a cached one once
         // DDL changed the table it reads ("cached plan must not change result
@@ -1053,6 +1107,7 @@ impl PostgreSQLClient {
                 .await
                 .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .persistent(false)
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
@@ -1079,7 +1134,7 @@ impl PostgreSQLClient {
         let mut cancel_expired = false;
 
         let result = {
-            let query_fut = sqlx::query(sql).fetch_all(&mut *conn);
+            let query_fut = unnamed_query(sql).fetch_all(&mut *conn);
             tokio::pin!(query_fut);
 
             loop {
@@ -1114,7 +1169,7 @@ impl PostgreSQLClient {
                             // acquire timeout before the grace period starts
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(3),
-                                sqlx::query("SELECT pg_cancel_backend($1)")
+                                unnamed_query("SELECT pg_cancel_backend($1)")
                                     .bind(backend_pid)
                                     .execute(&self.pool),
                             )
@@ -1339,7 +1394,11 @@ impl PostgreSQLClient {
         let Some(conn) = session.conn.as_mut() else {
             return Vec::new();
         };
-        match (&mut **conn).describe(sql).await {
+        let described = (&mut **conn).describe(sql).await;
+        // `describe` prepares a named statement whatever the cache says
+        // (sqlx 0.8 has no non-persistent describe): close what it left
+        close_sqlx_statements(conn).await;
+        match described {
             Ok(description) => description
                 .columns()
                 .iter()
@@ -1462,7 +1521,7 @@ impl DatabaseClient for PostgreSQLClient {
 
         match tokio::time::timeout(
             timeout_duration,
-            sqlx::query(&explain_sql).fetch_all(&self.pool),
+            unnamed_query(&explain_sql).fetch_all(&self.pool),
         )
         .await
         {
@@ -1542,7 +1601,7 @@ impl DatabaseClient for PostgreSQLClient {
 
     async fn is_connected(&self) -> bool {
         // Try a simple query to check if connection is still alive
-        (sqlx::query("SELECT 1").fetch_one(&self.pool).await).is_ok()
+        (unnamed_query("SELECT 1").fetch_one(&self.pool).await).is_ok()
     }
 
     async fn close(&mut self) -> Result<(), DatabaseError> {
@@ -1555,7 +1614,7 @@ impl DatabaseClient for PostgreSQLClient {
 
         // Query PostgreSQL version
         let version_query = "SELECT version()";
-        let version_row = sqlx::query(version_query)
+        let version_row = unnamed_query(version_query)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| {
@@ -1578,7 +1637,7 @@ impl DatabaseClient for PostgreSQLClient {
         );
 
         // Try to get additional server information (non-critical, don't fail if these queries fail)
-        if let Ok(uptime_row) = sqlx::query(
+        if let Ok(uptime_row) = unnamed_query(
             "SELECT EXTRACT(EPOCH FROM (now() - pg_postmaster_start_time())) AS uptime_seconds",
         )
         .fetch_one(&self.pool)
@@ -1593,7 +1652,7 @@ impl DatabaseClient for PostgreSQLClient {
         }
 
         if let Ok(settings_row) =
-            sqlx::query("SELECT setting FROM pg_settings WHERE name = 'max_connections'")
+            unnamed_query("SELECT setting FROM pg_settings WHERE name = 'max_connections'")
                 .fetch_one(&self.pool)
                 .await
         {
@@ -1745,6 +1804,30 @@ fn handle_custom_postgresql_type(
             if value_ref.is_null() {
                 debug!("[PostgreSQL] Custom type '{}' value is NULL", type_name);
                 return Ok("".to_string());
+            }
+
+            // An array in the binary format is a header and length-prefixed
+            // elements, never text: decoded by its dimensions, and shown as
+            // PostgreSQL shows it
+            if type_name.ends_with("[]") && value_ref.format() == PgValueFormat::Binary {
+                let bytes = value_ref.as_bytes().map_err(|e| {
+                    DatabaseError::QueryError(format!(
+                        "Failed to get raw bytes for array type '{type_name}': {e}"
+                    ))
+                })?;
+                let element = match row
+                    .columns()
+                    .get(column_index)
+                    .map(|c| c.type_info().kind())
+                {
+                    Some(sqlx::postgres::PgTypeKind::Array(element)) => Some(element),
+                    _ => None,
+                };
+                return format_binary_array_of(bytes, element).map_err(|message| {
+                    DatabaseError::QueryError(format!(
+                        "Cannot decode a value of type {type_name}: {message}"
+                    ))
+                });
             }
 
             // Try to get the value as string from raw bytes
@@ -1921,6 +2004,396 @@ fn format_timetz_array_binary(bytes: &[u8]) -> Result<String, String> {
     }
     let mut out = String::new();
     render(bytes, &mut at, &dims, &mut out)?;
+    Ok(out)
+}
+
+/// One element of an array in PostgreSQL's array text syntax: quoted when it
+/// is empty, says `NULL`, or holds a comma, brace, quote, backslash or space.
+fn quote_array_element(text: &str) -> String {
+    if text.is_empty()
+        || text.eq_ignore_ascii_case("null")
+        || text.contains([',', '"', '{', '}', '\\', ' '])
+    {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// `NUMERIC` in the binary format: base-10000 digits, a weight, a sign and the
+/// display scale.
+fn format_numeric_binary(bytes: &[u8]) -> Result<String, String> {
+    let short = || "NUMERIC value is truncated".to_string();
+    if bytes.len() < 8 {
+        return Err(short());
+    }
+    let short_at = |at: usize| i16::from_be_bytes([bytes[at], bytes[at + 1]]);
+    let digit_count = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let weight = i32::from(short_at(2));
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let scale = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+    match sign {
+        0xC000 => return Ok("NaN".to_string()),
+        0xD000 => return Ok("Infinity".to_string()),
+        0xF000 => return Ok("-Infinity".to_string()),
+        _ => {}
+    }
+    if bytes.len() < 8 + digit_count * 2 {
+        return Err(short());
+    }
+    let digit = |index: i32| -> u16 {
+        usize::try_from(index)
+            .ok()
+            .filter(|index| *index < digit_count)
+            .map_or(0, |index| short_at(8 + index * 2) as u16)
+    };
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
+    } else {
+        for index in 0..=weight {
+            if index == 0 {
+                out.push_str(&digit(index).to_string());
+            } else {
+                out.push_str(&format!("{:04}", digit(index)));
+            }
+        }
+    }
+    if scale > 0 {
+        out.push('.');
+        let mut fraction = String::new();
+        let mut index = weight + 1;
+        while fraction.len() < scale {
+            fraction.push_str(&format!("{:04}", digit(index)));
+            index += 1;
+        }
+        fraction.truncate(scale);
+        out.push_str(&fraction);
+    }
+    Ok(out)
+}
+
+/// One element of a binary array, by the element type's OID. `None` for a
+/// type that has no decoder here.
+fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String>> {
+    let wrong = |what: &str| format!("{what} element has {} bytes", bytes.len());
+    Some(match oid {
+        16 => match bytes {
+            [b] => Ok(if *b == 0 { "f" } else { "t" }.to_string()),
+            _ => Err(wrong("BOOL")),
+        },
+        21 => <[u8; 2]>::try_from(bytes)
+            .map(|b| i16::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("INT2")),
+        23 => <[u8; 4]>::try_from(bytes)
+            .map(|b| i32::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("INT4")),
+        26 => <[u8; 4]>::try_from(bytes)
+            .map(|b| u32::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("OID")),
+        20 => <[u8; 8]>::try_from(bytes)
+            .map(|b| i64::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("INT8")),
+        700 => <[u8; 4]>::try_from(bytes)
+            .map(|b| f32::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("FLOAT4")),
+        701 => <[u8; 8]>::try_from(bytes)
+            .map(|b| f64::from_be_bytes(b).to_string())
+            .map_err(|_| wrong("FLOAT8")),
+        1700 => format_numeric_binary(bytes),
+        // TEXT, VARCHAR, BPCHAR, NAME, "char", JSON, XML, CITEXT-like text
+        18 | 19 | 25 | 114 | 142 | 1042 | 1043 => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "text element is not valid UTF-8".to_string()),
+        3802 => match bytes {
+            // JSONB: a version byte, then the JSON text
+            [1, rest @ ..] => std::str::from_utf8(rest)
+                .map(str::to_string)
+                .map_err(|_| "JSONB element is not valid UTF-8".to_string()),
+            _ => Err(wrong("JSONB")),
+        },
+        17 => Ok(format!("\\x{}", hex::encode(bytes))),
+        2950 => {
+            if bytes.len() == 16 {
+                let hex = hex::encode(bytes);
+                Ok(format!(
+                    "{}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                ))
+            } else {
+                Err(wrong("UUID"))
+            }
+        }
+        1082 => <[u8; 4]>::try_from(bytes)
+            .map_err(|_| wrong("DATE"))
+            .and_then(|b| {
+                chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                    .and_then(|epoch| {
+                        epoch.checked_add_signed(chrono::Duration::days(i64::from(
+                            i32::from_be_bytes(b),
+                        )))
+                    })
+                    .map(|date| date.to_string())
+                    .ok_or_else(|| "DATE element is out of range".to_string())
+            }),
+        1083 => <[u8; 8]>::try_from(bytes)
+            .map_err(|_| wrong("TIME"))
+            .and_then(|b| {
+                let micros = i64::from_be_bytes(b);
+                u32::try_from(micros / 1_000_000)
+                    .ok()
+                    .and_then(|secs| {
+                        chrono::NaiveTime::from_num_seconds_from_midnight_opt(
+                            secs,
+                            (micros % 1_000_000) as u32 * 1000,
+                        )
+                    })
+                    .map(|time| time.to_string())
+                    .ok_or_else(|| "TIME element is out of range".to_string())
+            }),
+        1114 | 1184 => <[u8; 8]>::try_from(bytes)
+            .map_err(|_| wrong("TIMESTAMP"))
+            .and_then(|b| {
+                let micros = i64::from_be_bytes(b);
+                chrono::DateTime::from_timestamp_micros(micros)
+                    .and_then(|since_unix| {
+                        // PostgreSQL's epoch is 2000-01-01
+                        since_unix.checked_add_signed(chrono::Duration::seconds(946_684_800))
+                    })
+                    .map(|moment| {
+                        if oid == 1184 {
+                            moment.to_string()
+                        } else {
+                            moment.naive_utc().to_string()
+                        }
+                    })
+                    .ok_or_else(|| "TIMESTAMP element is out of range".to_string())
+            }),
+        1186 => match bytes {
+            [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] => Ok(format_interval_components(
+                i64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
+                i32::from_be_bytes([*i, *j, *k, *l]),
+                i32::from_be_bytes([*m, *n, *o, *p]),
+            )),
+            _ => Err(wrong("INTERVAL")),
+        },
+        1266 => format_timetz_binary(bytes),
+        // INET / CIDR: family (2 = IPv4, 3 = IPv6), prefix bits, is_cidr, the
+        // address length, then the address
+        869 | 650 => match bytes {
+            [family, bits, _is_cidr, length, address @ ..]
+                if usize::from(*length) == address.len() =>
+            {
+                let ip = match (*family, address) {
+                    (2, [a, b, c, d]) => Some(std::net::IpAddr::from([*a, *b, *c, *d])),
+                    (3, address) if address.len() == 16 => <[u8; 16]>::try_from(address)
+                        .ok()
+                        .map(std::net::IpAddr::from),
+                    _ => None,
+                };
+                ip.and_then(|ip| IpNetwork::new(ip, *bits).ok())
+                    .map(|network| format_network(network, oid == 650))
+                    .ok_or_else(|| wrong("INET"))
+            }
+            _ => Err(wrong("INET")),
+        },
+        // MACADDR / MACADDR8
+        829 | 774 if bytes.len() == if oid == 829 { 6 } else { 8 } => Ok(bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")),
+        829 | 774 => Err(wrong("MACADDR")),
+        _ => return None,
+    })
+}
+
+/// One element (or record field) by its OID and, when known, the type the
+/// server reported for it. The built-in types decode by OID; the rest by what
+/// the type is: an enum is its label (the binary form is the label's text), a
+/// domain is its base type, a composite is a record of typed fields, an
+/// array nests, `citext` is text. What remains is an error that names the
+/// way out; raw bytes are never shown as data.
+fn format_typed_element(
+    oid: u32,
+    info: Option<&sqlx::postgres::PgTypeInfo>,
+    bytes: &[u8],
+) -> Result<String, String> {
+    use sqlx::postgres::PgTypeKind;
+    if let Some(decoded) = format_binary_element(oid, bytes) {
+        return decoded;
+    }
+    let unknown = || {
+        let name = info.map_or_else(|| format!("OID {oid}"), |i| i.name().to_string());
+        format!(
+            "arrays of this element type ({name}) are not decoded by dbcrust; \
+             cast the column to text (`col::text`) to see the value"
+        )
+    };
+    let Some(info) = info else {
+        return Err(unknown());
+    };
+    match info.kind() {
+        PgTypeKind::Enum(_) => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "enum element is not valid UTF-8".to_string()),
+        PgTypeKind::Domain(base) => {
+            let base_oid = base.oid().map_or(0, |oid| oid.0);
+            format_typed_element(base_oid, Some(base), bytes)
+        }
+        PgTypeKind::Composite(fields) => format_binary_record(bytes, fields),
+        PgTypeKind::Array(inner) => format_binary_array_of(bytes, Some(inner)),
+        _ if info.name().eq_ignore_ascii_case("citext") => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "citext element is not valid UTF-8".to_string()),
+        _ => Err(unknown()),
+    }
+}
+
+/// A composite value in the binary format printed as PostgreSQL's record text
+/// `(1,"a b",)`: a field count, then per field its type OID and a length
+/// (`-1` = NULL, printed as nothing) with the bytes.
+fn format_binary_record(
+    bytes: &[u8],
+    fields: &[(String, sqlx::postgres::PgTypeInfo)],
+) -> Result<String, String> {
+    let short = || "composite value is truncated".to_string();
+    let int = |at: usize| -> Result<i32, String> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(short)
+    };
+    let count = usize::try_from(int(0)?).map_err(|_| short())?;
+    let mut at = 4;
+    let mut out = String::from("(");
+    for index in 0..count {
+        if index > 0 {
+            out.push(',');
+        }
+        let oid = u32::try_from(int(at)?).map_err(|_| short())?;
+        let length = int(at + 4)?;
+        at += 8;
+        if length < 0 {
+            continue; // NULL: nothing between the commas
+        }
+        let end = at.checked_add(length as usize).ok_or_else(short)?;
+        let value = bytes.get(at..end).ok_or_else(short)?;
+        at = end;
+        let text = format_typed_element(oid, fields.get(index).map(|(_, info)| info), value)?;
+        // record_out: quote an empty value or one with a delimiter, quote,
+        // backslash, parenthesis or whitespace; a quote or backslash doubles
+        if text.is_empty()
+            || text.contains(['(', ')', ',', '"', '\\'])
+            || text.contains(char::is_whitespace)
+        {
+            out.push('"');
+            for c in text.chars() {
+                if c == '"' || c == '\\' {
+                    out.push(c);
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(&text);
+        }
+    }
+    out.push(')');
+    Ok(out)
+}
+
+/// A binary array of any dimensions, printed the way PostgreSQL prints one
+/// (`{{1,2},{3,4}}`, `{a,NULL,"b c"}`). An element type without a decoder is an
+/// error that says how to get the value as text: raw bytes are never shown as
+/// data.
+#[cfg(test)]
+fn format_binary_array(bytes: &[u8]) -> Result<String, String> {
+    format_binary_array_of(bytes, None)
+}
+
+/// [`format_binary_array`] knowing the element's type as the server reported
+/// it (`element`): enum labels, a domain's base type and a composite's fields
+/// are known there, which is what lets those elements print.
+fn format_binary_array_of(
+    bytes: &[u8],
+    element: Option<&sqlx::postgres::PgTypeInfo>,
+) -> Result<String, String> {
+    fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], String> {
+        let end = at
+            .checked_add(n)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("array value is truncated")?;
+        let slice = &bytes[*at..end];
+        *at = end;
+        Ok(slice)
+    }
+    fn int(bytes: &[u8], at: &mut usize) -> Result<i32, String> {
+        let raw = take(bytes, at, 4)?;
+        Ok(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+    fn render(
+        bytes: &[u8],
+        at: &mut usize,
+        dims: &[usize],
+        oid: u32,
+        element_type: Option<&sqlx::postgres::PgTypeInfo>,
+        out: &mut String,
+    ) -> Result<(), String> {
+        out.push('{');
+        for index in 0..dims[0] {
+            if index > 0 {
+                out.push(',');
+            }
+            if dims.len() > 1 {
+                render(bytes, at, &dims[1..], oid, element_type, out)?;
+                continue;
+            }
+            match int(bytes, at)? {
+                -1 => out.push_str("NULL"),
+                length if length >= 0 => {
+                    let value = take(bytes, at, length as usize)?;
+                    let text = format_typed_element(oid, element_type, value)?;
+                    out.push_str(&quote_array_element(&text));
+                }
+                length => return Err(format!("array element length {length} is invalid")),
+            }
+        }
+        out.push('}');
+        Ok(())
+    }
+
+    let mut at = 0;
+    let dimensions = int(bytes, &mut at)?;
+    let _has_null = int(bytes, &mut at)?;
+    let oid = u32::try_from(int(bytes, &mut at)?).map_err(|_| "array element type is invalid")?;
+    if dimensions == 0 {
+        return Ok("{}".to_string());
+    }
+    let dimensions = usize::try_from(dimensions)
+        .ok()
+        .filter(|n| (1..=6).contains(n))
+        .ok_or_else(|| format!("array has {dimensions} dimensions"))?;
+    let mut dims = Vec::with_capacity(dimensions);
+    for _ in 0..dimensions {
+        let length = int(bytes, &mut at)?;
+        let _lower_bound = int(bytes, &mut at)?;
+        dims.push(
+            usize::try_from(length).map_err(|_| format!("array dimension {length} is invalid"))?,
+        );
+    }
+    if dims.contains(&0) {
+        return Ok("{}".to_string());
+    }
+    let mut out = String::new();
+    render(bytes, &mut at, &dims, oid, element, &mut out)?;
     Ok(out)
 }
 
@@ -2352,21 +2825,10 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
                         Ok(None) => Ok("".to_string()),
                         Err(_) => {
-                            // Last resort: try to get raw bytes and format
-                            match row.try_get::<Option<Vec<u8>>, _>(column_index) {
-                                Ok(Some(bytes)) => {
-                                    // Try to interpret as UTF-8 string
-                                    match String::from_utf8(bytes.clone()) {
-                                        Ok(s) => Ok(s),
-                                        Err(_) => Ok(format!("\\x{}", hex::encode(bytes))),
-                                    }
-                                }
-                                Ok(None) => Ok("".to_string()),
-                                Err(e) => Err(DatabaseError::QueryError(format!(
-                                    "Failed to decode array type '{}': {}",
-                                    t, e
-                                ))),
-                            }
+                            // No built-in decoder for the element (enum,
+                            // domain, composite, extension type): the typed
+                            // binary array decoder, never raw bytes as data
+                            handle_custom_postgresql_type(row, column_index, type_name)
                         }
                     }
                 }
@@ -2608,6 +3070,66 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sslmode_unknown_is_an_error_naming_the_accepted_values() {
+        use std::collections::HashMap;
+        let options = HashMap::from([("sslmode".to_string(), "verify_full".to_string())]);
+        let err = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("verify_full") && err.contains("verify-full"),
+            "{err}"
+        );
+
+        for mode in [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ] {
+            let options = HashMap::from([("sslmode".to_string(), mode.to_string())]);
+            assert!(apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).is_ok());
+        }
+        // a missing value keeps the default
+        let none =
+            apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &HashMap::new()).unwrap();
+        assert_eq!(
+            none.get_ssl_mode() as u8,
+            sqlx::postgres::PgConnectOptions::new().get_ssl_mode() as u8
+        );
+    }
+
+    #[test]
+    fn sslrootcert_is_honoured_and_an_unreadable_file_is_an_error() {
+        use std::collections::HashMap;
+        let dir = std::env::temp_dir().join(format!("dbcrust_pg_rootcert_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("root.pem");
+        std::fs::write(&cert, "x").unwrap();
+        let options = HashMap::from([(
+            "sslrootcert".to_string(),
+            cert.to_string_lossy().into_owned(),
+        )]);
+        let built = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &options).unwrap();
+        assert!(format!("{built:?}").contains("root.pem"), "{built:?}");
+
+        let missing = HashMap::from([(
+            "sslrootcert".to_string(),
+            dir.join("nope.pem").to_string_lossy().into_owned(),
+        )]);
+        let err = apply_ssl_options(sqlx::postgres::PgConnectOptions::new(), &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sslrootcert") && err.contains("nope.pem"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Discarding the pinned connection with a transaction open is remembered:
     /// the next statement is refused once instead of silently autocommitting
@@ -3138,6 +3660,143 @@ mod tests {
         assert!(format_timetz_array_binary(&bad_element).is_err());
     }
 
+    /// A binary array of `oid` elements with the given dimensions.
+    fn typed_array(oid: u32, dims: &[i32], elements: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend((dims.len() as i32).to_be_bytes());
+        bytes.extend(1_i32.to_be_bytes());
+        bytes.extend(oid.to_be_bytes());
+        for length in dims {
+            bytes.extend(length.to_be_bytes());
+            bytes.extend(1_i32.to_be_bytes());
+        }
+        for element in elements {
+            array_element(&mut bytes, element);
+        }
+        bytes
+    }
+
+    /// Round 4, item 10: a multi-dimensional array is printed from its binary
+    /// dimensions, not as the raw bytes of its header.
+    #[test]
+    fn a_multi_dimensional_array_is_printed_by_its_dimensions() {
+        let ints = |values: &[i32]| -> Vec<Option<Vec<u8>>> {
+            values
+                .iter()
+                .map(|v| Some(v.to_be_bytes().to_vec()))
+                .collect()
+        };
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[2, 2], ints(&[1, 2, 3, 4]))).unwrap(),
+            "{{1,2},{3,4}}"
+        );
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[2, 1, 2], ints(&[1, 2, 3, 4]))).unwrap(),
+            "{{{1,2}},{{3,4}}}"
+        );
+        let mut with_null = ints(&[7]);
+        with_null.push(None);
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[1, 2], with_null)).unwrap(),
+            "{{7,NULL}}"
+        );
+        let text = |s: &str| Some(s.as_bytes().to_vec());
+        assert_eq!(
+            format_binary_array(&typed_array(
+                25,
+                &[2, 2],
+                vec![text("a"), text("b c"), text(""), text("q\"x\\")]
+            ))
+            .unwrap(),
+            r#"{{a,"b c"},{"","q\"x\\"}}"#
+        );
+        assert_eq!(
+            format_binary_array(&typed_array(
+                16,
+                &[2, 1],
+                vec![Some(vec![1]), Some(vec![0])]
+            ))
+            .unwrap(),
+            "{{t},{f}}"
+        );
+        assert_eq!(
+            format_binary_array(&typed_array(
+                701,
+                &[1, 2],
+                vec![
+                    Some(1.5_f64.to_be_bytes().to_vec()),
+                    Some(2.0_f64.to_be_bytes().to_vec())
+                ]
+            ))
+            .unwrap(),
+            "{{1.5,2}}"
+        );
+        let uuid = vec![
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc,
+            0xde, 0xf0,
+        ];
+        assert_eq!(
+            format_binary_array(&typed_array(2950, &[1, 1], vec![Some(uuid)])).unwrap(),
+            "{{12345678-9abc-def0-1234-56789abcdef0}}"
+        );
+        // 2000-01-01 and 2000-01-03
+        assert_eq!(
+            format_binary_array(&typed_array(
+                1082,
+                &[1, 2],
+                vec![
+                    Some(0_i32.to_be_bytes().to_vec()),
+                    Some(2_i32.to_be_bytes().to_vec())
+                ]
+            ))
+            .unwrap(),
+            "{{2000-01-01,2000-01-03}}"
+        );
+    }
+
+    #[rstest::rstest]
+    // ndigits, weight, sign, dscale, digits
+    #[case(&[1, 0, 0, 0, 1], "1")]
+    #[case(&[1, 0, 0, 2, 1234], "1234.00")]
+    #[case(&[2, 0, 0, 2, 1, 5000], "1.50")]
+    #[case(&[2, 1, 0, 0, 12, 3456], "123456")]
+    #[case(&[1, -1, 0, 4, 1], "0.0001")]
+    #[case(&[0, 0, 0, 3], "0.000")]
+    #[case(&[1, 0, 0x4000, 0, 5], "-5")]
+    fn numeric_binary_is_printed_like_postgresql(#[case] fields: &[i32], #[case] expected: &str) {
+        // header fields as the wire has them: ndigits, weight, sign, dscale
+        let mut bytes = Vec::new();
+        bytes.extend((fields[0] as i16).to_be_bytes());
+        bytes.extend((fields[1] as i16).to_be_bytes());
+        bytes.extend((fields[2] as u16).to_be_bytes());
+        bytes.extend((fields[3] as u16).to_be_bytes());
+        for digit in &fields[4..] {
+            bytes.extend((*digit as i16).to_be_bytes());
+        }
+        assert_eq!(format_numeric_binary(&bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_array_that_cannot_be_decoded_is_an_error_never_raw_bytes() {
+        // an element type without a decoder (an OID no array uses here)
+        let error = format_binary_array(&typed_array(
+            99_999,
+            &[2, 1],
+            vec![Some(vec![1, 2]), Some(vec![3])],
+        ))
+        .unwrap_err();
+        assert!(error.contains("::text"), "{error}");
+        assert!(format_binary_array(&[0, 0, 0]).is_err());
+        let mut truncated = typed_array(23, &[2, 2], vec![Some(1_i32.to_be_bytes().to_vec())]);
+        truncated.truncate(truncated.len() - 1);
+        assert!(format_binary_array(&truncated).is_err());
+        // an empty array has no elements, whatever the type
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[], vec![])).unwrap(),
+            "{}"
+        );
+    }
+
     #[rstest::rstest]
     #[case("192.168.1.1", false, "192.168.1.1")]
     #[case("192.168.1.5/24", false, "192.168.1.5/24")]
@@ -3181,7 +3840,7 @@ mod tests {
             eprintln!("Skipping: could not connect to database");
             return;
         };
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             "SELECT '192.168.1.1'::inet AS a, '192.168.1.5/24'::inet AS b, \
              '192.168.1.0/24'::cidr AS c, '10.0.0.1/32'::cidr AS d, '::1'::inet AS e, \
              '2001:db8::/32'::cidr AS f, NULL::cidr AS g, \
@@ -3232,7 +3891,7 @@ mod tests {
             eprintln!("Skipping: could not connect to database");
             return;
         };
-        let rows = sqlx::query(
+        let rows = unnamed_query(
             "SELECT '12:34:56+02'::timetz AS a, '08:00:00-03:30'::timetz AS b, \
              '12:34:56.5+05:30'::timetz AS c, NULL::timetz AS d, '24:00:00+00'::timetz AS e, \
              ARRAY['01:00:00+01'::timetz, NULL, '02:00:00-04'::timetz] AS f",
@@ -3582,6 +4241,211 @@ mod tests {
             CASE WHEN 'abc' !~ 'xyz' THEN 'yes' ELSE 'no' END AS n";
         let rows = client.execute_query(sql).await.unwrap();
         assert_eq!(rows[1], vec!["yes", "yes", "yes"]);
+    }
+
+    /// Round 4, item 10, against a server: multi-dimensional arrays print as
+    /// PostgreSQL prints them, for the element types decoded, and never as
+    /// raw bytes.
+    #[tokio::test]
+    async fn live_multi_dimensional_arrays_print_by_their_dimensions() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        for (select, expected) in [
+            ("ARRAY[ARRAY[1,2],ARRAY[3,4]]", "{{1,2},{3,4}}"),
+            ("ARRAY[ARRAY[1,2],ARRAY[3,4]]::int2[]", "{{1,2},{3,4}}"),
+            ("ARRAY[ARRAY[1,2],ARRAY[3,4]]::int8[]", "{{1,2},{3,4}}"),
+            ("ARRAY[[[1,2]],[[3,4]]]", "{{{1,2}},{{3,4}}}"),
+            (
+                "ARRAY[ARRAY['a','b c'],ARRAY[NULL,'d']]",
+                r#"{{a,"b c"},{NULL,d}}"#,
+            ),
+            (
+                "ARRAY[ARRAY['','NULL'],ARRAY['q\"x','y,z']]",
+                r#"{{"","NULL"},{"q\"x","y,z"}}"#,
+            ),
+            ("ARRAY[ARRAY[true,false]]", "{{t,f}}"),
+            ("ARRAY[ARRAY[1.5::float8,2]]", "{{1.5,2}}"),
+            (
+                "ARRAY[ARRAY[1.50,2],ARRAY[3,4.125]]::numeric[]",
+                "{{1.50,2},{3,4.125}}",
+            ),
+            (
+                "ARRAY[ARRAY['12345678-9abc-def0-1234-56789abcdef0'::uuid]]",
+                "{{12345678-9abc-def0-1234-56789abcdef0}}",
+            ),
+            (
+                "ARRAY[ARRAY['2024-02-29'::date, '2000-01-01']]",
+                "{{2024-02-29,2000-01-01}}",
+            ),
+            ("(ARRAY[ARRAY[1,2],ARRAY[3,4]])[2:2][1:2]", "{{3,4}}"),
+        ] {
+            let rows = client
+                .execute_query(&format!("SELECT {select} AS a"))
+                .await
+                .unwrap_or_else(|e| panic!("{select}: {e}"));
+            assert_eq!(rows[1][0], expected, "{select}");
+        }
+        // a 1-D interval array used to come out as raw bytes too
+        let rows = client
+            .execute_query("SELECT ARRAY['1 day 02:00:00'::interval, '3 months']::interval[] AS a")
+            .await
+            .unwrap();
+        assert!(
+            !rows[1][0].contains('\u{0}') && !rows[1][0].starts_with("\\x"),
+            "{:?}",
+            rows[1][0]
+        );
+        assert!(
+            rows[1][0].starts_with('{') && rows[1][0].contains("day"),
+            "{:?}",
+            rows[1][0]
+        );
+        // an element type with no decoder is an error naming the way out
+        let error = client
+            .execute_query("SELECT ARRAY[ARRAY['(1,2)'::point]] AS a")
+            .await;
+        match error {
+            Ok(rows) => assert!(
+                !rows[1][0].contains('\u{0}'),
+                "raw bytes shown as data: {:?}",
+                rows[1][0]
+            ),
+            Err(e) => assert!(
+                e.to_string().contains("::text") || e.to_string().contains("decode"),
+                "{e}"
+            ),
+        }
+    }
+
+    /// A `SELECT *` must not fail because one column is an array of a type
+    /// with no built-in decoder: enum, domain, composite and extension
+    /// (citext) elements, network types, NULL elements and nested arrays all
+    /// print exactly as the server prints them (`expr::text`).
+    #[tokio::test]
+    async fn live_arrays_of_enum_domain_composite_and_network_types_print() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS v1c_arr",
+            "DROP TYPE IF EXISTS v1c_pt",
+            "DROP DOMAIN IF EXISTS v1c_dom",
+            "DROP TYPE IF EXISTS v1c_mood",
+            "CREATE TYPE v1c_mood AS ENUM ('happy', 'sad', 'in love')",
+            "CREATE DOMAIN v1c_dom AS text",
+            "CREATE TYPE v1c_pt AS (x int, label text, m v1c_mood, tags text[])",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let have_citext = client
+            .execute_query("CREATE EXTENSION IF NOT EXISTS citext")
+            .await
+            .is_ok();
+        let mut cases = vec![
+            "ARRAY['happy','sad']::v1c_mood[]",
+            "ARRAY['happy',NULL,'in love']::v1c_mood[]",
+            "ARRAY[ARRAY['happy','sad'],ARRAY['sad','in love']]::v1c_mood[]",
+            "'{}'::v1c_mood[]",
+            "ARRAY['a','b c',NULL,'']::v1c_dom[]",
+            "ARRAY['10.0.0.1','::1','10.0.0.0/8','2001:db8::/32']::inet[]",
+            "ARRAY['10.0.0.0/8','::/0']::cidr[]",
+            "ARRAY['08:00:2b:01:02:03']::macaddr[]",
+            "ARRAY['08:00:2b:01:02:03:04:05']::macaddr8[]",
+            "ARRAY[ROW(1,'a b','happy',ARRAY['q','r s'])::v1c_pt, NULL, ROW(NULL,'x,y\"z',NULL,NULL)::v1c_pt]",
+            "ARRAY[ROW(1,'p','sad',NULL)::v1c_pt]",
+        ];
+        if have_citext {
+            cases.push("ARRAY['Abc','b c',NULL]::citext[]");
+        }
+        for expr in cases {
+            let expected = client
+                .execute_query(&format!("SELECT ({expr})::text AS t"))
+                .await
+                .unwrap()[1][0]
+                .clone();
+            let got = client
+                .execute_query(&format!("SELECT {expr} AS a"))
+                .await
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got[1][0], expected, "{expr}");
+        }
+
+        // one such column does not take the whole row with it
+        for sql in [
+            "CREATE TABLE v1c_arr (id int, moods v1c_mood[], addrs inet[], note text)",
+            "INSERT INTO v1c_arr VALUES (1, '{happy,sad}', '{10.0.0.1}', 'n')",
+            "INSERT INTO v1c_arr VALUES (2, NULL, NULL, 'm')",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let rows = client
+            .execute_query("SELECT * FROM v1c_arr ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["1", "{happy,sad}", "{10.0.0.1}", "n"]);
+        assert_eq!(rows[2], ["2", "", "", "m"]);
+        for sql in [
+            "DROP TABLE v1c_arr",
+            "DROP TYPE v1c_pt",
+            "DROP DOMAIN v1c_dom",
+            "DROP TYPE v1c_mood",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+    }
+
+    /// With `statement_cache_capacity(0)` sqlx 0.8 still names a prepared
+    /// statement per query and never closes it: a long session grew
+    /// `pg_prepared_statements` without bound. No query of the session
+    /// connection (statements and the `describe` behind column names) may
+    /// leave one behind.
+    #[tokio::test]
+    async fn live_the_session_leaves_no_prepared_statements_behind() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        async fn prepared(client: &PostgreSQLClient) -> i64 {
+            client
+                .execute_query("SELECT count(*)::text FROM pg_prepared_statements")
+                .await
+                .unwrap()[1][0]
+                .parse::<i64>()
+                .unwrap()
+        }
+        let before = prepared(&client).await;
+        for n in 0..50 {
+            client
+                .execute_query(&format!("SELECT {n} AS a, 'x' AS b"))
+                .await
+                .unwrap();
+        }
+        // a statement with no rows goes through `describe` for its columns
+        for n in 0..10 {
+            client
+                .execute_query(&format!("SELECT {n} AS a WHERE false"))
+                .await
+                .unwrap();
+        }
+        let after = prepared(&client).await;
+        assert_eq!(
+            after,
+            before,
+            "{} prepared statements left on the session after 60 queries",
+            after - before
+        );
     }
 
     /// Round 4, item 1: the same statement text must mean what it says NOW.

@@ -198,6 +198,8 @@ pub struct PyResultSet {
     rows: Vec<PyRow>,
     column_names: Vec<String>,
     row_count: usize,
+    /// A limit (`default_limit`, the engine's ceiling) cut the result
+    truncated: bool,
 }
 
 /// Cursor for multi-query execution
@@ -209,6 +211,23 @@ pub struct PyCursor {
     results: CursorResults,
     /// The connection's `timeout=`, applied to every statement.
     timeout: Option<f64>,
+}
+
+/// A result a limit cut is never silent in Python: a `UserWarning` says so
+/// (`result.truncated` / `cursor.truncated` tell it afterwards).
+#[cfg(feature = "python")]
+fn warn_if_truncated(truncated: bool) -> PyResult<()> {
+    if !truncated {
+        return Ok(());
+    }
+    Python::attach(|py| {
+        PyErr::warn(
+            py,
+            &py.get_type::<pyo3::exceptions::PyUserWarning>(),
+            c"dbcrust: the result was cut by a limit (default_limit or the engine's own row limit): it does not hold every row the query returned; raise or disable default_limit (0), or check `truncated`",
+            1,
+        )
+    })
 }
 
 /// Puts the process-wide query timeout back when dropped, also when the
@@ -323,6 +342,7 @@ pub fn _internal(_py: Python<'_>, m: Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_command, &m)?)?;
     m.add_function(wrap_pyfunction!(run_cli_loop, &m)?)?;
     m.add_function(wrap_pyfunction!(py_connect, &m)?)?;
+    m.add_function(wrap_pyfunction!(redact_url, &m)?)?;
     m.add_function(wrap_pyfunction!(ai_config_status, &m)?)?;
     m.add_function(wrap_pyfunction!(run_ai_investigation, &m)?)?;
 
@@ -720,7 +740,9 @@ impl PyConnection {
             rows: results.data,
             nulls: results.nulls,
             empty_columns: results.empty_columns,
+            cut: results.more_rows,
         });
+        let truncated = set.truncated;
         let column_names = set.columns;
         let rows: Vec<PyRow> = set
             .rows
@@ -731,10 +753,12 @@ impl PyConnection {
             })
             .collect();
 
+        warn_if_truncated(truncated)?;
         Ok(PyResultSet {
             row_count: rows.len(),
             column_names,
             rows,
+            truncated,
         })
     }
 
@@ -789,6 +813,7 @@ impl PyCursor {
             rows: display.data,
             nulls: display.nulls,
             empty_columns: display.empty_columns,
+            cut: display.more_rows,
         }))
     }
 }
@@ -800,6 +825,7 @@ impl PyCursor {
     /// Execute a single SQL statement; returns its number of data rows
     pub fn execute(&mut self, query: &str) -> PyResult<usize> {
         let set = self.run_statement(query, "Query execution failed")?;
+        warn_if_truncated(set.truncated)?;
         let rows = set.rows.len();
         self.results.install(vec![set]);
         Ok(rows)
@@ -816,7 +842,9 @@ impl PyCursor {
 
         let mut sets = Vec::with_capacity(statements.len());
         for statement in &statements {
-            sets.push(self.run_statement(statement, "Script execution failed")?);
+            let set = self.run_statement(statement, "Script execution failed")?;
+            warn_if_truncated(set.truncated)?;
+            sets.push(set);
         }
 
         let total_rows = sets.iter().map(|set| set.rows.len()).sum();
@@ -869,6 +897,13 @@ impl PyCursor {
     #[getter]
     pub fn rowcount(&self) -> usize {
         self.results.row_count()
+    }
+
+    /// True when a limit (`default_limit`, or the engine's own ceiling) cut
+    /// the current result set: the rows held are not all the query returned
+    #[getter]
+    pub fn truncated(&self) -> bool {
+        self.results.truncated()
     }
 
     /// Get column names of the current result set
@@ -955,6 +990,13 @@ impl PyResultSet {
         self.row_count
     }
 
+    /// True when a limit (`default_limit`, or the engine's own ceiling) cut
+    /// the result: the rows held are not all the query returned
+    #[getter]
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
     /// Get column names
     #[getter]
     pub fn columns(&self) -> Vec<&str> {
@@ -989,6 +1031,15 @@ pub fn py_connect(
     auto_commit: Option<bool>,
 ) -> PyResult<PyConnection> {
     PyConnection::new(connection_url, timeout, auto_commit)
+}
+
+/// A connection URL with every secret masked (`user:[REDACTED]@host`, a
+/// token or password in the query as `[REDACTED]`): the one redaction the
+/// native side and the Python wrappers share.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn redact_url(connection_url: &str) -> String {
+    crate::password_sanitizer::redact_url(connection_url)
 }
 
 /// Return non-secret AI configuration diagnostics for Python/Django callers.
@@ -1439,10 +1490,12 @@ mod cursor_tests {
             CursorSet {
                 columns: vec!["a".into()],
                 rows: vec![vec![Some("1".into())]],
+                truncated: false,
             },
             CursorSet {
                 columns: vec!["b".into(), "c".into()],
                 rows: vec![vec![Some("3".into()), Some("4".into())]],
+                truncated: false,
             },
         ]);
         let first = cursor.fetchone().unwrap().unwrap();
@@ -1566,6 +1619,42 @@ mod cursor_tests {
         let url = format!("sqlite://{}", path.display());
         let connection = PyConnection::new(&url, timeout, None).expect("connect");
         (dir, connection)
+    }
+
+    /// `dbcrust.redact_url` is the native redaction: no password, no token.
+    #[test]
+    fn redact_url_masks_the_password_and_the_token() {
+        let shown = redact_url(
+            "postgres://app:hunter2hunter2@db.example.com/shop?authToken=tok-0987654321&sslmode=require",
+        );
+        assert!(!shown.contains("hunter2hunter2"), "{shown}");
+        assert!(!shown.contains("tok-0987654321"), "{shown}");
+        assert!(
+            shown.contains("db.example.com") && shown.contains("sslmode=require"),
+            "{shown}"
+        );
+    }
+
+    /// A connection has no row limit of its own (limit 0): every row comes
+    /// and nothing is `truncated`, on the result set and on the cursor.
+    /// (What an engine's own ceiling cuts is flagged by the same attribute;
+    /// `cursor_results` tests that part, since no SQLite ceiling is small.)
+    #[test]
+    fn a_connection_without_a_limit_returns_every_row_untruncated() {
+        let (_dir, connection) = connect_file("all.db", None);
+        connection
+            .execute_immediate(
+                "CREATE TABLE n AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL \
+                 SELECT i + 1 FROM c WHERE i < 12000) SELECT i FROM c",
+            )
+            .unwrap();
+        let all = connection.execute_immediate("SELECT i FROM n").unwrap();
+        assert_eq!(all.rowcount(), 12_000);
+        assert!(!all.truncated());
+        let mut cursor = connection.cursor().unwrap();
+        assert_eq!(cursor.execute("SELECT i FROM n").unwrap(), 12_000);
+        assert!(!cursor.truncated());
+        assert_eq!(cursor.fetchall().unwrap().len(), 12_000);
     }
 
     /// One connection is one session: `BEGIN … ROLLBACK` and `BEGIN … COMMIT`

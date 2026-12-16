@@ -329,6 +329,25 @@ impl MetadataProvider for ElasticsearchMetadataProvider {
     }
 }
 
+/// The `timeout=` URL option: whole seconds (fractions allowed), above zero.
+fn request_timeout(
+    options: &std::collections::HashMap<String, String>,
+) -> Result<Option<std::time::Duration>, DatabaseError> {
+    let Some(raw) = options.get("timeout") else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs > 0.0 && *secs <= 86_400.0)
+        .map(|secs| Some(std::time::Duration::from_secs_f64(secs)))
+        .ok_or_else(|| {
+            DatabaseError::ConnectionError(format!(
+                "invalid timeout '{raw}': use a number of seconds above 0 (for example timeout=30)"
+            ))
+        })
+}
+
 /// Elasticsearch database client implementation
 pub struct ElasticsearchClient {
     client: Elasticsearch,
@@ -626,6 +645,11 @@ impl ElasticsearchClient {
         {
             transport_builder =
                 transport_builder.auth(Credentials::Basic(username.clone(), password.clone()));
+        }
+
+        // `?timeout=30`: seconds a request may take before the transport gives up
+        if let Some(timeout) = request_timeout(&connection_info.options)? {
+            transport_builder = transport_builder.timeout(timeout);
         }
 
         // Handle SSL verification
@@ -1763,6 +1787,22 @@ mod tests {
     };
     use rstest::rstest;
     use serde_json::{Value, json};
+
+    #[test]
+    fn the_timeout_option_is_seconds_above_zero() {
+        use super::request_timeout;
+        let with =
+            |v: &str| std::collections::HashMap::from([("timeout".to_string(), v.to_string())]);
+        assert_eq!(request_timeout(&Default::default()).unwrap(), None);
+        assert_eq!(
+            request_timeout(&with("30")).unwrap(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        for bad in ["0", "-1", "abc", "", "inf", "999999"] {
+            let err = request_timeout(&with(bad)).unwrap_err().to_string();
+            assert!(err.contains("invalid timeout"), "{bad}: {err}");
+        }
+    }
 
     /// An array or an object is whole, compact JSON for json/csv/Python,
     /// whichever way the display settings shorten it.

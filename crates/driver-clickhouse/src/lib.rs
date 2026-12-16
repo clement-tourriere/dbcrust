@@ -420,7 +420,18 @@ impl MetadataProvider for ClickHouseMetadataProvider {
             table, schema
         );
 
-        let schema_name = schema.unwrap_or("default");
+        // The database the table is read from: the one asked for, else the
+        // connection's current one (never a hard-coded `default`)
+        let current_database = match schema {
+            Some(schema) => schema.to_string(),
+            None => self
+                .client
+                .query("SELECT currentDatabase()")
+                .fetch_one::<String>()
+                .await
+                .unwrap_or_default(),
+        };
+        let schema_name = current_database.as_str();
         // Escaped copies for the '…' literal positions in the queries below
         let database_lit = escape_sql_string(schema_name);
         let table_lit = escape_sql_string(table);
@@ -486,7 +497,11 @@ impl MetadataProvider for ClickHouseMetadataProvider {
         Ok(TableDetails {
             name: table.to_string(),
             schema: schema_name.to_string(),
-            full_name: format!("{schema_name}.{table}"),
+            full_name: if schema_name.is_empty() {
+                table.to_string()
+            } else {
+                format!("{schema_name}.{table}")
+            },
             columns: column_infos,
             indexes,
             check_constraints,
@@ -2107,15 +2122,27 @@ mod tests {
             ("SELECT * FROM t WHERE format = format", false),
             ("SELECT * FROM t WHERE a = 1 AND format = 'x'", false),
             ("ALTER TABLE t ADD COLUMN format String", false),
-            ("ALTER TABLE t ADD COLUMN IF NOT EXISTS format String", false),
-            ("CREATE TABLE t (a UInt8, format String) ENGINE = Memory", false),
-            ("SELECT t.format, u.format FROM t JOIN u ON t.format = u.format", false),
+            (
+                "ALTER TABLE t ADD COLUMN IF NOT EXISTS format String",
+                false,
+            ),
+            (
+                "CREATE TABLE t (a UInt8, format String) ENGINE = Memory",
+                false,
+            ),
+            (
+                "SELECT t.format, u.format FROM t JOIN u ON t.format = u.format",
+                false,
+            ),
             ("SELECT format FROM t", false),
             ("SELECT a, format FROM t", false),
             ("SELECT * FROM format", false),
             ("SELECT sum(format) FROM t GROUP BY format", false),
             ("SELECT `format` FROM t", false),
-            ("SELECT x FROM t ORDER BY format SETTINGS max_threads = 1", false),
+            (
+                "SELECT x FROM t ORDER BY format SETTINGS max_threads = 1",
+                false,
+            ),
             ("SELECT * FROM t WHERE a = 1 FORMAT JSON", true),
             ("SELECT * FROM t ORDER BY a DESC FORMAT TSV", true),
             ("SELECT (1) FORMAT JSON;", true),

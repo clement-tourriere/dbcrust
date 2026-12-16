@@ -297,6 +297,8 @@ impl OpenSpec {
 pub(crate) struct Batch {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// `max_rows` stopped the stream: the engine had more rows.
+    pub truncated: bool,
 }
 
 struct Request {
@@ -687,6 +689,7 @@ fn execute(connection: &Connection, request: &Request) -> Result<Batch, String> 
         append_rows(&record, &mut batch.rows);
         if request.max_rows > 0 && batch.rows.len() > request.max_rows {
             batch.rows.truncate(request.max_rows);
+            batch.truncated = true;
             warn!(
                 "DuckDB result cut at {} rows (`max_rows` option; 0 = unlimited)",
                 request.max_rows

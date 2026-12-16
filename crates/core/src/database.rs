@@ -1110,6 +1110,10 @@ const S3_QUERY_VALUE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHA
     .remove(b'~')
     .remove(b':')
     .remove(b'/');
+/// What ends or changes the path of a file URL (`#` starts a fragment, `?` a
+/// query, `%` an escape).
+const FILE_PATH_RESERVED: &percent_encoding::AsciiSet =
+    &percent_encoding::CONTROLS.add(b'%').add(b'#').add(b'?');
 /// Object-key prefixes in the path: `/` stays, the rest of the reserved set is encoded.
 const S3_PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
@@ -1330,6 +1334,23 @@ fn parse_s3_url(url: &Url, mut info: ConnectionInfo) -> Result<ConnectionInfo, D
     info.options
         .insert("tls".to_string(), info.use_tls.to_string());
     Ok(info)
+}
+
+/// `scheme://./x.db`, `scheme://../x.db`, `scheme:///./x.db` and
+/// `scheme:///../x.db`: the relative path exactly as typed (query and fragment
+/// cut off, still percent-encoded). The `url` crate removes the dot segments,
+/// which turns a relative path into an absolute one.
+fn relative_path_as_typed(url_str: &str) -> Option<String> {
+    let rest = &url_str[url_str.find("://")? + 3..];
+    let rest = rest
+        .strip_prefix('/')
+        .filter(|r| r.starts_with('.'))
+        .unwrap_or(rest);
+    if !(rest.starts_with("./") || rest.starts_with("../")) {
+        return None;
+    }
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    Some(rest[..end].to_string())
 }
 
 /// The in-memory DuckDB database spelled as a path.
@@ -2626,7 +2647,13 @@ impl ConnectionInfo {
             // sqlite:///./relative/path -> ./relative/path (relative)
             // sqlite:///relative/path -> relative/path (relative if starts with single slash)
 
-            let file_path = if path.starts_with("/./") {
+            // The `url` crate resolves `.` and `..` segments, so `./shop.db`
+            // and `../shop.db` would arrive as `/shop.db`: a relative path is
+            // read from the text as typed
+            let raw_relative = relative_path_as_typed(url_str);
+            let file_path = if let Some(raw) = raw_relative {
+                raw
+            } else if path.starts_with("/./") {
                 // sqlite:///./relative/path -> ./relative/path
                 path[1..].to_string()
             } else if path.starts_with("./") {
@@ -3211,11 +3238,28 @@ impl ConnectionInfo {
             return self.aws_regional_url("cloudwatch");
         }
         if self.database_type.is_file_based() {
-            if let Some(ref file_path) = self.file_path {
-                format!("{}://{}", self.database_type.url_scheme(), file_path)
-            } else {
-                format!("{}://", self.database_type.url_scheme())
+            // The URL must reopen the same file with the same options: the
+            // characters that end a path (`%` `#` `?`) are encoded, the options
+            // come back as a query (sorted, so the text is stable)
+            let mut url = match self.file_path {
+                Some(ref file_path) => format!(
+                    "{}://{}",
+                    self.database_type.url_scheme(),
+                    percent_encoding::utf8_percent_encode(file_path, FILE_PATH_RESERVED)
+                ),
+                None => format!("{}://", self.database_type.url_scheme()),
+            };
+            let mut options: Vec<_> = self.options.iter().collect();
+            options.sort();
+            for (index, (key, value)) in options.into_iter().enumerate() {
+                url.push(if index == 0 { '?' } else { '&' });
+                url.push_str(&format!(
+                    "{}={}",
+                    percent_encoding::utf8_percent_encode(key, S3_QUERY_VALUE),
+                    percent_encoding::utf8_percent_encode(value, S3_QUERY_VALUE),
+                ));
             }
+            url
         } else {
             let mut url = format!("{}://", self.database_type.url_scheme());
 
@@ -3374,6 +3418,33 @@ impl StructuredQueryResult {
             rows: display,
             nulls,
             empty_columns: Vec::new(),
+            cut: false,
+        }
+    }
+}
+
+/// What the caller will do with the next result, told to the engine before
+/// the statement runs ([`DatabaseClient::prepare_result`]).
+///
+/// An engine that bounds what it reads or how long a cell may be (the files
+/// engine) uses it so that a machine format holds what was asked for, and a
+/// table keeps its display limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultRequest {
+    /// The rows the caller asked for (`--max-rows`, the default limit); 0 =
+    /// all of them. An engine's own row ceiling does not apply below this.
+    pub rows: usize,
+    /// The result goes to a program (`-o json|jsonl|csv`, the Python API):
+    /// cells are complete, not shortened for a screen.
+    pub machine: bool,
+}
+
+impl Default for ResultRequest {
+    /// A screen and the engine's own limits.
+    fn default() -> Self {
+        Self {
+            rows: usize::MAX,
+            machine: false,
         }
     }
 }
@@ -3504,9 +3575,21 @@ pub struct DisplayRows {
     /// here. Empty for a statement without a result set (DDL, INSERT) and for
     /// a result with rows.
     pub empty_columns: Vec<String>,
+    /// The engine's own ceiling (its row/byte budget, a cap on pages or
+    /// items) stopped this result before the query's end: there was more. The
+    /// machine formats report it as `truncated`; a table keeps its notice.
+    /// Set by the engines that have such a ceiling (`with_cut`), false for a
+    /// result that is complete or that the caller's own `LIMIT` ended.
+    pub cut: bool,
 }
 
 impl DisplayRows {
+    /// These rows, marked as stopped short by the engine's own ceiling.
+    pub fn with_cut(mut self, cut: bool) -> Self {
+        self.cut |= cut;
+        self
+    }
+
     /// These rows with the machine text of the cells that are decorated for
     /// display: `(data row, column, text)`.
     pub fn with_machine_cells(
@@ -3573,6 +3656,11 @@ pub trait DatabaseClient: Send + Sync {
     fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
         DEFAULT_TIMEOUT_GRACE
     }
+
+    /// Told before each statement what the result will be used for (see
+    /// [`ResultRequest`]). The default does nothing: only an engine with its
+    /// own row ceiling or cell limit has anything to adjust.
+    fn prepare_result(&self, _request: ResultRequest) {}
 
     /// Execute a query and return the display rows together with the mask of
     /// NULL cells. The default builds both from
@@ -5500,6 +5588,22 @@ mod tests {
     #[case("sqlite:///var/memory.db", "/var/memory.db")]
     #[case("sqlite:///tmp/:memory:", "/tmp/:memory:")]
     fn test_sqlite_file_urls_are_not_memory(#[case] url: &str, #[case] path: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some(path));
+    }
+
+    /// `./x.db` and `../x.db` stay relative (the `url` crate would drop the dot
+    /// segments and leave `/x.db`); a single or quadruple slash stays absolute.
+    #[rstest]
+    #[case("sqlite://./shop.db", "./shop.db")]
+    #[case("sqlite:///./shop.db", "./shop.db")]
+    #[case("sqlite://../up/shop.db", "../up/shop.db")]
+    #[case("sqlite:///../shop.db", "../shop.db")]
+    #[case("sqlite://./a%20b.db?mode=ro", "./a b.db")]
+    #[case("sqlite:////abs/shop.db", "/abs/shop.db")]
+    #[case("sqlite:///abs/shop.db", "/abs/shop.db")]
+    #[case("sqlite:///.hidden/shop.db", "/.hidden/shop.db")]
+    fn test_sqlite_relative_paths_stay_relative(#[case] url: &str, #[case] path: &str) {
         let info = ConnectionInfo::parse_url(url).unwrap();
         assert_eq!(info.file_path.as_deref(), Some(path));
     }

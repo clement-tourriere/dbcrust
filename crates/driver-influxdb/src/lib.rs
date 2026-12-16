@@ -101,6 +101,19 @@ impl InfluxClient {
 
 #[async_trait]
 impl DatabaseClient for InfluxClient {
+    /// The rows, and whether `max_rows` / `max_bytes` stopped the reply short.
+    async fn execute_query_display(
+        &self,
+        sql: &str,
+    ) -> Result<dbcrust_core::database::DisplayRows, DatabaseError> {
+        let table = self.execute_limited(sql).await?;
+        let cut = table.truncated;
+        Ok(table
+            .into_result()
+            .into_display(self.null_display())
+            .with_cut(cut))
+    }
+
     async fn execute_query_structured(
         &self,
         sql: &str,

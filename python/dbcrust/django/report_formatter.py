@@ -281,6 +281,9 @@ def calculate_grade(
         score -= 2
 
     # --- map to letter -----------------------------------------------------
+    # A critical issue (an N+1) is never "good", whatever the totals say
+    if critical_count > 0:
+        score = min(score, 74)
     if score >= 90:
         return "A", "✅"
     elif score >= 75:

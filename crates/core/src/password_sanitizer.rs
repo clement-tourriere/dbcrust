@@ -81,6 +81,9 @@ fn scrub_pairs(pairs: &str, mode: Mode) -> String {
     let mut out = String::with_capacity(pairs.len());
     let mut kept_any = false;
     let mut separator = "";
+    // The separator that followed the last pair kept: dropping a secret pair
+    // never changes the separators of the others (`delimiter=;` is a value)
+    let mut kept_separator = "";
     let mut rest = pairs;
     loop {
         let end = rest.find(['&', ';']).unwrap_or(rest.len());
@@ -104,15 +107,16 @@ fn scrub_pairs(pairs: &str, mode: Mode) -> String {
                 out.push_str(separator);
                 out.push_str(pair);
                 kept_any = true;
+                kept_separator = next_separator;
             }
         }
         if next_separator.is_empty() {
             break;
         }
-        // Stripping re-joins what is left with `&`
+        // Stripping re-joins what is left with the separators it had
         separator = match mode {
             Mode::Mask => next_separator,
-            Mode::Strip if kept_any => "&",
+            Mode::Strip if kept_any => kept_separator,
             Mode::Strip => "",
         };
         rest = &rest[end + 1..];
@@ -669,6 +673,20 @@ mod tests {
         "clickhouse://u@h/db?secure=true&password_command=echo%20hi"
     )]
     #[case("postgres://u@h/db", "postgres://u@h/db")]
+    // a `;` is a value (the CSV delimiter) or the separator it was, never a `&`
+    #[case(
+        "csv:///tmp/a.csv?header=true&delimiter=;",
+        "csv:///tmp/a.csv?header=true&delimiter=;"
+    )]
+    #[case(
+        "csv:///tmp/a.csv?delimiter=;&header=true",
+        "csv:///tmp/a.csv?delimiter=;&header=true"
+    )]
+    #[case(
+        "postgres://u@h/db?a=1;password=Cnry-7f3a9;b=2",
+        "postgres://u@h/db?a=1;b=2"
+    )]
+    #[case("postgres://u@h/db?a=1&password=x;b=2", "postgres://u@h/db?a=1&b=2")]
     fn test_strip_url_secrets(#[case] url: &str, #[case] expected: &str) {
         assert_eq!(strip_url_secrets(url), expected);
     }

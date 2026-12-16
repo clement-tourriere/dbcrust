@@ -67,9 +67,14 @@ impl MssqlClient {
 
     /// Run `sql` and map the first result set to a table.
     async fn execute_checked(&self, sql: &str) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(self.execute_cut(sql).await?.0)
+    }
+
+    /// [`Self::execute_checked`], and whether `max_rows` cut the result.
+    async fn execute_cut(&self, sql: &str) -> Result<(StructuredQueryResult, bool), DatabaseError> {
         let statement = sql.trim();
         if statement.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            return Ok((StructuredQueryResult::default(), false));
         }
         // Connections built for the credential broker refuse writes here too,
         // whatever the caller already checked
@@ -78,7 +83,7 @@ impl MssqlClient {
                 .map_err(|violation| DatabaseError::QueryError(violation.to_string()))?;
         }
         if let Some(inner) = explain_target(statement)? {
-            return self.plan_table(inner).await;
+            return Ok((self.plan_table(inner).await?, false));
         }
 
         let batch = self.shared.run_batch(statement).await?;
@@ -97,20 +102,24 @@ impl MssqlClient {
                 batch.extra_sets
             );
         }
-        Ok(match (batch.first, batch.rows_affected) {
-            (Some(set), _) => StructuredQueryResult {
-                columns: set.columns,
-                rows: set.rows,
+        let cut = batch.truncated || batch.extra_sets > 0;
+        Ok((
+            match (batch.first, batch.rows_affected) {
+                (Some(set), _) => StructuredQueryResult {
+                    columns: set.columns,
+                    rows: set.rows,
+                },
+                (None, Some(count)) => StructuredQueryResult {
+                    columns: vec!["Rows affected".to_string()],
+                    rows: vec![vec![Some(count.to_string())]],
+                },
+                (None, None) => StructuredQueryResult {
+                    columns: vec!["Status".to_string()],
+                    rows: vec![vec![Some("Command(s) completed successfully.".to_string())]],
+                },
             },
-            (None, Some(count)) => StructuredQueryResult {
-                columns: vec!["Rows affected".to_string()],
-                rows: vec![vec![Some(count.to_string())]],
-            },
-            (None, None) => StructuredQueryResult {
-                columns: vec!["Status".to_string()],
-                rows: vec![vec![Some("Command(s) completed successfully.".to_string())]],
-            },
-        })
+            cut,
+        ))
     }
 
     /// Pick up the database name after a `USE`.
@@ -170,10 +179,8 @@ fn statement_changes_database(statement: &str) -> bool {
 #[async_trait]
 impl DatabaseClient for MssqlClient {
     async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
-        Ok(self
-            .execute_checked(sql)
-            .await?
-            .into_sql_display(self.null_display()))
+        let (result, cut) = self.execute_cut(sql).await?;
+        Ok(result.into_sql_display(self.null_display()).with_cut(cut))
     }
 
     async fn execute_query_structured(

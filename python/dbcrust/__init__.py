@@ -17,6 +17,7 @@ from dbcrust._internal import (  # ty: ignore[unresolved-import]
     PyRow,
     PyResultSet,
     py_connect,
+    redact_url,
     # Exception classes
     DbcrustError,
     DbcrustConnectionError,
@@ -78,6 +79,7 @@ __all__ = [
     "PyRow",
     "PyResultSet",
     "py_connect",
+    "redact_url",
 
     # Command line entry points
     "run_cli",

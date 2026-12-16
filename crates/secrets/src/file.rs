@@ -276,14 +276,20 @@ pub struct KeyutilsUnlockCache;
 #[cfg(target_os = "linux")]
 impl KeyutilsUnlockCache {
     const SERVICE: &'static str = "dbcrust.unlock";
+    /// The availability probe never shares a name with a cached key.
+    const PROBE_SERVICE: &'static str = "dbcrust.unlock.probe";
 
+    /// One key per store. No explicit target: with keyring's keyutils store
+    /// the *target is the key's description* (the session keyring is always
+    /// the one used), so a fixed target would give every store, and the
+    /// probe, one and the same key.
     fn entry(store_id: &str) -> Option<keyring::Entry> {
-        keyring::Entry::new_with_target("session", Self::SERVICE, store_id).ok()
+        keyring::Entry::new(Self::SERVICE, store_id).ok()
     }
 
     /// True when the kernel keyring accepts a write+read+delete round trip.
     pub fn is_available() -> bool {
-        let Some(entry) = Self::entry("probe") else {
+        let Some(entry) = keyring::Entry::new(Self::PROBE_SERVICE, "probe").ok() else {
             return false;
         };
         let works = entry.set_secret(b"probe").is_ok()
@@ -866,10 +872,31 @@ impl SecretBackend for PassphraseFileBackend {
     }
 
     fn unlock(&self) -> Result<(), SecretError> {
-        match self.load()? {
-            Some(file) => self.unlock_existing(&file.header).map(|_| ()),
-            None => Ok(()),
+        let Some(file) = self.load()? else {
+            return Ok(());
+        };
+        let key = self.unlock_existing(&file.header)?;
+        // The point of `unlock` is the next process: say so when the key
+        // could not be kept for it, instead of claiming success
+        let store_id = file.header.store_id();
+        let Some(cache) = &self.unlock_cache else {
+            return Err(SecretError::Unavailable(
+                "nothing could be cached (no unlock cache is available here: the kernel keyring \
+                 is missing, or secrets.file_unlock_cache is off), so every run asks for the passphrase"
+                    .to_string(),
+            ));
+        };
+        let kept = cache
+            .load(&store_id)
+            .is_some_and(|bytes| bytes.as_slice() == &key[..]);
+        if !kept {
+            return Err(SecretError::Unavailable(
+                "nothing could be cached (the kernel keyring refused the unlock key), \
+                 so every run asks for the passphrase"
+                    .to_string(),
+            ));
         }
+        Ok(())
     }
 
     fn lock(&self) -> Result<(), SecretError> {
@@ -1175,6 +1202,76 @@ mod tests {
                 .put("conn:a", "pw")
                 .unwrap_err();
         assert!(err.is_locked(), "{err:?}");
+    }
+
+    /// `unlock` without anywhere to keep the key says so, and keeps nothing.
+    #[test]
+    fn unlock_without_a_cache_says_nothing_could_be_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        passphrase_backend(dir.path(), "correct horse")
+            .put("conn:a", "pw")
+            .unwrap();
+        let backend = passphrase_backend(dir.path(), "correct horse");
+        let err = backend.unlock().unwrap_err();
+        assert!(err.to_string().contains("nothing could be cached"), "{err}");
+        // with a cache that keeps the key it succeeds
+        let cache: Arc<dyn UnlockCache> = Arc::new(ProcessUnlockCache::default());
+        let backend =
+            passphrase_backend(dir.path(), "correct horse").with_unlock_cache(Some(cache));
+        backend.unlock().unwrap();
+    }
+
+    /// A cache that accepts nothing is reported, not claimed as success.
+    #[test]
+    fn unlock_with_a_cache_that_keeps_nothing_is_an_error() {
+        struct Forgetful;
+        impl UnlockCache for Forgetful {
+            fn load(&self, _: &str) -> Option<Zeroizing<Vec<u8>>> {
+                None
+            }
+            fn store(&self, _: &str, _: &[u8]) {}
+            fn clear(&self, _: &str) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        passphrase_backend(dir.path(), "correct horse")
+            .put("conn:a", "pw")
+            .unwrap();
+        let backend = passphrase_backend(dir.path(), "correct horse")
+            .with_unlock_cache(Some(Arc::new(Forgetful)));
+        let err = backend.unlock().unwrap_err();
+        assert!(err.to_string().contains("nothing could be cached"), "{err}");
+    }
+
+    /// The availability probe shares nothing with a cached key (it used to
+    /// overwrite it and then delete it). Real kernel keyring: opt in with
+    /// `DBCRUST_TEST_KEYCHAIN=1`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_availability_probe_never_changes_a_cached_key() {
+        if std::env::var("DBCRUST_TEST_KEYCHAIN").as_deref() != Ok("1")
+            || !KeyutilsUnlockCache::is_available()
+        {
+            return;
+        }
+        let cache = KeyutilsUnlockCache;
+        let id_a = format!("test-a-{}", std::process::id());
+        let id_b = format!("test-b-{}", std::process::id());
+        cache.store(&id_a, &[7u8; 32]);
+        cache.store(&id_b, &[9u8; 32]);
+        assert!(KeyutilsUnlockCache::is_available());
+        assert_eq!(
+            cache.load(&id_a).as_deref().map(|v| v.as_slice()),
+            Some(&[7u8; 32][..])
+        );
+        // one key per store
+        assert_eq!(
+            cache.load(&id_b).as_deref().map(|v| v.as_slice()),
+            Some(&[9u8; 32][..])
+        );
+        cache.clear(&id_a);
+        assert!(cache.load(&id_a).is_none());
+        assert!(cache.load(&id_b).is_some());
+        cache.clear(&id_b);
     }
 
     #[test]

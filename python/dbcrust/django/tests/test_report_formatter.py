@@ -29,6 +29,13 @@ class TestCalculateGrade(unittest.TestCase):
         self.assertEqual(grade, "A")
         self.assertEqual(emoji, "✅")
 
+    def test_a_critical_issue_is_never_better_than_c(self):
+        grade, _ = calculate_grade(
+            total_queries=6, db_time_ms=20, critical_count=1,
+            high_count=0, duplicate_count=0,
+        )
+        self.assertNotIn(grade, ("A", "B"))
+
     def test_moderate_queries_give_b(self):
         grade, _ = calculate_grade(
             total_queries=12, db_time_ms=80, critical_count=0,

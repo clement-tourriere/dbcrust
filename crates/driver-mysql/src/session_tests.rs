@@ -10,6 +10,11 @@ use dbcrust_core::database::{DatabaseClient, DatabaseError};
 use sqlx::{ConnectOptions, Executor};
 use std::time::{Duration, Instant};
 
+/// The live tests share one server, a handful of table names and the
+/// process-wide query timeout some of them set: they take turns, so a
+/// parallel `cargo test` is as reliable as `--test-threads=1`.
+static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn live_url() -> Option<String> {
     std::env::var("MYSQL_URL")
         .ok()
@@ -104,6 +109,7 @@ fn is_lost_transaction(error: &DatabaseError) -> bool {
 /// statement after that runs normally.
 #[tokio::test]
 async fn live_a_delete_after_a_lost_begin_is_refused_not_autocommitted() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -136,6 +142,7 @@ async fn live_a_delete_after_a_lost_begin_is_refused_not_autocommitted() {
 /// is an error, never a success.
 #[tokio::test]
 async fn live_a_connection_killed_at_every_step_never_commits_a_stray_write() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -261,6 +268,7 @@ async fn live_a_connection_killed_at_every_step_never_commits_a_stray_write() {
 /// transaction.
 #[tokio::test]
 async fn live_a_killed_statement_leaves_a_working_session_with_and_without_tls() {
+    let _live = LIVE.lock().await;
     let Some(_) = live_url() else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -343,6 +351,7 @@ async fn live_a_killed_statement_leaves_a_working_session_with_and_without_tls()
 /// on the server before the next one may start, and `close` waits for the kill.
 #[tokio::test]
 async fn live_a_dropped_statement_is_killed_before_the_next_one_and_close_waits() {
+    let _live = LIVE.lock().await;
     let Some(mut client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -407,6 +416,7 @@ async fn live_a_dropped_statement_is_killed_before_the_next_one_and_close_waits(
 /// statement typed inside the lost transaction is still refused.
 #[tokio::test]
 async fn live_metadata_or_a_database_switch_does_not_swallow_the_lost_transaction() {
+    let _live = LIVE.lock().await;
     let Some(mut client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -449,6 +459,7 @@ async fn live_metadata_or_a_database_switch_does_not_swallow_the_lost_transactio
 /// leaves the session, and the transaction it holds, usable.
 #[tokio::test]
 async fn live_ctrl_c_cancels_the_statement_and_keeps_the_transaction() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -496,6 +507,7 @@ async fn live_ctrl_c_cancels_the_statement_and_keeps_the_transaction() {
 /// reconnect; when it cannot be applied the statement is not run.
 #[tokio::test]
 async fn live_a_typed_use_survives_a_reconnect() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -567,6 +579,7 @@ async fn live_a_typed_use_survives_a_reconnect() {
 /// Item 1f: the server-side time limit is set again after a reconnect.
 #[tokio::test]
 async fn live_the_server_time_limit_is_armed_again_after_a_reconnect() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -591,6 +604,7 @@ async fn live_the_server_time_limit_is_armed_again_after_a_reconnect() {
 /// ends it; a temporary table does not.
 #[tokio::test]
 async fn live_autocommit_off_counts_as_a_transaction() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -766,6 +780,7 @@ async fn proxy_to(target: String) -> Proxy {
 /// connection error, and the session works again once the server is back.
 #[tokio::test]
 async fn live_a_reconnect_is_bounded_and_the_session_recovers() {
+    let _live = LIVE.lock().await;
     let Some(url) = live_url() else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -831,6 +846,7 @@ async fn table_names(client: &MySqlClient) -> Vec<String> {
 /// after, writes, reads and metadata.
 #[tokio::test]
 async fn live_the_same_text_after_use_or_a_database_switch_means_the_new_database() {
+    let _live = LIVE.lock().await;
     let Some(mut client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -899,11 +915,12 @@ async fn live_the_same_text_after_use_or_a_database_switch_means_the_new_databas
 /// `SET autocommit` with a quoted value, `COMMIT AND CHAIN`).
 #[tokio::test]
 async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_is_lost() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
     };
-    fresh_table(&client, "v1b_s_k").await;
+    fresh_table(&client, "v1b_s_spell").await;
     for opener in [
         "# keep this\nBEGIN",
         "-- keep this\nBEGIN",
@@ -914,52 +931,56 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
         "SET autocommit := 0",
     ] {
         client
-            .execute_query("DELETE FROM v1b_s_k")
+            .execute_query("DELETE FROM v1b_s_spell")
             .await
             .unwrap();
         client.execute_query(opener).await.unwrap();
         client
-            .execute_query("INSERT INTO v1b_s_k VALUES (1, 0)")
+            .execute_query("INSERT INTO v1b_s_spell VALUES (1, 0)")
             .await
             .unwrap();
         kill_connection(&client).await;
         let error = client
-            .execute_query("INSERT INTO v1b_s_k VALUES (2, 0)")
+            .execute_query("INSERT INTO v1b_s_spell VALUES (2, 0)")
             .await
             .expect_err(opener);
         assert!(is_lost_transaction(&error), "[{opener}] {error}");
-        assert_eq!(ids(&client, "v1b_s_k").await, "", "[{opener}]");
+        assert_eq!(ids(&client, "v1b_s_spell").await, "", "[{opener}]");
     }
 
     // `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN` open the next transaction
     for ending in ["COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN"] {
         client
-            .execute_query("DELETE FROM v1b_s_k")
+            .execute_query("DELETE FROM v1b_s_spell")
             .await
             .unwrap();
         client.execute_query("BEGIN").await.unwrap();
         client
-            .execute_query("INSERT INTO v1b_s_k VALUES (1, 0)")
+            .execute_query("INSERT INTO v1b_s_spell VALUES (1, 0)")
             .await
             .unwrap();
         client.execute_query(ending).await.unwrap();
         client
-            .execute_query("INSERT INTO v1b_s_k VALUES (2, 0)")
+            .execute_query("INSERT INTO v1b_s_spell VALUES (2, 0)")
             .await
             .unwrap();
         kill_connection(&client).await;
         let error = client
-            .execute_query("INSERT INTO v1b_s_k VALUES (3, 0)")
+            .execute_query("INSERT INTO v1b_s_spell VALUES (3, 0)")
             .await
             .expect_err(ending);
         assert!(is_lost_transaction(&error), "[{ending}] {error}");
-        let expected = if ending.starts_with("COMMIT") { "1" } else { "" };
-        assert_eq!(ids(&client, "v1b_s_k").await, expected, "[{ending}]");
+        let expected = if ending.starts_with("COMMIT") {
+            "1"
+        } else {
+            ""
+        };
+        assert_eq!(ids(&client, "v1b_s_spell").await, expected, "[{ending}]");
     }
 
     // and the plain ones that end the transaction do not
     client
-        .execute_query("DELETE FROM v1b_s_k")
+        .execute_query("DELETE FROM v1b_s_spell")
         .await
         .unwrap();
     for ending in ["COMMIT", "COMMIT AND NO CHAIN", "ROLLBACK"] {
@@ -967,15 +988,18 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
         client.execute_query(ending).await.unwrap();
         kill_connection(&client).await;
         client
-            .execute_query("INSERT INTO v1b_s_k VALUES (9, 0)")
+            .execute_query("INSERT INTO v1b_s_spell VALUES (9, 0)")
             .await
             .unwrap_or_else(|e| panic!("[{ending}] {e}"));
         client
-            .execute_query("DELETE FROM v1b_s_k")
+            .execute_query("DELETE FROM v1b_s_spell")
             .await
             .unwrap();
     }
-    client.execute_query("DROP TABLE v1b_s_k").await.unwrap();
+    client
+        .execute_query("DROP TABLE v1b_s_spell")
+        .await
+        .unwrap();
 }
 
 /// Round 4, item 6: a connection replaced while no transaction was open says
@@ -983,6 +1007,7 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
 /// next statement instead.
 #[tokio::test]
 async fn live_a_replaced_connection_without_a_transaction_says_what_is_gone() {
+    let _live = LIVE.lock().await;
     let Some(client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -1005,11 +1030,38 @@ async fn live_a_replaced_connection_without_a_transaction_says_what_is_gone() {
     assert_eq!(client.session.notices().len(), 1);
 }
 
+/// The "has been replaced" notice is for a connection that was replaced: a
+/// replacement that fails (here: `USE` of a database that does not exist)
+/// announces nothing, and the notice comes with the connection that is
+/// finally opened.
+#[tokio::test]
+async fn live_a_replacement_that_fails_does_not_announce_one() {
+    let _live = LIVE.lock().await;
+    let Some(client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    assert_eq!(scalar(&client, "SELECT 1").await, "1");
+    kill_connection(&client).await;
+    let error = client
+        .execute_query("USE v1c_no_such_database")
+        .await
+        .unwrap_err();
+    assert!(
+        client.session.notices().is_empty(),
+        "announced a replacement that did not happen ({error}): {:?}",
+        client.session.notices()
+    );
+    assert_eq!(scalar(&client, "SELECT 2").await, "2");
+    assert_eq!(client.session.notices(), [session::REPLACED_CONNECTION]);
+}
+
 /// Round 4, item 7: the selected database was dropped and the connection
 /// lost: `USE x` and `\c x` open the connection on x straight away, and
 /// `CREATE DATABASE` can be run.
 #[tokio::test]
 async fn live_a_dropped_current_database_does_not_block_leaving_it() {
+    let _live = LIVE.lock().await;
     let Some(mut client) = live("").await else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -1079,6 +1131,7 @@ async fn live_a_dropped_current_database_does_not_block_leaving_it() {
 /// cancellation lands in the ping.
 #[tokio::test]
 async fn live_a_cancel_during_the_ping_does_not_leave_an_answer_for_the_next_statement() {
+    let _live = LIVE.lock().await;
     let Some(url) = live_url() else {
         eprintln!("skipping: MYSQL_URL is not set");
         return;
@@ -1103,11 +1156,15 @@ async fn live_a_cancel_during_the_ping_does_not_leave_an_answer_for_the_next_sta
         proxy
             .delay_ms
             .store(800, std::sync::atomic::Ordering::Relaxed);
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(300), client.execute_query("SELECT 41"))
-                .await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(300),
+            client.execute_query("SELECT 41"),
+        )
+        .await;
         assert!(cancelled.is_err(), "round {round}: cut off in the ping");
-        proxy.delay_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        proxy
+            .delay_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         // the held answer arrives now
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(
@@ -1117,4 +1174,39 @@ async fn live_a_cancel_during_the_ping_does_not_leave_an_answer_for_the_next_sta
         );
         assert_eq!(scalar(&client, "SELECT 43").await, "43");
     }
+}
+
+/// `\d` names the real database (not `default`), `\er` gives the plan whole
+/// (not the display placeholder) and an index listing is rows of indexes.
+#[tokio::test]
+async fn live_table_details_name_the_database_and_the_raw_plan_is_whole() {
+    let _live = LIVE.lock().await;
+    let Some(client) = live("").await else {
+        eprintln!("skipping: MYSQL_URL is not set");
+        return;
+    };
+    fresh_table(&client, "v1l_meta").await;
+    let database = scalar(&client, "SELECT DATABASE()").await;
+
+    let details = client
+        .get_metadata_provider()
+        .get_table_details("v1l_meta", None)
+        .await
+        .unwrap();
+    assert_eq!(details.schema, database);
+
+    let plan = client
+        .explain_query_raw("SELECT * FROM v1l_meta")
+        .await
+        .unwrap();
+    assert_eq!(plan[0], ["EXPLAIN"]);
+    assert!(
+        plan[1][0].starts_with('{') && plan[1][0].ends_with('}'),
+        "{}",
+        plan[1][0]
+    );
+    assert!(!plan[1][0].contains("(size:"), "{}", plan[1][0]);
+    assert!(serde_json::from_str::<serde_json::Value>(&plan[1][0]).is_ok());
+
+    client.execute_query("DROP TABLE v1l_meta").await.unwrap();
 }

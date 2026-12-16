@@ -145,6 +145,10 @@ pub struct CliCore {
     /// instead of printed, so tests can check the exact bytes a script emits.
     #[cfg(test)]
     captured: std::sync::Mutex<Option<CapturedOutput>>,
+    /// Set once a connection failure was written to standard error for a
+    /// person ([`CliCore::report_connection_failure`]): the one-shot exit path
+    /// must not print the same error again.
+    connection_failure_reported: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -278,6 +282,7 @@ impl Default for CliCore {
             ai_schema_cache: None,
             #[cfg(test)]
             captured: std::sync::Mutex::new(None),
+            connection_failure_reported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -428,6 +433,26 @@ impl CliCore {
         } else {
             self.emit_info(output);
         }
+    }
+
+    /// Say on standard error that a connection failed, in words for a person:
+    /// the failure and the (sanitised) URL. Under `-o json|jsonl` stderr holds
+    /// the one JSON error of the failure, which carries the same message, and
+    /// nothing else, so nothing is printed here.
+    fn report_connection_failure(&self, headline: &str, url: &str) {
+        if matches!(
+            self.run_overrides.format,
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl
+        ) {
+            return;
+        }
+        self.connection_failure_reported
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.emit_stderr(headline);
+        self.emit_stderr(&format!(
+            "Connection URL: {}",
+            crate::password_sanitizer::sanitize_connection_url(url)
+        ));
     }
 
     /// One line (or block) on standard error.
@@ -596,7 +621,13 @@ impl CliCore {
                         2 => ("usage_error", 2),
                         _ => ("error", 1),
                     };
-                    cli_core.emit_one_shot_error(kind, &e.to_string());
+                    // already said, with the URL, in words for a person
+                    if !cli_core
+                        .connection_failure_reported
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        cli_core.emit_one_shot_error(kind, &e.to_string());
+                    }
                     return Ok(code);
                 }
                 return Err(e);
@@ -1029,10 +1060,9 @@ impl CliCore {
                 // Check if this is an authentication error
                 if ambient_s3 || !Self::is_authentication_error(&error_msg) {
                     // Not an auth error, return the original error
-                    eprintln!("Failed to connect to database: {}", redact_error(&e));
-                    eprintln!(
-                        "Connection URL: {}",
-                        crate::password_sanitizer::sanitize_connection_url(original_url)
+                    self.report_connection_failure(
+                        &format!("Failed to connect to database: {}", redact_error(&e)),
+                        original_url,
                     );
                     return Err(CliError::ConnectionError(e.to_string()));
                 }
@@ -1207,13 +1237,12 @@ impl CliCore {
                 Ok((database, None))
             }
             Err(e) => {
-                eprintln!(
-                    "❌ Connection failed with provided password: {}",
-                    redact_error(&e)
-                );
-                eprintln!(
-                    "Connection URL: {}",
-                    crate::password_sanitizer::sanitize_connection_url(original_url)
+                self.report_connection_failure(
+                    &format!(
+                        "❌ Connection failed with provided password: {}",
+                        redact_error(&e)
+                    ),
+                    original_url,
                 );
                 Err(CliError::ConnectionError(format!(
                     "Authentication failed: {e}"
@@ -1311,6 +1340,52 @@ impl CliCore {
 
         Self::build_file_url_from_path(connection_url)
             .unwrap_or_else(|| format!("postgres://{connection_url}"))
+    }
+
+    /// A bare target that names a path (a separator, `./`, `~/`, a file
+    /// extension we open) is never a PostgreSQL host: when it was not
+    /// recognised as a file, or the file is not there, say so. `host/db`,
+    /// `host:5432/db` and `user@host/db` keep their PostgreSQL meaning.
+    fn mistyped_file_target(connection_url: &str, normalized: &str) -> Option<String> {
+        if connection_url.contains("://") {
+            return None;
+        }
+        let (path, _) = Self::split_path_and_query(connection_url.trim());
+        if Self::detect_file_database_type(path).is_some() {
+            // An opened file type: the driver says "File not found"
+            return None;
+        }
+        if !normalized.starts_with("postgres://") || !Self::looks_like_path(path) {
+            return None;
+        }
+        let expanded = expand_tilde(path);
+        if Path::new(&expanded).exists() {
+            Some(format!(
+                "'{path}' is not a file type dbcrust opens ({}); for a PostgreSQL server use a postgres:// URL",
+                Self::supported_file_extensions()
+            ))
+        } else {
+            Some(format!("file '{path}' does not exist"))
+        }
+    }
+
+    /// `./x`, `../x`, `/x`, `~/x`, `a\b` and `dir/file` are paths; a first
+    /// segment that is a host (`localhost`, `db.example.com`, `host:5432`,
+    /// `user@host`) is a PostgreSQL `host/database` shorthand.
+    fn looks_like_path(target: &str) -> bool {
+        if target.starts_with(['/', '~']) || target.starts_with("./") || target.starts_with("../") {
+            return true;
+        }
+        if target.starts_with(".\\") || target.starts_with("..\\") {
+            return true;
+        }
+        match target.find(['/', '\\']) {
+            Some(at) => {
+                let first = &target[..at];
+                !(first == "localhost" || first.contains(['.', ':', '@']))
+            }
+            None => false,
+        }
     }
 
     fn split_path_and_query(input: &str) -> (&str, Option<&str>) {
@@ -1648,6 +1723,9 @@ impl CliCore {
         // Normalize bare targets: known local file extensions open as file-backed
         // connections, everything else keeps the historical PostgreSQL default.
         let full_url_str = Self::normalize_connection_target(connection_url);
+        if let Some(message) = Self::mistyped_file_target(connection_url, &full_url_str) {
+            return Err(CliError::ConnectionError(message));
+        }
 
         // Handle different URL schemes
         let (full_url_str, saved_ssh_tunnel) =
@@ -1722,10 +1800,9 @@ impl CliCore {
                 )
                 .await
                 .map_err(|e| {
-                    eprintln!("Failed to connect to database: {}", redact_error(&e));
-                    eprintln!(
-                        "Connection URL: {}",
-                        crate::password_sanitizer::sanitize_connection_url(&full_url_str)
+                    self.report_connection_failure(
+                        &format!("Failed to connect to database: {}", redact_error(&e)),
+                        &full_url_str,
                     );
                     CliError::ConnectionError(e.to_string())
                 })?
@@ -1777,6 +1854,7 @@ impl CliCore {
     /// freshly connected database.
     fn apply_run_overrides(&self, database: &mut Database) {
         database.set_output_format(self.run_overrides.format);
+        database.set_explicit_row_limit(self.run_overrides.max_rows.is_some());
         if self.run_overrides.force_expanded {
             database.set_expanded_display(true);
         }
@@ -1926,7 +2004,10 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements(sql)
+            crate::sql_buffer::split_statements_for(
+                sql,
+                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
+            )
         } else {
             vec![sql.to_string()]
         };
@@ -1945,15 +2026,20 @@ impl CliCore {
                         // One-shot output is printed plain: the pager must
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
-                        let output = crate::format::render_query_results_with_limit(
+                        let format = database.output_format();
+                        let rendered = crate::format::render_query_results_checked(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
-                            database.output_format(),
+                            format,
                             database.is_expanded_display(),
                             &results_with_info.nulls,
                             results_with_info.more_rows,
                         );
-                        self.emit_stdout(&output);
+                        self.emit_stdout(&rendered.text);
+                        // csv has no `truncated`: say it on standard error
+                        if rendered.cut && format == crate::cli::OutputFormat::Csv {
+                            self.emit_stderr(crate::format::CSV_CUT_WARNING);
+                        }
                     } else if let Some(output) = crate::format::render_empty_result(
                         database.output_format(),
                         &results_with_info.empty_columns,
@@ -2922,7 +3008,10 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements(sql)
+            crate::sql_buffer::split_statements_for(
+                sql,
+                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
+            )
         } else {
             vec![sql.to_string()]
         };
@@ -3590,6 +3679,47 @@ mod tests {
         );
     }
 
+    /// Round 4, item 12: under `-o json|jsonl` a connection failure prints no
+    /// plain-text lines of its own (stderr carries the one JSON error); table
+    /// mode keeps them.
+    #[rstest::rstest]
+    #[case(crate::cli::OutputFormat::Json, false)]
+    #[case(crate::cli::OutputFormat::Jsonl, false)]
+    #[case(crate::cli::OutputFormat::Table, true)]
+    #[tokio::test]
+    async fn a_connection_failure_prints_plain_lines_only_in_text_mode(
+        #[case] format: crate::cli::OutputFormat,
+        #[case] plain_lines: bool,
+    ) {
+        if !crate::drivers::is_compiled(&crate::database::DatabaseType::Redis) {
+            return;
+        }
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let result = core
+            .connect_with_password_management("redis://app@127.0.0.1:1/0", None)
+            .await;
+        assert!(result.is_err());
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        let stderr = captured.stderr.join("\n");
+        assert_eq!(
+            stderr.contains("Failed to connect to database")
+                && stderr.contains("Connection URL: redis://"),
+            plain_lines,
+            "{stderr}"
+        );
+        if !plain_lines {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
+        // what the one-shot exit path checks before printing the error again
+        assert_eq!(
+            core.connection_failure_reported
+                .load(std::sync::atomic::Ordering::Relaxed),
+            plain_lines
+        );
+    }
+
     fn one_shot_args(url: &str, commands: Vec<String>) -> Args {
         Args {
             connection_url: Some(url.to_string()),
@@ -3648,6 +3778,89 @@ mod tests {
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 4);
         let args = one_shot_args(&url, vec!["SELECT count(*) FROM t".into()]);
         assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        // A command that --read-only refuses exits 4 as well, not 1
+        for command in ["\\cmi t a", "\\ddmi t a_1"] {
+            let args = one_shot_args(&url, vec![command.into()]);
+            assert_eq!(
+                core.handle_command_mode(&args).await.unwrap(),
+                4,
+                "{command}"
+            );
+        }
+    }
+
+    /// EXPLAIN mode explains a `SELECT`; a write is refused instead of running
+    /// as if it had only been explained, and nothing changes.
+    #[tokio::test]
+    async fn test_explain_mode_never_runs_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("explain.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+
+        let mut core = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec!["CREATE TABLE t(a int); INSERT INTO t VALUES (1)".into()],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+
+        core.database.as_mut().unwrap().toggle_explain_mode();
+        for write in ["INSERT INTO t VALUES (2)", "DELETE FROM t", "DROP TABLE t"] {
+            let args = one_shot_args(&url, vec![write.into()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 1, "{write}");
+        }
+        let err = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query_with_info("DELETE FROM t")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("EXPLAIN mode is on") && err.contains("\\e"),
+            "{err}"
+        );
+        // a SELECT is explained, a read-only PRAGMA still runs
+        let db = core.database.as_mut().unwrap();
+        assert!(db.execute_query_with_info("SELECT * FROM t").await.is_ok());
+        assert!(
+            db.execute_query_with_info("PRAGMA table_info(t)")
+                .await
+                .is_ok()
+        );
+        db.toggle_explain_mode();
+        let rows = db
+            .execute_query_with_info("SELECT count(*) FROM t")
+            .await
+            .unwrap();
+        assert_eq!(rows.data[1][0], "1");
+    }
+
+    /// `\e` is refused where the engine has no plans (MongoDB), and a saved
+    /// `explain_mode_default` does not break that engine's queries. Needs a
+    /// MongoDB server: `MONGODB_URL` (skipped without it).
+    #[tokio::test]
+    async fn test_explain_mode_is_refused_where_there_are_no_plans() {
+        let Ok(url) = std::env::var("MONGODB_URL") else {
+            return;
+        };
+        let mut core = CliCore::new();
+        let args = one_shot_args(&url, vec!["\\e".into()]);
+        core.handle_database_connection(&args).await.unwrap();
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 1);
+        let out = core.captured.lock().unwrap().take().unwrap();
+        let text = out.stderr.join("\n");
+        assert!(text.contains("has no query plans"), "{text}");
+        let db = core.database.as_mut().unwrap();
+        assert!(!db.is_explain_mode());
+        // even with the mode forced on, a query is run, not explained
+        db.toggle_explain_mode();
+        assert!(db.execute_query_with_info("db.stats()").await.is_ok());
     }
 
     /// Run `commands` against a fresh SQLite file holding `t` (NULL, an empty
@@ -3897,10 +4110,267 @@ mod tests {
         let v = run("SELECT i FROM n ORDER BY i LIMIT 4", 3).await;
         assert_eq!(v["row_count"], 4);
         assert_eq!(v["truncated"], false);
+        // an explicit --max-rows bounds statements the text is not rewritten for
+        // (a grouped count(), WITH …, a statement with no LIMIT clause at all)
+        let v = run("SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i", 2).await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
+        let v = run("WITH w AS (SELECT i FROM n) SELECT i FROM w ORDER BY i", 2).await;
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], true);
+        let v = run("SELECT i, count(*) AS c FROM n GROUP BY i ORDER BY i", 5).await;
+        assert_eq!(v["row_count"], 5);
+        assert_eq!(v["truncated"], false);
         // the limit disabled
         let v = run("SELECT i FROM n ORDER BY i", 0).await;
         assert_eq!(v["row_count"], 5);
         assert_eq!(v["truncated"], false);
+    }
+
+    /// One-shot run of `query` over a table `n(i)` of `rows` rows with
+    /// `--max-rows limit`, in `format`.
+    async fn run_over_rows(
+        format: crate::cli::OutputFormat,
+        rows: usize,
+        limit: usize,
+        query: &str,
+    ) -> (i32, CapturedOutput) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rows.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        core.run_overrides.max_rows = Some(limit);
+        let setup = one_shot_args(
+            &url,
+            vec![format!(
+                "CREATE TABLE n AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {rows}) SELECT i FROM c;"
+            )],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, vec![query.to_string()]);
+        let code = core.handle_command_mode(&args).await.unwrap();
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        (code, captured)
+    }
+
+    /// `--max-rows 0` asks for every row: json, jsonl and csv hold all of
+    /// them (the 10,000-row cap is the table's), `row_count` is the rows
+    /// printed and nothing is `truncated`.
+    #[tokio::test]
+    async fn test_max_rows_zero_prints_every_row_in_machine_formats() {
+        use crate::cli::OutputFormat;
+        let rows = 12_000;
+
+        let (code, out) = run_over_rows(OutputFormat::Json, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(code, 0, "{out:?}");
+        let v: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), rows);
+        assert_eq!(v["row_count"], rows);
+        assert_eq!(v["truncated"], false);
+
+        let (_, out) = run_over_rows(OutputFormat::Jsonl, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(out.stdout[0].lines().count(), rows);
+        assert!(!out.stdout[0].contains("_truncated"));
+
+        let (_, out) = run_over_rows(OutputFormat::Csv, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(out.stdout[0].lines().count(), rows + 1);
+        assert!(out.stderr.is_empty(), "nothing was cut: {out:?}");
+    }
+
+    /// A result the limit cut: json says `truncated` with `row_count` = the
+    /// rows printed, csv says so on standard error.
+    #[tokio::test]
+    async fn test_a_cut_result_is_reported_in_every_machine_format() {
+        use crate::cli::OutputFormat;
+        let (_, out) = run_over_rows(OutputFormat::Json, 50, 10, "SELECT i FROM n").await;
+        let v: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(v["row_count"], 10);
+        assert_eq!(v["truncated"], true);
+
+        let (_, out) = run_over_rows(OutputFormat::Jsonl, 50, 10, "SELECT i FROM n").await;
+        let last: serde_json::Value =
+            serde_json::from_str(out.stdout[0].lines().last().unwrap()).unwrap();
+        assert_eq!(last["_truncated"], true);
+        assert_eq!(last["_row_count"], 10);
+
+        let (code, out) = run_over_rows(OutputFormat::Csv, 50, 10, "SELECT i FROM n").await;
+        assert_eq!(code, 0);
+        assert_eq!(out.stdout[0].lines().count(), 11);
+        assert_eq!(out.stderr, [crate::format::CSV_CUT_WARNING], "{out:?}");
+
+        // the user's own LIMIT is not a cut
+        let (_, out) = run_over_rows(OutputFormat::Csv, 50, 10, "SELECT i FROM n LIMIT 5").await;
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+
+    /// DDL on a file engine (DataFusion) has no result set: nothing is
+    /// printed in any format, no `{"columns":[]}` envelope under json.
+    #[cfg(feature = "files")]
+    #[tokio::test]
+    async fn test_ddl_on_a_file_prints_nothing() {
+        use crate::cli::OutputFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("t.csv");
+        std::fs::write(&csv, "id,note\n1,a\n2,b\n").unwrap();
+        let url = csv.display().to_string();
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Jsonl,
+            OutputFormat::Csv,
+            OutputFormat::Table,
+        ] {
+            let mut core = CliCore::new();
+            core.run_overrides.format = format;
+            let args = one_shot_args(&url, vec!["CREATE TABLE made AS SELECT 1 AS a".into()]);
+            core.handle_database_connection(&args).await.unwrap();
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            assert!(out.stdout.is_empty(), "{format:?}: {out:?}");
+            assert!(out.stderr.is_empty(), "{format:?}: {out:?}");
+        }
+    }
+
+    /// A statement that is only a MySQL executable comment is content on
+    /// MySQL (the server runs `START TRANSACTION`), so the INSERT after it is
+    /// inside the transaction and the ROLLBACK undoes it, for `-c` and `-f`.
+    /// Gated on `MYSQL_URL` (a live server), like the driver's own live tests.
+    #[tokio::test]
+    async fn test_mysql_executable_comment_statement_starts_a_transaction() {
+        use crate::cli::OutputFormat;
+        let Ok(url) = std::env::var("MYSQL_URL") else {
+            return;
+        };
+        let url = url.trim_end_matches('/').to_string();
+        // an own database: the URL may name none
+        let admin = |sql: &str| {
+            let mut args = one_shot_args(&url, vec![sql.to_string()]);
+            args.no_input = true;
+            args
+        };
+        let mut core = CliCore::new();
+        core.run_overrides.format = OutputFormat::Json;
+        core.handle_database_connection(&admin("SELECT 1"))
+            .await
+            .unwrap();
+        for sql in [
+            "DROP DATABASE IF EXISTS v1c_exec",
+            "CREATE DATABASE v1c_exec",
+            "CREATE TABLE v1c_exec.k (i INT) ENGINE=InnoDB",
+        ] {
+            assert_eq!(
+                core.handle_command_mode(&admin(sql)).await.unwrap(),
+                0,
+                "{sql}"
+            );
+        }
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("tx.sql");
+        std::fs::write(
+            &script,
+            "/*!50000 START TRANSACTION */;\nINSERT INTO v1c_exec.k VALUES (2);\nROLLBACK;\n",
+        )
+        .unwrap();
+        let mut by_c = one_shot_args(
+            &url,
+            vec![
+                "/*!50000 START TRANSACTION */".into(),
+                "INSERT INTO v1c_exec.k VALUES (1)".into(),
+                "ROLLBACK".into(),
+            ],
+        );
+        by_c.no_input = true;
+        let mut by_f = one_shot_args(&url, Vec::new());
+        by_f.file = vec![script.display().to_string()];
+        for (what, args) in [("-c", by_c), ("-f", by_f)] {
+            let mut run = CliCore::new();
+            run.run_overrides.format = OutputFormat::Json;
+            run.handle_database_connection(&args).await.unwrap();
+            assert_eq!(run.handle_command_mode(&args).await.unwrap(), 0, "{what}");
+        }
+
+        let mut check = CliCore::new();
+        check.run_overrides.format = OutputFormat::Json;
+        let count = admin("SELECT count(*) AS n FROM v1c_exec.k");
+        check.handle_database_connection(&count).await.unwrap();
+        *check.captured.lock().unwrap() = Some(CapturedOutput::default());
+        assert_eq!(check.handle_command_mode(&count).await.unwrap(), 0);
+        let out = check.captured.lock().unwrap().take().unwrap();
+        let _ = core
+            .handle_command_mode(&admin("DROP DATABASE IF EXISTS v1c_exec"))
+            .await;
+        assert!(
+            out.stdout.iter().any(|line| line.contains(r#"[["0"]]"#)),
+            "rows survived the ROLLBACK: {out:?}"
+        );
+    }
+
+    /// Where the engine does not run executable comments, a statement of only
+    /// that is still skipped as a comment, and the script runs.
+    #[tokio::test]
+    async fn test_sqlite_executable_comment_statement_is_still_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("exec.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        let args = one_shot_args(
+            &url,
+            vec![
+                "CREATE TABLE a (i INTEGER)".into(),
+                "/*!50000 START TRANSACTION */".into(),
+                "INSERT INTO a VALUES (1)".into(),
+            ],
+        );
+        core.handle_database_connection(&args).await.unwrap();
+        assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+    }
+
+    /// A write that merely starts with `WITH` has no result set: nothing is
+    /// printed, no empty envelope under json. A `WITH … INSERT … RETURNING`
+    /// has rows and they are printed; a `WITH … SELECT` that finds no row
+    /// keeps its columns.
+    #[tokio::test]
+    async fn test_a_with_write_prints_nothing_but_with_returning_prints_its_rows() {
+        use crate::cli::OutputFormat;
+        for (statement, expected) in [
+            (
+                "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c",
+                None,
+            ),
+            (
+                "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c RETURNING x",
+                Some(r#"{"columns":["x"],"rows":[["1"]],"row_count":1,"truncated":false}"#),
+            ),
+            (
+                "WITH c(x) AS (SELECT 1) SELECT x FROM c WHERE x > 5",
+                Some(r#"{"columns":["x"],"rows":[],"row_count":0,"truncated":false}"#),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("w.db");
+            std::fs::File::create(&db_path).unwrap();
+            let url = format!("sqlite://{}", db_path.display());
+            let mut core = CliCore::new();
+            core.run_overrides.format = OutputFormat::Json;
+            let setup = one_shot_args(&url, vec!["CREATE TABLE t(x int)".into()]);
+            core.handle_database_connection(&setup).await.unwrap();
+            assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec![statement.to_string()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            match expected {
+                None => assert!(out.stdout.is_empty(), "{statement}: {out:?}"),
+                Some(json) => assert_eq!(out.stdout, [json], "{statement}"),
+            }
+        }
     }
 
     /// A failing backslash command under `-o json|jsonl` is the documented
@@ -4283,7 +4753,7 @@ mod tests {
         assert!(tunnel.enabled);
         assert_eq!(tunnel.ssh_username.as_deref(), Some("root"));
         assert_eq!(tunnel.ssh_host, "62.210.39.121");
-        assert_eq!(tunnel.ssh_port, 22);
+        assert_eq!(tunnel.ssh_port, None);
 
         let tunnel = core
             .parse_explicit_ssh_tunnel(Some("admin@bastion.example.com:2222"))
@@ -4291,7 +4761,7 @@ mod tests {
             .unwrap();
         assert_eq!(tunnel.ssh_username.as_deref(), Some("admin"));
         assert_eq!(tunnel.ssh_host, "bastion.example.com");
-        assert_eq!(tunnel.ssh_port, 2222);
+        assert_eq!(tunnel.ssh_port, Some(2222));
 
         assert!(core.parse_explicit_ssh_tunnel(None).unwrap().is_none());
         assert!(core.parse_explicit_ssh_tunnel(Some("")).is_err());
@@ -4362,6 +4832,134 @@ mod tests {
             CliCore::supported_file_extensions().contains("*.duckdb"),
             duckdb
         );
+    }
+
+    /// Elasticsearch `?timeout=1` is honoured: a server that accepts the
+    /// connection and never answers fails the connection after about a
+    /// second instead of hanging.
+    #[cfg(feature = "elasticsearch")]
+    #[tokio::test]
+    async fn test_elasticsearch_timeout_option_bounds_a_silent_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _holder = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).flatten().collect();
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            drop(held);
+        });
+        let url = format!("elasticsearch://127.0.0.1:{port}?timeout=1");
+        let mut core = CliCore::new();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            core.handle_database_connection(&one_shot_args(&url, vec!["select 1".into()])),
+        )
+        .await;
+        assert!(result.is_ok(), "the request was not bounded by timeout=1");
+        assert!(result.unwrap().is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// `\\ef` into a pipe and `\\ex` into a file: the plan only, no colour
+    /// codes, emoji or grade.
+    #[tokio::test]
+    async fn test_explain_output_to_a_pipe_or_a_file_is_plain() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let export = format!("\\ex SELECT * FROM t {}", file.path().display());
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Table,
+            &["\\ef SELECT * FROM t", &export],
+        )
+        .await;
+        assert_eq!(code, 0);
+        let exported = std::fs::read_to_string(file.path()).unwrap();
+        for text in [out.stdout.join("\n"), exported] {
+            assert!(text.contains("Query Plan"), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+            assert!(
+                !text.contains("Performance Grade") && !text.contains("Status:"),
+                "{text}"
+            );
+            assert!(
+                text.chars()
+                    .all(|c| !matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF)),
+                "{text}"
+            );
+        }
+    }
+
+    /// Deleting a session that does not exist is an error, not a success.
+    #[tokio::test]
+    async fn test_deleting_an_unknown_session_fails() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Table,
+            &["\\sd no-such-session-v1last"],
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(
+            out.stderr.join("\n").contains("not found"),
+            "{:?}",
+            out.stderr
+        );
+        assert!(!out.stdout.join("\n").contains("deleted successfully"));
+    }
+
+    /// A saved query with `$@` cannot be tested before it is called: it is
+    /// saved, and the answer says it was not tested.
+    #[tokio::test]
+    async fn test_a_query_with_parameters_is_saved_untested() {
+        let (code, out) = one_shot_output(
+            crate::cli::OutputFormat::Table,
+            &["\\ns -g v1last_in_list SELECT * FROM t WHERE a IN ($@)"],
+        )
+        .await;
+        assert_eq!(code, 0, "{:?}", out.stderr);
+        let text = out.stdout.join("\n");
+        assert!(text.contains("saved successfully"), "{text}");
+        assert!(text.contains("Not tested before saving"), "{text}");
+        let (code, _) =
+            one_shot_output(crate::cli::OutputFormat::Table, &["\\nd v1last_in_list"]).await;
+        assert_eq!(code, 0);
+    }
+
+    /// A bare target that is a path is never taken for a PostgreSQL host.
+    #[test]
+    fn test_a_mistyped_file_name_is_not_a_postgres_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("notes.txt");
+        std::fs::write(&real, "x").unwrap();
+        let check = |target: &str| {
+            CliCore::mistyped_file_target(target, &CliCore::normalize_connection_target(target))
+        };
+        for missing in [
+            "./nothere.txt",
+            "../up/x",
+            "/no/such/file",
+            "~/nothere",
+            "sub/dir",
+            ".\\x",
+        ] {
+            let message = check(missing).unwrap_or_default();
+            assert!(message.contains("does not exist"), "{missing}: {message}");
+        }
+        let message = check(&real.to_string_lossy()).unwrap();
+        assert!(
+            message.contains("not a file type dbcrust opens"),
+            "{message}"
+        );
+        // hosts and URLs keep their meaning
+        for target in [
+            "localhost/mydb",
+            "localhost:5432/mydb",
+            "user@db.example.com/shop",
+            "db.example.com/shop",
+            "myhost",
+            "postgres://h/db",
+            "ordrs.csv",
+        ] {
+            assert_eq!(check(target), None, "{target}");
+        }
     }
 
     #[test]

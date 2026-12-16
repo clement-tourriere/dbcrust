@@ -62,8 +62,9 @@ pub(crate) const LOST_TRANSACTION: &str = "the open transaction was rolled back 
 /// statement whose future was dropped (the app's own backstop) keeps running
 /// on the connection's worker thread, so the guard sets `abort` and the
 /// handler stops that statement at its next tick, with or without a time
-/// limit. The pool clears `abort` when the connection is released, which is
-/// after the abandoned statement ended and before anyone else can take it.
+/// limit. The pool's release hook clears `abort` once the abandoned statement
+/// ended (it queues behind it on the worker) and before anyone else can take
+/// the connection.
 #[derive(Clone)]
 struct StatementClock {
     epoch: std::time::Instant,
@@ -71,7 +72,8 @@ struct StatementClock {
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The interrupt flag of the thread that armed the statement (the
     /// handler runs on the connection's worker thread, which has its own)
-    interrupt: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+    interrupt:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
     /// Why the handler stopped the statement, until someone reads it
     stopped: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// A statement was interrupted: when the connection is released, look at
@@ -591,6 +593,18 @@ impl MetadataProvider for SqliteMetadataProvider {
     }
 }
 
+/// Wait for the connection's handle (queued behind a statement abandoned by a
+/// cancelled caller), then clear the abort flag that was stopping it: also
+/// when the handle cannot be had.
+async fn clear_abort_after_lock<H, E>(
+    lock: impl std::future::Future<Output = Result<H, E>>,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<H, E> {
+    let handle = lock.await;
+    abort.store(false, std::sync::atomic::Ordering::Relaxed);
+    handle
+}
+
 /// SQLite database client implementation
 pub struct SqliteClient {
     pool: SqlitePool,
@@ -609,6 +623,12 @@ pub struct SqliteClient {
 
 impl SqliteClient {
     pub async fn new(connection_info: ConnectionInfo) -> Result<Self, DatabaseError> {
+        let read_only = connection_read_only(&connection_info.options);
+        Self::open(connection_info, read_only).await
+    }
+
+    /// [`Self::new`] with the read-only decision made by the caller.
+    async fn open(connection_info: ConnectionInfo, read_only: bool) -> Result<Self, DatabaseError> {
         debug!("[SqliteClient::new] Creating SQLite client");
 
         // Get the database file path
@@ -630,17 +650,11 @@ impl SqliteClient {
         } else {
             // Resolve the path properly
 
-            if file_path.starts_with('/') && std::path::Path::new(file_path).exists() {
-                // Absolute Unix path that exists
+            if file_path.starts_with('/') {
+                // An absolute path is absolute: a missing file is an error
+                // that names it, never a file of the same name below the
+                // current directory
                 format!("sqlite://{file_path}")
-            } else if file_path.starts_with('/') {
-                // Path from URL like /test_data/test_sample.db - treat as relative
-                let relative_path = file_path.trim_start_matches('/');
-                let current_dir = std::env::current_dir().map_err(|e| {
-                    DatabaseError::ConnectionError(format!("Could not get current directory: {e}"))
-                })?;
-                let full_path = current_dir.join(relative_path);
-                format!("sqlite://{}", full_path.to_string_lossy())
             } else {
                 // Relative path or Windows path
                 let current_dir = std::env::current_dir().map_err(|e| {
@@ -650,6 +664,19 @@ impl SqliteClient {
                 format!("sqlite://{}", full_path.to_string_lossy())
             }
         };
+
+        // A file that is not there is said so (sqlx only reports "unable to
+        // open database file")
+        if !in_memory && !file_path.starts_with("sqlite://") {
+            let path = database_url
+                .strip_prefix("sqlite://")
+                .unwrap_or(&database_url);
+            if !std::path::Path::new(path).exists() {
+                return Err(DatabaseError::ConnectionError(format!(
+                    "File not found: {path}"
+                )));
+            }
+        }
 
         debug!(
             "[SqliteClient::new] Connecting to: {}",
@@ -669,13 +696,18 @@ impl SqliteClient {
 
         // --read-only hardening at connect-options level: the pragma applies
         // to EVERY pooled connection (a post-connect PRAGMA would reach one)
-        let read_only = connection_read_only(&connection_info.options);
         if read_only {
             connect_options = connect_options.pragma("query_only", "ON");
         }
-        // Credential-broker connections additionally open the file read-only
-        // (the OS refuses writes even if query_only were somehow cleared)
-        if read_only && is_hardened_connection(&connection_info.options) {
+        // The file itself is opened read-only too (SQLITE_OPEN_READONLY): the
+        // engine refuses writes even if `query_only` were somehow cleared
+        // (`PRAGMA query_only(0)` does that). Credential-broker connections
+        // always; others when the file exists (a missing file is not created
+        // read-only, and an in-memory database has no file)
+        if read_only
+            && (is_hardened_connection(&connection_info.options)
+                || (!in_memory && connect_options.get_filename().exists()))
+        {
             connect_options = connect_options.read_only(true);
         }
 
@@ -726,22 +758,36 @@ impl SqliteClient {
                 let in_transaction = in_transaction.clone();
                 let lost_transaction = lost_transaction.clone();
                 Box::pin(async move {
-                    clock
-                        .abort
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    if clock
+                    // The pool calls this as soon as the caller lets go of
+                    // the connection, which for a cancelled future is while
+                    // the abandoned statement may still be running on the
+                    // worker. Taking the handle queues behind that statement,
+                    // so `abort` stays set (and keeps stopping it) until it
+                    // is really over; clearing it first let a statement that
+                    // had no deadline run on for ever.
+                    let abandoned = clock.abort.load(std::sync::atomic::Ordering::Relaxed);
+                    let interrupted = clock
                         .check_transaction
-                        .swap(false, std::sync::atomic::Ordering::Relaxed)
-                        && in_transaction.load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        let mut handle = conn.lock_handle().await?;
-                        // SAFETY: the handle is the live connection, locked
-                        let autocommit = unsafe {
-                            libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr())
-                        };
-                        if autocommit != 0 {
-                            in_transaction.store(false, std::sync::atomic::Ordering::Relaxed);
-                            lost_transaction.store(true, std::sync::atomic::Ordering::Relaxed);
+                        .swap(false, std::sync::atomic::Ordering::Relaxed);
+                    if abandoned || interrupted {
+                        // cleared whether or not the handle comes: a
+                        // connection whose worker is gone has no statement
+                        // left to stop, and a flag left set would abort the
+                        // next statement on a fresh connection
+                        let mut handle =
+                            clear_abort_after_lock(conn.lock_handle(), &clock.abort).await?;
+                        if interrupted && in_transaction.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            // SAFETY: the handle is the live connection, locked
+                            let autocommit = unsafe {
+                                libsqlite3_sys::sqlite3_get_autocommit(
+                                    handle.as_raw_handle().as_ptr(),
+                                )
+                            };
+                            if autocommit != 0 {
+                                in_transaction.store(false, std::sync::atomic::Ordering::Relaxed);
+                                lost_transaction.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                     Ok(true)
@@ -789,12 +835,9 @@ impl SqliteClient {
     async fn apply_sqlite_optimizations(pool: &SqlitePool) -> Result<(), DatabaseError> {
         debug!("[SqliteClient] Applying SQLite optimizations");
 
-        // Enable WAL mode for better concurrency
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(pool)
-            .await
-            .map_err(db_err)?;
-
+        // The journal mode is the file's own: opening a database must not
+        // convert it (WAL adds -wal/-shm files and cannot be undone on a
+        // read-only medium), so it is never set here.
         // Set synchronous mode for better performance while maintaining safety
         sqlx::query("PRAGMA synchronous = NORMAL")
             .execute(pool)
@@ -1519,6 +1562,40 @@ fn format_sqlite_value(row: &SqliteRow, column_index: usize) -> Result<String, D
 mod tests {
     use super::*;
 
+    /// The release hook clears the abort flag whether or not the connection's
+    /// handle can still be locked (a dead worker returns an error): a flag
+    /// left set would abort the first statement of the next connection.
+    #[tokio::test]
+    async fn the_abort_flag_is_cleared_when_the_handle_cannot_be_locked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(true);
+        let failed = clear_abort_after_lock(async { Err::<(), _>("worker gone") }, &flag).await;
+        assert_eq!(failed, Err("worker gone"));
+        assert!(
+            !flag.load(Ordering::Relaxed),
+            "left set after a failed lock"
+        );
+
+        flag.store(true, Ordering::Relaxed);
+        let locked = clear_abort_after_lock(async { Ok::<_, &str>(7) }, &flag).await;
+        assert_eq!(locked, Ok(7));
+        assert!(!flag.load(Ordering::Relaxed));
+
+        // the flag stays set while the lock is still waiting behind the
+        // abandoned statement
+        flag.store(true, Ordering::Relaxed);
+        let seen = std::cell::Cell::new(false);
+        let _ = clear_abort_after_lock(
+            async {
+                seen.set(flag.load(Ordering::Relaxed));
+                Ok::<_, &str>(())
+            },
+            &flag,
+        )
+        .await;
+        assert!(seen.get(), "cleared before the lock was had");
+    }
+
     /// `DatabaseError::SqlxError` used to render `SQLx error: <redacted text>`;
     /// the boxed `Driver` variant must keep that text byte for byte.
     #[test]
@@ -1556,6 +1633,39 @@ mod tests {
         .unwrap()
     }
 
+    /// Opening a file does not convert it: a rollback-journal database stays
+    /// one (no `-wal`/`-shm` files, `journal_mode` unchanged).
+    #[tokio::test]
+    async fn opening_a_file_keeps_its_journal_mode() {
+        let (dir, file) = temp_database("journal");
+        // an empty file is a valid empty database in rollback-journal mode
+        let client = client_for(&file).await;
+        let rows = client.execute_query("PRAGMA journal_mode").await.unwrap();
+        assert_eq!(rows[1][0], "delete");
+        drop(client);
+        assert!(!dir.join("journal.db-wal").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absolute path is absolute: a missing file is an error, even when a
+    /// file of the same name exists below the current directory.
+    #[tokio::test]
+    async fn a_missing_absolute_path_is_not_retried_relative_to_the_current_directory() {
+        let (dir, file) = temp_database("absolute");
+        let name = format!("dbcrust_missing_abs_{}.db", std::process::id());
+        let cwd_copy = std::env::current_dir().unwrap().join(&name);
+        std::fs::copy(&file, &cwd_copy).unwrap();
+        let result = SqliteClient::new(ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(format!("/{name}")),
+            ..Default::default()
+        })
+        .await;
+        let _ = std::fs::remove_file(&cwd_copy);
+        assert!(result.is_err(), "opened a file it should not have found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Round 4, item 1: the same statement text must mean what it says now,
     /// after DDL, a shadowing temporary table or an ATTACH.
     #[tokio::test]
@@ -1563,10 +1673,7 @@ mod tests {
         let (dir, file) = temp_database("same_text");
         let (dir_b, file_b) = temp_database("same_text_b");
         let mut client = client_for(&file).await;
-        for sql in [
-            "CREATE TABLE t (a INTEGER)",
-            "INSERT INTO t VALUES (1)",
-        ] {
+        for sql in ["CREATE TABLE t (a INTEGER)", "INSERT INTO t VALUES (1)"] {
             client.execute_query(sql).await.unwrap();
         }
         let select = "SELECT * FROM t";
@@ -1615,6 +1722,63 @@ mod tests {
         let _ = client.close().await;
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    /// Round 4, item 14 (second barrier): under `--read-only` the file is
+    /// opened read-only, so even `PRAGMA query_only(0)` (which the textual
+    /// guard also refuses) leaves the file unwritable.
+    #[tokio::test]
+    async fn a_read_only_session_cannot_write_the_file_even_with_query_only_cleared() {
+        let (dir, file) = temp_database("ro_file");
+        {
+            let writer = client_for(&file).await;
+            writer
+                .execute_query("CREATE TABLE t (a INTEGER)")
+                .await
+                .unwrap();
+            writer
+                .execute_query("INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+        }
+        let info = ConnectionInfo {
+            database_type: DatabaseType::SQLite,
+            file_path: Some(file.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let client = SqliteClient::open(info, true).await.unwrap();
+        assert_eq!(
+            client.execute_query("SELECT a FROM t").await.unwrap()[1],
+            ["1"]
+        );
+        // what the guard would refuse, sent straight to the driver
+        let _ = client.execute_query("PRAGMA query_only(0)").await;
+        let error = client
+            .execute_query("INSERT INTO t VALUES (2)")
+            .await
+            .expect_err("the file is read-only");
+        assert!(
+            error.to_string().to_lowercase().contains("readonly")
+                || error.to_string().to_lowercase().contains("read-only"),
+            "{error}"
+        );
+        let _ = client.execute_query("PRAGMA user_version(7)").await;
+        drop(client);
+        let reader = client_for(&file).await;
+        assert_eq!(
+            reader.execute_query("SELECT a FROM t").await.unwrap()[1],
+            ["1"]
+        );
+        assert_eq!(
+            reader.execute_query("PRAGMA user_version").await.unwrap()[1],
+            ["0"],
+            "the file was not written"
+        );
+        // a missing file is not created by a read-only open, and an in-memory
+        // database is still one
+        let memory = ConnectionInfo::parse_url("sqlite://:memory:").unwrap();
+        assert!(SqliteClient::open(memory, true).await.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2378,7 +2542,7 @@ mod tests {
     /// next user statement is refused once, and then things are normal.
     #[tokio::test]
     async fn test_an_interrupted_write_that_rolled_the_transaction_back_refuses_the_next_statement()
-     {
+    {
         let _timeout = TIMEOUT_TESTS.lock().await;
         for how in ["timeout", "dropped"] {
             let client = session_client(None).await;
@@ -2395,7 +2559,10 @@ mod tests {
                 dbcrust_core::database::set_query_timeout_seconds(1);
                 let result = client.execute_query(LONG_WRITE).await;
                 dbcrust_core::database::set_query_timeout_seconds(30);
-                assert!(matches!(result, Err(DatabaseError::Timeout(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(DatabaseError::Timeout(_))),
+                    "{result:?}"
+                );
             } else {
                 dbcrust_core::database::set_query_timeout_seconds(0);
                 let cancelled = tokio::time::timeout(
@@ -2439,7 +2606,10 @@ mod tests {
         dbcrust_core::database::set_query_timeout_seconds(1);
         let result = client.execute_query(LONG_SELECT).await;
         dbcrust_core::database::set_query_timeout_seconds(30);
-        assert!(matches!(result, Err(DatabaseError::Timeout(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(DatabaseError::Timeout(_))),
+            "{result:?}"
+        );
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(300),
             client.execute_query(LONG_SELECT),

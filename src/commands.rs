@@ -512,7 +512,7 @@ impl CommandShortcut {
             CommandShortcut::Ev => "Toggle EXPLAIN TUI visualizer mode",
             CommandShortcut::Config => "Configuration menu (show|get|set|edit)",
             // Script handling
-            CommandShortcut::W => "Write script to file",
+            CommandShortcut::W => "Write the edited or loaded script (\\ed, \\i) to a file",
             CommandShortcut::I => "Load script from file",
             CommandShortcut::Ed => "Edit multiline script",
             CommandShortcut::Ecopy => "Copy EXPLAIN plan to clipboard",
@@ -1537,6 +1537,12 @@ impl CommandExecutor for Command {
 
             Command::ToggleExplainMode => {
                 let mut db = database.lock().unwrap();
+                if !db.is_explain_mode() && !db.supports_explain() {
+                    return Ok(CommandResult::Error(format!(
+                        "{} has no query plans: explain mode stays off",
+                        db.get_database_type()
+                    )));
+                }
                 db.toggle_explain_mode();
                 let status = if db.is_explain_mode() { "on" } else { "off" };
                 Ok(CommandResult::Output(format!("Explain mode is {status}.")))
@@ -1960,8 +1966,11 @@ impl CommandExecutor for Command {
             }
 
             Command::DeleteSession { name } => match config.delete_session(name) {
-                Ok(_) => Ok(CommandResult::Output(format!(
+                Ok(true) => Ok(CommandResult::Output(format!(
                     "Session '{name}' deleted successfully."
+                ))),
+                Ok(false) => Ok(CommandResult::Error(format!(
+                    "Session '{name}' not found. Use \\s to list available sessions."
                 ))),
                 Err(e) => Ok(CommandResult::Error(format!(
                     "Failed to delete session '{name}': {e}"
@@ -2052,8 +2061,12 @@ impl CommandExecutor for Command {
                     NamedQueryScope::Session(session_id)
                 };
 
+                // A query with `$1`/`$*`/`$@` is a template: its SQL only exists
+                // once a call fills it, so there is nothing to test yet
+                let untestable = crate::named_queries::Signature::of(query).has_parameters();
+
                 // Test query before saving if enabled
-                if config.test_named_query_before_saving {
+                if config.test_named_query_before_saving && !untestable {
                     let mut db = database.lock().unwrap();
                     // Try to execute the query in a transaction (rollback to avoid side effects)
                     match db.test_query_execution(query).await {
@@ -2077,8 +2090,13 @@ impl CommandExecutor for Command {
                             }
                             NamedQueryScope::Session(_) => "session".to_string(),
                         };
+                        let untested_note = if config.test_named_query_before_saving && untestable {
+                            "\nNot tested before saving: the query has parameters ($1, $*, $@), so its SQL is only known when it is called."
+                        } else {
+                            ""
+                        };
                         Ok(CommandResult::Output(format!(
-                            "Named query '{name}' saved successfully (scope: {scope_str})."
+                            "Named query '{name}' saved successfully (scope: {scope_str}).{untested_note}"
                         )))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(
@@ -2114,7 +2132,7 @@ impl CommandExecutor for Command {
                                 crate::config::NamedQueryScope::DatabaseType(ref db_type) => {
                                     &format!("{db_type}")
                                 }
-                                crate::config::NamedQueryScope::Session(_) => "session-local",
+                                crate::config::NamedQueryScope::Session(_) => "session",
                             };
                             Ok(CommandResult::Output(format!(
                                 "Named query '{name}' deleted successfully (scope: {scope_str})."
@@ -2180,16 +2198,20 @@ impl CommandExecutor for Command {
                                     ))
                                 } else {
                                     // The mask keeps a SQL NULL a `null` in JSON
-                                    Ok(CommandResult::Output(
-                                        crate::format::render_query_results_with_limit(
-                                            &results.data,
-                                            results.column_info.as_ref(),
-                                            db.output_format(),
-                                            db.is_expanded_display(),
-                                            &results.nulls,
-                                            results.more_rows,
-                                        ),
-                                    ))
+                                    let rendered = crate::format::render_query_results_checked(
+                                        &results.data,
+                                        results.column_info.as_ref(),
+                                        db.output_format(),
+                                        db.is_expanded_display(),
+                                        &results.nulls,
+                                        results.more_rows,
+                                    );
+                                    if rendered.cut
+                                        && db.output_format() == crate::cli::OutputFormat::Csv
+                                    {
+                                        eprintln!("{}", crate::format::CSV_CUT_WARNING);
+                                    }
+                                    Ok(CommandResult::Output(rendered.text))
                                 }
                             }
                             Err(e) => Ok(CommandResult::failed(
@@ -2207,7 +2229,7 @@ impl CommandExecutor for Command {
             Command::WriteScript { filename } => {
                 if last_script.is_empty() {
                     Ok(CommandResult::Error(
-                        "No script content to write. Use \\ed to edit a script first.".to_string(),
+                        "No script to write: \\w saves the script you edited with \\ed or loaded with \\i, not the last query.".to_string(),
                     ))
                 } else {
                     match std::fs::write(filename, last_script) {
@@ -2450,6 +2472,8 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.execute_explain_query_formatted(query).await {
                     Ok(results) => {
+                        // A file keeps the plan only: no colours, emoji or grade
+                        let results = dbcrust_core::performance_analyzer::plain_plan_rows(&results);
                         let output = crate::format::format_query_results_psql(&results);
                         match std::fs::write(filename, &output) {
                             Ok(_) => Ok(CommandResult::Output(format!(
@@ -3016,7 +3040,7 @@ impl CommandExecutor for Command {
             } => {
                 let mut db = database.lock().unwrap();
                 if db.is_read_only() {
-                    return Ok(CommandResult::Error(
+                    return Ok(CommandResult::ReadOnlyViolation(
                         "read-only mode: index creation is disabled".to_string(),
                     ));
                 }
@@ -3037,7 +3061,7 @@ impl CommandExecutor for Command {
             } => {
                 let mut db = database.lock().unwrap();
                 if db.is_read_only() {
-                    return Ok(CommandResult::Error(
+                    return Ok(CommandResult::ReadOnlyViolation(
                         "read-only mode: index removal is disabled".to_string(),
                     ));
                 }
@@ -3396,7 +3420,9 @@ impl CommandExecutor for Command {
             Command::SaveNamedQuery { .. } => "Save a named query",
             Command::DeleteNamedQuery { .. } => "Delete a named query",
             Command::ExecuteNamedQuery { .. } => "Execute a named query",
-            Command::WriteScript { .. } => "Write script to file",
+            Command::WriteScript { .. } => {
+                "Write the edited or loaded script (\\ed, \\i) to a file"
+            }
             Command::LoadScript { .. } => "Load script from file",
             Command::EditMultiline => "Enter multiline edit mode",
             Command::ListUsers => "List database users",

@@ -76,6 +76,8 @@ pub struct QueryResultsWithInfo {
     /// The automatic row limit (`--max-rows`) cut this result: the engine had
     /// at least one more row. Known, not guessed: the statement is run with
     /// one row of headroom. A statement with its own `LIMIT` never sets it.
+    /// Also set when the engine's own ceiling (`DisplayRows::cut`) stopped the
+    /// result short.
     pub more_rows: bool,
     /// The columns of a result set that came back with no row, when the engine
     /// knows them (`data` is empty then). See `DisplayRows::empty_columns`.
@@ -162,6 +164,10 @@ pub struct Database {
     output_format: dbcrust_core::output_format::OutputFormat,
     read_only: bool,
     default_limit: usize,
+    /// `--max-rows N` was given: `default_limit` is then a promise about the
+    /// printed result (cut on the rows where the SQL is not rewritten), not
+    /// just the automatic LIMIT
+    explicit_row_limit: bool,
     autocomplete_enabled: bool,
     explain_mode: bool,
     explain_tui_mode: bool, // TUI-based explain visualizer mode
@@ -775,6 +781,7 @@ impl Database {
             // picks up --read-only from the process-wide request
             read_only: dbcrust_core::database::read_only_requested(),
             default_limit: default_limit.unwrap_or(100),
+            explicit_row_limit: false,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: config.explain_mode_default,
             explain_tui_mode: false,
@@ -965,11 +972,20 @@ impl Database {
             } else {
                 match connection_info.database_type {
                     dbcrust_core::database::DatabaseType::MySQL => {
-                        return Ok(vec![
-                            vec!["Note".to_string()],
-                            vec!["Use MySQL's SHOW INDEX FROM <table> command".to_string()],
-                            vec!["Or query INFORMATION_SCHEMA.STATISTICS".to_string()],
-                        ]);
+                        return self
+                            .execute_query(
+                                "SELECT table_name AS `Table`, index_name AS `Index`, \
+                                 GROUP_CONCAT(column_name ORDER BY seq_in_index) AS `Columns`, \
+                                 CASE WHEN index_name = 'PRIMARY' THEN 'PRIMARY KEY' \
+                                      WHEN MIN(non_unique) = 0 THEN 'UNIQUE' \
+                                      ELSE 'NON-UNIQUE' END AS `Kind` \
+                                 FROM information_schema.statistics \
+                                 WHERE table_schema = DATABASE() \
+                                 GROUP BY table_name, index_name \
+                                 ORDER BY table_name, index_name",
+                            )
+                            .await
+                            .map_err(|e| format!("Error listing MySQL indexes: {e}").into());
                     }
                     dbcrust_core::database::DatabaseType::PostgreSQL => {
                         return Ok(vec![
@@ -1446,6 +1462,27 @@ impl Database {
         dbcrust_core::safety::check_read_only(query, &database_type)
     }
 
+    /// EXPLAIN mode explains `SELECT`/`WITH`; any other statement used to fall
+    /// through and run, so an `UPDATE` typed in that mode changed data although
+    /// the user believed it was only being explained. A statement that cannot
+    /// be explained and is not a read is refused; reads (`SHOW`, `PRAGMA`,
+    /// engine commands) run as they are.
+    fn refuse_unexplainable_write(
+        &self,
+        query: &str,
+    ) -> std::result::Result<(), Box<dyn StdError>> {
+        if self.explain_active()
+            && !is_query_explainable(query)
+            && self.check_read_only_query(query).is_err()
+        {
+            return Err(
+                "EXPLAIN mode is on and this statement cannot be explained, so it was not run; turn the mode off with \\e to run it"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn get_connection_info(&self) -> Option<&dbcrust_core::database::ConnectionInfo> {
         // Check override first (for Vault connections), then fall back to database client
         if let Some(ref override_info) = self.connection_info_override {
@@ -1527,6 +1564,15 @@ impl Database {
                         "".to_string() // MongoDB doesn't have schemas
                     } else {
                         explicit_schema.unwrap_or_else(|| {
+                            // MySQL and ClickHouse keep their tables in
+                            // databases: the current one, not `main`/`default`
+                            if matches!(
+                                conn_info.database_type,
+                                dbcrust_core::database::DatabaseType::MySQL
+                                    | dbcrust_core::database::DatabaseType::ClickHouse
+                            ) {
+                                return database_client.get_current_database();
+                            }
                             provider
                                 .default_schema()
                                 .unwrap_or_else(|| "main".to_string())
@@ -1579,7 +1625,8 @@ impl Database {
             self.check_read_only_query(query)?;
         }
 
-        if self.explain_mode && is_query_explainable(query) {
+        self.refuse_unexplainable_write(query)?;
+        if self.explain_active() && is_query_explainable(query) {
             let results = self.execute_explain_query(query).await?;
             return Ok(dbcrust_core::database::StructuredQueryResult::from_display_rows(results));
         }
@@ -1700,7 +1747,8 @@ impl Database {
         }
 
         // Check if we should EXPLAIN this query (applies to all database types)
-        if self.explain_mode && is_query_explainable(query) {
+        self.refuse_unexplainable_write(query)?;
+        if self.explain_active() && is_query_explainable(query) {
             debug!("EXPLAIN mode is enabled, executing EXPLAIN query");
 
             // Check if TUI mode is enabled (PostgreSQL only for now) and the
@@ -1738,17 +1786,35 @@ impl Database {
             // A trailing clause the text cannot take a LIMIT after (FETCH FIRST,
             // FOR UPDATE, ClickHouse FORMAT/SETTINGS) is not rewritten; the cut
             // is made on the rows instead, with the same one-row probe
+            // An explicit `--max-rows N` bounds every result: whatever the
+            // text was not rewritten for (a grouped `count(`, `WITH …`,
+            // PartiQL, a LIMIT of the statement's own) is cut on the rows
             let client_cut = (auto_limit.is_none()
                 && self.default_limit > 0
                 && self.default_limit < PROBE_LIMIT_CEILING
-                && cut_on_the_rows(&self.get_database_type(), query))
+                && ((self.explicit_row_limit && !has_own_limit(query))
+                    || cut_on_the_rows(&self.get_database_type(), query)))
             .then_some(self.default_limit);
+            // What the engine may do with its own limits: a program reads
+            // complete cells, and `--max-rows 0` (or a larger limit) is asked
+            // for all of them
+            database_client.prepare_result(dbcrust_core::database::ResultRequest {
+                rows: self.default_limit,
+                machine: self.frontend_mode == FrontendMode::Library
+                    || matches!(
+                        self.output_format(),
+                        dbcrust_core::output_format::OutputFormat::Json
+                            | dbcrust_core::output_format::OutputFormat::Jsonl
+                            | dbcrust_core::output_format::OutputFormat::Csv
+                    ),
+            });
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
             let DisplayRows {
                 rows: mut results,
                 nulls,
                 empty_columns,
+                cut: engine_cut,
             } = match dbcrust_core::database::query_timeout()
                 .and_then(|limit| backstop(limit, grace).map(|total| (limit, total)))
             {
@@ -1767,7 +1833,8 @@ impl Database {
                 // no timeout, or one too long to count (saturated: never fires)
                 None => run.await?,
             };
-            let mut more_rows = false;
+            // the engine's own ceiling cutting the result counts like ours
+            let mut more_rows = engine_cut;
             if let Some(limit) = auto_limit
                 && results.len() > limit + 1
             {
@@ -1910,9 +1977,22 @@ impl Database {
             return database_client
                 .explain_query(query)
                 .await
+                .map(|rows| self.plan_for_output(rows))
                 .map_err(|e| e.into());
         } else {
             Err("No database client available".into())
+        }
+    }
+
+    /// The plan as the terminal shows it (colours, emoji, grade) only when it
+    /// is read on a terminal; a pipe, a file or an embedding program gets
+    /// plain text.
+    fn plan_for_output(&self, rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+        use std::io::IsTerminal;
+        if self.frontend_mode == FrontendMode::Cli && std::io::stdout().is_terminal() {
+            rows
+        } else {
+            dbcrust_core::performance_analyzer::plain_plan_rows(&rows)
         }
     }
 
@@ -1980,7 +2060,7 @@ impl Database {
 
             // Then get the formatted output for display
             let results = database_client.explain_query(query).await?;
-            Ok(results)
+            Ok(self.plan_for_output(results))
         } else {
             Err("No database client available".into())
         }
@@ -2107,7 +2187,13 @@ impl Database {
         self.column_views = previous.column_views.clone();
         self.last_view_key = previous.last_view_key.clone();
         self.default_limit = previous.default_limit;
+        self.explicit_row_limit = previous.explicit_row_limit;
         self.autocomplete_enabled = previous.autocomplete_enabled;
+    }
+
+    /// Whether `--max-rows` set the row limit for this run.
+    pub fn set_explicit_row_limit(&mut self, explicit: bool) {
+        self.explicit_row_limit = explicit;
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -2120,6 +2206,20 @@ impl Database {
 
     pub fn is_explain_mode(&self) -> bool {
         self.explain_mode
+    }
+
+    /// Whether the engine has a plan to show (`\e` is refused where it has
+    /// none: every query would fail in explain mode).
+    pub fn supports_explain(&self) -> bool {
+        self.database_client
+            .as_ref()
+            .is_none_or(|client| client.get_metadata_provider().supports_explain())
+    }
+
+    /// Explain mode as it acts: on, and the engine can explain (the saved
+    /// `explain_mode_default` may be on for an engine that cannot).
+    fn explain_active(&self) -> bool {
+        self.explain_mode && self.supports_explain()
     }
 
     pub fn toggle_explain_mode(&mut self) -> bool {
@@ -2356,6 +2456,7 @@ impl Database {
             output_format: dbcrust_core::output_format::OutputFormat::Table,
             read_only: false,
             default_limit: 100,
+            explicit_row_limit: false,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: false,
             explain_tui_mode: false,
@@ -2839,6 +2940,14 @@ fn add_engine_default_limit(
         }
         _ => add_default_limit(query, default_limit),
     }
+}
+
+/// A statement with a `LIMIT` of its own (outside quotes and comments): that
+/// limit, not `--max-rows`, says how many rows it wants.
+fn has_own_limit(query: &str) -> bool {
+    words_outside_quotes_and_comments(query)
+        .iter()
+        .any(|t| t == "limit")
 }
 
 /// Statements whose automatic limit is applied to the rows the engine sends
