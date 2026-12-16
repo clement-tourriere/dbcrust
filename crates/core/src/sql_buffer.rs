@@ -976,32 +976,42 @@ fn infer_pieces(
 /// The lower-case words of a statement, skipping quoted text (`'…'`, `"…"`,
 /// `` `…` ``) and comments (`-- …`, `/* … */`).
 pub fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
+    words_with_depth(query)
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
+
+/// [`words_outside_quotes_and_comments`] with each word's parenthesis depth
+/// (0 = the statement's own level).
+fn words_with_depth(query: &str) -> Vec<(String, usize)> {
     let chars: Vec<char> = query.chars().collect();
     let mut words = Vec::new();
     let mut word = String::new();
+    let mut depth = 0usize;
     let mut i = 0;
-    let flush = |word: &mut String, words: &mut Vec<String>| {
+    let flush = |word: &mut String, words: &mut Vec<(String, usize)>, depth: usize| {
         if !word.is_empty() {
-            words.push(std::mem::take(word).to_lowercase());
+            words.push((std::mem::take(word).to_lowercase(), depth));
         }
     };
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         if c == '-' && next == Some('-') {
-            flush(&mut word, &mut words);
+            flush(&mut word, &mut words, depth);
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
         } else if c == '/' && next == Some('*') {
-            flush(&mut word, &mut words);
+            flush(&mut word, &mut words, depth);
             i += 2;
             while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
                 i += 1;
             }
             i += 2;
         } else if matches!(c, '\'' | '"' | '`') {
-            flush(&mut word, &mut words);
+            flush(&mut word, &mut words, depth);
             i += 1;
             while i < chars.len() {
                 if chars[i] == c {
@@ -1019,11 +1029,16 @@ pub fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
             word.push(c);
             i += 1;
         } else {
-            flush(&mut word, &mut words);
+            flush(&mut word, &mut words, depth);
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             i += 1;
         }
     }
-    flush(&mut word, &mut words);
+    flush(&mut word, &mut words, depth);
     words
 }
 
@@ -1034,10 +1049,35 @@ pub fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
 /// A word-level guess for deciding whether an empty answer is "a result set
 /// with no row" or "nothing to show"; never used to decide what may run.
 pub fn statement_may_return_rows(sql: &str) -> bool {
-    let words = words_outside_quotes_and_comments(sql);
-    let Some(first) = words.first() else {
+    let words = words_with_depth(sql);
+    let Some((first, _)) = words.first() else {
         return false;
     };
+    // `WITH … <statement>`: what the statement after the CTEs is decides. A
+    // write there (`WITH c AS (…) INSERT …`) has no result set unless it
+    // says RETURNING itself, at its own level
+    if first == "with"
+        && let Some(main) = words.iter().skip(1).find_map(|(word, depth)| {
+            (*depth == 0
+                && matches!(
+                    word.as_str(),
+                    "select"
+                        | "insert"
+                        | "update"
+                        | "delete"
+                        | "merge"
+                        | "replace"
+                        | "values"
+                        | "table"
+                ))
+            .then_some(word.as_str())
+        })
+        && matches!(main, "insert" | "update" | "delete" | "merge" | "replace")
+    {
+        return words
+            .iter()
+            .any(|(word, depth)| *depth == 0 && word == "returning");
+    }
     matches!(
         first.as_str(),
         "select"
@@ -1054,7 +1094,7 @@ pub fn statement_may_return_rows(sql: &str) -> bool {
             | "summarize"
             // the MongoDB shell: db.<collection>.find(…) / aggregate(…) / stats()
             | "db"
-    ) || words.iter().any(|word| word == "returning")
+    ) || words.iter().any(|(word, _)| word == "returning")
 }
 
 /// What a statement does to the session's open transaction, judged by its
@@ -1113,6 +1153,32 @@ mod may_return_rows_tests {
     #[case("PRAGMA table_info(t)", true)]
     #[case("db.users.find({})", true)]
     #[case("INSERT INTO t VALUES (1) RETURNING id", true)]
+    // a WITH that ends in a write has no result set unless it returns rows
+    #[case("WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c", false)]
+    #[case(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) INSERT INTO t SELECT x FROM c",
+        false
+    )]
+    #[case(
+        "with c as (select 1) update t set a = 1 where a in (select * from c)",
+        false
+    )]
+    #[case(
+        "WITH c AS (SELECT 1) DELETE FROM t WHERE a IN (SELECT * FROM c)",
+        false
+    )]
+    #[case(
+        "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c RETURNING x",
+        true
+    )]
+    #[case("WITH c AS (SELECT 1) UPDATE t SET a = 1 RETURNING a", true)]
+    #[case(
+        "WITH d AS (DELETE FROM t RETURNING a) INSERT INTO u SELECT a FROM d",
+        false
+    )]
+    #[case("WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d", true)]
+    #[case("WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b", true)]
+    #[case("/* c */ WITH c AS (SELECT ')') INSERT INTO t SELECT * FROM c", false)]
     #[case("CREATE TABLE t (a int)", false)]
     #[case("INSERT INTO t VALUES (1)", false)]
     #[case("UPDATE t SET a = 1", false)]

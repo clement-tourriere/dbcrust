@@ -4066,6 +4066,47 @@ mod tests {
         }
     }
 
+    /// A write that merely starts with `WITH` has no result set: nothing is
+    /// printed, no empty envelope under json. A `WITH … INSERT … RETURNING`
+    /// has rows and they are printed; a `WITH … SELECT` that finds no row
+    /// keeps its columns.
+    #[tokio::test]
+    async fn test_a_with_write_prints_nothing_but_with_returning_prints_its_rows() {
+        use crate::cli::OutputFormat;
+        for (statement, expected) in [
+            (
+                "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c",
+                None,
+            ),
+            (
+                "WITH c(x) AS (SELECT 1) INSERT INTO t SELECT x FROM c RETURNING x",
+                Some(r#"{"columns":["x"],"rows":[["1"]],"row_count":1,"truncated":false}"#),
+            ),
+            (
+                "WITH c(x) AS (SELECT 1) SELECT x FROM c WHERE x > 5",
+                Some(r#"{"columns":["x"],"rows":[],"row_count":0,"truncated":false}"#),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("w.db");
+            std::fs::File::create(&db_path).unwrap();
+            let url = format!("sqlite://{}", db_path.display());
+            let mut core = CliCore::new();
+            core.run_overrides.format = OutputFormat::Json;
+            let setup = one_shot_args(&url, vec!["CREATE TABLE t(x int)".into()]);
+            core.handle_database_connection(&setup).await.unwrap();
+            assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+            *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+            let args = one_shot_args(&url, vec![statement.to_string()]);
+            assert_eq!(core.handle_command_mode(&args).await.unwrap(), 0);
+            let out = core.captured.lock().unwrap().take().unwrap();
+            match expected {
+                None => assert!(out.stdout.is_empty(), "{statement}: {out:?}"),
+                Some(json) => assert_eq!(out.stdout, [json], "{statement}"),
+            }
+        }
+    }
+
     /// A failing backslash command under `-o json|jsonl` is the documented
     /// error object on stderr (one line), exit 1, and nothing on stdout.
     #[rstest::rstest]
