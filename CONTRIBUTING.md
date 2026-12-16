@@ -99,6 +99,7 @@ mise run gui:screenshots    # render the images of the documentation again
 
 ## Dependency updates
 
+- Dependabot opens one monthly lockfile-only pull request covering both `Cargo.lock` and `gui/Cargo.lock` (so it never edits a manifest and leaves the other lockfile stale). Major bumps and exact pins (`=x.y.z`) are moved by hand.
 - Update one crate at a time, after you read its release notes, its advisories and the crates it brings in. No blanket `cargo update`. Keep a breaking upgrade in its own pull request.
 - A new release must be at least 24 hours old, a security fix included. CI checks every new entry of `Cargo.lock` and `gui/Cargo.lock`: its age, its checksum and that it was not withdrawn. Another source than crates.io is refused.
 - Use `--locked` to build and test, so Cargo does not pick a version nobody reviewed.
