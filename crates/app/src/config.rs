@@ -1197,6 +1197,75 @@ pub enum NamedQueryScope {
     Session(String), // session identifier from SessionId
 }
 
+impl NamedQueryScope {
+    /// Resolution rank of a saved query for the active connection context,
+    /// where lower ranks win: `0` = matching session, `1` = matching engine,
+    /// `2` = global, `3` = legacy unscoped entry.
+    ///
+    /// Returns `None` when the scope does not apply to the context.
+    pub fn precedence_for(
+        &self,
+        is_legacy: bool,
+        current_database_type: Option<&DatabaseType>,
+        current_session_id: Option<&str>,
+    ) -> Option<u8> {
+        if is_legacy {
+            return Some(3);
+        }
+        match self {
+            NamedQueryScope::Session(id) => (Some(id.as_str()) == current_session_id).then_some(0),
+            NamedQueryScope::DatabaseType(db_type) => {
+                (Some(db_type) == current_database_type).then_some(1)
+            }
+            NamedQueryScope::Global => Some(2),
+        }
+    }
+
+    /// Scopes to probe in descending precedence order (session → engine →
+    /// global) when looking up a name in [`NamedQueriesStorage`].
+    pub fn lookup_order(
+        current_database_type: Option<&DatabaseType>,
+        current_session_id: Option<&str>,
+    ) -> Vec<NamedQueryScope> {
+        let mut scopes = Vec::with_capacity(3);
+        if let Some(session_id) = current_session_id {
+            scopes.push(NamedQueryScope::Session(session_id.to_string()));
+        }
+        if let Some(db_type) = current_database_type {
+            scopes.push(NamedQueryScope::DatabaseType(db_type.clone()));
+        }
+        scopes.push(NamedQueryScope::Global);
+        scopes
+    }
+}
+
+/// Pick one winning entry per name using [`NamedQueryScope::precedence_for`]
+/// (session → engine → global → legacy), preserving the order of first-seen
+/// names.
+pub fn resolve_by_scope_precedence<'a, T>(
+    entries: impl IntoIterator<Item = &'a T>,
+    name_of: impl Fn(&T) -> &str,
+    scope_of: impl Fn(&T) -> (&NamedQueryScope, bool),
+    current_database_type: Option<&DatabaseType>,
+    current_session_id: Option<&str>,
+) -> Vec<&'a T> {
+    let mut winners: Vec<(u8, &'a T)> = Vec::new();
+    for entry in entries {
+        let (scope, is_legacy) = scope_of(entry);
+        let Some(rank) = scope.precedence_for(is_legacy, current_database_type, current_session_id)
+        else {
+            continue;
+        };
+        let name = name_of(entry);
+        match winners.iter_mut().find(|(_, w)| name_of(w) == name) {
+            Some(held) if rank < held.0 => *held = (rank, entry),
+            Some(_) => {}
+            None => winners.push((rank, entry)),
+        }
+    }
+    winners.into_iter().map(|(_, entry)| entry).collect()
+}
+
 /// A named query with scope and metadata
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NamedQuery {
@@ -1268,40 +1337,10 @@ impl NamedQueriesStorage {
         self.queries
             .iter()
             .filter_map(|(key, query)| {
-                let is_available = match &query.scope {
-                    NamedQueryScope::Global => true,
-                    NamedQueryScope::DatabaseType(db_type) => current_database_type
-                        .map(|current| current == db_type)
-                        .unwrap_or(false),
-                    NamedQueryScope::Session(session_id) => current_session_id
-                        .map(|current| current == session_id)
-                        .unwrap_or(false),
-                };
-
-                if is_available {
-                    // Extract the actual name from the key
-                    let name = match &query.scope {
-                        NamedQueryScope::Global => key.strip_prefix("global::").unwrap_or(key),
-                        NamedQueryScope::DatabaseType(_) => {
-                            if let Some(pos) = key.find("::") {
-                                &key[pos + 2..]
-                            } else {
-                                key
-                            }
-                        }
-                        NamedQueryScope::Session(_) => {
-                            // Format: "session::{session_id}::{name}"
-                            if let Some(pos) = key.rfind("::") {
-                                &key[pos + 2..]
-                            } else {
-                                key
-                            }
-                        }
-                    };
-                    Some((name.to_string(), query))
-                } else {
-                    None
-                }
+                query
+                    .scope
+                    .precedence_for(false, current_database_type, current_session_id)
+                    .map(|_| (Self::name_in_key(key, &query.scope).to_string(), query))
             })
             .collect()
     }
@@ -1313,25 +1352,9 @@ impl NamedQueriesStorage {
         current_database_type: Option<&DatabaseType>,
         current_session_id: Option<&str>,
     ) -> Option<&NamedQuery> {
-        // Try session scope first (most specific)
-        if let Some(session_id) = current_session_id {
-            let session_scope = NamedQueryScope::Session(session_id.to_string());
-            if let Some(query) = self.get(name, &session_scope) {
-                return Some(query);
-            }
-        }
-
-        // Try database type scope
-        if let Some(db_type) = current_database_type {
-            let db_scope = NamedQueryScope::DatabaseType(db_type.clone());
-            if let Some(query) = self.get(name, &db_scope) {
-                return Some(query);
-            }
-        }
-
-        // Try global scope last
-        let global_scope = NamedQueryScope::Global;
-        self.get(name, &global_scope)
+        NamedQueryScope::lookup_order(current_database_type, current_session_id)
+            .iter()
+            .find_map(|scope| self.get(name, scope))
     }
 
     /// Delete a query by name and scope, returns true if query existed
@@ -3305,25 +3328,7 @@ impl Config {
             .queries
             .iter()
             .map(|(key, query)| {
-                // Extract the actual name from the key
-                let name = match &query.scope {
-                    NamedQueryScope::Global => key.strip_prefix("global::").unwrap_or(key),
-                    NamedQueryScope::DatabaseType(_) => {
-                        if let Some(pos) = key.find("::") {
-                            &key[pos + 2..]
-                        } else {
-                            key
-                        }
-                    }
-                    NamedQueryScope::Session(_) => {
-                        // Format: "session::{session_id}::{name}"
-                        if let Some(pos) = key.rfind("::") {
-                            &key[pos + 2..]
-                        } else {
-                            key
-                        }
-                    }
-                };
+                let name = NamedQueriesStorage::name_in_key(key, &query.scope);
                 (name.to_string(), query.query.clone())
             })
             .collect()
@@ -7409,6 +7414,112 @@ mod tests {
             &NamedQueryScope::DatabaseType(DatabaseType::PostgreSQL),
         );
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_named_query_scope_precedence_and_lookup_order_agree() {
+        let pg = DatabaseType::PostgreSQL;
+        let mysql = DatabaseType::MySQL;
+        let session = "PostgreSQL:localhost:5432:u:db";
+
+        let order = NamedQueryScope::lookup_order(Some(&pg), Some(session));
+        let ranks: Vec<Option<u8>> = order
+            .iter()
+            .map(|scope| scope.precedence_for(false, Some(&pg), Some(session)))
+            .collect();
+        assert_eq!(ranks, vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(
+            NamedQueryScope::Global.precedence_for(true, Some(&pg), Some(session)),
+            Some(3)
+        );
+        assert_eq!(
+            NamedQueryScope::DatabaseType(mysql.clone()).precedence_for(
+                false,
+                Some(&pg),
+                Some(session)
+            ),
+            None
+        );
+        assert_eq!(
+            NamedQueryScope::Session("other".into()).precedence_for(
+                false,
+                Some(&pg),
+                Some(session)
+            ),
+            None
+        );
+
+        #[derive(Debug)]
+        struct Entry {
+            name: &'static str,
+            sql: &'static str,
+            scope: NamedQueryScope,
+            legacy: bool,
+        }
+        let entries = vec![
+            Entry {
+                name: "q",
+                sql: "legacy",
+                scope: NamedQueryScope::Global,
+                legacy: true,
+            },
+            Entry {
+                name: "q",
+                sql: "global",
+                scope: NamedQueryScope::Global,
+                legacy: false,
+            },
+            Entry {
+                name: "q",
+                sql: "pg",
+                scope: NamedQueryScope::DatabaseType(pg.clone()),
+                legacy: false,
+            },
+            Entry {
+                name: "q",
+                sql: "session",
+                scope: NamedQueryScope::Session(session.into()),
+                legacy: false,
+            },
+            Entry {
+                name: "mysql_only",
+                sql: "mysql",
+                scope: NamedQueryScope::DatabaseType(mysql.clone()),
+                legacy: false,
+            },
+            Entry {
+                name: "legacy_only",
+                sql: "legacy_only",
+                scope: NamedQueryScope::Global,
+                legacy: true,
+            },
+        ];
+        let pick = |db: Option<&DatabaseType>, sess: Option<&str>| -> Vec<(&str, &str)> {
+            resolve_by_scope_precedence(&entries, |e| e.name, |e| (&e.scope, e.legacy), db, sess)
+                .into_iter()
+                .map(|e| (e.name, e.sql))
+                .collect()
+        };
+        assert_eq!(
+            pick(Some(&pg), Some(session)),
+            vec![("q", "session"), ("legacy_only", "legacy_only")]
+        );
+        assert_eq!(
+            pick(Some(&pg), None),
+            vec![("q", "pg"), ("legacy_only", "legacy_only")]
+        );
+        assert_eq!(
+            pick(Some(&mysql), None),
+            vec![
+                ("q", "global"),
+                ("mysql_only", "mysql"),
+                ("legacy_only", "legacy_only")
+            ]
+        );
+        assert_eq!(
+            pick(None, None),
+            vec![("q", "global"), ("legacy_only", "legacy_only")]
+        );
     }
 
     #[rstest]

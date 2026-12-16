@@ -472,26 +472,17 @@ impl ConfigStore {
         }) {
             return hit.queries.clone();
         }
-        let rank = |entry: &SavedQuery| match &entry.scope {
-            _ if entry.is_legacy() => Some(3),
-            NamedQueryScope::Session(id) => (Some(id.as_str()) == session).then_some(0),
-            NamedQueryScope::DatabaseType(engine) => (Some(engine) == db_type).then_some(1),
-            NamedQueryScope::Global => Some(2),
-        };
-        let mut winners: Vec<(u8, &SavedQuery)> = Vec::new();
-        for entry in catalogue.iter() {
-            let Some(rank) = rank(entry) else { continue };
-            match winners.iter_mut().find(|(_, w)| w.name == entry.name) {
-                Some(held) if rank < held.0 => *held = (rank, entry),
-                Some(_) => {}
-                None => winners.push((rank, entry)),
-            }
-        }
         let queries = Arc::new(
-            winners
-                .into_iter()
-                .map(|(_, entry)| entry.clone())
-                .collect::<Vec<_>>(),
+            dbcrust_app::config::resolve_by_scope_precedence(
+                catalogue.iter(),
+                |entry| entry.name.as_str(),
+                |entry| (&entry.scope, entry.is_legacy()),
+                db_type,
+                session,
+            )
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
         );
         // The catalogue is kept alive by the memo, so its address cannot be
         // reused by a newer one while it is remembered.
