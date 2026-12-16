@@ -300,7 +300,10 @@ jobs:
           path: dist
 
   native-binaries:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: the gnu build needs at least the runner's glibc, so a
+    # newer image silently drops older distributions (v0.39.2 to v0.40.0 needed
+    # glibc 2.43 and did not start on Ubuntu 24.04)
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         target:
