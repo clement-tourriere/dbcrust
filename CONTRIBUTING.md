@@ -94,7 +94,7 @@ mise run gui:screenshots    # render the images of the documentation again
 2. In `crates/drivers`, add an optional dependency, a feature of the same name and one row in the `connectors!` table. A missing row does not compile.
 3. In the root `Cargo.toml`, add `NAME = ["dbcrust-drivers/NAME"]`.
 4. Decide if it is in the default build. A light connector is added to `bundled`, with a note in the changelog, and to the engine list of `gui/core/Cargo.toml`. A heavy one stays out, and users turn it on with `--features NAME`.
-5. Add it to the `rust-features` matrix in `.github/workflows/ci.yml` and to `mise run check:features`. If its `cargo check` is slow, give it its own workflow, as `duckdb.yml` does.
+5. Add it to `.github/scripts/check_features.sh` (used by both CI and `mise run check:features`). If its `cargo check` is slow, give it its own workflow, as `duckdb.yml` does.
 6. Write its page in `docs/src/content/docs/user-guide/`, with the headings the other engines have, a row in `engines.md` and its schemes in `reference/url-schemes.md`. The docs check asks for all three.
 
 ## Dependency updates
@@ -136,7 +136,7 @@ The app pins one commit of Rune's `dev` branch.
 
 ### Check the 32-bit build
 
-The release has a Python wheel for 32-bit Linux. A 64-bit build does not prove that it compiles. CI checks it in **Rust · 32-bit Python compatibility**. To do the same on Debian or Ubuntu:
+The release has a Python wheel for 32-bit Linux. A 64-bit build does not prove that it compiles. CI checks it in **Rust · slim, presets & 32-bit Python**. To do the same on Debian or Ubuntu:
 
 ```bash
 sudo apt-get install gcc-multilib g++-multilib

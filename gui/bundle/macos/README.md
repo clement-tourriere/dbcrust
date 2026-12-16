@@ -6,7 +6,7 @@ not on the Mac App Store: the sandbox would block Docker, Vault, SSH and `passwo
 
 | File | Role |
 |---|---|
-| `bundle.sh` | Builds `DBCrust.app` (`mise run gui:bundle`, `-- --universal` for both architectures) |
+| `bundle.sh` | Builds `DBCrust.app` (`mise run gui:bundle`, `-- --universal` for both architectures, or `--slices BIN...` to lipo prebuilt slices) |
 | `release.sh` | Signs, notarizes, staples and packages it as a DMG; `--adhoc` rehearses without a certificate |
 | `signing-setup.sh` | One-time setup: key, certificate checks, GitHub secrets |
 | `.github/workflows/macos-app.yml` | Runs it all on `v*` tags, or by hand |
