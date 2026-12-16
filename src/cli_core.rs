@@ -3705,10 +3705,14 @@ mod tests {
         (code, captured)
     }
 
+    /// Tests that change the process-wide query timeout take turns.
+    static TIMEOUT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// `--timeout` ends a CPU-bound SQLite statement: error code `timeout`
     /// (JSON on stderr) and exit 124, with nothing on stdout.
     #[tokio::test]
     async fn test_timeout_is_exit_124_with_the_timeout_code() {
+        let _timeout = TIMEOUT_TESTS.lock().await;
         crate::database::set_query_timeout_seconds(1);
         let (code, out) = one_shot_output(
             crate::cli::OutputFormat::Json,
@@ -3833,6 +3837,7 @@ mod tests {
         if read_only {
             core.database.as_mut().unwrap().set_read_only(true);
         }
+        let _timeout = TIMEOUT_TESTS.lock().await;
         crate::database::set_query_timeout_seconds(1);
         *core.captured.lock().unwrap() = Some(CapturedOutput::default());
         let args = one_shot_args(&url, vec!["v1_slow_or_write".into()]);
