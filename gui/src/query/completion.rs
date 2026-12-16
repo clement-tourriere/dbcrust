@@ -377,6 +377,12 @@ fn kind_label(kind: CandidateKind) -> (&'static str, f32) {
     }
 }
 
+/// The width of the completion list.
+const LIST_WIDTH: f32 = 360.0;
+/// The width of the saved query's card.
+const CARD_WIDTH: f32 = 340.0;
+/// The gap between the list and the card beside it.
+const GAP: f32 = 8.0;
 /// How many lines of the saved SQL the card previews.
 const PREVIEW_LINES: usize = 5;
 /// The longest a previewed line is, in characters.
@@ -433,9 +439,11 @@ fn preview(sql: &str) -> String {
 /// written. `current` is the argument (1-based) the caret is in. It floats
 /// (an elevated surface) and never takes a press: the editor under it keeps
 /// the click and the focus.
-pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
+///
+/// `signature` is what `q` asks for as [`Completion::signature`] has it: the
+/// card is built on every frame and never reads the SQL again.
+pub fn saved_card(k: &Kit, q: &SavedQuery, signature: Signature, current: Option<usize>) -> El {
     let c = &k.c;
-    let signature = Signature::of(&q.query);
     let mono = TextStyle {
         size: 12.0,
         line_height: 18.0,
@@ -444,7 +452,7 @@ pub fn saved_card(k: &Kit, q: &SavedQuery, current: Option<usize>) -> El {
     let tint = crate::theme::tint(20.0, k.dark);
     let mut card = col()
         .key("saved-card")
-        .w(340.0)
+        .w(CARD_WIDTH)
         .padding(10.0)
         .gap(6.0)
         .radius(8.0)
@@ -509,7 +517,19 @@ fn active_saved(s: &App, q: &super::QueryTab) -> Option<SavedQuery> {
 }
 
 /// The popup under the caret, mounted in the overlay layer.
-pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut Vec<El>) {
+///
+/// `content` is where the page of the tab is in the window (`x, y, w, h`):
+/// the cards stay inside it, and the one for the highlighted saved query
+/// goes beside the list when there is room for it there, under it (above when
+/// there is no room under it) when there is not.
+pub fn popup(
+    s: &App,
+    tab: TabId,
+    k: &Kit,
+    caret: Option<[f32; 4]>,
+    content: Option<[f32; 4]>,
+    layer: &mut Vec<El>,
+) {
     let Some(q) = s.query(tab) else { return };
     let c = &q.completion;
     let Some([x, y, _, h]) = caret else { return };
@@ -521,9 +541,15 @@ pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut 
                 .size(1.0, h.max(1.0)),
         );
         layer.push(
-            saved_card(k, &call.query, Some(call.argument).filter(|n| *n > 0))
-                .key("saved-hint")
-                .anchored_fit("caret-anchor", rune::Side::Bottom, rune::Align::Start, 6.0),
+            saved_card(
+                k,
+                &call.query,
+                c.signature(&call.query),
+                Some(call.argument).filter(|n| *n > 0),
+            )
+            .key("saved-hint")
+            .anchored_fit("caret-anchor", rune::Side::Bottom, rune::Align::Start, 6.0)
+            .anchored_in("content"),
         );
     }
     // The popup keeps the focus in the editor, so without it the list is stale.
@@ -531,15 +557,22 @@ pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut 
         return;
     }
     if let Some(saved) = active_saved(s, q) {
+        // The list is LIST_WIDTH wide from the caret; the card is CARD_WIDTH
+        // wide a gap further. Without that much room before the right edge of
+        // the page it goes under the list instead of over the sidebar.
+        let room = content.is_none_or(|[left, _, width, _]| {
+            x + LIST_WIDTH + GAP + CARD_WIDTH + 8.0 <= left + width
+        });
+        let (side, gap) = if room {
+            (rune::Side::Right, GAP)
+        } else {
+            (rune::Side::Bottom, 6.0)
+        };
         layer.push(
-            saved_card(k, &saved, None)
+            saved_card(k, &saved, c.signature(&saved), None)
                 .key("saved-card-beside")
-                .anchored_fit(
-                    "completion-content",
-                    rune::Side::Right,
-                    rune::Align::Start,
-                    8.0,
-                ),
+                .anchored_fit("completion-content", side, rune::Align::Start, gap)
+                .anchored_in("content"),
         );
     }
     layer.push(
@@ -576,7 +609,7 @@ pub fn popup(s: &App, tab: TabId, k: &Kit, caret: Option<[f32; 4]>, layer: &mut 
         .side(rune::Side::Bottom)
         .align(rune::Align::Start)
         .open(true)
-        .width(360.0)
+        .width(LIST_WIDTH)
         .max_height(280.0)
         .items(items.collect::<Vec<_>>())
         .active(Some(c.active))

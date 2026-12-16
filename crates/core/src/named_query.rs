@@ -559,16 +559,35 @@ pub fn glued_call(
     let body = body.trim_end();
     let body = body.strip_suffix(';').unwrap_or(body).trim();
 
-    // Paragraphs: the text between lines that hold nothing but whitespace.
+    // Paragraphs: the text between lines that hold nothing but whitespace. A
+    // line ends at any of the breaks an engine or an editor may take for one
+    // (`\r` alone, `\r\n`, form feed, NEL, U+2028…): reading more breaks than
+    // the engine does only cuts more paragraphs, which only refuses more.
+    let breaks = |c: char| {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    };
     let mut paragraphs: Vec<&str> = Vec::new();
-    let mut from = 0usize;
-    let mut line_start = 0usize;
-    for line in body.split_inclusive('\n') {
-        if line.trim().is_empty() {
-            paragraphs.push(body[from..line_start].trim());
-            from = line_start + line.len();
+    let (mut from, mut at) = (0usize, 0usize);
+    loop {
+        let end = body[at..].find(breaks).map_or(body.len(), |n| at + n);
+        let mut next = end;
+        if let Some(c) = body[end..].chars().next() {
+            next += c.len_utf8();
+            if c == '\r' && body[next..].starts_with('\n') {
+                next += 1;
+            }
         }
-        line_start += line.len();
+        if body[at..end].trim().is_empty() {
+            paragraphs.push(body[from..at].trim());
+            from = next;
+        }
+        if end >= body.len() {
+            break;
+        }
+        at = next;
     }
     paragraphs.push(body[from..].trim());
     paragraphs.retain(|p| !p.is_empty());
@@ -1076,6 +1095,20 @@ mod tests {
     #[case("delete from people returning id\n\ncount_people;")]
     #[case("-- a\ndelete from people returning id -- b\n\n-- c\ncount_people -- d")]
     #[case("delete from people returning id\r\n\r\ncount_people")]
+    #[case("delete from people returning id\r\rcount_people")]
+    #[case("delete from people returning id\r \rcount_people")]
+    #[case("delete from people returning id\u{b}\u{b}count_people")]
+    #[case("delete from people returning id\u{c}\u{c}count_people")]
+    #[case("delete from people returning id\u{85}\u{85}count_people")]
+    #[case("delete from people returning id\u{2028}\u{2028}count_people")]
+    #[case("explain analyze delete from people returning id\n\ncount_people")]
+    #[case("select 1 /*!50000 , 2 */ from t; delete from people\n\ncount_people")]
+    #[case("delete from people where a = '-- '\n\ncount_people")]
+    #[case("delete from people where a = '\n\ncount_people\n\n'")]
+    #[case("do $$ begin delete from people; end $$\n\ncount_people")]
+    #[case("delete from people returning id\n\ncount_people 5")]
+    #[case("delete from people returning id\n\ncount_people -- why\n\ncount_people")]
+    #[case("delete from people where a = 1 /*\n\n*/ returning id\n\ncount_people")]
     #[case("delete from people returning id\n\r\ncount_people")]
     #[case("delete from people returning id\n\t \ncount_people")]
     #[case("delete from people returning id\n\u{a0}\ncount_people")]
@@ -1096,6 +1129,65 @@ mod tests {
     fn a_write_next_to_a_call_paragraph_is_refused(#[case] text: &str) {
         for db in engines() {
             assert!(glued(text, &db).is_some(), "{db:?}: {text:?}");
+        }
+    }
+
+    /// Every write, separated from a call paragraph in every way tried, with
+    /// the call and the whole text decorated every way tried, on every SQL
+    /// engine: always refused.
+    #[test]
+    fn no_spelling_of_a_write_next_to_a_call_gets_through() {
+        let writes = [
+            "delete from people returning id",
+            "DELETE FROM people RETURNING id",
+            "update people set a = 1",
+            "insert into people values (1)",
+            "drop table people",
+            "truncate people",
+            "create table x as select 1",
+            "with d as (delete from people returning id) select * from d",
+            "delete from people where name = 'it''s -- not a comment'",
+            "delete from people where a = $$ ; -- $$",
+        ];
+        let separators = [
+            "\n\n",
+            "\r\n\r\n",
+            "\n \n",
+            "\n\t\n",
+            "\r\r",
+            "\n\n\n",
+            "\n/* c */\n\n",
+            "\n\n-- c\n",
+            "\n\u{a0}\n",
+            " \n\n ",
+            "\n\u{3000}\n",
+            "\n\u{2029}",
+        ];
+        let calls = [
+            "count_people",
+            "count_people;",
+            "count_people -- note",
+            "/* n */ count_people",
+            "count_people /* n */",
+            "count_people 1 'a b'",
+            "count_people\n\naaa",
+            "aaa\n-- between\ncount_people",
+        ];
+        let heads = ["", "-- lead\n", "/* lead */ ", "\n\n  "];
+        let tails = ["", ";", "; -- note", " -- note", "\n", "\n\n"];
+        for db in engines() {
+            for write in writes {
+                for separator in separators {
+                    for call in calls {
+                        for head in heads {
+                            for tail in tails {
+                                let text = format!("{head}{write}{separator}{call}{tail}");
+                                assert!(glued(&text, &db).is_some(), "{db:?}: {text:?}");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

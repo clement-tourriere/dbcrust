@@ -52,6 +52,8 @@ impl SaveTarget {
 pub struct SaveToken {
     saving: u64,
     before: Option<SaveTarget>,
+    /// [`QueryTab::document`] when the save started.
+    document: u64,
 }
 
 /// What the run in progress is.
@@ -146,6 +148,9 @@ pub struct QueryTab {
     pub generation: u64,
     /// Bumped by every save of the whole tab, so only the last one rebinds it.
     pub saving: u64,
+    /// Counts the times the whole text was replaced ([`Self::set_text`]):
+    /// the document a save wrote is the one the tab still holds.
+    pub document: u64,
     /// Where the newest save still being written goes.
     pending_save: Option<SaveTarget>,
     index: RefCell<Option<(Arc<StatementIndex>, Arc<Vec<SavedQuery>>)>>,
@@ -186,6 +191,7 @@ impl QueryTab {
             inspect_row: None,
             generation: 0,
             saving: 0,
+            document: 0,
             pending_save: None,
             index: RefCell::new(None),
             drawing: RefCell::new(None),
@@ -276,17 +282,26 @@ impl QueryTab {
         SaveToken {
             saving: self.saving,
             before: self.target.clone(),
+            document: self.document,
         }
     }
 
     /// That save is over, however it went. True when the tab was not saved
-    /// or bound elsewhere since: what was written may rebind it.
+    /// or bound elsewhere since, and still holds the document that was
+    /// written (its text was not replaced wholesale: a file opened into it,
+    /// a history entry, a saved query put in): what was written may rebind it.
     pub fn finish_save(&mut self, token: &SaveToken) -> bool {
         if self.saving != token.saving {
             return false;
         }
         self.pending_save = None;
-        self.target == token.before
+        self.target == token.before && self.document == token.document
+    }
+
+    /// A save is on its way: a document put into the tab now would be bound
+    /// to what is being written. Nothing else is put in this tab.
+    pub fn is_saving(&self) -> bool {
+        self.pending_save.is_some()
     }
 
     /// Where the draft of this tab saves. While a save elsewhere is on its
@@ -345,6 +360,7 @@ impl QueryTab {
 
     /// Replace the whole text (undoable).
     pub fn set_text(&mut self, text: impl Into<String>) {
+        self.document += 1;
         let text = text.into();
         let len = text.len();
         self.editor.set_selection(0, self.editor.text.len());

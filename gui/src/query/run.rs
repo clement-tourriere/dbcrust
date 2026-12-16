@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::tabs::TabKind;
 use dbcrust_gui_core::calls::{self, Expanded, Refused};
 use dbcrust_gui_core::history::{HistoryEntry, HistoryOutcome};
-use dbcrust_gui_core::{ConnectionId, GuiError, RequestId, TabId};
+use dbcrust_gui_core::{ConnectionId, DatabaseType, GuiError, RequestId, TabId};
 use rune::Tx;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,9 +119,12 @@ fn expand(s: &App, q: &QueryTab, statements: Vec<String>) -> Result<Vec<Planned>
             .collect());
     }
     let config = super::split_config(s, q);
+    // No connection cannot happen here; an engine we cannot name is judged
+    // by the strictest classifier.
+    let db_type = super::db_type(s, q).unwrap_or(DatabaseType::PostgreSQL);
     let mut plans = Vec::new();
     for text in statements {
-        match calls::expand_statement(&text, config, &callable) {
+        match calls::expand_statement(&text, config, &callable, &db_type) {
             Ok(Expanded::Sql) => plans.push(Planned {
                 sql: text,
                 saved: None,
@@ -133,9 +136,9 @@ fn expand(s: &App, q: &QueryTab, statements: Vec<String>) -> Result<Vec<Planned>
             Err(refused) => {
                 let message = match refused {
                     Refused::Arguments { message, sql } => format!("{message}\n\n{sql}"),
-                    Refused::NotAlone { name } => format!(
-                        "{name} is a saved query: its call must be a statement of its own. Put ; between it and the rest. If {name} was meant as a column or an alias in this SQL, only remove the blank line before it."
-                    ),
+                    Refused::NotAlone { name } => {
+                        dbcrust_gui_core::dbcrust_core::named_query::glued_call_message(&name)
+                    }
                 };
                 return Err(Failure {
                     error: GuiError::SavedQuery(message),

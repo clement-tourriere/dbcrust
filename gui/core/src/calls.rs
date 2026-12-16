@@ -9,6 +9,7 @@ use crate::statements::{
     SplitConfig, SplitMode, SqlDialect, StatementIndex, strip_leading_comments,
 };
 use crate::store::SavedQuery;
+use dbcrust_core::database::DatabaseType;
 use dbcrust_core::named_query::{self, Signature};
 use dbcrust_core::sql_buffer::{ParagraphVerdict, judge_paragraphs};
 
@@ -61,7 +62,11 @@ fn paragraph_call(body: &str, callable: &[SavedQuery]) -> Option<String> {
             after_blank = true;
             continue;
         }
-        if after_blank && !line.starts_with("--") {
+        // A comment line between the blank line and the call does not hide it
+        if line.starts_with("--") {
+            continue;
+        }
+        if after_blank {
             if let Some(name) = first_call(line, callable) {
                 return Some(name.to_string());
             }
@@ -71,11 +76,15 @@ fn paragraph_call(body: &str, callable: &[SavedQuery]) -> Option<String> {
     None
 }
 
-/// What `text` (one statement as the editor splits them) runs.
+/// What `text` (one statement as the editor splits them) runs, on an engine
+/// of `db_type`. Whatever the splitting did or did not do, text that is not a
+/// call goes through [`named_query::glued_call`] last: SQL holding a call
+/// paragraph next to a write never comes back as [`Expanded::Sql`].
 pub fn expand_statement(
     text: &str,
     config: SplitConfig,
     callable: &[SavedQuery],
+    db_type: &DatabaseType,
 ) -> Result<Expanded, Refused> {
     let body = strip_leading_comments(text).trim();
     let known = |name: &str| callable.iter().any(|q| q.name == name);
@@ -119,11 +128,18 @@ pub fn expand_statement(
         let is_call = |piece: &str| named_query::parse_call_block(piece, &known).is_some();
         match judge_paragraphs(body, &(0..body.len()), dialect, &is_call) {
             ParagraphVerdict::Split(_) | ParagraphVerdict::Refused => {
-                let name = paragraph_call(body, callable).unwrap_or_default();
+                let name = paragraph_call(body, callable)
+                    .or_else(|| named_query::glued_call(text, db_type, &known))
+                    .unwrap_or_default();
                 return Err(Refused::NotAlone { name });
             }
             ParagraphVerdict::OneStatement | ParagraphVerdict::NoCalls => {}
         }
+    }
+    // The barrier: the text exactly as it will be sent, with no size limit
+    // and no early exit above it (the judgement just made is a convenience).
+    if let Some(name) = named_query::glued_call(text, db_type, &known) {
+        return Err(Refused::NotAlone { name });
     }
     Ok(Expanded::Sql)
 }
@@ -163,7 +179,7 @@ mod tests {
     };
 
     fn expand(text: &str) -> Result<Expanded, Refused> {
-        expand_statement(text, SMART, &library())
+        expand_statement(text, SMART, &library(), &DatabaseType::PostgreSQL)
     }
 
     fn calls(steps: &[(&str, &str)]) -> Result<Expanded, Refused> {
@@ -274,7 +290,7 @@ mod tests {
         ] {
             for config in [SMART, SplitConfig::SEMICOLONS] {
                 assert_eq!(
-                    expand_statement(text, config, &library()),
+                    expand_statement(text, config, &library(), &DatabaseType::PostgreSQL),
                     Err(Refused::NotAlone {
                         name: "count_people".into()
                     }),
@@ -295,7 +311,7 @@ mod tests {
         ));
         for config in [SMART, SplitConfig::SEMICOLONS] {
             assert_eq!(
-                expand_statement(text, config, &library()),
+                expand_statement(text, config, &library(), &DatabaseType::PostgreSQL),
                 Err(Refused::NotAlone {
                     name: "count_people".into()
                 })
@@ -311,7 +327,12 @@ mod tests {
         };
         for config in [postgres, SplitConfig::SEMICOLONS] {
             assert_eq!(
-                expand_statement("select a,\n\ncount_people\n\nfrom t", config, &library()),
+                expand_statement(
+                    "select a,\n\ncount_people\n\nfrom t",
+                    config,
+                    &library(),
+                    &DatabaseType::PostgreSQL
+                ),
                 Ok(Expanded::Sql)
             );
         }
@@ -323,5 +344,80 @@ mod tests {
             expand("select a,\n\ncount_people\nfrom t"),
             Ok(Expanded::Sql)
         );
+    }
+
+    /// Whatever the splitting did or did not do, text with a call paragraph
+    /// next to a write never comes back as SQL to send.
+    #[test]
+    fn a_write_next_to_a_call_paragraph_is_never_sql_in_any_mode() {
+        use crate::statements::SplitMode;
+        let big = format!(
+            "delete from people returning id\n{}\ncount_people",
+            " ".repeat(262_144)
+        );
+        let texts = [
+            "delete from people returning id\n\ncount_people",
+            "delete from people returning id\n\n/* note */\n\ncount_people",
+            "delete from people returning id\n\n/*! note */\n\ncount_people",
+            "delete from people returning id\n\ncount_people; -- note",
+            big.as_str(),
+        ];
+        let configs = [
+            SMART,
+            SplitConfig {
+                mode: SplitMode::Semicolons,
+                unsplit: false,
+            },
+            SplitConfig {
+                mode: SplitMode::Smart(SqlDialect::Sqlite),
+                unsplit: true,
+            },
+        ];
+        for config in configs {
+            for text in texts {
+                for db in [
+                    DatabaseType::PostgreSQL,
+                    DatabaseType::SQLite,
+                    DatabaseType::MySQL,
+                ] {
+                    assert_eq!(
+                        expand_statement(text, config, &library(), &db),
+                        Err(Refused::NotAlone {
+                            name: "count_people".into()
+                        }),
+                        "{config:?} {db:?} {:?}",
+                        &text[..40]
+                    );
+                }
+            }
+        }
+    }
+
+    /// v0.40.0 filled `$100`: any position the arguments cover.
+    #[test]
+    fn the_hundredth_argument_is_filled_and_a_missing_one_is_refused() {
+        let wide = vec![saved("wide", "select $1, $100")];
+        let hundred = (1..=100)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            expand_statement(
+                &format!("wide {hundred}"),
+                SMART,
+                &wide,
+                &DatabaseType::SQLite
+            ),
+            Ok(Expanded::Calls(vec![Step {
+                name: "wide".into(),
+                sql: "select 1, 100".into()
+            }]))
+        );
+        let Err(Refused::Arguments { message, .. }) =
+            expand_statement("wide 1 2 3", SMART, &wide, &DatabaseType::SQLite)
+        else {
+            panic!("refused")
+        };
+        assert!(message.contains("needs 100 arguments, got 3"), "{message}");
     }
 }

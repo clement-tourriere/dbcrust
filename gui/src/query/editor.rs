@@ -199,7 +199,14 @@ pub fn view(
         .scroll_edge_fade(12.0)
         .child(content);
 
-    completion::popup(s, tab, k, cx.caret("sql"), layer);
+    completion::popup(
+        s,
+        tab,
+        k,
+        cx.caret("sql"),
+        cx.window_layout("content"),
+        layer,
+    );
     viewport
 }
 

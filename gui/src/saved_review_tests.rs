@@ -589,7 +589,7 @@ fn the_cards_stay_inside_the_window_and_never_take_a_press() {
                 if key == "saved-card-beside" {
                     let list = rect_of(&rt, "completion-content");
                     assert!(
-                        rect[0] >= list[0] + list[2] - 0.5 || rect[0] + rect[2] <= list[0] + 0.5,
+                        !overlaps(rect, list),
                         "{size:?}: the card {rect:?} overlaps the list {list:?}"
                     );
                 }
@@ -682,7 +682,7 @@ fn picking_a_saved_query_in_semicolons_mode_ends_the_statement_before_it() {
     let key = par.clone();
     rt.update(move |s, _| {
         let q = s.query_mut(tab).unwrap();
-        q.set_text("select 1\n\nselect 2");
+        q.set_text("select 1;\n\nselect 2");
         q.editor.set_caret(8);
         crate::files::use_saved_query(s, tab, &key);
     });
@@ -742,4 +742,351 @@ fn running_again_replaces_the_results_and_a_refusal_keeps_them() {
         panic!("the earlier results stay: {:?}", q.output)
     };
     assert_eq!(outcomes.len(), 1);
+}
+
+// ===== second round of the review =====
+
+fn smart(rt: &mut Runtime<App>) {
+    rt.update(|s, _| {
+        s.prefs.state.statement_separators =
+            dbcrust_gui_core::gui_state::StatementSeparators::SemicolonsAndBlankLines;
+    });
+}
+
+fn statement_texts(s: &App, tab: TabId) -> Vec<String> {
+    let q = s.query(tab).unwrap();
+    let index = crate::query::index_of(s, q);
+    index
+        .statements()
+        .iter()
+        .map(|span| index.text()[span.range.clone()].to_string())
+        .collect()
+}
+
+// ----- R2.1. a pick never cuts a statement -----
+
+/// Astra's case, in the words of the review: the caret at the end of the
+/// first line of one statement; "Semicolons only".
+#[test]
+fn a_pick_after_the_first_line_of_a_statement_goes_after_the_whole_statement() {
+    let (mut rt, tab, _dir) = connected();
+    semicolons(&mut rt);
+    let par = save(&mut rt, "par", "select '$1' as v");
+    let key = par.clone();
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.set_text("delete from people\nwhere id = 1");
+        q.editor.set_caret(18);
+        crate::files::use_saved_query(s, tab, &key);
+    });
+    assert_eq!(
+        rt.state.query(tab).unwrap().text(),
+        "delete from people\nwhere id = 1;\n\npar "
+    );
+}
+
+/// With the caret at every position of statements that run over several
+/// lines (comments, strings holding `;` and `--`, a trailing `--`, a blank
+/// line inside), in both ways of splitting: the statements of the text are
+/// the same afterwards, one more being the pick, right after the one the
+/// caret was in. Never a `;` anywhere else.
+#[test]
+fn a_pick_never_changes_a_statement_at_any_caret_in_any_mode() {
+    let (mut rt, tab, _dir) = connected();
+    let par = save(&mut rt, "par", "select '$1' as v");
+    let plain = save(&mut rt, "plain", "select 1 as plain");
+    let texts = [
+        "delete from people\nwhere id = 1",
+        "select ';' as a, '--' as b\nfrom t\nwhere x = 1 -- end",
+        "select 1; -- one\nselect 2;\n-- two\nselect 3",
+        "/* lead */\nselect 1\n  from t -- tail",
+        "select 'a\n\nb' as s\nfrom t",
+        "update t set a = 1,\n  b = 2\nwhere id = 3;\nselect * from t",
+        "select 1 -- c\nfrom t\n\nselect é from u",
+        "select a,\n\nb from t",
+        "select 1\n\nselect 2 -- x",
+        "select $$ ; -- $$ as q\nfrom t;\n\n\nselect 4",
+        "select 1\r\nfrom t\r\n\r\nselect 2",
+        "select E'\\';' as q\nfrom t",
+        "select 1 /* a\n\n b */ from t",
+        "-- only a comment\nselect 1",
+        "select 1;;\nselect 2",
+        "\n\n  select 1  \n\n",
+        "select 1; /* a */ select 2 /* b\n c */;\nselect 3",
+    ];
+    for semicolons_mode in [true, false] {
+        if semicolons_mode {
+            semicolons(&mut rt);
+        } else {
+            smart(&mut rt);
+        }
+        for text in texts {
+            for caret in (0..=text.len()).filter(|c| text.is_char_boundary(*c)) {
+                for (key, inserted) in [(&par, "par"), (&plain, "select 1 as plain")] {
+                    set(&mut rt, tab, text, caret);
+                    let before = statement_texts(&rt.state, tab);
+                    let owner = {
+                        let q = rt.state.query(tab).unwrap();
+                        crate::query::index_of(&rt.state, q).owner(caret)
+                    };
+                    let key = key.clone();
+                    rt.update(move |s, _| crate::files::use_saved_query(s, tab, &key));
+                    let result = rt.state.query(tab).unwrap().text().to_string();
+                    let mut want = before.clone();
+                    want.insert(owner.map_or(0, |n| n + 1), inserted.to_string());
+                    assert_eq!(
+                        statement_texts(&rt.state, tab),
+                        want,
+                        "mode semicolons={semicolons_mode} caret {caret} of {text:?}: {result:?}"
+                    );
+                    // Every statement is still in the text, character for
+                    // character.
+                    for statement in &before {
+                        assert!(
+                            result.contains(statement.as_str()),
+                            "{statement:?} in {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----- R2.2. one write check where SQL is sent -----
+
+fn glued_inputs() -> Vec<String> {
+    vec![
+        "delete from people returning id\n\ncount_people".to_string(),
+        "delete from people returning id\n\n/* note */\n\ncount_people".to_string(),
+        "delete from people returning id\n\n/*! note */\n\ncount_people".to_string(),
+        "delete from people returning id\n\ncount_people; -- note".to_string(),
+        "-- a\ndelete from people returning id -- b\n\n-- c\ncount_people -- d".to_string(),
+        "delete from people returning id\r\n\r\ncount_people".to_string(),
+    ]
+}
+
+#[test]
+fn a_delete_glued_to_a_call_is_refused_by_every_action_in_every_mode() {
+    let (mut rt, tab, _dir) = people();
+    let big = format!(
+        "delete from people returning id\n{}\ncount_people",
+        " ".repeat(262_144)
+    );
+    for semicolons_mode in [false, true] {
+        if semicolons_mode {
+            semicolons(&mut rt);
+        } else {
+            smart(&mut rt);
+        }
+        for text in glued_inputs() {
+            for caret in [0, text.len() / 2, text.len()] {
+                for how in [How::Run, How::RunAll, How::RunSelection, How::Explain] {
+                    set(&mut rt, tab, &text, caret);
+                    let before = rt.state.history.len();
+                    act(&mut rt, tab, how, caret);
+                    let Ended::Refused(message) = ended(&rt, tab) else {
+                        panic!(
+                            "{text:?} {how:?} caret {caret} semicolons={semicolons_mode}: refused"
+                        )
+                    };
+                    assert!(
+                        message.contains("count_people is a saved query"),
+                        "{message}"
+                    );
+                    assert_eq!(rt.state.history.len(), before, "{text:?} {how:?}");
+                }
+            }
+            assert_eq!(count_rows(&mut rt, tab), "2", "{text:?}: the DELETE ran");
+        }
+        // The same past the size the paragraphs used to be judged up to.
+        for how in [How::Run, How::RunAll] {
+            set(&mut rt, tab, &big, 0);
+            act(&mut rt, tab, how, 0);
+            assert!(
+                matches!(ended(&rt, tab), Ended::Refused(_)),
+                "{how:?} over 262,144 spaces"
+            );
+        }
+        assert_eq!(
+            count_rows(&mut rt, tab),
+            "2",
+            "the DELETE ran over {semicolons_mode}"
+        );
+    }
+}
+
+// ----- R2.5. a save on its way -----
+
+#[test]
+fn a_pick_while_the_tab_is_saving_goes_to_a_tab_of_its_own() {
+    let (mut rt, tab, _dir) = connected();
+    let plain = save(&mut rt, "plain", "select 1 as plain");
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.set_text("select 'draft'");
+    });
+    let tabs = rt.state.tabs.len();
+    let key = plain.clone();
+    rt.update(move |s, _| {
+        // The first save of an unbound tab, on its way.
+        crate::files::save_named(s, tab, "first".into(), NamedQueryScope::Global).unwrap();
+        assert!(s.query(tab).unwrap().is_saving());
+        crate::files::use_saved_query(s, tab, &key);
+    });
+    assert_eq!(
+        rt.state.tabs.len(),
+        tabs + 1,
+        "the pick got a tab of its own"
+    );
+    assert_eq!(
+        rt.state.query(tab).unwrap().text(),
+        "select 'draft'",
+        "the tab being saved is untouched"
+    );
+    let new = rt.state.tabs.last().unwrap().id;
+    assert_eq!(rt.state.query(new).unwrap().text(), "select 1 as plain");
+    assert!(rt.state.query(new).unwrap().target.is_none());
+    wait(&mut rt, "the save", move |s| {
+        !s.query(tab).unwrap().is_saving()
+    });
+    let q = rt.state.query(tab).unwrap();
+    assert!(
+        q.target.is_some(),
+        "the saved tab is bound once it is written"
+    );
+    assert_eq!(q.text(), "select 'draft'");
+}
+
+#[test]
+fn a_save_binds_the_tab_only_if_it_still_holds_the_document_it_wrote() {
+    let (mut rt, tab, _dir) = connected();
+    rt.update(move |s, _| {
+        let q = s.query_mut(tab).unwrap();
+        q.set_text("select 'written'");
+        crate::files::save_named(s, tab, "mine".into(), NamedQueryScope::Global).unwrap();
+        // Another document replaces the text before the write is done.
+        s.query_mut(tab).unwrap().set_text("select 'another'");
+    });
+    wait(&mut rt, "the save", move |s| {
+        !s.query(tab).unwrap().is_saving()
+    });
+    let q = rt.state.query(tab).unwrap();
+    assert!(q.target.is_none(), "bound to a query it does not hold");
+    assert_eq!(q.text(), "select 'another'");
+    assert!(
+        rt.state
+            .store
+            .all_named_queries()
+            .iter()
+            .any(|q| q.name == "mine"),
+        "the write itself happened"
+    );
+}
+
+// ----- R2.7 / R2.8. the card -----
+
+#[test]
+fn the_visible_card_does_not_lex_its_saved_sql_on_every_frame() {
+    use dbcrust_gui_core::dbcrust_core::named_query::templates_lexed;
+    let mut rt = scene_runtime("saved-complete", (1000.0, 700.0), 1.0, true);
+    assert!(has(&rt, "saved-card-beside"), "the card is up");
+    let before = templates_lexed();
+    for _ in 0..20 {
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(templates_lexed() - before, 0, "a frame lexed a saved query");
+    let mut rt = scene_runtime("saved-call", (1000.0, 700.0), 1.0, true);
+    assert!(has(&rt, "saved-hint"), "the hint is up");
+    let before = templates_lexed();
+    for _ in 0..20 {
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(templates_lexed() - before, 0, "a frame lexed a saved query");
+}
+
+fn has(rt: &Runtime<App>, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] - 0.5
+        && b[0] < a[0] + a[2] - 0.5
+        && a[1] < b[1] + b[3] - 0.5
+        && b[1] < a[1] + a[3] - 0.5
+}
+
+/// Beside the list when there is room for it on the right of the page, under
+/// it (above when there is no room under) when there is not: always inside the
+/// page, so never over the sidebar.
+#[test]
+fn the_card_beside_the_list_never_leaves_the_page_and_goes_under_it_when_cramped() {
+    for dark in [true, false] {
+        for size in SIZES {
+            let rt = scene_runtime("saved-complete", size, 1.0, dark);
+            let card = rect_of(&rt, "saved-card-beside");
+            let list = rect_of(&rt, "completion-content");
+            let page = rect_of(&rt, "content");
+            let sidebar = rect_of(&rt, "sidebar");
+            let ctx = format!("{size:?} dark={dark}: card {card:?} list {list:?} page {page:?}");
+            assert!(
+                card[0] >= sidebar[0] + sidebar[2] - 0.5,
+                "over the sidebar: {ctx}"
+            );
+            assert!(
+                card[0] >= page[0] - 0.5
+                    && card[0] + card[2] <= page[0] + page[2] + 0.5
+                    && card[1] >= page[1] - 0.5
+                    && card[1] + card[3] <= page[1] + page[3] + 0.5,
+                "outside the page: {ctx}"
+            );
+            assert!(!overlaps(card, list), "over the list: {ctx}");
+            if size.0 <= 900.0 {
+                assert!(
+                    card[1] >= list[1] + list[3] - 0.5 || card[1] + card[3] <= list[1] + 0.5,
+                    "not under or above the list: {ctx}"
+                );
+                assert!(
+                    card[0] >= list[0] - 0.5 && card[0] <= list[0] + 0.5,
+                    "under the list, not aligned with it: {ctx}"
+                );
+            }
+        }
+    }
+    let wide = scene_runtime("saved-complete", (1440.0, 900.0), 1.0, true);
+    let card = rect_of(&wide, "saved-card-beside");
+    let list = rect_of(&wide, "completion-content");
+    assert!(
+        card[0] >= list[0] + list[2],
+        "room for it beside the list: {card:?} {list:?}"
+    );
+}
+
+/// A statement left open (a string, a block comment, a dollar-quoted body)
+/// takes nothing after it: it would be part of it, and no `;` can end it.
+#[test]
+fn a_pick_never_goes_into_a_statement_that_is_left_open() {
+    let (mut rt, tab, _dir) = connected();
+    let plain = save(&mut rt, "plain", "select 1 as plain");
+    for open in [
+        "select 'abc",
+        "select 1 /* never closed",
+        "select $$ never closed",
+        "select \"abc",
+    ] {
+        for caret in [0, open.len() / 2, open.len()] {
+            set(&mut rt, tab, open, caret);
+            let tabs = rt.state.tabs.len();
+            let key = plain.clone();
+            rt.update(move |s, _| crate::files::use_saved_query(s, tab, &key));
+            assert_eq!(rt.state.tabs.len(), tabs + 1, "{open:?} caret {caret}");
+            assert_eq!(rt.state.query(tab).unwrap().text(), open);
+            let new = rt.state.tabs.last().unwrap().id;
+            assert_eq!(rt.state.query(new).unwrap().text(), "select 1 as plain");
+        }
+    }
 }
