@@ -29,12 +29,44 @@ const CLICKHOUSE_NULL_DISPLAY: &str = "\\N";
 /// `FORMAT`-suffixed statement that justifies trying it once more as DDL/DML.
 const SYNTAX_ERROR_CODE: &str = "62";
 
-/// Whether `sql` may be sent with `FORMAT TabSeparatedWithNames` appended: not
+/// Whether `sql` may be sent with `FORMAT TabSeparatedWithNamesAndTypes` appended: not
 /// an `INSERT`, whose tail is the data to insert.
 fn takes_format_clause(sql: &str) -> bool {
     dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql)
         .first()
         .is_none_or(|word| word != "insert")
+}
+
+/// Whether the statement names its own output format (`SELECT … FORMAT JSON`,
+/// `SHOW TABLES FORMAT CSV`, also followed by `SETTINGS …`): a `FORMAT` word
+/// followed by exactly one name and then the end (or `SETTINGS`). A
+/// `format(...)` call or a column named `format` is not. An `INSERT … FORMAT`
+/// is data, not a result format.
+fn has_own_format_clause(sql: &str) -> bool {
+    let words = dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql);
+    if words.first().is_none_or(|word| word == "insert") {
+        return false;
+    }
+    words.iter().enumerate().any(|(at, word)| {
+        word == "format"
+            && at > 0
+            && (words.len() == at + 2 || words.get(at + 2).is_some_and(|w| w == "settings"))
+    })
+}
+
+/// The refusal for a statement with its own `FORMAT`: dbcrust formats the
+/// result itself (table, expanded, json, jsonl, csv); a server-side format
+/// would reach the client as text no output format could be built from, and
+/// the statement used to be reported as an empty result.
+const OWN_FORMAT_REFUSED: &str = "the statement has its own FORMAT clause; dbcrust formats results itself: remove `FORMAT <name>` and choose the output with -o/--format (table, expanded, json, jsonl, csv)";
+
+/// A column type whose values the server writes in their own text form
+/// (`[1,2]`, `('a',1)`, `{'k':'v'}`): quoted strings with `\'` and `\\`
+/// escapes that TabSeparated does not escape a second time.
+fn is_composite_type(type_name: &str) -> bool {
+    ["Array(", "Tuple(", "Map(", "Nested("]
+        .iter()
+        .any(|prefix| type_name.starts_with(prefix))
 }
 
 /// `result_rows` of an `X-ClickHouse-Summary` header (a JSON object whose
@@ -677,11 +709,21 @@ impl ClickHouseClient {
             reqwest::Client::new()
         };
 
-        // Try with TabSeparatedWithNames first (for SELECT queries). An INSERT
+        if has_own_format_clause(sql) {
+            return Err(HttpFailure::plain(DatabaseError::QueryError(
+                OWN_FORMAT_REFUSED.to_string(),
+            )));
+        }
+
+        // Try with TabSeparatedWithNamesAndTypes first (for SELECT queries): the
+        // types say which values are composites (see `is_composite_type`). An INSERT
         // never returns rows and its tail is data (`VALUES (…)`): a FORMAT
         // appended there is parsed as that data and the insert fails.
         let formatted_sql = if takes_format_clause(sql) {
-            format!("{} FORMAT TabSeparatedWithNames", sql.trim_end_matches(';'))
+            format!(
+                "{} FORMAT TabSeparatedWithNamesAndTypes",
+                sql.trim_end_matches(';')
+            )
         } else {
             sql.trim_end_matches(';').to_string()
         };
@@ -730,7 +772,7 @@ impl ClickHouseClient {
             .and_then(summary_result_rows);
 
         if status.is_success() {
-            // Parse TabSeparatedWithNames response
+            // Parse TabSeparatedWithNamesAndTypes response
             let text_response = response.text().await.map_err(|e| {
                 HttpFailure::plain(DatabaseError::QueryError(format!(
                     "Failed to read response: {e}"
@@ -756,8 +798,7 @@ impl ClickHouseClient {
                 return Ok(StructuredQueryResult::default());
             }
 
-            Self::parse_tab_separated_with_names(&text_response, result_rows)
-                .map_err(HttpFailure::plain)
+            Self::parse_tab_separated(&text_response, result_rows).map_err(HttpFailure::plain)
         } else if exception_code
             .as_deref()
             .is_some_and(|code| code != SYNTAX_ERROR_CODE)
@@ -816,11 +857,12 @@ impl ClickHouseClient {
         }
     }
 
-    /// Parse a non-empty `TabSeparatedWithNames` response body into
+    /// Parse a non-empty `TabSeparatedWithNamesAndTypes` response body into
     /// structured rows.
     ///
-    /// The first physical record names the columns, every other one is a
-    /// data row; a header with no data rows is an empty result, not a row.
+    /// The first physical record names the columns, the second gives their
+    /// types, every other one is a data row; a header with no data rows is an
+    /// empty result, not a row.
     /// Records are split on real line ends (`\n` or `\r\n`, the last one
     /// optional) and fields on real tabs, with nothing trimmed or skipped: a
     /// blank record is one empty value, and a record whose width differs from
@@ -833,12 +875,13 @@ impl ClickHouseClient {
     /// decoded once by [`unescape_tab_separated`]. Cells keep the decoded
     /// text unchanged; display heuristics are applied only to the legacy
     /// display rows (see `display_rows`).
-    fn parse_tab_separated_with_names(
+    fn parse_tab_separated(
         text_response: &str,
         result_rows: Option<usize>,
     ) -> Result<StructuredQueryResult, DatabaseError> {
         let mut records = text_response.lines();
         let header = records.next().unwrap_or_default();
+        let types = records.next().unwrap_or_default();
 
         let columns = header
             .split('\t')
@@ -852,6 +895,19 @@ impl ClickHouseClient {
                 })
             })
             .collect::<Result<Vec<String>, _>>()?;
+
+        // A composite value (Array, Tuple, Map) is written by the server in its
+        // own text form, `['a\'x','b,c']`, whose escapes belong to that form
+        // (they are what the server reads back), not to TabSeparated: it is
+        // kept exactly as sent. Everything else is decoded once.
+        let composite: Vec<bool> = types.split('\t').map(is_composite_type).collect();
+        if composite.len() != columns.len() {
+            return Err(DatabaseError::QueryError(format!(
+                "ClickHouse returned {} column types for {} columns",
+                composite.len(),
+                columns.len()
+            )));
+        }
 
         // WITH TOTALS and `extremes` append sections after the data, each
         // introduced by a blank record. With the server's own count of data
@@ -913,6 +969,9 @@ impl ClickHouseClient {
                 .map(|(column, field)| {
                     if field == CLICKHOUSE_NULL_DISPLAY {
                         return Ok(None);
+                    }
+                    if composite[column] {
+                        return Ok(Some(field.to_string()));
                     }
                     unescape_tab_separated(field).map(Some).ok_or_else(|| {
                         DatabaseError::QueryError(format!(
@@ -1243,9 +1302,46 @@ mod tests {
         assert_eq!(clickhouse_type_is_nullable(data_type), expected);
     }
 
+    /// `parse_tab_separated` for a payload written as names plus data: every
+    /// column is given the type `String`.
+    fn parse_names_only(
+        payload: &str,
+        rows: Option<usize>,
+    ) -> Result<StructuredQueryResult, DatabaseError> {
+        let (header, rest) = payload.split_once('\n').unwrap_or((payload, ""));
+        let types = vec!["String"; header.split('\t').count()].join("\t");
+        ClickHouseClient::parse_tab_separated(&format!("{header}\n{types}\n{rest}"), rows)
+    }
+
+    /// A composite value keeps the server's own text form, escapes included
+    /// (`['a\'x','b,c']` is what the server reads back); a plain string is
+    /// still decoded once. The backslash used to be lost.
+    #[test]
+    fn composite_values_keep_their_own_escapes() {
+        let payload = "id\ta\tt\ts\tm\n\
+                       UInt8\tArray(String)\tTuple(String, Int32)\tString\tMap(String, String)\n\
+                       1\t['a\\'x','b,c']\t('p\\'q',3)\ta\\\\b\t{'k\\\\':'v\\''}\n";
+        let result = ClickHouseClient::parse_tab_separated(payload, None).unwrap();
+        assert_eq!(
+            result.rows,
+            vec![cells(&[
+                Some("1"),
+                Some("['a\\'x','b,c']"),
+                Some("('p\\'q',3)"),
+                Some("a\\b"),
+                Some("{'k\\\\':'v\\''}"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_response_without_a_types_line_is_malformed() {
+        assert!(ClickHouseClient::parse_tab_separated("a\tb\n", None).is_err());
+        assert!(ClickHouseClient::parse_tab_separated("a\tb\nUInt8\n", None).is_err());
+    }
+
     fn parse(payload: &str) -> StructuredQueryResult {
-        ClickHouseClient::parse_tab_separated_with_names(payload, None)
-            .expect("well-formed payload")
+        parse_names_only(payload, None).expect("well-formed payload")
     }
 
     fn cells(values: &[Option<&str>]) -> Vec<Option<String>> {
@@ -1395,8 +1491,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_from_byte_escapes_is_an_error_without_content() {
-        let error = ClickHouseClient::parse_tab_separated_with_names("a\nsecret\\xFF\n", None)
-            .expect_err("invalid utf-8");
+        let error = parse_names_only("a\nsecret\\xFF\n", None).expect_err("invalid utf-8");
         let message = error.to_string();
         assert!(message.contains("row 1"), "{message}");
         assert!(!message.contains("secret"), "{message}");
@@ -1411,7 +1506,7 @@ mod tests {
         #[case] got: usize,
         #[case] expected: usize,
     ) {
-        let error = ClickHouseClient::parse_tab_separated_with_names(payload, None)
+        let error = parse_names_only(payload, None)
             .expect_err("bad width")
             .to_string();
         assert!(
@@ -1422,7 +1517,7 @@ mod tests {
 
     #[test]
     fn blank_data_record_in_a_wide_counted_result_is_an_error() {
-        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\n\n", Some(1))
+        let error = parse_names_only("a\tb\n\n", Some(1))
             .expect_err("a counted data row of one empty field")
             .to_string();
         assert!(error.contains("row 1 has 1 fields, expected 2"), "{error}");
@@ -1430,7 +1525,7 @@ mod tests {
 
     #[test]
     fn width_errors_never_include_cell_contents() {
-        let error = ClickHouseClient::parse_tab_separated_with_names("a\tb\nhunter2\n", None)
+        let error = parse_names_only("a\tb\nhunter2\n", None)
             .expect_err("bad width")
             .to_string();
         assert!(!error.contains("hunter2"), "{error}");
@@ -1520,7 +1615,7 @@ mod tests {
     }
 
     fn parse_counted(payload: &str, rows: usize) -> Vec<Vec<Option<String>>> {
-        ClickHouseClient::parse_tab_separated_with_names(payload, Some(rows))
+        parse_names_only(payload, Some(rows))
             .expect("well-formed payload")
             .rows
     }
@@ -1561,8 +1656,8 @@ mod tests {
 
     #[test]
     fn counted_result_with_unexplained_records_is_an_error() {
-        assert!(ClickHouseClient::parse_tab_separated_with_names("a\n1\n2\n3\n", Some(1)).is_err());
-        assert!(ClickHouseClient::parse_tab_separated_with_names("a\n1\n", Some(4)).is_err());
+        assert!(parse_names_only("a\n1\n2\n3\n", Some(1)).is_err());
+        assert!(parse_names_only("a\n1\n", Some(4)).is_err());
     }
 
     #[rstest]
@@ -1785,8 +1880,14 @@ mod tests {
                         break;
                     }
                     have += n;
+                    buffer.extend_from_slice(&chunk[..n]);
                 }
-                recorded.lock().unwrap().push(head.clone());
+                let body_start = (head_end + 4).min(buffer.len());
+                let request_body = String::from_utf8_lossy(&buffer[body_start..]).to_string();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("{head}\r\n\r\n{request_body}"));
                 let (status, headers, body) = answer(&head);
                 let mut response = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -1831,7 +1932,7 @@ mod tests {
                 (
                     200,
                     vec![("X-ClickHouse-Summary", "{\"result_rows\":\"1\"}")],
-                    "n\n1\n".to_string(),
+                    "n\nUInt8\n1\n".to_string(),
                 )
             }
         })
@@ -1846,6 +1947,11 @@ mod tests {
             seen.lock().unwrap().len(),
             2,
             "sent once with, once without"
+        );
+        assert!(
+            seen.lock().unwrap()[1].contains("FORMAT TabSeparatedWithNamesAndTypes"),
+            "the types of the columns are asked for: {:?}",
+            seen.lock().unwrap()[1]
         );
         // and not again: one request, without the setting
         client
@@ -1900,6 +2006,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_statement_with_its_own_format_is_recognised() {
+        for (sql, expected) in [
+            ("SELECT * FROM t FORMAT JSON", true),
+            ("select 1 format JSONEachRow;", true),
+            ("SELECT 1 FORMAT CSV SETTINGS max_threads = 1", true),
+            ("SHOW TABLES FORMAT TSV", true),
+            ("SELECT format('{}', a) FROM t", false),
+            ("SELECT 'x FORMAT JSON'", false),
+            ("SELECT 1 -- FORMAT JSON", false),
+            ("SELECT a AS format FROM t", false),
+            ("INSERT INTO t FORMAT JSONEachRow {\"a\":1}", false),
+            ("SELECT 1", false),
+        ] {
+            assert_eq!(has_own_format_clause(sql), expected, "{sql}");
+        }
+    }
+
+    /// The statement used to run, return nothing the client could use and be
+    /// reported as an empty result; it is refused before any request.
+    #[tokio::test]
+    async fn a_statement_with_its_own_format_is_refused_with_the_way_out() {
+        let (port, seen) = fake_clickhouse(|_| (200, vec![], String::new())).await;
+        let error = client_on(port)
+            .execute_query_structured("SELECT 1 AS a FORMAT JSON")
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("own FORMAT") && text.contains("-o/--format"),
+            "{text}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no request was sent");
     }
 
     /// An INSERT carries no FORMAT clause (its `VALUES` tail is data: appending
