@@ -142,7 +142,7 @@ fn main() {
             state.handle = Some(handle);
             state
         })
-        .chrome(dbcrust_gui::chrome())
+        .titlebar(dbcrust_gui::titlebar())
         .standard_menus();
     dbcrust_gui::lifecycle_hooks(app).run();
 }

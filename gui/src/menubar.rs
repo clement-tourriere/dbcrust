@@ -124,55 +124,71 @@ fn item(cmd: Command, menu: Option<&str>) -> MenuItem<App> {
     i
 }
 
+enum Spec {
+    Item(Command, Option<&'static str>),
+    Sep(&'static str),
+}
+
+const MENU_SPEC: &[Spec] = {
+    use Command::*;
+    use Spec::*;
+    &[
+        Item(OpenSettings, None),
+        Item(NewQuery, Some("File")),
+        Item(NewConnection, Some("File")),
+        Sep("File"),
+        Item(OpenSqlFile, Some("File")),
+        Item(SaveQueryAs, Some("File")),
+        Item(SaveQuery, Some("File")),
+        Sep("File"),
+        Item(SaveSession, Some("File")),
+        Item(Disconnect, Some("File")),
+        Sep("File"),
+        Item(CloseTab, Some("File")),
+        Item(ReopenClosedTab, Some("File")),
+        Item(ManageSavedQueries, Some("File")),
+        Item(ToggleSidebar, Some("View")),
+        Sep("View"),
+        Item(FocusExplorer, Some("View")),
+        Item(RefreshSchema, Some("View")),
+        Sep("View"),
+        Item(ToggleTheme, Some("View")),
+        Item(CommandPalette, Some("View")),
+        Item(RunStatement, Some("Query")),
+        Item(RunAll, Some("Query")),
+        Sep("Query"),
+        Item(CancelQuery, Some("Query")),
+        Sep("Query"),
+        Item(ExplainStatement, Some("Query")),
+        Item(ExplainAnalyze, Some("Query")),
+        Sep("Query"),
+        Item(FormatSql, Some("Query")),
+        Item(ToggleReadOnly, Some("Query")),
+        Sep("Query"),
+        Item(ExportResults, Some("Query")),
+        Item(ShowHome, Some("Window")),
+        Sep("Window"),
+        Item(NextTab, Some("Window")),
+        Item(PreviousTab, Some("Window")),
+        Item(SwitchTab, Some("Window")),
+        Item(RenameTab, Some("Window")),
+    ]
+};
+
 /// Every native menu item, in order.
 pub fn items() -> Vec<MenuItem<App>> {
     use Command::*;
-    let sep = |menu: &str| MenuItem::separator().menu(menu);
     // Replaces AppKit's own About item, instead of standing next to it.
     let about = MenuItem::about(title_case(About.label()), action(About))
         .id(format!("{About:?}"))
         .keys_first();
-    let mut v = vec![about, item(OpenSettings, None)];
-    v.extend([
-        item(NewQuery, Some("File")),
-        item(NewConnection, Some("File")),
-        sep("File"),
-        item(OpenSqlFile, Some("File")),
-        item(SaveQueryAs, Some("File")),
-        item(SaveQuery, Some("File")),
-        sep("File"),
-        item(SaveSession, Some("File")),
-        item(Disconnect, Some("File")),
-        sep("File"),
-        item(CloseTab, Some("File")),
-        item(ReopenClosedTab, Some("File")),
-        item(ManageSavedQueries, Some("File")),
-        item(ToggleSidebar, Some("View")),
-        sep("View"),
-        item(FocusExplorer, Some("View")),
-        item(RefreshSchema, Some("View")),
-        sep("View"),
-        item(ToggleTheme, Some("View")),
-        item(CommandPalette, Some("View")),
-        item(RunStatement, Some("Query")),
-        item(RunAll, Some("Query")),
-        sep("Query"),
-        item(CancelQuery, Some("Query")),
-        sep("Query"),
-        item(ExplainStatement, Some("Query")),
-        item(ExplainAnalyze, Some("Query")),
-        sep("Query"),
-        item(FormatSql, Some("Query")),
-        item(ToggleReadOnly, Some("Query")),
-        sep("Query"),
-        item(ExportResults, Some("Query")),
-        item(ShowHome, Some("Window")),
-        sep("Window"),
-        item(NextTab, Some("Window")),
-        item(PreviousTab, Some("Window")),
-        item(SwitchTab, Some("Window")),
-        item(RenameTab, Some("Window")),
-    ]);
+    let mut v = vec![about];
+    for entry in MENU_SPEC {
+        match *entry {
+            Spec::Item(cmd, menu) => v.push(item(cmd, menu)),
+            Spec::Sep(menu) => v.push(MenuItem::separator().menu(menu)),
+        }
+    }
     v.push(
         MenuItem::new("New Query", action(NewQuery))
             .id("dock-new-query")
@@ -189,6 +205,7 @@ pub fn items() -> Vec<MenuItem<App>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use strum::IntoEnumIterator;
 
     #[test]
@@ -202,5 +219,30 @@ mod tests {
             title_case("Save connection as session…"),
             "Save Connection as Session…"
         );
+    }
+
+    #[test]
+    fn every_menubar_command_is_reachable_off_macos() {
+        let palette: HashSet<Command> = Command::all().collect();
+        let mut menu_cmds: HashSet<Command> = HashSet::from([Command::About]);
+        for entry in MENU_SPEC {
+            if let Spec::Item(cmd, _) = *entry {
+                assert!(
+                    menu_cmds.insert(cmd),
+                    "{cmd:?} appears twice in the menu bar"
+                );
+                assert!(
+                    palette.contains(&cmd),
+                    "menu bar item {cmd:?} is not in Command::all()"
+                );
+            }
+        }
+        // Every Command except Quit (handled by the OS App menu on macOS) is
+        // in the menu bar, and every Command (including Quit) is in Command::all().
+        for cmd in Command::all() {
+            if cmd != Command::Quit {
+                assert!(menu_cmds.contains(&cmd), "{cmd:?} missing from menu bar");
+            }
+        }
     }
 }

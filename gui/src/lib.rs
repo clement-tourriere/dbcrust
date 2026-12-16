@@ -48,7 +48,7 @@ mod test_util;
 mod tests;
 
 use app::App;
-use rune::{AppSpec, Chrome, KeyEvent, Tx};
+use rune::{AppSpec, KeyEvent, Titlebar, Tx};
 
 pub const TITLE: &str = "DBCrust";
 /// Desktop application ID shared by Wayland `app_id`, X11 `WM_CLASS`, the
@@ -131,14 +131,12 @@ pub fn instance_id(
     id
 }
 
-/// The window frame: content under a transparent titlebar on macOS, the
-/// traffic lights centred on the toolbar band.
-pub fn chrome() -> Chrome {
-    Chrome {
-        full_size_content: true,
-        traffic_lights: Some((18.0, 25.0)),
-        drag_regions: true,
-    }
+/// The window titlebar: unified 56pt band with macOS traffic lights centred on
+/// the toolbar, Windows 11 caption buttons on Windows, and libadwaita-style
+/// controls on GNOME Wayland (keeping native WM borders on X11 and KDE/tiling
+/// Wayland compositors).
+pub fn titlebar() -> Titlebar {
+    Titlebar::new(56.0).traffic_lights(18.0, 25.0)
 }
 
 /// Is this a headless tooling run (`--snap`, `--tree`, scripts, video)?

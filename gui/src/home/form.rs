@@ -1345,7 +1345,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             .control_size(ControlSize::Regular)
             .icon(&icons::PLUG)
             .disabled(busy)
-            .shortcut(format!("{}↵", widgets::mod_key()))
+            .shortcut(widgets::mod_chord("↵"))
             .on_press(|s: &mut App, tx: &mut Tx| connect(s, tx))
             .build(k),
         );
