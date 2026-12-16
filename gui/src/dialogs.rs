@@ -72,7 +72,7 @@ pub enum Dialog {
         body: String,
     },
     /// Unlock or create the passphrase for the encrypted secret store.
-    Secrets(crate::secrets::SecretsDialog),
+    Secrets(Box<crate::secrets::SecretsDialog>),
     About,
 }
 

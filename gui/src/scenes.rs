@@ -665,7 +665,7 @@ fn secrets_unlock(s: &mut App) {
     );
     dialog.passphrase.replace_text("hunter2-wrong");
     dialog.error = Some("Wrong passphrase. Try again.".into());
-    s.dialog = Some(crate::dialogs::Dialog::Secrets(dialog));
+    s.dialog = Some(crate::dialogs::Dialog::Secrets(Box::new(dialog)));
 }
 
 /// Creating a passphrase for a new `secrets.enc` file on first password save.
@@ -685,5 +685,5 @@ fn secrets_create(s: &mut App) {
             env: None,
         },
     );
-    s.dialog = Some(crate::dialogs::Dialog::Secrets(dialog));
+    s.dialog = Some(crate::dialogs::Dialog::Secrets(Box::new(dialog)));
 }

@@ -605,7 +605,7 @@ pub fn connect(s: &mut App, _tx: &mut Tx) {
                     key,
                     subject: sub.subject,
                     request: sub.request,
-                    identity: sub.identity,
+                    identity: Box::new(sub.identity),
                     env,
                 },
             );

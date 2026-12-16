@@ -70,7 +70,7 @@ pub enum AfterPasswordSave {
         key: String,
         subject: String,
         request: ConnectRequest,
-        identity: TargetIdentity,
+        identity: Box<TargetIdentity>,
         env: Option<EnvTag>,
     },
 }
@@ -224,7 +224,7 @@ pub fn before_connect(
             if needs_unlock {
                 let reason =
                     format!("Enter your passphrase to read the saved password for “{subject}”.");
-                s.dialog = Some(Dialog::Secrets(SecretsDialog::new(
+                s.dialog = Some(Dialog::Secrets(Box::new(SecretsDialog::new(
                     Mode::Unlock,
                     reason,
                     PendingAction::Connect {
@@ -235,7 +235,7 @@ pub fn before_connect(
                         identity,
                         env,
                     },
-                )));
+                ))));
             } else {
                 attempts::start_unlocked(s, kind, target, subject, request, identity, env);
             }
@@ -262,7 +262,7 @@ pub fn save_password_then(
             s.settings.secret_status = Some(backend.clone());
             match (backend.kind, backend.state) {
                 (BackendKind::EncryptedFile, BackendState::Locked) => {
-                    s.dialog = Some(Dialog::Secrets(SecretsDialog::new(
+                    s.dialog = Some(Dialog::Secrets(Box::new(SecretsDialog::new(
                         Mode::Unlock,
                         "Enter your passphrase to save this password in your encrypted secret store.",
                         PendingAction::SavePassword {
@@ -270,10 +270,10 @@ pub fn save_password_then(
                             binding,
                             then,
                         },
-                    )));
+                    ))));
                 }
                 (BackendKind::EncryptedFile, BackendState::Empty) => {
-                    s.dialog = Some(Dialog::Secrets(SecretsDialog::new(
+                    s.dialog = Some(Dialog::Secrets(Box::new(SecretsDialog::new(
                         Mode::Create,
                         "Choose a passphrase to encrypt saved passwords on this computer. There is no recovery if you forget it.",
                         PendingAction::SavePassword {
@@ -281,7 +281,7 @@ pub fn save_password_then(
                             binding,
                             then,
                         },
-                    )));
+                    ))));
                 }
                 (_, BackendState::Unavailable) => {
                     s.notices.info(
@@ -358,7 +358,7 @@ fn run_after_password_save(s: &mut App, then: AfterPasswordSave, password_saved:
                 key,
                 subject,
                 request,
-                Some(identity),
+                Some(*identity),
                 env,
             );
         }
@@ -373,11 +373,11 @@ pub fn open_manual(s: &mut App, mode: Mode) {
             "Choose a passphrase to encrypt saved passwords on this computer. There is no recovery if you forget it."
         }
     };
-    s.dialog = Some(Dialog::Secrets(SecretsDialog::new(
+    s.dialog = Some(Dialog::Secrets(Box::new(SecretsDialog::new(
         mode,
         reason,
         PendingAction::Manual,
-    )));
+    ))));
 }
 
 /// Forget the in-memory session key (from Settings).
@@ -883,14 +883,14 @@ mod tests {
                     key: "test-cancel".into(),
                     subject: "shop".into(),
                     request: ConnectRequest::url(db_url.clone()),
-                    identity: TargetIdentity::from_target(
+                    identity: Box::new(TargetIdentity::from_target(
                         &dbcrust_gui_core::url_builder::Target::Database(
                             dbcrust_gui_core::url_builder::ConnectionSpec::new(
                                 dbcrust_gui_core::DatabaseType::SQLite,
                             ),
                         ),
                         None,
-                    ),
+                    )),
                     env: None,
                 },
             );
@@ -919,14 +919,14 @@ mod tests {
                     key: "test-mem".into(),
                     subject: "mem".into(),
                     request: ConnectRequest::url(db_url),
-                    identity: TargetIdentity::from_target(
+                    identity: Box::new(TargetIdentity::from_target(
                         &dbcrust_gui_core::url_builder::Target::Database(
                             dbcrust_gui_core::url_builder::ConnectionSpec::new(
                                 dbcrust_gui_core::DatabaseType::SQLite,
                             ),
                         ),
                         None,
-                    ),
+                    )),
                     env: None,
                 },
             );
