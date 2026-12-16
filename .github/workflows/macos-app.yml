@@ -26,13 +26,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Compiles hundreds of crates' build scripts: no secret is in reach here, and
-  # no cache either, since what comes out gets our signature.
-  build:
+  # Compiles hundreds of crates' build scripts in parallel per architecture:
+  # no secret is in reach here, and no cache either, since what comes out gets
+  # our signature.
+  build-slice:
+    name: Build slice (${{ matrix.target }})
     # Tags build once signing is set up (signing-setup.sh turns this on)
     if: github.event_name != 'push' || vars.MACOS_SIGNING_ENABLED == 'true'
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Must match bundle.sh and Info.plist: Rune's Metal shaders require 13.0
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -51,9 +63,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Build the universal app
-        run: bash gui/bundle/macos/bundle.sh --universal
+          targets: ${{ matrix.target }}
+      - name: Build ${{ matrix.target }} slice
+        run: |
+          cargo build --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release --target "${{ matrix.target }}"
+          # Tar keeps the executable bit, which artifacts lose
+          tar -C "gui/target/${{ matrix.target }}/gui-release" -cf "slice-${{ matrix.target }}.tar" dbcrust-gui
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: slice-${{ matrix.target }}
+          path: slice-${{ matrix.target }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Secretless assembly: lipos the two slices into DBCrust.app, verifies the
+  # deployment target, and rehearses packaging with an ad-hoc signature.
+  bundle:
+    name: Assemble universal app & rehearse
+    needs: build-slice
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: slice-aarch64-apple-darwin
+          path: slices/aarch64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: slice-x86_64-apple-darwin
+          path: slices/x86_64
+      - name: Extract slices and build universal app
+        run: |
+          tar -C slices/aarch64 -xf slices/aarch64/slice-aarch64-apple-darwin.tar
+          tar -C slices/x86_64 -xf slices/x86_64/slice-x86_64-apple-darwin.tar
+          bash gui/bundle/macos/bundle.sh --slices slices/aarch64/dbcrust-gui slices/x86_64/dbcrust-gui
       - name: Check the oldest macOS it runs on
         run: |
           vtool -show-build gui/target/gui-release/bundle/DBCrust.app/Contents/MacOS/DBCrust | tee build.txt
@@ -72,7 +119,7 @@ jobs:
   # Runs only this repository's script and Apple's tools
   sign:
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: bundle
     runs-on: macos-26
     timeout-minutes: 120
     environment: macos-signing

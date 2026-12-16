@@ -2,20 +2,51 @@
 # Build DBCrust.app (macOS) from the optimised desktop build.
 #   mise run gui:bundle                 this Mac's architecture
 #   mise run gui:bundle -- --universal  Apple Silicon + Intel in one binary
+#   bash gui/bundle/macos/bundle.sh --slices BIN [BIN...]  package prebuilt slices
 #   →  gui/target/gui-release/bundle/DBCrust.app
 #
 # The app gets an ad-hoc signature: enough to run where it was built. The
 # signed, notarized download is made from it by `release.sh` (see README.md).
 set -euo pipefail
 
-cd "$(dirname "$0")/../../.."
-
+caller_pwd="$PWD"
 universal=0
+prebuilt_slices=()
+
 case "${1:-}" in
     "") ;;
-    --universal) universal=1 ;;
-    *) echo "usage: bundle.sh [--universal]" >&2; exit 2 ;;
+    --universal)
+        if [ $# -ne 1 ]; then
+            echo "usage: bundle.sh [--universal | --slices BIN [BIN...]]" >&2
+            exit 2
+        fi
+        universal=1
+        ;;
+    --slices)
+        shift
+        if [ $# -eq 0 ]; then
+            echo "usage: bundle.sh [--universal | --slices BIN [BIN...]]" >&2
+            exit 2
+        fi
+        for raw in "$@"; do
+            case "$raw" in
+                /*) resolved="$raw" ;;
+                *) resolved="$caller_pwd/$raw" ;;
+            esac
+            if [ ! -f "$resolved" ]; then
+                echo "error: slice not found: $raw" >&2
+                exit 2
+            fi
+            prebuilt_slices+=("$resolved")
+        done
+        ;;
+    *)
+        echo "usage: bundle.sh [--universal | --slices BIN [BIN...]]" >&2
+        exit 2
+        ;;
 esac
+
+cd "$(dirname "$0")/../../.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' gui/Cargo.toml | head -1)
 target="${CARGO_TARGET_DIR:-gui/target}"
@@ -23,16 +54,20 @@ target="${CARGO_TARGET_DIR:-gui/target}"
 # (SQLite, ring) and Info.plist alike. Rune's precompiled Metal shaders need 13.
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
-build=(cargo build --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release)
-if [ "$universal" -eq 1 ]; then
-    slices=()
-    for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-        "${build[@]}" --target "$triple"
-        slices+=("$target/$triple/gui-release/dbcrust-gui")
-    done
+if [ "${#prebuilt_slices[@]}" -gt 0 ]; then
+    slices=("${prebuilt_slices[@]}")
 else
-    "${build[@]}"
-    slices=("$target/gui-release/dbcrust-gui")
+    build=(cargo build --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release)
+    if [ "$universal" -eq 1 ]; then
+        slices=()
+        for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            "${build[@]}" --target "$triple"
+            slices+=("$target/$triple/gui-release/dbcrust-gui")
+        done
+    else
+        "${build[@]}"
+        slices=("$target/gui-release/dbcrust-gui")
+    fi
 fi
 
 app="$target/gui-release/bundle/DBCrust.app"
