@@ -93,6 +93,7 @@ export default defineConfig({
             { label: 'URL Schemes', slug: 'reference/url-schemes' },
             { label: 'Configuration Reference', slug: 'reference/configuration-reference' },
             { label: 'Stability', slug: 'reference/stability' },
+            { label: 'Upgrading to 1.0', slug: 'reference/upgrading-to-1-0' },
           ],
         },
       ],
