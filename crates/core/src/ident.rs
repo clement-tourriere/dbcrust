@@ -1,8 +1,9 @@
 //! Engine-aware SQL identifier quoting, reserved words, and default schemas.
 //!
-//! Shared by the CLI (`src/sql_parser_trait.rs`, `\ddl`), the AI schema context
-//! (`ddl`), and the desktop app (`gui/core/src/schema.rs`) so both front ends
-//! produce the same quoted identifiers for every engine.
+//! Shared by the shared SQL completion engine (`completion`), the CLI
+//! (`src/completion.rs`, `\ddl`), the AI schema context (`ddl`), and the
+//! desktop app (`gui/core/src/schema.rs`) so both front ends produce the same
+//! quoted identifiers for every engine.
 
 use crate::database::DatabaseType;
 

@@ -5,12 +5,12 @@
 //! backend and discovers its exact query schema through `GET /v1/schema`.
 
 use async_trait::async_trait;
+use dbcrust_core::completion::{TokenKind, tokenize};
 use dbcrust_core::database::{
     ConnectionInfo, DatabaseClient, DatabaseError, MetadataProvider, ServerInfo,
     StructuredQueryResult, query_timeout,
 };
 use dbcrust_core::model::{ColumnInfo, IndexInfo, TableDetails};
-use dbcrust_core::sql_parser::{SqlParser, TokenType};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1043,29 +1043,32 @@ fn selected_group_column(sql: &str) -> Option<String> {
 }
 
 fn group_by_column(sql: &str) -> Option<String> {
-    let context = SqlParser::new(sql.to_string()).parse_at_cursor(sql.len());
-    let tokens = context
-        .tokens
-        .iter()
-        .filter(|token| token.token_type != TokenType::Whitespace)
-        .collect::<Vec<_>>();
+    let tokens: Vec<_> = tokenize(sql, false)
+        .into_iter()
+        .filter(|token| token.kind != TokenKind::Comment)
+        .collect();
     let group = tokens.windows(2).position(|pair| {
-        pair[0].value.eq_ignore_ascii_case("GROUP") && pair[1].value.eq_ignore_ascii_case("BY")
+        pair[0].kind == TokenKind::Word
+            && pair[1].kind == TokenKind::Word
+            && sql[pair[0].start..pair[0].end].eq_ignore_ascii_case("GROUP")
+            && sql[pair[1].start..pair[1].end].eq_ignore_ascii_case("BY")
     })?;
     let start = tokens[group + 1].end;
     let mut depth = 0usize;
     let mut end = sql.len();
     for token in tokens.iter().skip(group + 2) {
-        match token.value.as_str() {
-            "(" => depth += 1,
-            ")" => depth = depth.saturating_sub(1),
-            ";" if depth == 0 => {
+        let text = &sql[token.start..token.end];
+        match (token.kind, text) {
+            (TokenKind::Punct, "(") => depth += 1,
+            (TokenKind::Punct, ")") => depth = depth.saturating_sub(1),
+            (TokenKind::Punct, ";") if depth == 0 => {
                 end = token.start;
                 break;
             }
-            _ if depth == 0
-                && (token.value.eq_ignore_ascii_case("ORDER")
-                    || token.value.eq_ignore_ascii_case("LIMIT")) =>
+            (TokenKind::Word, _)
+                if depth == 0
+                    && (text.eq_ignore_ascii_case("ORDER")
+                        || text.eq_ignore_ascii_case("LIMIT")) =>
             {
                 end = token.start;
                 break;

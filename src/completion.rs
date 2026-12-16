@@ -392,6 +392,7 @@ impl SqlCompleter {
     /// the head segment is itself a column). A flat DataFusion column whose
     /// name contains a literal dot must be quoted whole — `"price"."usd"`
     /// resolves as relation.column, `"price.usd"` as the column.
+    #[cfg(test)]
     fn format_column_completion(
         name: &str,
         database_type: DatabaseType,

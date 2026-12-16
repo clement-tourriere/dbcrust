@@ -33,7 +33,6 @@ pub mod regex_operators; // Cross-backend translation of PG-style regex operator
 pub mod s3_command; // S3 command language: typed read-only commands (shared by the S3 driver, the guard and completion)
 pub mod safety; // Read-only statement classification (--read-only + AI agent guard)
 pub mod sql_buffer; // Statement splitting / completeness lexer (the REPL validator is in root)
-pub mod sql_parser; // Enhanced SQL parser for autocompletion
 #[cfg(feature = "tls")]
 pub mod tls; // Process-wide rustls crypto provider (ring)
 pub mod vector_display; // Vector visualization for PostgreSQL extensions

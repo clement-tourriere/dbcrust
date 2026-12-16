@@ -26,11 +26,6 @@ pub mod script;
 pub mod secrets_cli; // `dbcrust secrets status|audit|migrate|unlock|lock|delete`
 pub mod shell_completion; // Custom shell completion with URL schemes
 pub mod sql_buffer; // Multiline validation + statement splitting for the REPL
-pub mod sql_context; // SQL context analysis for better autocompletion
-pub mod sql_parser_mysql; // MySQL-specific SQL parser
-pub mod sql_parser_postgresql; // PostgreSQL-specific SQL parser
-pub mod sql_parser_sqlite; // SQLite-specific SQL parser
-pub mod sql_parser_trait; // Database-specific SQL parser trait system
 pub mod sql_validator; // Reedline validator (Enter submits or continues) for the REPL
 pub mod terminal_ui; // `inquire`/ratatui front end of `Database` prompts and viewers
 pub mod update; // Self-update (--update): release check + channel-aware upgrade
@@ -49,7 +44,7 @@ pub use dbcrust_core::{
     ai_config, cloudwatch_command, complex_display, ddl, docker_target, dynamodb_command,
     explain_plan, format, geojson_display, ident, json_display, model, mongodb_command,
     mongodb_sql, options, output_format, password_sanitizer, performance_analyzer, redis_command,
-    regex_operators, s3_command, safety, sql_parser, tls, vector_display,
+    regex_operators, s3_command, safety, tls, vector_display,
 };
 
 // The AI assistant and Docker discovery/routing/relay moved to their own
