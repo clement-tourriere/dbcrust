@@ -29,6 +29,14 @@ const CLICKHOUSE_NULL_DISPLAY: &str = "\\N";
 /// `FORMAT`-suffixed statement that justifies trying it once more as DDL/DML.
 const SYNTAX_ERROR_CODE: &str = "62";
 
+/// Whether `sql` may be sent with `FORMAT TabSeparatedWithNames` appended: not
+/// an `INSERT`, whose tail is the data to insert.
+fn takes_format_clause(sql: &str) -> bool {
+    dbcrust_core::sql_buffer::words_outside_quotes_and_comments(sql)
+        .first()
+        .is_none_or(|word| word != "insert")
+}
+
 /// `result_rows` of an `X-ClickHouse-Summary` header (a JSON object whose
 /// values are strings): the number of data rows, without WITH TOTALS or
 /// extremes sections.
@@ -669,8 +677,14 @@ impl ClickHouseClient {
             reqwest::Client::new()
         };
 
-        // Try with TabSeparatedWithNames first (for SELECT queries)
-        let formatted_sql = format!("{} FORMAT TabSeparatedWithNames", sql.trim_end_matches(';'));
+        // Try with TabSeparatedWithNames first (for SELECT queries). An INSERT
+        // never returns rows and its tail is data (`VALUES (…)`): a FORMAT
+        // appended there is parsed as that data and the insert fails.
+        let formatted_sql = if takes_format_clause(sql) {
+            format!("{} FORMAT TabSeparatedWithNames", sql.trim_end_matches(';'))
+        } else {
+            sql.trim_end_matches(';').to_string()
+        };
 
         // `wait_end_of_query` makes the server finish the query before it
         // sends the first byte: a failure is then a real HTTP error instead
@@ -947,8 +961,10 @@ impl ClickHouseClient {
                     .collect()
             })
             .collect();
+        // no columns and no rows is a command (DDL, INSERT): nothing to print,
+        // not a header row of zero columns (an empty line in a table)
         StructuredQueryResult { columns, rows }
-            .into_display(CLICKHOUSE_NULL_DISPLAY)
+            .into_sql_display(CLICKHOUSE_NULL_DISPLAY)
             .with_machine_cells(machine_cells)
     }
 
@@ -1886,6 +1902,22 @@ mod tests {
         assert!(matches!(error, DatabaseError::Timeout(_)), "{error:?}");
     }
 
+    /// An INSERT carries no FORMAT clause (its `VALUES` tail is data: appending
+    /// one made the server fail to parse it); a SELECT does.
+    #[test]
+    fn only_a_statement_that_can_return_rows_gets_a_format_clause() {
+        for (sql, expected) in [
+            ("SELECT 1", true),
+            ("  -- c\n WITH x AS (SELECT 1) SELECT * FROM x", true),
+            ("CREATE TABLE t (a UInt8) ENGINE = Memory", true),
+            ("INSERT INTO t VALUES (1, ['a'])", false),
+            ("  insert into t select 1;", false),
+            ("/* c */ INSERT INTO t FORMAT JSONEachRow {\"a\":1}", false),
+        ] {
+            assert_eq!(takes_format_clause(sql), expected, "{sql}");
+        }
+    }
+
     /// A statement with no output (DDL, INSERT) has no result set at all.
     #[tokio::test]
     async fn a_statement_without_output_has_no_result_set() {
@@ -1898,6 +1930,12 @@ mod tests {
             result.columns.is_empty() && result.rows.is_empty(),
             "{result:?}"
         );
+        // and the table has nothing to print (no empty header line either)
+        let display = client_on(port)
+            .execute_query_display("CREATE TABLE t (a UInt8) ENGINE = Memory")
+            .await
+            .unwrap();
+        assert!(display.rows.is_empty(), "{:?}", display.rows);
     }
 
     /// An array that the display decorates keeps the text the server sent for
