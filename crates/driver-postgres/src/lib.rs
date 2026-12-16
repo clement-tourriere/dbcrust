@@ -991,6 +991,12 @@ impl PostgreSQLClient {
             connect_options = connect_options.ssl_mode(ssl_mode);
         }
 
+        // No cached prepared statements: the server refuses a cached one once
+        // DDL changed the table it reads ("cached plan must not change result
+        // type"), so a statement typed twice would fail the second time.
+        // Without a cache sqlx uses unnamed statements, still one round trip.
+        connect_options = connect_options.statement_cache_capacity(0);
+
         // Configure connection pool - don't connect yet for SSH tunnel scenarios
         let pool = PgPoolOptions::new()
             .max_connections(8)
@@ -3576,5 +3582,79 @@ mod tests {
             CASE WHEN 'abc' !~ 'xyz' THEN 'yes' ELSE 'no' END AS n";
         let rows = client.execute_query(sql).await.unwrap();
         assert_eq!(rows[1], vec!["yes", "yes", "yes"]);
+    }
+
+    /// Round 4, item 1: the same statement text must mean what it says NOW.
+    /// sqlx caches a prepared statement per text; after DDL changed the
+    /// table the server refuses the cached one ("cached plan must not change
+    /// result type"), and a `SET search_path` must move the same text to the
+    /// other schema.
+    #[tokio::test]
+    async fn live_the_same_text_after_ddl_or_a_search_path_change_runs() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        let client = PostgreSQLClient::new(info).await.unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS v1b_pc",
+            "DROP SCHEMA IF EXISTS v1b_s1 CASCADE",
+            "DROP SCHEMA IF EXISTS v1b_s2 CASCADE",
+            "CREATE TABLE v1b_pc (a int)",
+            "INSERT INTO v1b_pc VALUES (1)",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        let select = "SELECT * FROM v1b_pc";
+        for _ in 0..2 {
+            assert_eq!(client.execute_query(select).await.unwrap()[0], ["a"]);
+        }
+        client
+            .execute_query("ALTER TABLE v1b_pc ADD COLUMN b int DEFAULT 7")
+            .await
+            .unwrap();
+        let rows = client.execute_query(select).await.unwrap();
+        assert_eq!(rows[0], ["a", "b"], "the new column is seen");
+        assert_eq!(rows[1], ["1", "7"]);
+        client.execute_query("DROP TABLE v1b_pc").await.unwrap();
+        client
+            .execute_query("CREATE TABLE v1b_pc AS SELECT 'x'::text AS z")
+            .await
+            .unwrap();
+        assert_eq!(client.execute_query(select).await.unwrap()[0], ["z"]);
+        client.execute_query("DROP TABLE v1b_pc").await.unwrap();
+
+        // the same text, another schema
+        for sql in [
+            "CREATE SCHEMA v1b_s1",
+            "CREATE SCHEMA v1b_s2",
+            "CREATE TABLE v1b_s1.t AS SELECT 1 AS n",
+            "CREATE TABLE v1b_s2.t AS SELECT 2 AS n",
+        ] {
+            client.execute_query(sql).await.unwrap();
+        }
+        for (schema, expected) in [("v1b_s1", "1"), ("v1b_s2", "2"), ("v1b_s1", "1")] {
+            client
+                .execute_query(&format!("SET search_path = {schema}"))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    client.execute_query("SELECT n FROM t").await.unwrap()[1],
+                    [expected],
+                    "in {schema}"
+                );
+            }
+        }
+        client.execute_query("RESET search_path").await.unwrap();
+        client
+            .execute_query("DROP SCHEMA v1b_s1 CASCADE")
+            .await
+            .unwrap();
+        client
+            .execute_query("DROP SCHEMA v1b_s2 CASCADE")
+            .await
+            .unwrap();
     }
 }
