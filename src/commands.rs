@@ -1345,6 +1345,15 @@ fn render_command_results(db: &Database, results: &[Vec<String>]) -> String {
     )
 }
 
+/// `-o json|jsonl|csv`: a command that lists things prints rows, not prose.
+fn machine_listing_format(format: crate::cli::OutputFormat) -> bool {
+    use crate::cli::OutputFormat;
+    matches!(
+        format,
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv
+    )
+}
+
 /// What a listing command prints when there is nothing to list: the sentence
 /// for people, an empty result for `-o json|jsonl` (stdout stays JSON).
 fn nothing_found(db: &Database, sentence: &str) -> CommandResult {
@@ -1581,6 +1590,22 @@ impl CommandExecutor for Command {
                             "Explain TUI visualizer mode: {status}"
                         )))
                     }
+                }
+            }
+
+            Command::ShowConfig | Command::ConfigGet { .. }
+                if machine_listing_format(database.lock().unwrap().output_format()) =>
+            {
+                let key = match self {
+                    Command::ConfigGet { key } => key.as_deref(),
+                    _ => None,
+                };
+                match crate::config_editor::listing_rows(config, key) {
+                    Ok(rows) => {
+                        let db = database.lock().unwrap();
+                        Ok(CommandResult::Output(render_command_results(&db, &rows)))
+                    }
+                    Err(e) => Ok(CommandResult::Error(e)),
                 }
             }
 
@@ -2385,7 +2410,9 @@ impl CommandExecutor for Command {
                 let mut db = database.lock().unwrap();
                 match db.execute_explain_query_raw(query).await {
                     Ok(results) => {
-                        let output = crate::format::format_query_results_psql(&results);
+                        // `-o json|jsonl|csv|expanded` asks for rows, the
+                        // table is only the default
+                        let output = render_listing(&db, &results);
                         Ok(CommandResult::Output(output))
                     }
                     Err(e) => Ok(CommandResult::Error(format!(

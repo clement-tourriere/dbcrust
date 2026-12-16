@@ -800,6 +800,40 @@ impl CliCore {
         Ok(())
     }
 
+    /// The settings as rows when the run asked for `-o json|jsonl|csv`
+    /// (`key`, `value`), else `None`: the text listing is for people.
+    fn config_rows_text(&self, key: Option<&str>) -> Option<Result<String, String>> {
+        use crate::cli::OutputFormat;
+        let format = self.run_overrides.format;
+        if !matches!(
+            format,
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Csv
+        ) {
+            return None;
+        }
+        Some(
+            crate::config_editor::listing_rows(&self.config, key).map(|rows| {
+                crate::format::render_query_results(
+                    &rows,
+                    None,
+                    format,
+                    false,
+                    &crate::database::NullMask::default(),
+                )
+            }),
+        )
+    }
+
+    fn config_summary(&self) -> Result<String, String> {
+        self.config_rows_text(None)
+            .unwrap_or_else(|| Ok(crate::config_editor::render_summary(&self.config)))
+    }
+
+    fn config_value(&self, key: Option<&str>) -> Result<String, String> {
+        self.config_rows_text(key)
+            .unwrap_or_else(|| crate::config_editor::get_value(&self.config, key))
+    }
+
     /// Handle a `\config ...` string without a database connection
     /// (`dbcrust -c '\config ...'`). Command mode never opens the interactive
     /// menu — a bare `\config` falls back to the read-only summary.
@@ -807,12 +841,8 @@ impl CliCore {
         let command = CommandParser::parse(command_str)
             .map_err(|e| CliError::CommandError(format!("Command parsing failed: {e}")))?;
         let result = match command {
-            Command::ConfigMenu | Command::ShowConfig => {
-                Ok(crate::config_editor::render_summary(&self.config))
-            }
-            Command::ConfigGet { key } => {
-                crate::config_editor::get_value(&self.config, key.as_deref())
-            }
+            Command::ConfigMenu | Command::ShowConfig => self.config_summary(),
+            Command::ConfigGet { key } => self.config_value(key.as_deref()),
             Command::ConfigSet { key, value } => {
                 crate::config_editor::set_value(&mut self.config, &key, &value)
             }
@@ -845,13 +875,11 @@ impl CliCore {
                 if crate::config_editor::can_run_interactive() {
                     crate::config_editor::run_menu(&mut self.config)
                 } else {
-                    Ok(crate::config_editor::render_summary(&self.config))
+                    self.config_summary()
                 }
             }
-            Some(ConfigAction::Show) => Ok(crate::config_editor::render_summary(&self.config)),
-            Some(ConfigAction::Get { key }) => {
-                crate::config_editor::get_value(&self.config, key.as_deref())
-            }
+            Some(ConfigAction::Show) => self.config_summary(),
+            Some(ConfigAction::Get { key }) => self.config_value(key.as_deref()),
             Some(ConfigAction::Set { key, value }) => {
                 crate::config_editor::set_value(&mut self.config, key, value)
             }
@@ -3734,6 +3762,30 @@ mod tests {
         assert!(out.stderr.is_empty(), "{out:?}");
         let expected: Vec<String> = expected.into_iter().map(String::from).collect();
         assert_eq!(out.stdout, expected, "{out:?}");
+    }
+
+    /// `\config` and `\er` are listings: under `-o json` stdout is one JSON
+    /// envelope, not prose or a text table.
+    #[rstest::rstest]
+    #[case::config_show("\\config show")]
+    #[case::config_get("\\config get")]
+    #[case::config_get_key("\\config get query_timeout_seconds")]
+    #[case::explain_raw("\\er SELECT a FROM t")]
+    #[tokio::test]
+    async fn test_listing_commands_are_json_under_o_json(#[case] command: &str) {
+        let (code, out) = one_shot_output(crate::cli::OutputFormat::Json, &[command]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert_eq!(out.stdout.len(), 1, "{out:?}");
+        let value: serde_json::Value = serde_json::from_str(&out.stdout[0])
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"));
+        assert!(
+            value["columns"].is_array() && value["rows"].is_array(),
+            "{out:?}"
+        );
+        assert!(
+            !value["rows"].as_array().unwrap().is_empty(),
+            "a listing has rows: {out:?}"
+        );
     }
 
     /// A saved query that runs past `--timeout` or is refused by `--read-only`
