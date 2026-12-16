@@ -806,7 +806,12 @@ pub fn format_table_details(details: &TableDetails) -> String {
     let mut result = String::new();
 
     // Table header
-    result.push_str(&format!("Table \"{}.{}\"\n", details.schema, details.name));
+    // A schemaless engine (MongoDB) has no schema to put before the dot
+    if details.schema.is_empty() {
+        result.push_str(&format!("Table \"{}\"\n", details.name));
+    } else {
+        result.push_str(&format!("Table \"{}.{}\"\n", details.schema, details.name));
+    }
 
     // Detect database type based on schema patterns
     let is_sqlite = details.schema == "main";

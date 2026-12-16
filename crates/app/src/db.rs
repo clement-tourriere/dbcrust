@@ -967,11 +967,20 @@ impl Database {
             } else {
                 match connection_info.database_type {
                     dbcrust_core::database::DatabaseType::MySQL => {
-                        return Ok(vec![
-                            vec!["Note".to_string()],
-                            vec!["Use MySQL's SHOW INDEX FROM <table> command".to_string()],
-                            vec!["Or query INFORMATION_SCHEMA.STATISTICS".to_string()],
-                        ]);
+                        return self
+                            .execute_query(
+                                "SELECT table_name AS `Table`, index_name AS `Index`, \
+                                 GROUP_CONCAT(column_name ORDER BY seq_in_index) AS `Columns`, \
+                                 CASE WHEN index_name = 'PRIMARY' THEN 'PRIMARY KEY' \
+                                      WHEN MIN(non_unique) = 0 THEN 'UNIQUE' \
+                                      ELSE 'NON-UNIQUE' END AS `Kind` \
+                                 FROM information_schema.statistics \
+                                 WHERE table_schema = DATABASE() \
+                                 GROUP BY table_name, index_name \
+                                 ORDER BY table_name, index_name",
+                            )
+                            .await
+                            .map_err(|e| format!("Error listing MySQL indexes: {e}").into());
                     }
                     dbcrust_core::database::DatabaseType::PostgreSQL => {
                         return Ok(vec![
@@ -1547,6 +1556,15 @@ impl Database {
                         "".to_string() // MongoDB doesn't have schemas
                     } else {
                         explicit_schema.unwrap_or_else(|| {
+                            // MySQL and ClickHouse keep their tables in
+                            // databases: the current one, not `main`/`default`
+                            if matches!(
+                                conn_info.database_type,
+                                dbcrust_core::database::DatabaseType::MySQL
+                                    | dbcrust_core::database::DatabaseType::ClickHouse
+                            ) {
+                                return database_client.get_current_database();
+                            }
                             provider
                                 .default_schema()
                                 .unwrap_or_else(|| "main".to_string())

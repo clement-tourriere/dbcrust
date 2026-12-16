@@ -536,8 +536,26 @@ impl MetadataProvider for MySqlMetadataProvider {
             foreign_keys.push(fk_info);
         }
 
+        // The database the table is read from: the one asked for, else the
+        // connection's current one (never a hard-coded `default`)
+        let current_database = match schema {
+            Some(schema) => schema.to_string(),
+            None => match self.session.rows("SELECT DATABASE()").await {
+                Ok(rows) => rows
+                    .first()
+                    .and_then(|row| {
+                        row.try_get::<String, _>(0).ok().or_else(|| {
+                            row.try_get::<Vec<u8>, _>(0)
+                                .ok()
+                                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        })
+                    })
+                    .unwrap_or_default(),
+                Err(_) => String::new(),
+            },
+        };
         let table_details = TableDetails {
-            schema: schema.unwrap_or("default").to_string(),
+            schema: current_database,
             name: original_table.clone(),
             full_name: if let Some(s) = schema {
                 format!("{s}.{original_table}")
@@ -1064,11 +1082,22 @@ impl DatabaseClient for MySqlClient {
         let sql = translate_regex_operators(sql, RegexTarget::MySql)?;
         // Try EXPLAIN FORMAT=JSON first for raw structured output
         let json_explain_sql = format!("EXPLAIN FORMAT=JSON {sql}");
-        let json_result = self.execute_query(&json_explain_sql).await;
-
-        if json_result.is_ok() {
-            debug!("[MySqlClient::explain_query_raw] Using JSON format");
-            return json_result;
+        // The plan's own text, whole: through `execute_query` a JSON cell is
+        // shortened by the display settings (`{ "query": ... } (size: 15)`),
+        // and `\ecopy` copied that placeholder
+        if let Ok(rows) = self.session.rows(&json_explain_sql).await {
+            let mut plan = vec![vec!["EXPLAIN".to_string()]];
+            for row in &rows {
+                if let Ok(text) = row.try_get::<String, _>(0) {
+                    plan.push(vec![text]);
+                } else if let Ok(bytes) = row.try_get::<Vec<u8>, _>(0) {
+                    plan.push(vec![String::from_utf8_lossy(&bytes).into_owned()]);
+                }
+            }
+            if plan.len() > 1 {
+                debug!("[MySqlClient::explain_query_raw] Using JSON format");
+                return Ok(plan);
+            }
         }
 
         // Fallback to standard EXPLAIN format if JSON fails
