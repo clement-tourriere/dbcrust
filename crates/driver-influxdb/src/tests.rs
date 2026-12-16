@@ -855,6 +855,11 @@ async fn a_big_reply_is_cut_at_max_rows_and_flagged() {
     let table = client.execute_limited("SELECT * FROM cpu").await.unwrap();
     assert_eq!(table.rows.len(), 100);
     assert!(table.truncated);
+    let shown = client
+        .execute_query_display("SELECT * FROM cpu")
+        .await
+        .unwrap();
+    assert!(shown.cut, "max_rows cut the reply: json says truncated");
 }
 
 #[tokio::test]

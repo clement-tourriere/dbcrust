@@ -404,6 +404,13 @@ async fn tables_pages_through_the_listing() {
     let limited = client.execute_limited("tables --limit 2").await.unwrap();
     assert_eq!(limited.result.rows.len(), 2);
     assert!(limited.truncated);
+    let shown = client
+        .execute_query_display("tables --limit 2")
+        .await
+        .unwrap();
+    assert!(shown.cut, "the limit cut the list: json says truncated");
+    let whole = client.execute_query_display("tables").await.unwrap();
+    assert!(!whole.cut);
     assert!(
         limited.warnings[0].contains("first 2 tables"),
         "{:?}",

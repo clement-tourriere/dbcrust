@@ -278,6 +278,19 @@ impl DynamoClient {
 
 #[async_trait]
 impl DatabaseClient for DynamoClient {
+    /// The rows, and whether the engine's own ceiling (`max_rows`, `max_pages`,
+    /// the byte budget) stopped the result short: json says `truncated`.
+    async fn execute_query_display(
+        &self,
+        sql: &str,
+    ) -> Result<dbcrust_core::database::DisplayRows, DatabaseError> {
+        let limited = self.execute_limited(sql).await?;
+        Ok(limited
+            .result
+            .into_display(self.null_display())
+            .with_cut(limited.truncated))
+    }
+
     async fn execute_query_structured(
         &self,
         sql: &str,

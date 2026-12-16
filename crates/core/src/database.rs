@@ -3374,6 +3374,33 @@ impl StructuredQueryResult {
             rows: display,
             nulls,
             empty_columns: Vec::new(),
+            cut: false,
+        }
+    }
+}
+
+/// What the caller will do with the next result, told to the engine before
+/// the statement runs ([`DatabaseClient::prepare_result`]).
+///
+/// An engine that bounds what it reads or how long a cell may be (the files
+/// engine) uses it so that a machine format holds what was asked for, and a
+/// table keeps its display limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultRequest {
+    /// The rows the caller asked for (`--max-rows`, the default limit); 0 =
+    /// all of them. An engine's own row ceiling does not apply below this.
+    pub rows: usize,
+    /// The result goes to a program (`-o json|jsonl|csv`, the Python API):
+    /// cells are complete, not shortened for a screen.
+    pub machine: bool,
+}
+
+impl Default for ResultRequest {
+    /// A screen and the engine's own limits.
+    fn default() -> Self {
+        Self {
+            rows: usize::MAX,
+            machine: false,
         }
     }
 }
@@ -3504,9 +3531,21 @@ pub struct DisplayRows {
     /// here. Empty for a statement without a result set (DDL, INSERT) and for
     /// a result with rows.
     pub empty_columns: Vec<String>,
+    /// The engine's own ceiling (its row/byte budget, a cap on pages or
+    /// items) stopped this result before the query's end: there was more. The
+    /// machine formats report it as `truncated`; a table keeps its notice.
+    /// Set by the engines that have such a ceiling (`with_cut`), false for a
+    /// result that is complete or that the caller's own `LIMIT` ended.
+    pub cut: bool,
 }
 
 impl DisplayRows {
+    /// These rows, marked as stopped short by the engine's own ceiling.
+    pub fn with_cut(mut self, cut: bool) -> Self {
+        self.cut |= cut;
+        self
+    }
+
     /// These rows with the machine text of the cells that are decorated for
     /// display: `(data row, column, text)`.
     pub fn with_machine_cells(
@@ -3573,6 +3612,11 @@ pub trait DatabaseClient: Send + Sync {
     fn timeout_grace(&self, _sql: &str) -> std::time::Duration {
         DEFAULT_TIMEOUT_GRACE
     }
+
+    /// Told before each statement what the result will be used for (see
+    /// [`ResultRequest`]). The default does nothing: only an engine with its
+    /// own row ceiling or cell limit has anything to adjust.
+    fn prepare_result(&self, _request: ResultRequest) {}
 
     /// Execute a query and return the display rows together with the mask of
     /// NULL cells. The default builds both from

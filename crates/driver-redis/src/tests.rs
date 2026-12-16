@@ -463,6 +463,11 @@ async fn max_rows_caps_the_reply_and_says_so() {
     let limited = client.execute_limited("LRANGE l 0 -1").await.unwrap();
     assert_eq!(limited.result.rows.len(), 4);
     assert!(limited.truncated);
+    // what the machine formats read: the cut is the display result's `cut`
+    let shown = client.execute_query_display("LRANGE l 0 -1").await.unwrap();
+    assert!(shown.cut, "max_rows cut the reply: json says truncated");
+    let whole = client.execute_query_display("PING").await.unwrap();
+    assert!(!whole.cut);
     let exact = client.execute_limited("LRANGE l 0 3").await.unwrap();
     assert_eq!(exact.result.rows.len(), 4);
     assert!(

@@ -76,6 +76,8 @@ pub struct QueryResultsWithInfo {
     /// The automatic row limit (`--max-rows`) cut this result: the engine had
     /// at least one more row. Known, not guessed: the statement is run with
     /// one row of headroom. A statement with its own `LIMIT` never sets it.
+    /// Also set when the engine's own ceiling (`DisplayRows::cut`) stopped the
+    /// result short.
     pub more_rows: bool,
     /// The columns of a result set that came back with no row, when the engine
     /// knows them (`data` is empty then). See `DisplayRows::empty_columns`.
@@ -1743,12 +1745,26 @@ impl Database {
                 && self.default_limit < PROBE_LIMIT_CEILING
                 && cut_on_the_rows(&self.get_database_type(), query))
             .then_some(self.default_limit);
+            // What the engine may do with its own limits: a program reads
+            // complete cells, and `--max-rows 0` (or a larger limit) is asked
+            // for all of them
+            database_client.prepare_result(dbcrust_core::database::ResultRequest {
+                rows: self.default_limit,
+                machine: self.frontend_mode == FrontendMode::Library
+                    || matches!(
+                        self.output_format(),
+                        dbcrust_core::output_format::OutputFormat::Json
+                            | dbcrust_core::output_format::OutputFormat::Jsonl
+                            | dbcrust_core::output_format::OutputFormat::Csv
+                    ),
+            });
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
             let DisplayRows {
                 rows: mut results,
                 nulls,
                 empty_columns,
+                cut: engine_cut,
             } = match dbcrust_core::database::query_timeout()
                 .and_then(|limit| backstop(limit, grace).map(|total| (limit, total)))
             {
@@ -1767,7 +1783,8 @@ impl Database {
                 // no timeout, or one too long to count (saturated: never fires)
                 None => run.await?,
             };
-            let mut more_rows = false;
+            // the engine's own ceiling cutting the result counts like ours
+            let mut more_rows = engine_cut;
             if let Some(limit) = auto_limit
                 && results.len() > limit + 1
             {

@@ -1960,15 +1960,20 @@ impl CliCore {
                         // One-shot output is printed plain: the pager must
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
-                        let output = crate::format::render_query_results_with_limit(
+                        let format = database.output_format();
+                        let rendered = crate::format::render_query_results_checked(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
-                            database.output_format(),
+                            format,
                             database.is_expanded_display(),
                             &results_with_info.nulls,
                             results_with_info.more_rows,
                         );
-                        self.emit_stdout(&output);
+                        self.emit_stdout(&rendered.text);
+                        // csv has no `truncated`: say it on standard error
+                        if rendered.cut && format == crate::cli::OutputFormat::Csv {
+                            self.emit_stderr(crate::format::CSV_CUT_WARNING);
+                        }
                     } else if let Some(output) = crate::format::render_empty_result(
                         database.output_format(),
                         &results_with_info.empty_columns,
@@ -3951,6 +3956,87 @@ mod tests {
         let v = run("SELECT i FROM n ORDER BY i", 0).await;
         assert_eq!(v["row_count"], 5);
         assert_eq!(v["truncated"], false);
+    }
+
+    /// One-shot run of `query` over a table `n(i)` of `rows` rows with
+    /// `--max-rows limit`, in `format`.
+    async fn run_over_rows(
+        format: crate::cli::OutputFormat,
+        rows: usize,
+        limit: usize,
+        query: &str,
+    ) -> (i32, CapturedOutput) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rows.db");
+        std::fs::File::create(&db_path).unwrap();
+        let url = format!("sqlite://{}", db_path.display());
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        core.run_overrides.max_rows = Some(limit);
+        let setup = one_shot_args(
+            &url,
+            vec![format!(
+                "CREATE TABLE n AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {rows}) SELECT i FROM c;"
+            )],
+        );
+        core.handle_database_connection(&setup).await.unwrap();
+        assert_eq!(core.handle_command_mode(&setup).await.unwrap(), 0);
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let args = one_shot_args(&url, vec![query.to_string()]);
+        let code = core.handle_command_mode(&args).await.unwrap();
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        (code, captured)
+    }
+
+    /// `--max-rows 0` asks for every row: json, jsonl and csv hold all of
+    /// them (the 10,000-row cap is the table's), `row_count` is the rows
+    /// printed and nothing is `truncated`.
+    #[tokio::test]
+    async fn test_max_rows_zero_prints_every_row_in_machine_formats() {
+        use crate::cli::OutputFormat;
+        let rows = 12_000;
+
+        let (code, out) = run_over_rows(OutputFormat::Json, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(code, 0, "{out:?}");
+        let v: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), rows);
+        assert_eq!(v["row_count"], rows);
+        assert_eq!(v["truncated"], false);
+
+        let (_, out) = run_over_rows(OutputFormat::Jsonl, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(out.stdout[0].lines().count(), rows);
+        assert!(!out.stdout[0].contains("_truncated"));
+
+        let (_, out) = run_over_rows(OutputFormat::Csv, rows, 0, "SELECT i FROM n").await;
+        assert_eq!(out.stdout[0].lines().count(), rows + 1);
+        assert!(out.stderr.is_empty(), "nothing was cut: {out:?}");
+    }
+
+    /// A result the limit cut: json says `truncated` with `row_count` = the
+    /// rows printed, csv says so on standard error.
+    #[tokio::test]
+    async fn test_a_cut_result_is_reported_in_every_machine_format() {
+        use crate::cli::OutputFormat;
+        let (_, out) = run_over_rows(OutputFormat::Json, 50, 10, "SELECT i FROM n").await;
+        let v: serde_json::Value = serde_json::from_str(&out.stdout[0]).unwrap();
+        assert_eq!(v["rows"].as_array().unwrap().len(), 10);
+        assert_eq!(v["row_count"], 10);
+        assert_eq!(v["truncated"], true);
+
+        let (_, out) = run_over_rows(OutputFormat::Jsonl, 50, 10, "SELECT i FROM n").await;
+        let last: serde_json::Value =
+            serde_json::from_str(out.stdout[0].lines().last().unwrap()).unwrap();
+        assert_eq!(last["_truncated"], true);
+        assert_eq!(last["_row_count"], 10);
+
+        let (code, out) = run_over_rows(OutputFormat::Csv, 50, 10, "SELECT i FROM n").await;
+        assert_eq!(code, 0);
+        assert_eq!(out.stdout[0].lines().count(), 11);
+        assert_eq!(out.stderr, [crate::format::CSV_CUT_WARNING], "{out:?}");
+
+        // the user's own LIMIT is not a cut
+        let (_, out) = run_over_rows(OutputFormat::Csv, 50, 10, "SELECT i FROM n LIMIT 5").await;
+        assert!(out.stderr.is_empty(), "{out:?}");
     }
 
     /// A failing backslash command under `-o json|jsonl` is the documented

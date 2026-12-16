@@ -408,7 +408,11 @@ pub(crate) fn statement_effect(sql: &str) -> Effect {
         "start" if second == Some("transaction") => effect.transaction = Some(true),
         "commit" | "rollback" => {
             // `ROLLBACK TO SAVEPOINT x` keeps the transaction open
-            let to_savepoint = first.as_str() == "rollback" && words.iter().skip(1).any(|w| *w == "to" || *w == "savepoint");
+            let to_savepoint = first.as_str() == "rollback"
+                && words
+                    .iter()
+                    .skip(1)
+                    .any(|w| *w == "to" || *w == "savepoint");
             // `COMMIT AND CHAIN` starts the next transaction at once
             // (`AND NO CHAIN` does not)
             let chain = words.windows(2).any(|pair| pair == ["and", "chain"]);

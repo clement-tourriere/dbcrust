@@ -2180,16 +2180,20 @@ impl CommandExecutor for Command {
                                     ))
                                 } else {
                                     // The mask keeps a SQL NULL a `null` in JSON
-                                    Ok(CommandResult::Output(
-                                        crate::format::render_query_results_with_limit(
-                                            &results.data,
-                                            results.column_info.as_ref(),
-                                            db.output_format(),
-                                            db.is_expanded_display(),
-                                            &results.nulls,
-                                            results.more_rows,
-                                        ),
-                                    ))
+                                    let rendered = crate::format::render_query_results_checked(
+                                        &results.data,
+                                        results.column_info.as_ref(),
+                                        db.output_format(),
+                                        db.is_expanded_display(),
+                                        &results.nulls,
+                                        results.more_rows,
+                                    );
+                                    if rendered.cut
+                                        && db.output_format() == crate::cli::OutputFormat::Csv
+                                    {
+                                        eprintln!("{}", crate::format::CSV_CUT_WARNING);
+                                    }
+                                    Ok(CommandResult::Output(rendered.text))
                                 }
                             }
                             Err(e) => Ok(CommandResult::failed(

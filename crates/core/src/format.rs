@@ -202,6 +202,42 @@ pub fn render_query_results_with_limit(
     nulls: &NullMask,
     more_rows: bool,
 ) -> String {
+    render_query_results_checked(data, column_info, format, expanded, nulls, more_rows).text
+}
+
+/// The line `-o csv` prints on standard error when the result was cut: csv
+/// has nowhere in its data to say it (json says `truncated`).
+pub const CSV_CUT_WARNING: &str = "warning: the csv output is incomplete: the result was cut short \
+(--max-rows, the engine's own row limit or the output size budget); raise the limit, narrow the \
+query, or use -o json, which reports `truncated`";
+
+/// A rendered result and whether it holds less than the query returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub text: String,
+    /// Rows were left out: the engine's or the automatic limit cut the result
+    /// (`more_rows`), or the output budget did. Always the same fact the
+    /// machine formats report as `truncated`; csv has no place for it in the
+    /// data, so the caller says it on standard error.
+    pub cut: bool,
+}
+
+/// [`render_query_results_with_limit`] that also says whether anything was
+/// left out.
+///
+/// The 10,000-row display cap is a limit of the **table** renderers (a
+/// terminal cannot show more). `json`, `jsonl` and `csv` print every row they
+/// are given, up to the output byte budget; what keeps the process safe is
+/// that budget (so a huge result is cut and reported, never printed whole)
+/// and each engine's own ceiling, not a row count.
+pub fn render_query_results_checked(
+    data: &[Vec<String>],
+    column_info: Option<&ColumnFilteringInfo>,
+    format: OutputFormat,
+    expanded: bool,
+    nulls: &NullMask,
+    more_rows: bool,
+) -> Rendered {
     // json, jsonl and csv carry data only: trailing rows that are messages for
     // people (`(0 rows)`) stay in the table
     let data = match format {
@@ -217,7 +253,7 @@ pub fn render_query_results_with_limit(
     };
     match format {
         OutputFormat::Table | OutputFormat::Expanded => {
-            if expanded || format == OutputFormat::Expanded {
+            let text = if expanded || format == OutputFormat::Expanded {
                 let mut out = String::new();
                 for table in format_query_results_expanded(data) {
                     out.push_str(&format!("{table}\n"));
@@ -225,11 +261,15 @@ pub fn render_query_results_with_limit(
                 out
             } else {
                 format_query_results_psql_with_info(data, column_info)
+            };
+            Rendered {
+                text,
+                cut: more_rows || data.len().saturating_sub(1) > MAX_FORMAT_DATA_ROWS,
             }
         }
-        OutputFormat::Csv => format_query_results_csv_with_cells(data, nulls),
-        OutputFormat::Json => format_query_results_json_with_limit(data, nulls, more_rows),
-        OutputFormat::Jsonl => format_query_results_jsonl_with_limit(data, nulls, more_rows),
+        OutputFormat::Csv => csv_rendered(data, nulls, more_rows),
+        OutputFormat::Json => json_rendered(data, nulls, more_rows),
+        OutputFormat::Jsonl => jsonl_rendered(data, nulls, more_rows),
     }
 }
 
@@ -305,9 +345,9 @@ fn push_json_row(out: &mut String, cells: &[String], data_row: usize, nulls: &Nu
 ///
 /// Cells are the pre-stringified values as returned by the backend; a SQL
 /// NULL (per `nulls`) is the JSON `null`, never a string, so an empty string
-/// and the text `NULL` stay what they are. `row_count` is the total number of
-/// data rows in the result; `truncated` is true when the row/byte guards
-/// dropped rows from `rows`.
+/// and the text `NULL` stay what they are. `row_count` is the number of rows
+/// in `rows`; `truncated` is true when rows were left out (the output byte
+/// budget, or a limit that cut the result: see `more_rows`).
 pub fn format_query_results_json(data: &[Vec<String>], nulls: &NullMask) -> String {
     format_query_results_json_with_limit(data, nulls, false)
 }
@@ -319,6 +359,10 @@ pub fn format_query_results_json_with_limit(
     nulls: &NullMask,
     more_rows: bool,
 ) -> String {
+    json_rendered(data, nulls, more_rows).text
+}
+
+fn json_rendered(data: &[Vec<String>], nulls: &NullMask, more_rows: bool) -> Rendered {
     let total_rows = data.len().saturating_sub(1);
     let mut out = String::from("{\"columns\":");
     match data.first() {
@@ -327,7 +371,7 @@ pub fn format_query_results_json_with_limit(
     }
     out.push_str(",\"rows\":[");
     let mut emitted = 0usize;
-    for (data_row, row) in data.iter().skip(1).take(MAX_FORMAT_DATA_ROWS).enumerate() {
+    for (data_row, row) in data.iter().skip(1).enumerate() {
         let mut row_buf = String::new();
         push_json_row(&mut row_buf, row, data_row, nulls);
         if out.len() + row_buf.len() > MAX_FORMAT_OUTPUT_BYTES {
@@ -340,16 +384,21 @@ pub fn format_query_results_json_with_limit(
         emitted += 1;
     }
     let truncated = emitted < total_rows || more_rows;
+    // `row_count` is what `rows` holds, whatever was left out
     out.push_str(&format!(
-        "],\"row_count\":{total_rows},\"truncated\":{truncated}}}"
+        "],\"row_count\":{emitted},\"truncated\":{truncated}}}"
     ));
-    out
+    Rendered {
+        text: out,
+        cut: truncated,
+    }
 }
 
 /// One JSON object per data row (`{"col":"val",…}`), keys in column order.
 /// Duplicate column names get `_2`, `_3`, … suffixes. When the row/byte
-/// guards truncate the stream, the final line is
-/// `{"_truncated":true,"_row_count":n}` so consumers can detect it. A SQL
+/// budget (or a limit) cut the stream, the final line is
+/// `{"_truncated":true,"_row_count":n}` (`n` = the rows printed) so consumers
+/// can detect it. A SQL
 /// NULL (per `nulls`) is the JSON `null`.
 pub fn format_query_results_jsonl(data: &[Vec<String>], nulls: &NullMask) -> String {
     format_query_results_jsonl_with_limit(data, nulls, false)
@@ -362,14 +411,21 @@ pub fn format_query_results_jsonl_with_limit(
     nulls: &NullMask,
     more_rows: bool,
 ) -> String {
+    jsonl_rendered(data, nulls, more_rows).text
+}
+
+fn jsonl_rendered(data: &[Vec<String>], nulls: &NullMask, more_rows: bool) -> Rendered {
     let Some(header) = data.first() else {
-        return String::new();
+        return Rendered {
+            text: String::new(),
+            cut: false,
+        };
     };
     let keys = dedup_column_names(header);
     let total_rows = data.len().saturating_sub(1);
     let mut lines: Vec<String> = Vec::new();
     let mut bytes = 0usize;
-    for (data_row, row) in data.iter().skip(1).take(MAX_FORMAT_DATA_ROWS).enumerate() {
+    for (data_row, row) in data.iter().skip(1).enumerate() {
         let mut line = String::from("{");
         for (i, (key, cell)) in keys.iter().zip(row.iter()).enumerate() {
             if i > 0 {
@@ -390,12 +446,16 @@ pub fn format_query_results_jsonl_with_limit(
         }
         lines.push(line);
     }
-    if lines.len() < total_rows || (more_rows && total_rows > 0) {
-        lines.push(format!(
-            "{{\"_truncated\":true,\"_row_count\":{total_rows}}}"
-        ));
+    let cut = lines.len() < total_rows || (more_rows && total_rows > 0);
+    if cut {
+        // the rows above, whatever was left out
+        let printed = lines.len();
+        lines.push(format!("{{\"_truncated\":true,\"_row_count\":{printed}}}"));
     }
-    lines.join("\n")
+    Rendered {
+        text: lines.join("\n"),
+        cut,
+    }
 }
 
 /// Suffix duplicate column names (`a, b, a` → `a, b, a_2`) so JSONL objects
@@ -424,9 +484,9 @@ fn csv_field(value: &str) -> String {
     }
 }
 
-/// RFC 4180 CSV with a header row. Capped by the same row/byte guards as the
-/// table renderers; truncation is silent here — use `-o json` when it must be
-/// detectable.
+/// RFC 4180 CSV with a header row. Every row is printed up to the output byte
+/// budget; csv has no place for a notice, so [`render_query_results_checked`]
+/// reports a cut (`Rendered::cut`) for the caller to say on standard error.
 pub fn format_query_results_csv(data: &[Vec<String>]) -> String {
     format_query_results_csv_with_cells(data, &NullMask::default())
 }
@@ -435,12 +495,13 @@ pub fn format_query_results_csv(data: &[Vec<String>]) -> String {
 /// (an array, a document, JSON, a vector) is its complete undecorated text
 /// (`nulls.machine`). Every other cell is the display text, as always.
 pub fn format_query_results_csv_with_cells(data: &[Vec<String>], nulls: &NullMask) -> String {
+    csv_rendered(data, nulls, false).text
+}
+
+fn csv_rendered(data: &[Vec<String>], nulls: &NullMask, more_rows: bool) -> Rendered {
     let mut lines: Vec<String> = Vec::new();
     let mut bytes = 0usize;
     for (i, row) in data.iter().enumerate() {
-        if i > MAX_FORMAT_DATA_ROWS {
-            break;
-        }
         let line = row
             .iter()
             .enumerate()
@@ -456,7 +517,11 @@ pub fn format_query_results_csv_with_cells(data: &[Vec<String>], nulls: &NullMas
         }
         lines.push(line);
     }
-    lines.join("\n")
+    let cut = lines.len() < data.len() || (more_rows && data.len() > 1);
+    Rendered {
+        text: lines.join("\n"),
+        cut,
+    }
 }
 
 fn format_query_results_psql_internal(
@@ -1799,20 +1864,93 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_json_row_cap_sets_truncated() {
+    fn many_rows(count: usize) -> Vec<Vec<String>> {
         let mut data = vec![vec!["n".to_string()]];
-        for i in 0..(MAX_FORMAT_DATA_ROWS + 1) {
+        for i in 0..count {
             data.push(vec![i.to_string()]);
         }
-        let out = format_query_results_json(&data, &NO_NULLS);
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(
-            parsed["rows"].as_array().unwrap().len(),
-            MAX_FORMAT_DATA_ROWS
-        );
-        assert_eq!(parsed["row_count"], MAX_FORMAT_DATA_ROWS + 1);
+        data
+    }
+
+    /// The 10,000-row display cap belongs to the table renderers: json, jsonl
+    /// and csv print every row and say so (`row_count` is the rows printed).
+    #[test]
+    fn test_machine_formats_print_every_row_past_the_table_cap() {
+        let count = MAX_FORMAT_DATA_ROWS + 2_000;
+        let data = many_rows(count);
+
+        let json = format_query_results_json(&data, &NO_NULLS);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["rows"].as_array().unwrap().len(), count);
+        assert_eq!(parsed["row_count"], count);
+        assert_eq!(parsed["truncated"], false);
+
+        let jsonl = format_query_results_jsonl(&data, &NO_NULLS);
+        assert_eq!(jsonl.lines().count(), count);
+        assert!(!jsonl.contains("_truncated"));
+
+        let csv =
+            render_query_results_checked(&data, None, OutputFormat::Csv, false, &NO_NULLS, false);
+        assert_eq!(csv.text.lines().count(), count + 1);
+        assert!(!csv.cut);
+
+        // the table is still bounded, and says it was cut
+        let table =
+            render_query_results_checked(&data, None, OutputFormat::Table, false, &NO_NULLS, false);
+        assert!(table.cut);
+        assert!(table.text.contains("formatted output truncated"));
+    }
+
+    /// What the output budget leaves out is never counted as printed.
+    #[test]
+    fn test_row_count_is_the_rows_printed_when_the_byte_budget_cuts() {
+        let big = "x".repeat(MAX_FORMAT_OUTPUT_BYTES / 3);
+        let data = vec![
+            vec!["c".to_string()],
+            vec![big.clone()],
+            vec![big.clone()],
+            vec![big.clone()],
+            vec![big],
+        ];
+        let json =
+            render_query_results_checked(&data, None, OutputFormat::Json, false, &NO_NULLS, false);
+        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        let printed = parsed["rows"].as_array().unwrap().len();
+        assert!(printed < 4, "the budget cuts");
+        assert_eq!(parsed["row_count"], printed);
         assert_eq!(parsed["truncated"], true);
+        assert!(json.cut);
+
+        let jsonl =
+            render_query_results_checked(&data, None, OutputFormat::Jsonl, false, &NO_NULLS, false);
+        let lines: Vec<&str> = jsonl.text.lines().collect();
+        let last: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(last["_truncated"], true);
+        assert_eq!(last["_row_count"], lines.len() - 1);
+        assert!(jsonl.cut);
+
+        let csv =
+            render_query_results_checked(&data, None, OutputFormat::Csv, false, &NO_NULLS, false);
+        assert!(csv.cut);
+    }
+
+    /// A result the engine or the automatic limit cut is `cut` in every
+    /// format, with `row_count` still the rows printed.
+    #[test]
+    fn test_a_limit_that_cut_the_result_is_reported_in_every_machine_format() {
+        let data = many_rows(3);
+        let json =
+            render_query_results_checked(&data, None, OutputFormat::Json, false, &NO_NULLS, true);
+        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        assert_eq!(parsed["row_count"], 3);
+        assert_eq!(parsed["truncated"], true);
+        assert!(json.cut);
+        let csv =
+            render_query_results_checked(&data, None, OutputFormat::Csv, false, &NO_NULLS, true);
+        assert!(csv.cut);
+        let whole =
+            render_query_results_checked(&data, None, OutputFormat::Csv, false, &NO_NULLS, false);
+        assert!(!whole.cut);
     }
 
     #[test]
@@ -1851,19 +1989,12 @@ mod tests {
 
     #[test]
     fn test_jsonl_truncation_sentinel() {
-        let mut data = vec![vec!["n".to_string()]];
-        for i in 0..(MAX_FORMAT_DATA_ROWS + 5) {
-            data.push(vec![i.to_string()]);
-        }
-        let out = format_query_results_jsonl(&data, &NO_NULLS);
+        // a limit cut the result: the last line says so, with the rows printed
+        let data = many_rows(5);
+        let out = format_query_results_jsonl_with_limit(&data, &NO_NULLS, true);
         let last = out.lines().last().unwrap();
-        assert_eq!(
-            last,
-            &format!(
-                "{{\"_truncated\":true,\"_row_count\":{}}}",
-                MAX_FORMAT_DATA_ROWS + 5
-            )
-        );
+        assert_eq!(last, "{\"_truncated\":true,\"_row_count\":5}");
+        assert_eq!(out.lines().count(), 6);
     }
 
     #[rstest::rstest]

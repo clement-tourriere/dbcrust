@@ -933,6 +933,10 @@ async fn groups_lists_with_a_prefix_and_pages() {
     let limited = client.execute_limited("groups -n 2").await.unwrap();
     assert_eq!(limited.result.rows.len(), 2);
     assert!(limited.truncated);
+    let shown = client.execute_query_display("groups -n 2").await.unwrap();
+    assert!(shown.cut, "the limit cut the list: json says truncated");
+    let whole = client.execute_query_display("groups").await.unwrap();
+    assert!(!whole.cut);
     assert!(
         limited.warnings[0].contains("first 2 log groups"),
         "{:?}",

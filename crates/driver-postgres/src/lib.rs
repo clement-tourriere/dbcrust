@@ -3467,15 +3467,22 @@ mod tests {
             r#"{{a,"b c"},{"","q\"x\\"}}"#
         );
         assert_eq!(
-            format_binary_array(&typed_array(16, &[2, 1], vec![Some(vec![1]), Some(vec![0])]))
-                .unwrap(),
+            format_binary_array(&typed_array(
+                16,
+                &[2, 1],
+                vec![Some(vec![1]), Some(vec![0])]
+            ))
+            .unwrap(),
             "{{t},{f}}"
         );
         assert_eq!(
             format_binary_array(&typed_array(
                 701,
                 &[1, 2],
-                vec![Some(1.5_f64.to_be_bytes().to_vec()), Some(2.0_f64.to_be_bytes().to_vec())]
+                vec![
+                    Some(1.5_f64.to_be_bytes().to_vec()),
+                    Some(2.0_f64.to_be_bytes().to_vec())
+                ]
             ))
             .unwrap(),
             "{{1.5,2}}"
@@ -3493,7 +3500,10 @@ mod tests {
             format_binary_array(&typed_array(
                 1082,
                 &[1, 2],
-                vec![Some(0_i32.to_be_bytes().to_vec()), Some(2_i32.to_be_bytes().to_vec())]
+                vec![
+                    Some(0_i32.to_be_bytes().to_vec()),
+                    Some(2_i32.to_be_bytes().to_vec())
+                ]
             ))
             .unwrap(),
             "{{2000-01-01,2000-01-03}}"
@@ -3537,7 +3547,10 @@ mod tests {
         truncated.truncate(truncated.len() - 1);
         assert!(format_binary_array(&truncated).is_err());
         // an empty array has no elements, whatever the type
-        assert_eq!(format_binary_array(&typed_array(23, &[], vec![])).unwrap(), "{}");
+        assert_eq!(
+            format_binary_array(&typed_array(23, &[], vec![])).unwrap(),
+            "{}"
+        );
     }
 
     #[rstest::rstest]
@@ -4003,16 +4016,28 @@ mod tests {
             ("ARRAY[ARRAY[1,2],ARRAY[3,4]]::int2[]", "{{1,2},{3,4}}"),
             ("ARRAY[ARRAY[1,2],ARRAY[3,4]]::int8[]", "{{1,2},{3,4}}"),
             ("ARRAY[[[1,2]],[[3,4]]]", "{{{1,2}},{{3,4}}}"),
-            ("ARRAY[ARRAY['a','b c'],ARRAY[NULL,'d']]", r#"{{a,"b c"},{NULL,d}}"#),
-            ("ARRAY[ARRAY['','NULL'],ARRAY['q\"x','y,z']]", r#"{{"","NULL"},{"q\"x","y,z"}}"#),
+            (
+                "ARRAY[ARRAY['a','b c'],ARRAY[NULL,'d']]",
+                r#"{{a,"b c"},{NULL,d}}"#,
+            ),
+            (
+                "ARRAY[ARRAY['','NULL'],ARRAY['q\"x','y,z']]",
+                r#"{{"","NULL"},{"q\"x","y,z"}}"#,
+            ),
             ("ARRAY[ARRAY[true,false]]", "{{t,f}}"),
             ("ARRAY[ARRAY[1.5::float8,2]]", "{{1.5,2}}"),
-            ("ARRAY[ARRAY[1.50,2],ARRAY[3,4.125]]::numeric[]", "{{1.50,2},{3,4.125}}"),
+            (
+                "ARRAY[ARRAY[1.50,2],ARRAY[3,4.125]]::numeric[]",
+                "{{1.50,2},{3,4.125}}",
+            ),
             (
                 "ARRAY[ARRAY['12345678-9abc-def0-1234-56789abcdef0'::uuid]]",
                 "{{12345678-9abc-def0-1234-56789abcdef0}}",
             ),
-            ("ARRAY[ARRAY['2024-02-29'::date, '2000-01-01']]", "{{2024-02-29,2000-01-01}}"),
+            (
+                "ARRAY[ARRAY['2024-02-29'::date, '2000-01-01']]",
+                "{{2024-02-29,2000-01-01}}",
+            ),
             ("(ARRAY[ARRAY[1,2],ARRAY[3,4]])[2:2][1:2]", "{{3,4}}"),
         ] {
             let rows = client
@@ -4031,7 +4056,11 @@ mod tests {
             "{:?}",
             rows[1][0]
         );
-        assert!(rows[1][0].starts_with('{') && rows[1][0].contains("day"), "{:?}", rows[1][0]);
+        assert!(
+            rows[1][0].starts_with('{') && rows[1][0].contains("day"),
+            "{:?}",
+            rows[1][0]
+        );
         // an element type with no decoder is an error naming the way out
         let error = client
             .execute_query("SELECT ARRAY[ARRAY['(1,2)'::point]] AS a")
@@ -4042,7 +4071,10 @@ mod tests {
                 "raw bytes shown as data: {:?}",
                 rows[1][0]
             ),
-            Err(e) => assert!(e.to_string().contains("::text") || e.to_string().contains("decode"), "{e}"),
+            Err(e) => assert!(
+                e.to_string().contains("::text") || e.to_string().contains("decode"),
+                "{e}"
+            ),
         }
     }
 

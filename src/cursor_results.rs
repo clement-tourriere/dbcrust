@@ -13,6 +13,10 @@ pub struct CursorSet {
     pub columns: Vec<String>,
     /// Data rows; `None` is a SQL NULL, an empty or `"NULL"` string is a string.
     pub rows: Vec<Vec<Option<String>>>,
+    /// The result holds less than the statement returned: the automatic row
+    /// limit (`default_limit`) or the engine's own ceiling cut it. Python
+    /// reads it as `truncated` (and is warned when it is true).
+    pub truncated: bool,
 }
 
 impl CursorSet {
@@ -24,6 +28,7 @@ impl CursorSet {
             rows,
             nulls,
             empty_columns,
+            cut,
         } = display;
         // trailing rows that are messages for people are not data
         let mut rows = rows;
@@ -34,6 +39,7 @@ impl CursorSet {
         let columns = records.next().unwrap_or(empty_columns);
         Self {
             columns,
+            truncated: cut,
             rows: records
                 .enumerate()
                 .map(|(r, row)| {
@@ -123,6 +129,11 @@ impl CursorResults {
         self.current().map_or(0, |set| set.rows.len())
     }
 
+    /// The current set was cut short by a limit.
+    pub fn truncated(&self) -> bool {
+        self.current().is_some_and(|set| set.truncated)
+    }
+
     pub fn description(&self) -> Vec<String> {
         self.current()
             .map(|set| set.columns.clone())
@@ -173,6 +184,7 @@ mod tests {
         CursorSet {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             rows: rows.iter().map(|row| cells(row)).collect(),
+            truncated: false,
         }
     }
 
@@ -226,6 +238,16 @@ mod tests {
             ..DisplayRows::default()
         });
         assert_eq!(empty, set_of(&["a", "b"]));
+
+        // a result a limit cut says so
+        let cut = CursorSet::from_display(
+            DisplayRows::without_nulls(vec![vec!["a".into()], vec!["1".into()]]).with_cut(true),
+        );
+        assert!(cut.truncated);
+        let mut results = CursorResults::default();
+        results.install(vec![cut]);
+        assert!(results.truncated());
+        assert!(!CursorSet::default().truncated);
     }
 
     fn set_of(columns: &[&str]) -> CursorSet {

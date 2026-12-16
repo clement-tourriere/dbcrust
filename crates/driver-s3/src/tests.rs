@@ -516,6 +516,8 @@ async fn the_row_limit_shrinks_the_page_and_reports_the_cut() {
         .collect();
     assert_eq!(listings.len(), 1);
     assert_eq!(listings[0].param("max-keys").as_deref(), Some("7"));
+    let shown = client.execute_query_display("ls -n 7").await.unwrap();
+    assert!(shown.cut, "the limit cut the listing: json says truncated");
 }
 
 #[tokio::test]

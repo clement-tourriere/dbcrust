@@ -71,7 +71,8 @@ struct StatementClock {
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The interrupt flag of the thread that armed the statement (the
     /// handler runs on the connection's worker thread, which has its own)
-    interrupt: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+    interrupt:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
     /// Why the handler stopped the statement, until someone reads it
     stopped: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// A statement was interrupted: when the connection is released, look at
@@ -1574,10 +1575,7 @@ mod tests {
         let (dir, file) = temp_database("same_text");
         let (dir_b, file_b) = temp_database("same_text_b");
         let mut client = client_for(&file).await;
-        for sql in [
-            "CREATE TABLE t (a INTEGER)",
-            "INSERT INTO t VALUES (1)",
-        ] {
+        for sql in ["CREATE TABLE t (a INTEGER)", "INSERT INTO t VALUES (1)"] {
             client.execute_query(sql).await.unwrap();
         }
         let select = "SELECT * FROM t";
@@ -1651,19 +1649,28 @@ mod tests {
             ..Default::default()
         };
         let client = SqliteClient::open(info, true).await.unwrap();
-        assert_eq!(client.execute_query("SELECT a FROM t").await.unwrap()[1], ["1"]);
+        assert_eq!(
+            client.execute_query("SELECT a FROM t").await.unwrap()[1],
+            ["1"]
+        );
         // what the guard would refuse, sent straight to the driver
         let _ = client.execute_query("PRAGMA query_only(0)").await;
         let error = client
             .execute_query("INSERT INTO t VALUES (2)")
             .await
             .expect_err("the file is read-only");
-        assert!(error.to_string().to_lowercase().contains("readonly")
-            || error.to_string().to_lowercase().contains("read-only"), "{error}");
+        assert!(
+            error.to_string().to_lowercase().contains("readonly")
+                || error.to_string().to_lowercase().contains("read-only"),
+            "{error}"
+        );
         let _ = client.execute_query("PRAGMA user_version(7)").await;
         drop(client);
         let reader = client_for(&file).await;
-        assert_eq!(reader.execute_query("SELECT a FROM t").await.unwrap()[1], ["1"]);
+        assert_eq!(
+            reader.execute_query("SELECT a FROM t").await.unwrap()[1],
+            ["1"]
+        );
         assert_eq!(
             reader.execute_query("PRAGMA user_version").await.unwrap()[1],
             ["0"],
@@ -2437,7 +2444,7 @@ mod tests {
     /// next user statement is refused once, and then things are normal.
     #[tokio::test]
     async fn test_an_interrupted_write_that_rolled_the_transaction_back_refuses_the_next_statement()
-     {
+    {
         let _timeout = TIMEOUT_TESTS.lock().await;
         for how in ["timeout", "dropped"] {
             let client = session_client(None).await;
@@ -2454,7 +2461,10 @@ mod tests {
                 dbcrust_core::database::set_query_timeout_seconds(1);
                 let result = client.execute_query(LONG_WRITE).await;
                 dbcrust_core::database::set_query_timeout_seconds(30);
-                assert!(matches!(result, Err(DatabaseError::Timeout(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(DatabaseError::Timeout(_))),
+                    "{result:?}"
+                );
             } else {
                 dbcrust_core::database::set_query_timeout_seconds(0);
                 let cancelled = tokio::time::timeout(
@@ -2498,7 +2508,10 @@ mod tests {
         dbcrust_core::database::set_query_timeout_seconds(1);
         let result = client.execute_query(LONG_SELECT).await;
         dbcrust_core::database::set_query_timeout_seconds(30);
-        assert!(matches!(result, Err(DatabaseError::Timeout(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(DatabaseError::Timeout(_))),
+            "{result:?}"
+        );
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(300),
             client.execute_query(LONG_SELECT),

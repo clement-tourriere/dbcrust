@@ -913,10 +913,7 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
         "SET autocommit=\"OFF\"",
         "SET autocommit := 0",
     ] {
-        client
-            .execute_query("DELETE FROM v1b_s_k")
-            .await
-            .unwrap();
+        client.execute_query("DELETE FROM v1b_s_k").await.unwrap();
         client.execute_query(opener).await.unwrap();
         client
             .execute_query("INSERT INTO v1b_s_k VALUES (1, 0)")
@@ -933,10 +930,7 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
 
     // `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN` open the next transaction
     for ending in ["COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN"] {
-        client
-            .execute_query("DELETE FROM v1b_s_k")
-            .await
-            .unwrap();
+        client.execute_query("DELETE FROM v1b_s_k").await.unwrap();
         client.execute_query("BEGIN").await.unwrap();
         client
             .execute_query("INSERT INTO v1b_s_k VALUES (1, 0)")
@@ -953,15 +947,16 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
             .await
             .expect_err(ending);
         assert!(is_lost_transaction(&error), "[{ending}] {error}");
-        let expected = if ending.starts_with("COMMIT") { "1" } else { "" };
+        let expected = if ending.starts_with("COMMIT") {
+            "1"
+        } else {
+            ""
+        };
         assert_eq!(ids(&client, "v1b_s_k").await, expected, "[{ending}]");
     }
 
     // and the plain ones that end the transaction do not
-    client
-        .execute_query("DELETE FROM v1b_s_k")
-        .await
-        .unwrap();
+    client.execute_query("DELETE FROM v1b_s_k").await.unwrap();
     for ending in ["COMMIT", "COMMIT AND NO CHAIN", "ROLLBACK"] {
         client.execute_query("BEGIN").await.unwrap();
         client.execute_query(ending).await.unwrap();
@@ -970,10 +965,7 @@ async fn live_every_spelling_of_an_open_transaction_is_one_when_the_connection_i
             .execute_query("INSERT INTO v1b_s_k VALUES (9, 0)")
             .await
             .unwrap_or_else(|e| panic!("[{ending}] {e}"));
-        client
-            .execute_query("DELETE FROM v1b_s_k")
-            .await
-            .unwrap();
+        client.execute_query("DELETE FROM v1b_s_k").await.unwrap();
     }
     client.execute_query("DROP TABLE v1b_s_k").await.unwrap();
 }
@@ -1103,11 +1095,15 @@ async fn live_a_cancel_during_the_ping_does_not_leave_an_answer_for_the_next_sta
         proxy
             .delay_ms
             .store(800, std::sync::atomic::Ordering::Relaxed);
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(300), client.execute_query("SELECT 41"))
-                .await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(300),
+            client.execute_query("SELECT 41"),
+        )
+        .await;
         assert!(cancelled.is_err(), "round {round}: cut off in the ping");
-        proxy.delay_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        proxy
+            .delay_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         // the held answer arrives now
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(

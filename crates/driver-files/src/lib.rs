@@ -13,8 +13,8 @@ use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{DataFrame, SessionConfig};
 use dbcrust_core::database::{
-    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DatabaseTypeExt, MetadataProvider,
-    ServerInfo, StructuredQueryResult,
+    ConnectionInfo, DatabaseClient, DatabaseError, DatabaseType, DatabaseTypeExt, DisplayRows,
+    MetadataProvider, ResultRequest, ServerInfo, StructuredQueryResult,
 };
 use dbcrust_core::model::{ColumnInfo, TableDetails};
 use futures_util::StreamExt;
@@ -43,6 +43,42 @@ const DEFAULT_DATAFUSION_MAX_QUERY_SECONDS: usize = 60;
 /// Text DataFusion results have always used for a top-level SQL NULL cell.
 /// Structured `None` cells render back to this in the legacy display path.
 const DATAFUSION_NULL_DISPLAY: &str = "NULL";
+
+/// The limits one result is read under: the engine's own, or what the caller
+/// asked for ([`ResultRequest`]).
+#[derive(Debug, Clone, Copy)]
+struct StreamPlan {
+    max_rows: usize,
+    max_cell_chars: usize,
+}
+
+/// A streamed result and the reason a limit stopped it, if one did.
+struct Streamed {
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+    column_count: usize,
+    cut_reason: Option<String>,
+}
+
+impl Streamed {
+    /// The notice for a person, as one row of text under the columns.
+    fn notice_row(&self, reason: String) -> Vec<Option<String>> {
+        DataFusionClient::truncation_notice_row(self.column_count, reason)
+    }
+
+    /// Rows and notice together, the notice being the last row (the shape
+    /// `execute_query_structured` has always had).
+    fn into_structured(mut self) -> StructuredQueryResult {
+        if let Some(reason) = self.cut_reason.take() {
+            let notice = self.notice_row(reason);
+            self.rows.push(notice);
+        }
+        StructuredQueryResult {
+            columns: self.columns,
+            rows: self.rows,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct DataFusionSafetyLimits {
@@ -112,6 +148,37 @@ impl DataFusionSafetyLimits {
                 DEFAULT_DATAFUSION_MAX_QUERY_SECONDS,
                 1,
             ),
+        }
+    }
+
+    /// The limits for one result. `request` is what the caller told the
+    /// engine (`ResultRequest::rows`: `usize::MAX` = nothing, 0 = every row)
+    /// and whether a program reads the cells. Asking for all the rows, or for
+    /// more than the ceiling, lifts the row ceiling; the output byte cap
+    /// stays: it is what keeps the process bounded when there is no row limit.
+    /// A program gets complete cells, up to that byte cap.
+    fn plan(&self, request: Option<ResultRequest>) -> StreamPlan {
+        let Some(request) = request else {
+            return StreamPlan {
+                max_rows: self.max_result_rows,
+                max_cell_chars: self.max_cell_chars,
+            };
+        };
+        let max_rows = match request.rows {
+            usize::MAX => self.max_result_rows,
+            // a ceiling of 0 is a configured refusal, not a number to raise
+            _ if self.max_result_rows == 0 => 0,
+            0 => usize::MAX,
+            // the probe row after the rows asked for must not be cut
+            asked => self.max_result_rows.max(asked.saturating_add(1)),
+        };
+        StreamPlan {
+            max_rows,
+            max_cell_chars: if request.machine {
+                self.max_output_bytes
+            } else {
+                self.max_cell_chars
+            },
         }
     }
 
@@ -554,6 +621,11 @@ pub struct DataFusionClient {
     /// Conservative DataFusion resource and output safety limits
     safety_limits: DataFusionSafetyLimits,
 
+    /// What the caller does with the next result (`prepare_result`): rows
+    /// asked for (`usize::MAX` = not told) and whether a program reads it
+    request_rows: std::sync::atomic::AtomicUsize,
+    request_machine: std::sync::atomic::AtomicBool,
+
     /// Temporary files for converted JSON and decompressed gzip inputs (kept
     /// alive during the session, removed when the client is dropped)
     #[allow(dead_code)]
@@ -622,6 +694,8 @@ impl DataFusionClient {
             registered_tables: std::collections::HashMap::new(),
             metadata_provider,
             safety_limits,
+            request_rows: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            request_machine: std::sync::atomic::AtomicBool::new(false),
             temp_files: Vec::new(),
         };
 
@@ -1167,6 +1241,18 @@ impl DataFusionClient {
         &self,
         sql: &str,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(self
+            .stream_datafusion_query(sql, self.safety_limits.plan(None))
+            .await?
+            .into_structured())
+    }
+
+    /// Run `sql` under `plan` and keep the reason a limit stopped it, if one did.
+    async fn stream_datafusion_query(
+        &self,
+        sql: &str,
+        plan: StreamPlan,
+    ) -> Result<Streamed, DatabaseError> {
         debug!(
             "[DataFusionClient::execute_datafusion_query] Executing query: {}",
             sql
@@ -1182,13 +1268,24 @@ impl DataFusionClient {
             DatabaseError::QueryError(format!("Failed to start streaming results: {e}"))
         })?;
 
-        Self::record_batch_stream_to_structured(stream, &self.safety_limits).await
+        Self::stream_results(stream, &self.safety_limits, plan).await
     }
 
+    #[cfg(test)]
     async fn record_batch_stream_to_structured(
-        mut stream: datafusion::execution::SendableRecordBatchStream,
+        stream: datafusion::execution::SendableRecordBatchStream,
         limits: &DataFusionSafetyLimits,
     ) -> Result<StructuredQueryResult, DatabaseError> {
+        Ok(Self::stream_results(stream, limits, limits.plan(None))
+            .await?
+            .into_structured())
+    }
+
+    async fn stream_results(
+        mut stream: datafusion::execution::SendableRecordBatchStream,
+        limits: &DataFusionSafetyLimits,
+        plan: StreamPlan,
+    ) -> Result<Streamed, DatabaseError> {
         let schema = stream.schema();
         let column_count = schema.fields().len();
         let headers: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
@@ -1199,14 +1296,14 @@ impl DataFusionClient {
         let timeout = Duration::from_secs(limits.max_query_seconds as u64);
         let mut truncation_reason = None;
 
-        if limits.max_result_rows == 0 {
-            rows.push(Self::truncation_notice_row(
-                column_count,
-                "result row safety cap reached (0 rows). Raise datafusion_max_result_rows if you need rows returned.".to_string(),
-            ));
-            return Ok(StructuredQueryResult {
+        if plan.max_rows == 0 {
+            return Ok(Streamed {
                 columns: headers,
                 rows,
+                column_count,
+                cut_reason: Some(
+                    "result row safety cap reached (0 rows). Raise datafusion_max_result_rows if you need rows returned.".to_string(),
+                ),
             });
         }
 
@@ -1228,15 +1325,15 @@ impl DataFusionClient {
                 .map_err(|e| DatabaseError::QueryError(format!("Failed to read results: {e}")))?;
 
             for row_idx in 0..batch.num_rows() {
-                if data_rows >= limits.max_result_rows {
+                if data_rows >= plan.max_rows {
                     truncation_reason = Some(format!(
                         "result row safety cap reached ({} rows). Add a narrower SELECT/LIMIT or raise datafusion_max_result_rows if you really need more.",
-                        limits.max_result_rows
+                        plan.max_rows
                     ));
                     break;
                 }
 
-                let row = Self::record_batch_row_to_cells(&batch, row_idx, limits.max_cell_chars);
+                let row = Self::record_batch_row_to_cells(&batch, row_idx, plan.max_cell_chars);
                 // Count NULL cells at their display width ("NULL") so the
                 // output byte cap trips at exactly the same point as before
                 // the structured (Option<String>) conversion.
@@ -1265,13 +1362,11 @@ impl DataFusionClient {
             }
         }
 
-        if let Some(reason) = truncation_reason {
-            rows.push(Self::truncation_notice_row(column_count, reason));
-        }
-
-        Ok(StructuredQueryResult {
+        Ok(Streamed {
             columns: headers,
             rows,
+            column_count,
+            cut_reason: truncation_reason,
         })
     }
 
@@ -1632,6 +1727,42 @@ impl MetadataProvider for DataFusionMetadataProvider {
 
 #[async_trait]
 impl DatabaseClient for DataFusionClient {
+    fn prepare_result(&self, request: ResultRequest) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.request_rows.store(request.rows, Relaxed);
+        self.request_machine.store(request.machine, Relaxed);
+    }
+
+    /// The rows, with a limit's notice as a trailing note a table shows and
+    /// the machine formats leave out; `cut` says the limit stopped the result.
+    async fn execute_query_display(&self, sql: &str) -> Result<DisplayRows, DatabaseError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // one statement's request: the next starts from the engine's limits
+        let rows = self.request_rows.swap(usize::MAX, Relaxed);
+        let machine = self.request_machine.swap(false, Relaxed);
+        let plan = self
+            .safety_limits
+            .plan(Some(ResultRequest { rows, machine }));
+        let mut streamed = self.stream_datafusion_query(sql, plan).await?;
+        let reason = streamed.cut_reason.take();
+        let mut display = StructuredQueryResult {
+            columns: std::mem::take(&mut streamed.columns),
+            rows: std::mem::take(&mut streamed.rows),
+        }
+        .into_display(self.null_display());
+        if let Some(reason) = reason {
+            let notice = streamed.notice_row(reason);
+            display.rows.push(
+                notice
+                    .into_iter()
+                    .map(|cell| cell.unwrap_or_else(|| DATAFUSION_NULL_DISPLAY.to_string()))
+                    .collect(),
+            );
+            display = display.with_trailing_notes(1).with_cut(true);
+        }
+        Ok(display)
+    }
+
     async fn execute_query_structured(
         &self,
         sql: &str,
@@ -1855,6 +1986,114 @@ mod tests {
         assert_eq!(results[2], vec!["2".to_string(), "Bob".to_string()]);
         assert!(results[3][0].contains("result row safety cap reached"));
         assert_eq!(results.len(), 4);
+    }
+
+    /// A csv of five rows, the third with a 600-character cell, behind a row
+    /// ceiling of 2 and a cell limit of 16.
+    async fn client_with_small_limits(
+        max_output_bytes: usize,
+        big_cell: usize,
+    ) -> (DataFusionClient, String) {
+        let mut file = tempfile::Builder::new().suffix(".csv").tempfile().unwrap();
+        use std::io::Write;
+        writeln!(file, "id,note").unwrap();
+        for id in 1..=5 {
+            let note = if id == 3 {
+                "z".repeat(big_cell)
+            } else {
+                format!("n{id}")
+            };
+            writeln!(file, "{id},{note}").unwrap();
+        }
+        file.flush().unwrap();
+        let path = file.path().to_string_lossy().to_string();
+        let mut options = std::collections::HashMap::new();
+        options.insert("header".to_string(), "true".to_string());
+        options.insert("datafusion_max_result_rows".to_string(), "2".to_string());
+        options.insert("datafusion_max_cell_chars".to_string(), "16".to_string());
+        options.insert(
+            "datafusion_max_output_bytes".to_string(),
+            max_output_bytes.to_string(),
+        );
+        let connection_info = ConnectionInfo {
+            database_type: DatabaseType::CSV,
+            file_path: Some(path.clone()),
+            options,
+            ..Default::default()
+        };
+        let client = DataFusionClient::new(connection_info).await.unwrap();
+        // keep the temp file alive for the test's duration
+        std::mem::forget(file);
+        let table = DataFusionClient::extract_table_name(&path);
+        (client, format!("SELECT * FROM {table} ORDER BY id"))
+    }
+
+    /// A table keeps the engine's limits and says so as a note under the rows;
+    /// a program asking for every row gets every row, complete cells and no
+    /// note in its data; what still bounds it (the output byte cap) is
+    /// reported as `cut`.
+    #[tokio::test]
+    async fn a_machine_request_lifts_the_row_ceiling_and_the_cell_limit() {
+        let (client, sql) = client_with_small_limits(1024 * 1024, 600).await;
+
+        // a screen: the ceiling and the cell limit, the notice under the rows
+        client.prepare_result(ResultRequest::default());
+        let shown = client.execute_query_display(&sql).await.unwrap();
+        assert!(shown.cut);
+        assert_eq!(shown.nulls.trailing_notes(), 1);
+        assert_eq!(shown.rows.len(), 1 + 2 + 1, "header, 2 rows, the notice");
+        assert!(shown.rows[3][0].contains("result row safety cap reached"));
+
+        // every row asked for, read by a program: all five, complete
+        client.prepare_result(ResultRequest {
+            rows: 0,
+            machine: true,
+        });
+        let all = client.execute_query_display(&sql).await.unwrap();
+        assert!(!all.cut);
+        assert_eq!(all.nulls.trailing_notes(), 0);
+        assert_eq!(all.rows.len(), 1 + 5);
+        assert_eq!(all.rows[3][1], "z".repeat(600), "the cell is complete");
+        assert!(
+            all.rows
+                .iter()
+                .all(|row| !row[0].contains("dbcrust truncated")),
+            "no notice row among the data"
+        );
+
+        // more rows asked for than the ceiling: the ceiling gives way
+        client.prepare_result(ResultRequest {
+            rows: 100,
+            machine: false,
+        });
+        let more = client.execute_query_display(&sql).await.unwrap();
+        assert!(!more.cut);
+        assert_eq!(more.rows.len(), 1 + 5);
+        assert!(
+            more.rows[3][1].contains("[truncated;"),
+            "a table still shortens the cell"
+        );
+
+        // the request is for one statement: the next one has the limits again
+        let again = client.execute_query_display(&sql).await.unwrap();
+        assert!(again.cut);
+        assert_eq!(again.rows.len(), 1 + 2 + 1);
+    }
+
+    /// With no row limit, the output byte cap is what bounds the result, and a
+    /// cut by it is `cut` with the notice kept out of the data.
+    #[tokio::test]
+    async fn the_output_byte_cap_still_bounds_an_unlimited_request() {
+        let (client, sql) = client_with_small_limits(1024, 1100).await;
+        client.prepare_result(ResultRequest {
+            rows: 0,
+            machine: true,
+        });
+        let cut = client.execute_query_display(&sql).await.unwrap();
+        assert!(cut.cut);
+        assert_eq!(cut.nulls.trailing_notes(), 1);
+        let data_rows = cut.rows.len() - 1 - cut.nulls.trailing_notes();
+        assert!(data_rows < 5, "the cap stops the stream, got {data_rows}");
     }
 
     /// Structured results must distinguish SQL NULL (`None`) from empty

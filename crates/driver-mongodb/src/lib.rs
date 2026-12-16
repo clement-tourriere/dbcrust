@@ -1653,7 +1653,10 @@ mod tests {
         };
         let machine = extended_json(&Bson::Document(document.clone()));
         let parsed: serde_json::Value = serde_json::from_str(&machine).unwrap();
-        assert_eq!(parsed["at"], serde_json::json!({"$date": "2026-01-01T00:00:00Z"}));
+        assert_eq!(
+            parsed["at"],
+            serde_json::json!({"$date": "2026-01-01T00:00:00Z"})
+        );
         assert_eq!(
             parsed["precise"],
             serde_json::json!({"$date": "2026-01-01T00:00:00.123Z"})
@@ -1662,12 +1665,18 @@ mod tests {
             parsed["before_1970"],
             serde_json::json!({"$date": {"$numberLong": "-86400000"}})
         );
-        assert_eq!(parsed["list"][0], serde_json::json!({"$date": "1970-01-01T00:00:00Z"}));
+        assert_eq!(
+            parsed["list"][0],
+            serde_json::json!({"$date": "1970-01-01T00:00:00Z"})
+        );
         assert_eq!(
             parsed["inner"]["when"],
             serde_json::json!({"$date": "2026-01-01T00:00:00Z"})
         );
-        assert_eq!(parsed["_id"], serde_json::json!({"$oid": "65a1b2c3d4e5f60718293a4b"}));
+        assert_eq!(
+            parsed["_id"],
+            serde_json::json!({"$oid": "65a1b2c3d4e5f60718293a4b"})
+        );
         assert_eq!(
             (&parsed["n"], &parsed["x"], &parsed["big"]),
             (
