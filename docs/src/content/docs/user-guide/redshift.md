@@ -64,8 +64,8 @@ as the server printed them, which is also why every Redshift type works, new one
   result set that returned rows.
 - `SUPER` values print as JSON text, `VARBYTE` and `GEOMETRY` / `GEOGRAPHY` as hex, `TIMETZ`,
   `TIMESTAMPTZ`, `NUMERIC` and the rest exactly as Redshift formats them. SQL `NULL` is kept
-  apart from the empty string inside DBCrust (the GUI shows it); the CLI's text and JSON output
-  print it as an empty cell, like the other SQL engines.
+  apart from the empty string (`-o json` and `-o jsonl` write `null`, Python gives `None`; tables
+  and CSV print an empty cell, like the other SQL engines).
 - Ctrl-C and `query_timeout_seconds` cancel on the server (`pg_cancel_backend` from a second
   connection); the session survives. A broker-style timeout is also set as `statement_timeout`.
 

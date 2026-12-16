@@ -23,9 +23,9 @@ for row in rows:
     print(row[0], row.get("name"))
 ```
 
-A row gives its values by position (`row[0]`), by name (`row.get("name")`), or all at once (`row.values()`, `row.columns()`). Values are strings, or `None` for a SQL NULL.
+A row gives its values by position (`row[0]`), by name (`row.get("name")`), or all at once (`row.values()`, `row.columns()`). Values are strings, or `None` for a SQL NULL. A name the row does not have raises `KeyError`; `row.get("name", None)` returns a default instead.
 
-The Python API returns every row. The automatic `LIMIT` of the command line does not apply, and nothing is printed when you connect.
+The values are the same whole, undecorated texts that `-o json` prints (see [Stability](/dbcrust/reference/stability/#values)). The Python API returns every row: the automatic `LIMIT` of the command line does not apply, and nothing is printed when you connect.
 
 `quick_script(url, sql)` runs several statements separated by `;` and returns the number of affected rows.
 
@@ -45,12 +45,14 @@ with dbcrust.connect("sqlite:///app.db") as connection:
 
 Also on a cursor: `fetchmany(n)`, `executescript(sql)` then `nextset()` to move to the next result, and `rowcount`.
 
-`connect(url, timeout=SECONDS)` stops any query that runs longer.
+A query that runs longer than `timeout=SECONDS` is stopped with `DbcrustTimeoutError`. Without `timeout=`, the configured `query_timeout_seconds` applies, as on the command line; `timeout=0` turns the limit off. A negative or NaN timeout is an argument error.
+
+`database_type` (on the connection and on `get_server_info()`) is the lower-case engine family: `postgres`, `mysql`, `sqlite`, `clickhouse`, `mongodb`, `elasticsearch`, `white-dragon`, `redis`, `mssql`, `redshift`, `libsql`, `influxdb`, `s3`, `dynamodb`, `cloudwatch`, `parquet`, `csv`, `json`, `duckdb`.
 
 Know the limits:
 
 - **No parameter binding.** `execute()` takes the SQL text only. Never build it from input you do not trust.
-- **No transactions.** Every statement is committed as it runs. `rollback()` raises `NotImplementedError`, and `connect(auto_commit=False)` is refused.
+- **No transaction mode.** `connect(auto_commit=False)` raises `DbcrustArgumentError`, `commit()` does nothing and `rollback()` raises `DbcrustNotSupportedError`. A connection is one session, so you can still send `BEGIN` and then `COMMIT` or `ROLLBACK` as statements on SQLite, MySQL, PostgreSQL, Redshift and SQL Server.
 
 ## Credentials are never handed back
 
@@ -84,6 +86,8 @@ All inherit from `dbcrust.DbcrustError`:
 |---|---|
 | `DbcrustConnectionError` | The connection failed |
 | `DbcrustCommandError` | A statement failed |
+| `DbcrustTimeoutError` | A statement ran past the timeout (a `DbcrustCommandError`) |
+| `DbcrustNotSupportedError` | `rollback()` (a `DbcrustCommandError` and a `NotImplementedError`) |
 | `DbcrustArgumentError` | Wrong arguments or URL |
 | `DbcrustConfigError` | A configuration problem |
 

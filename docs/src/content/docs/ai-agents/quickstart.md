@@ -52,7 +52,8 @@ ClickHouse, MongoDB, Elasticsearch, and Parquet/CSV/JSON files.
 - Discover schema first: `dbcrust <url> -c '\ddl'` → compact DDL for all tables
 - Query: `dbcrust <url> -o json -c "SELECT …"` → one single-line
   `{"columns":[…],"rows":[[…]],"row_count":n,"truncated":bool}` envelope per statement
-- Exit codes: 0 ok · 1 SQL error · 2 usage · 3 connection · 4 blocked by --read-only
+- Exit codes: 0 ok · 1 SQL error · 2 usage · 3 connection · 4 blocked by --read-only · 124 timeout
+- `truncated:true` means rows were cut by `--max-rows`; narrow the query instead of paging
 - Errors under `-o json` arrive as `{"error":{"code","message"}}` on stderr
 - Full contract: run `dbcrust agents`
 ```
@@ -90,6 +91,7 @@ dbcrust session://dev --read-only -o json -c "$SQL" || case $? in
   1) echo "SQL error — read stderr JSON";;
   3) echo "connection problem";;
   4) echo "write blocked — ask the user before changing anything";;
+  124) echo "timeout — narrow the query";;
 esac
 ```
 

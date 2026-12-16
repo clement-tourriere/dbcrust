@@ -436,8 +436,18 @@ may contain spaces) and an optional final positive integer.
 returned, so a field that only some documents have is still a column. With an
 inclusion projection (`{"name": 1, "age": 1}`) the columns are exactly the fields you
 asked for, in that order, with `_id` first unless you excluded it, and they are kept
-even when no document matches. A missing field shows as an empty cell, a BSON `null` as
-`NULL`.
+even when no document matches. In a table a missing field is an empty cell and a BSON
+`null` is `NULL`. In `-o json`, `-o jsonl` and Python both are `null`.
+
+**Values in `json`, `jsonl`, `csv` and Python.** A date is RFC 3339 (`2026-01-01T00:00:00Z`,
+milliseconds only when they are not zero), an ObjectId is its hex, and a binary is
+`{"$binary":{"base64":"…","subType":"00"}}`. An array or a document is compact MongoDB
+Extended JSON, whole, without the `JSON (2 elements, …)` header the table adds:
+
+```bash
+dbcrust mongodb://localhost/shop -o json -c 'db.users.find({"name":"Ada"},{"addr":1,"created":1,"_id":0})'
+# {"columns":["addr","created"],"rows":[["{\"city\":\"Paris\"}","2026-01-01T00:00:00Z"]],"row_count":1,"truncated":false}
+```
 
 ## 🏗 Data Types and Schema Handling
 
@@ -491,7 +501,7 @@ MongoDB's flexible schema means documents may have different fields:
 ```sql
 -- Query handles documents with missing fields gracefully
 SELECT name, email, phone FROM users;
--- Shows empty string for missing fields
+-- Missing fields are empty cells in a table and null in -o json
 ```
 
 ## 🔧 Advanced Features

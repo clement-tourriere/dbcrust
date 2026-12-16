@@ -19,7 +19,7 @@ Run one statement without the prompt to see the exact error and exit code:
 dbcrust postgres://user@localhost/mydb -c "SELECT 1"; echo $?
 ```
 
-Exit code 3 means the connection failed, 1 means the statement failed. See [Stability](/dbcrust/reference/stability/#exit-codes).
+Exit code 3 means the connection failed, 1 means the statement failed, 124 means it ran past `--timeout`. See [Stability](/dbcrust/reference/stability/#exit-codes-and-error-codes).
 
 ## See what DBCrust is doing
 
@@ -38,7 +38,8 @@ Set the level back to `info` when you are done.
 - **The connection times out behind a bastion.** Use `--ssh-tunnel user@host`, or a pattern in `[ssh_tunnel_patterns]`. See [SSH tunneling](/dbcrust/advanced/ssh-tunneling/).
 - **A container is not found.** `\docker` lists the database containers DBCrust can see. See [Docker](/dbcrust/advanced/docker-integration/).
 - **Vault credentials are stale.** `\vc` shows the cache, `\vcr ROLE` fetches fresh credentials for one cached role (`\vcr` alone reloads the cache from disk), `\vcc` clears it.
-- **A query returns exactly 100 rows.** That is the automatic `LIMIT`. Pass `--max-rows 0`, or change `default_limit`.
+- **A query returns exactly 100 rows.** That is the automatic `LIMIT`. With `-o json`, `"truncated":true` says there were more. Pass `--max-rows 0`, or change `default_limit`.
+- **A query stops with exit 124.** It ran past `--timeout` (default: `query_timeout_seconds`). Narrow the query, or raise the limit; `--timeout 0` turns it off.
 - **The column picker opens when you do not want it.** `\cs` turns it off, `\csthreshold N` changes when it appears, `\clrcs` forgets saved choices.
 - **Completion is slow or wrong.** `\a` turns it off and on again.
 - **The settings file is broken.** `dbcrust config edit` opens it and reloads it when you close the editor. To start over, move `~/.config/dbcrust/config.toml` away: DBCrust writes a new one.

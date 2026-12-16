@@ -227,15 +227,27 @@ dbcrust session://prod -o json -c "SELECT id, email FROM users LIMIT 2"
 dbcrust session://prod -o csv -c "SELECT * FROM users" > users.csv
 ```
 
-In one-shot mode stdout carries results only (status messages go to stderr and the pager never engages), so output pipes cleanly into `jq`, files, and other tools.
+In one-shot mode stdout carries results only (status messages and logs go to stderr and the pager never engages), so output pipes cleanly into `jq`, files, and other tools.
 
-#### ClickHouse values and NULLs
+#### What a value looks like in `json`, `jsonl`, `csv` and Python
 
-ClickHouse results are read as `TabSeparatedWithNames`, byte for byte: leading and trailing spaces and empty values are kept, a result with column names and no rows is an empty result (not a fake row), and TabSeparated escapes (`\t`, `\n`, `\\`, `\xHH`, …) are decoded exactly once. A result row whose width differs from its header is reported as an error rather than truncated.
+- Every value is a string, except SQL NULL, which is `null` (Python `None`). An empty string, the text `NULL` and the text `\N` stay strings. `table` and `csv` still print the engine's own NULL text (empty on PostgreSQL, MySQL and SQLite, `NULL` elsewhere, `\N` on ClickHouse).
+- A value the table decorates (JSON, arrays, vectors, GeoJSON, MongoDB documents) arrives whole and plain: no `JSON (2 elements…)` header, no `(3)` count, nothing cut. JSON and documents are compact JSON text; PostgreSQL arrays keep PostgreSQL's text form (`{a,"b,c"}`), ClickHouse arrays theirs (`['a','b,c']`), a pgvector is `[1,2,3]`.
+- MongoDB: a date is RFC 3339 (`2024-05-06T07:08:09.123Z`), an ObjectId is its hex, a binary is `{"$binary":{"base64":"…","subType":"00"}}`, and a field a document does not have is `null`. Inside a document these are MongoDB Extended JSON (`{"$date":"…"}`, `{"$oid":"…"}`).
+- A `SELECT` that finds no row still prints its columns: `{"columns":["id"],"rows":[],"row_count":0,"truncated":false}` (`csv`: the header line, `jsonl`: nothing). A statement with no result set (DDL, INSERT) prints nothing.
+- `truncated` is `true` when `--max-rows` (or the automatic limit) cut the result, and only when the engine had at least one more row.
+
+The [stability page](/dbcrust/reference/stability/) lists exactly what 1.x keeps.
+
+#### ClickHouse results
+
+ClickHouse results are read as `TabSeparatedWithNamesAndTypes`, byte for byte: leading and trailing spaces and empty values are kept, a result with column names and no rows is an empty result (not a fake row), and TabSeparated escapes (`\t`, `\n`, `\\`, `\xHH`, …) are decoded exactly once. An Array, Tuple, Map or Nested value is kept exactly as the server writes it, so the server can read it back. A result row whose width differs from its header is reported as an error rather than truncated.
+
+A statement that has its own `FORMAT` clause (`SELECT … FORMAT JSON`) is refused: remove it and choose the output with `-o`. A column or alias called `format` is not affected.
 
 `WITH TOTALS` and `extremes = 1` add sections after the data. DBCrust asks the server for the number of data rows (it runs each statement with `wait_end_of_query=1`, so the server finishes the query before it answers), so the totals row and the min/max rows are shown after the data rows, one row each, and an empty value in a one-column result is never mistaken for a section break. A failure of a statement that parsed (a timeout, a missing table, `throwIf`) is reported with the server's own message, and the statement is not run a second time. The client asks for uncompressed responses: ClickHouse 26 compresses with ZSTD by default, which the client library cannot read.
 
-The desktop app reads the structured result, where SQL NULL is a real NULL and the string `\N` (sent by ClickHouse as `\\N`) stays a string. The CLI (table, `-o json`, `-o csv`, the Python API) renders from the legacy display rows, where NULL is written `\N`, so a NULL and the text `\N` look the same there.
+In `-o json`, `-o jsonl` and Python a ClickHouse NULL is `null`; in tables and CSV it is written `\N`, so there a NULL and the text `\N` look the same.
 
 #### PostgreSQL `timetz`
 
@@ -254,7 +266,7 @@ dbcrust session://prod --read-only --timeout 30 --max-rows 500 --no-input -o jso
 ```
 
 - `--read-only` rejects write statements (exit code 4); `--timeout` and `--max-rows` bound each run; `--no-input` fails fast instead of ever opening a prompt.
-- Exit codes are stable: `0` success · `1` statement failed · `2` usage · `3` connection failure · `4` blocked by `--read-only` · `130` interrupted.
+- Exit codes are stable: `0` success · `1` statement failed · `2` usage · `3` connection failure · `4` blocked by `--read-only` · `124` past `--timeout`. A run stops at the first failing `-c` or `-f`. Ctrl-C ends the process from the signal (a shell shows `130`); the output of an interrupted run is not to be trusted.
 
 The full programmatic contract lives in `dbcrust agents` and the [AI agents section](/dbcrust/ai-agents/overview/).
 

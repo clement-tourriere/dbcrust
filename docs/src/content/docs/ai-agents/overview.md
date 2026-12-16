@@ -29,13 +29,13 @@ MCP still makes sense when the agent has no shell (hosted assistants), or when y
 | Structured output | `-o json` (compact envelope) · `-o jsonl` · `-o csv` · env `DBCRUST_FORMAT` |
 | Clean stdout | one-shot mode prints results only; status goes to stderr; the pager never engages |
 | Machine-readable errors | single-line `{"error":{"code","message"}}` on stderr under `-o json` |
-| Stable exit codes | 0 ok · 1 SQL error · 2 usage · 3 connection · 4 blocked by `--read-only` · 130 interrupt |
+| Stable exit codes | 0 ok · 1 SQL error · 2 usage · 3 connection · 4 blocked by `--read-only` · 124 timeout |
 | Schema discovery | `\ddl` compact DDL dump · `\dt` / `\d table` are JSON-aware |
 | Guardrails | `--read-only` (+ connect-level hardening) · `--timeout` · `--max-rows` |
 | Never hangs | `--no-input` fails fast with a hint instead of prompting (implied when stdin isn't a TTY) |
 | Credential hygiene | `session://name` — no secrets in argv; the secret store (keychain / encrypted file), Vault and pgpass are supported. For production, the [credential broker](/dbcrust/user-guide/agent-connections/) keeps the password out of the agent's reach entirely |
 | Scripts | `-f file.sql` (interleaved with `-c` in argv order) and stdin pipes |
-| Self-documentation | `dbcrust agents` prints the full contract in ~130 lines |
+| Self-documentation | `dbcrust agents` prints the full contract |
 | Installable skill | [`skills/dbcrust`](/dbcrust/ai-agents/quickstart/) teaches Codex or Claude Code the safe workflow (`npx skills add clement-tourriere/dbcrust --skill dbcrust`) |
 
 ## Two directions, one tool

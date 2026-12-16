@@ -61,7 +61,7 @@ Connect to a Django database using automatic configuration discovery.
 - `database` (str, optional): Database alias from `DATABASES` setting (default: 'default')
 - `alias` (str, optional): Alternative parameter name for database
 - `timeout` (float, optional): Seconds a query may run before it is stopped
-- `auto_commit` (bool, optional): Leave unset. `False` is refused, because there are no transactions
+- `auto_commit` (bool, optional): Leave unset. `False` is refused (`DbcrustArgumentError`): there is no transaction mode
 - `cache_connections` (bool): Cache connections per thread (default: True)
 
 **Returns:** `Connection` object with enhanced cursor API
@@ -92,10 +92,6 @@ connections = connect_all_databases()
 for alias, conn in connections.items():
     print(f"Connected to {alias}")
 ```
-
-#### `transaction(database=None, **kwargs)`
-
-Not supported: it raises `NotImplementedError`. DBCrust connections commit every statement as it runs and cannot roll back. Use Django's own `django.db.transaction.atomic()` for transactions.
 
 ### Information Functions
 

@@ -72,8 +72,8 @@ the server's message and *"the open transaction was lost"* — the server has al
 back; start again with `BEGIN`.
 
 - Values keep their SQLite type: integers exact (64-bit), floats with a fractional part
-  (`3.0`), text, blobs as `\x` + hex, `NULL` apart from `''` inside DBCrust (the CLI's text and
-  JSON output print it as an empty cell, like the other SQL engines).
+  (`3.0`), text, blobs as `\x` + hex, `NULL` apart from `''` (`-o json` and `-o jsonl` write `null`, Python gives `None`; tables and
+  CSV print an empty cell, like the other SQL engines).
 - One statement per call, as Hrana wants: the CLI and `-f` already split scripts on `;`.
 - There is no `REGEXP` on the server, so the `~` operators the SQLite driver translates are not
   translated here.

@@ -200,15 +200,6 @@ Selection: 2
 Password deleted: mysql:admin@db.example.com:3306/webapp
 ```
 
-### `\encryptpass` - Deprecated
-
-DBCrust no longer encrypts `.dbcrust`: its machine-derived key could be recomputed by any process of your user, so it protected nothing. The command now just points to the replacement:
-
-```sql
-postgres@myapp=> \encryptpass
-DBCrust no longer encrypts ~/.dbcrust ... Run `dbcrust secrets migrate` to move existing entries
-```
-
 ## 🔒 Security Model
 
 Saved passwords are protected by the [secret store](/dbcrust/user-guide/secret-storage/), not by a key derived from your machine:

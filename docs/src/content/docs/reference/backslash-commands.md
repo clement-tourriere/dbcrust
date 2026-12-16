@@ -92,7 +92,6 @@ DBCrust provides a comprehensive set of backslash commands (meta-commands) that 
 | `\savepass` | Save the password in the [secret store](/dbcrust/user-guide/secret-storage/) (interactive) | `\savepass` |
 | `\listpass` | List stored passwords (without showing passwords) | `\listpass` |
 | `\deletepass` | Delete stored password (interactive selection) | `\deletepass` |
-| `\encryptpass` | Deprecated — explains `dbcrust secrets migrate` | `\encryptpass` |
 
 
 **MongoDB Operations**
@@ -1190,7 +1189,7 @@ Other index kinds (compound, unique, TTL) need `mongosh`.
 
 The filter and projection are JSON objects (spaces allowed), the limit a positive
 integer. A limit of `0`, a third object or leftover text is rejected before anything
-is sent. See the [MongoDB guide](/user-guide/mongodb/#shell-commands) for the
+is sent. See the [MongoDB guide](/dbcrust/user-guide/mongodb/#shell-commands) for the
 `db.<collection>.find(…).sort().skip().limit()` form.
 
 **`\search <collection> <term>` - Text Search:**
@@ -1205,7 +1204,7 @@ is sent. See the [MongoDB guide](/user-guide/mongodb/#shell-commands) for the
 
 #### Advanced MongoDB Queries
 
-DBCrust translates a defined subset of `SELECT` (fields, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) to a MongoDB `find` and rejects anything else with an error (see the [MongoDB guide](/user-guide/mongodb/#-sql-to-mongodb-query-translation)):
+DBCrust translates a defined subset of `SELECT` (fields, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) to a MongoDB `find` and rejects anything else with an error (see the [MongoDB guide](/dbcrust/user-guide/mongodb/#-sql-to-mongodb-query-translation)):
 
 **LIKE Pattern Matching:**
 

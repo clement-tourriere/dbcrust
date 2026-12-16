@@ -40,6 +40,7 @@ python manage.py dbcrust --database analytics  # another alias
 python manage.py dbcrust --list-databases      # show the aliases DBCrust can use
 python manage.py dbcrust --show-url            # show the connection URL, password hidden
 python manage.py dbcrust --dry-run             # show the command, do not run it
+python manage.py dbcrust --debug               # print the connection info before connecting
 python manage.py dbcrust --dbcrust-version
 ```
 
@@ -63,14 +64,20 @@ python manage.py dbcrust_ai "which foreign keys have no index?" --database analy
 
 ### `dbcrust_analyze`
 
-Reads a Python file and lists the Django ORM patterns that cost queries, such as a related object read inside a loop. The file is read, not run.
+Analyzes Django ORM patterns that cost queries, such as a related object read inside a loop. Pick one source:
 
 ```bash
-python manage.py dbcrust_analyze --code-file myapp/views.py
-python manage.py dbcrust_analyze --code-file myapp/views.py --verbose
+python manage.py dbcrust_analyze --code-file myapp/views.py     # read a Python file; it is not run
+python manage.py dbcrust_analyze --model-query "Book.objects.select_related('author')"
+python manage.py dbcrust_analyze --query "SELECT count(*) FROM shop_book"
 ```
 
-`--verbose` adds a recommendation to each issue where there is one. To see the queries a piece of code really makes, use the [ORM analyzer](/dbcrust/django-analyzer/) or the [middleware](/dbcrust/django/middleware/).
+- `--code-file` reads a file and lists the patterns it finds. `--verbose` adds a recommendation to each issue, and `--all-issues` lifts the cap of 10 issues.
+- `--model-query` **evaluates** the expression as Python with your models in scope (by class name; when two apps define the same name, use `get_model("app.Name")`) and runs the queries it makes. `--query` **runs** the SQL through Django's connection, writes included. Use neither on data you cannot lose.
+
+The command exits non-zero when the query fails, the file does not exist or cannot be parsed, or the model name is unknown or ambiguous.
+
+To see the queries a piece of code really makes, use the [ORM analyzer](/dbcrust/django-analyzer/) or the [middleware](/dbcrust/django/middleware/).
 
 ## See also
 

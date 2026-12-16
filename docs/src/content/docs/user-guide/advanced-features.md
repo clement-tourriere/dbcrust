@@ -430,6 +430,8 @@ display_mode = "truncated"          # Default mode for small data
 - **Large data (>30 elements)**: Automatically switches to more compact modes
 - **Very large data (>100 elements)**: Switches to summary mode
 
+These display settings shape what a person sees in tables and the expanded display. `-o json`, `-o jsonl`, `-o csv` and the Python API ignore them and always get the whole value (see [Stability](/dbcrust/reference/stability/#values)).
+
 ### Database-Specific Formatting
 
 DBCrust handles different database formats intelligently:
