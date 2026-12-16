@@ -32,7 +32,7 @@ export default defineConfig({
           items: [
             { label: 'Quick start', slug: 'quick-start' },
             { label: 'Install and update', slug: 'installation' },
-            { label: 'Coming from psql', slug: 'user-guide/coming-from-psql' },
+            { label: 'From psql, mysql or redis-cli', slug: 'user-guide/coming-from-psql' },
             { label: 'Upgrade from 0.x', slug: 'reference/upgrading-to-1-0' },
             { label: 'Troubleshooting', slug: 'user-guide/troubleshooting' },
           ],
@@ -53,7 +53,7 @@ export default defineConfig({
             { label: 'Read results and query plans', slug: 'user-guide/advanced-features' },
             { label: 'Save and call a query', slug: 'guides/saved-queries' },
             { label: 'Run scripts and read output', slug: 'guides/scripts' },
-            { label: 'Ask for SQL', slug: 'user-guide/ai-assistant' },
+            { label: 'AI assistant', slug: 'user-guide/ai-assistant' },
           ],
         },
         {
@@ -68,11 +68,11 @@ export default defineConfig({
           ],
         },
         {
-          label: 'Coding agents',
+          label: 'AI agents',
           collapsed: true,
           items: [
-            { label: 'Give an agent a database alias', slug: 'user-guide/agent-connections' },
-            { label: 'Query from a coding agent', slug: 'ai-agents/quickstart' },
+            { label: 'Give an AI agent a database alias', slug: 'user-guide/agent-connections' },
+            { label: 'Query from an AI agent', slug: 'ai-agents/quickstart' },
           ],
         },
         {

@@ -33,21 +33,54 @@
   width: 100%;
   font-size: var(--sl-text-sm);
 }
-.sl-markdown-content td:first-child code {
+.sl-markdown-content :is(td:first-child, td:last-child) code {
   white-space: nowrap;
 }
+/* A long value, such as a sentence in code or a path, may still wrap. */
+.sl-markdown-content tr:not(:has(td:nth-child(3))) td:last-child code {
+  white-space: normal;
+}
 @media (max-width: 48rem) {
+  /* The shadow at an edge says that the table continues there. */
   .sl-markdown-content table:not(:where(.not-content *)) {
     display: block;
     overflow-x: auto;
+    background:
+      linear-gradient(to right, var(--sl-color-bg) 40%, transparent) left / 2.5rem 100% no-repeat local,
+      linear-gradient(to left, var(--sl-color-bg) 40%, transparent) right / 2.5rem 100% no-repeat local,
+      linear-gradient(to right, var(--table-edge), transparent) left / 0.9rem 100% no-repeat scroll,
+      linear-gradient(to left, var(--table-edge), transparent) right / 0.9rem 100% no-repeat scroll;
+    --table-edge: rgb(124 58 237 / 45%);
+  }
+  .sl-markdown-content tr:nth-child(2n) {
+    background-color: transparent;
   }
   .sl-markdown-content td:first-child {
-    min-width: 9.5rem;
+    max-width: 12rem;
   }
-  .sl-markdown-content td:first-child code {
+  .sl-markdown-content tr:has(td:nth-child(3)) td:last-child {
+    min-width: 11rem;
+  }
+  .sl-markdown-content :is(td:first-child, td:last-child) code {
     white-space: normal;
+  }
+  .sl-markdown-content td code {
     overflow-wrap: break-word;
   }
+  .sl-markdown-content td {
+    vertical-align: top;
+  }
+  /* A long name wraps at this width, a short one takes only its own. */
+  .sl-markdown-content td:first-child code {
+    display: inline-block;
+    max-width: 8rem;
+    vertical-align: top;
+  }
+}
+
+/* The labels of the install tabs stay on one line. */
+starlight-tabs [role='tab'] {
+  white-space: nowrap;
 }
 
 /* Home */
@@ -59,7 +92,7 @@
 }
 
 /* Screenshots, one per theme */
-.sl-markdown-content .shot {
+.sl-markdown-content :is(.shot, img[src*='/screenshots/']) {
   height: auto;
   border: 1px solid var(--sl-color-gray-5);
   border-radius: 0.75rem;
