@@ -983,6 +983,27 @@ impl MySqlClient {
 
     /// Shared row building for `execute_query`/`execute_query_structured`:
     /// a data cell is `None` exactly when the database value is SQL NULL.
+    /// The columns `sql` would return, from the prepared statement alone (it
+    /// is not run). Empty when it has none, when the server refuses to
+    /// prepare it (DDL) or cannot say.
+    async fn described_columns(&self, sql: &str) -> Vec<String> {
+        use sqlx::Executor;
+        if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
+            return Vec::new();
+        }
+        match (&self.pool).describe(sql).await {
+            Ok(description) => description
+                .columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect(),
+            Err(error) => {
+                debug!("[MySqlClient] describe failed, no columns for the empty result: {error}");
+                Vec::new()
+            }
+        }
+    }
+
     async fn execute_query_structured_impl(
         &self,
         sql: &str,
@@ -996,7 +1017,12 @@ impl MySqlClient {
             .map_err(statement_err)?;
 
         if rows.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            // No row: the columns of a SELECT still exist, a statement without
+            // a result set (DDL, INSERT) has none
+            return Ok(StructuredQueryResult {
+                columns: self.described_columns(&sql).await,
+                rows: Vec::new(),
+            });
         }
 
         // Get column names from the first row
@@ -1054,7 +1080,7 @@ impl DatabaseClient for MySqlClient {
         Ok(self
             .execute_query_structured_impl(sql)
             .await?
-            .into_sql_display(self.null_display()))
+            .into_sql_display_keeping_columns(self.null_display()))
     }
 
     async fn execute_query_structured(

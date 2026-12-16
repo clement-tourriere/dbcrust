@@ -1240,6 +1240,39 @@ impl PostgreSQLClient {
 
     /// Shared row building for `execute_query`/`execute_query_structured`:
     /// a data cell is `None` exactly when the database value is SQL NULL.
+    /// The columns `sql` would return, from a Parse/Describe on the pinned
+    /// session connection (the statement is not run; the session's own
+    /// temp tables and search_path apply). Empty when it has none or the
+    /// server cannot say.
+    async fn described_columns(&self, sql: &str) -> Vec<String> {
+        use sqlx::Executor;
+        // An error would abort an open transaction: only a statement that can
+        // answer with rows is described (DDL and plain DML never are)
+        if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
+            return Vec::new();
+        }
+        let mut session = self.session.lock().await;
+        if !session.clean {
+            return Vec::new();
+        }
+        let Some(conn) = session.conn.as_mut() else {
+            return Vec::new();
+        };
+        match (&mut **conn).describe(sql).await {
+            Ok(description) => description
+                .columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect(),
+            Err(error) => {
+                debug!(
+                    "[PostgreSQLClient] describe failed, no columns for the empty result: {error}"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     async fn execute_query_structured_impl(
         &self,
         sql: &str,
@@ -1251,7 +1284,12 @@ impl PostgreSQLClient {
         let rows = self.fetch_all_session(sql).await?;
 
         if rows.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            // No row: the columns of a SELECT still exist, a statement without
+            // a result set (DDL, INSERT) has none
+            return Ok(StructuredQueryResult {
+                columns: self.described_columns(sql).await,
+                rows: Vec::new(),
+            });
         }
 
         // Get column names from the first row
@@ -1307,7 +1345,7 @@ impl DatabaseClient for PostgreSQLClient {
         Ok(self
             .execute_query_structured_impl(sql)
             .await?
-            .into_sql_display(self.null_display()))
+            .into_sql_display_keeping_columns(self.null_display()))
     }
 
     async fn execute_query_structured(

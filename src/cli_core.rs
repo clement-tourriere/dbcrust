@@ -1965,6 +1965,13 @@ impl CliCore {
                             results_with_info.more_rows,
                         );
                         self.emit_stdout(&output);
+                    } else if let Some(output) = crate::format::render_empty_result(
+                        database.output_format(),
+                        &results_with_info.empty_columns,
+                        crate::sql_buffer::statement_may_return_rows(statement),
+                    ) {
+                        // A result set with no row still has its columns
+                        self.emit_stdout(&output);
                     }
                 }
                 Err(e) => {
@@ -3686,6 +3693,47 @@ mod tests {
                 .contains("timed out after 1s"),
             "{out:?}"
         );
+    }
+
+    /// A SELECT with no row prints its columns in json (`"rows":[]`) and csv
+    /// (the header), nothing in jsonl and table; a statement without a result
+    /// set prints nothing in any format.
+    #[rstest::rstest]
+    #[case::json(
+        crate::cli::OutputFormat::Json,
+        "SELECT a, b AS label FROM t WHERE a > 100",
+        Some(r#"{"columns":["a","label"],"rows":[],"row_count":0,"truncated":false}"#)
+    )]
+    #[case::csv(
+        crate::cli::OutputFormat::Csv,
+        "SELECT a, b AS label FROM t WHERE a > 100",
+        Some("a,label")
+    )]
+    #[case::jsonl(crate::cli::OutputFormat::Jsonl, "SELECT a FROM t WHERE a > 100", None)]
+    #[case::table(crate::cli::OutputFormat::Table, "SELECT a FROM t WHERE a > 100", None)]
+    #[case::expanded(
+        crate::cli::OutputFormat::Expanded,
+        "SELECT a FROM t WHERE a > 100",
+        None
+    )]
+    #[case::json_ddl(crate::cli::OutputFormat::Json, "CREATE TABLE v1_other (x int)", None)]
+    #[case::json_insert(crate::cli::OutputFormat::Json, "INSERT INTO t VALUES (9, 'z')", None)]
+    #[case::csv_update(
+        crate::cli::OutputFormat::Csv,
+        "UPDATE t SET b = 'q' WHERE a > 100",
+        None
+    )]
+    #[tokio::test]
+    async fn test_an_empty_result_set_prints_its_columns(
+        #[case] format: crate::cli::OutputFormat,
+        #[case] statement: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (code, out) = one_shot_output(format, &[statement]).await;
+        assert_eq!(code, 0, "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(out.stdout, expected, "{out:?}");
     }
 
     /// A saved query that runs past `--timeout` or is refused by `--read-only`

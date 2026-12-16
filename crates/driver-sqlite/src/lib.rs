@@ -877,6 +877,26 @@ impl SqliteClient {
 
     /// Shared row building for `execute_query`/`execute_query_structured`:
     /// a data cell is `None` exactly when the database value is SQL NULL.
+    /// The columns `sql` would return, from the prepared statement alone (it
+    /// is not run). Empty when it has none or the engine cannot say.
+    async fn described_columns(&self, sql: &str) -> Vec<String> {
+        use sqlx::Executor;
+        if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
+            return Vec::new();
+        }
+        match (&self.pool).describe(sql).await {
+            Ok(description) => description
+                .columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect(),
+            Err(error) => {
+                debug!("[SqliteClient] describe failed, no columns for the empty result: {error}");
+                Vec::new()
+            }
+        }
+    }
+
     async fn execute_query_structured_impl(
         &self,
         sql: &str,
@@ -892,7 +912,12 @@ impl SqliteClient {
         let rows = fetched.map_err(|e| statement_err(e, broker_limit_ms))?;
 
         if rows.is_empty() {
-            return Ok(StructuredQueryResult::default());
+            // No row: the columns of a SELECT still exist, a statement without
+            // a result set (DDL, INSERT) has none
+            return Ok(StructuredQueryResult {
+                columns: self.described_columns(&sql).await,
+                rows: Vec::new(),
+            });
         }
 
         // Get column names from the first row
@@ -937,7 +962,7 @@ impl DatabaseClient for SqliteClient {
         Ok(self
             .execute_query_structured_impl(sql)
             .await?
-            .into_sql_display(self.null_display()))
+            .into_sql_display_keeping_columns(self.null_display()))
     }
 
     async fn execute_query_structured(
@@ -1878,6 +1903,48 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![vec!["n"], vec!["2"]]);
         assert!(!std::path::Path::new(":memory:").exists());
+    }
+
+    /// A SELECT with no row still has its columns (they travel beside the empty
+    /// rows, the table shows nothing); a statement without a result set has
+    /// none.
+    #[tokio::test]
+    async fn test_an_empty_select_keeps_its_columns() {
+        let client = SqliteClient::new(ConnectionInfo::parse_url("sqlite://:memory:").unwrap())
+            .await
+            .unwrap();
+        let create = client
+            .execute_query_display("CREATE TABLE t (id INTEGER, name TEXT)")
+            .await
+            .unwrap();
+        assert!(create.rows.is_empty() && create.empty_columns.is_empty());
+        let insert = client
+            .execute_query_display("INSERT INTO t VALUES (1, 'a')")
+            .await
+            .unwrap();
+        assert!(insert.rows.is_empty() && insert.empty_columns.is_empty());
+
+        let empty = client
+            .execute_query_display("SELECT id, name AS label FROM t WHERE id > 100")
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty(), "the table has nothing to show");
+        assert_eq!(empty.empty_columns, ["id", "label"]);
+
+        let structured = client
+            .execute_query_structured("SELECT * FROM t WHERE 0")
+            .await
+            .unwrap();
+        assert_eq!(structured.columns, ["id", "name"]);
+        assert!(structured.rows.is_empty());
+
+        // with rows there is a header row and nothing in empty_columns
+        let rows = client
+            .execute_query_display("SELECT id FROM t")
+            .await
+            .unwrap();
+        assert_eq!(rows.rows, vec![vec!["id"], vec!["1"]]);
+        assert!(rows.empty_columns.is_empty());
     }
 
     /// The display result says which cells are NULL and `execute_query` is the

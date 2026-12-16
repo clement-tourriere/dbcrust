@@ -677,6 +677,7 @@ impl PyConnection {
         let set = CursorSet::from_display(crate::database::DisplayRows {
             rows: results.data,
             nulls: results.nulls,
+            empty_columns: results.empty_columns,
         });
         let column_names = set.columns;
         let rows: Vec<PyRow> = set
@@ -750,6 +751,7 @@ impl PyCursor {
         Ok(CursorSet::from_display(crate::database::DisplayRows {
             rows: display.data,
             nulls: display.nulls,
+            empty_columns: display.empty_columns,
         }))
     }
 }

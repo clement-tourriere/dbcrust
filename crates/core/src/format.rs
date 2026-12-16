@@ -220,6 +220,32 @@ pub fn render_query_results_with_limit(
     }
 }
 
+/// What a statement that returned **no row** prints in one-shot mode, or
+/// `None` for nothing.
+///
+/// `columns` are the result set's columns when the engine knows them;
+/// `returns_rows` says the statement is of a kind that answers with a result
+/// set (a `SELECT`, not a `CREATE TABLE`). `-o json` always carries the
+/// envelope for a result set, with `"columns":[]` when the engine could not
+/// say; `-o csv` is the header line when the columns are known; jsonl has one
+/// object per row (none here), and table/expanded output is unchanged
+/// (nothing). A statement without a result set prints nothing in every format.
+pub fn render_empty_result(
+    format: OutputFormat,
+    columns: &[String],
+    returns_rows: bool,
+) -> Option<String> {
+    match format {
+        OutputFormat::Json if returns_rows || !columns.is_empty() => Some(
+            format_query_results_json_with_limit(&[columns.to_vec()], &NullMask::default(), false),
+        ),
+        OutputFormat::Csv if !columns.is_empty() => {
+            Some(format_query_results_csv(&[columns.to_vec()]))
+        }
+        _ => None,
+    }
+}
+
 /// Escape a value as a JSON string literal (infallible for UTF-8 input).
 fn json_string(value: &str) -> String {
     serde_json::Value::String(value.to_string()).to_string()
@@ -1057,6 +1083,38 @@ pub fn format_table_details(details: &TableDetails) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod empty_result_tests {
+    use super::*;
+
+    fn columns(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A result set with no row prints its columns where the format has a
+    /// place for them; nothing else changes.
+    #[rstest::rstest]
+    #[case::json_known(OutputFormat::Json, &["a", "b"], true, Some(r#"{"columns":["a","b"],"rows":[],"row_count":0,"truncated":false}"#))]
+    #[case::json_unknown(OutputFormat::Json, &[], true, Some(r#"{"columns":[],"rows":[],"row_count":0,"truncated":false}"#))]
+    #[case::json_no_result_set(OutputFormat::Json, &[], false, None)]
+    #[case::csv_known(OutputFormat::Csv, &["a", "b"], true, Some("a,b"))]
+    #[case::csv_unknown(OutputFormat::Csv, &[], true, None)]
+    #[case::jsonl(OutputFormat::Jsonl, &["a"], true, None)]
+    #[case::table(OutputFormat::Table, &["a"], true, None)]
+    #[case::expanded(OutputFormat::Expanded, &["a"], true, None)]
+    fn what_an_empty_result_prints(
+        #[case] format: OutputFormat,
+        #[case] names: &[&str],
+        #[case] returns_rows: bool,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            render_empty_result(format, &columns(names), returns_rows).as_deref(),
+            expected
+        );
+    }
 }
 
 #[cfg(test)]

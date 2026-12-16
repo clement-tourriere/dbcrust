@@ -8,6 +8,7 @@ use dbcrust_core::database::{
     ConnectionInfo, DatabaseClient, DatabaseType, DatabaseTypeExt, DisplayRows, MetadataProvider,
     NullMask,
 };
+use dbcrust_core::sql_buffer::words_outside_quotes_and_comments;
 #[cfg(feature = "docker")]
 use dbcrust_docker::docker::DockerPhase;
 #[cfg(feature = "docker")]
@@ -76,6 +77,9 @@ pub struct QueryResultsWithInfo {
     /// at least one more row. Known, not guessed: the statement is run with
     /// one row of headroom. A statement with its own `LIMIT` never sets it.
     pub more_rows: bool,
+    /// The columns of a result set that came back with no row, when the engine
+    /// knows them (`data` is empty then). See `DisplayRows::empty_columns`.
+    pub empty_columns: Vec<String>,
 }
 
 impl QueryResultsWithInfo {
@@ -86,6 +90,7 @@ impl QueryResultsWithInfo {
             column_info: None,
             nulls: NullMask::default(),
             more_rows: false,
+            empty_columns: Vec::new(),
         }
     }
 }
@@ -1743,6 +1748,7 @@ impl Database {
             let DisplayRows {
                 rows: mut results,
                 nulls,
+                empty_columns,
             } = match dbcrust_core::database::query_timeout()
                 .and_then(|limit| backstop(limit, grace).map(|total| (limit, total)))
             {
@@ -1777,6 +1783,7 @@ impl Database {
             let mut with_info =
                 self.apply_column_selection_if_needed_with_info(results, interrupt_flag)?;
             with_info.more_rows = more_rows;
+            with_info.empty_columns = empty_columns;
             // Column selection rewrites the columns the mask indexes: only
             // an untouched result keeps its NULL information
             if with_info.column_info.is_none() {
@@ -2735,6 +2742,7 @@ impl Database {
             column_info,
             nulls: NullMask::default(),
             more_rows: false,
+            empty_columns: Vec::new(),
         })
     }
 }
@@ -2819,60 +2827,6 @@ fn add_engine_default_limit(
         }
         _ => add_default_limit(query, default_limit),
     }
-}
-
-/// The lower-case words of a statement, skipping quoted text (`'…'`, `"…"`,
-/// `` `…` ``) and comments (`-- …`, `/* … */`).
-fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
-    let chars: Vec<char> = query.chars().collect();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut i = 0;
-    let flush = |word: &mut String, words: &mut Vec<String>| {
-        if !word.is_empty() {
-            words.push(std::mem::take(word).to_lowercase());
-        }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if c == '-' && next == Some('-') {
-            flush(&mut word, &mut words);
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '/' && next == Some('*') {
-            flush(&mut word, &mut words);
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-        } else if matches!(c, '\'' | '"' | '`') {
-            flush(&mut word, &mut words);
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == c {
-                    // a doubled quote is an escaped quote
-                    if chars.get(i + 1) == Some(&c) {
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            i += 1;
-        } else if c.is_alphanumeric() || c == '_' {
-            word.push(c);
-            i += 1;
-        } else {
-            flush(&mut word, &mut words);
-            i += 1;
-        }
-    }
-    flush(&mut word, &mut words);
-    words
 }
 
 /// Whether a `SELECT` ends in a clause that must come after `LIMIT` (or that a

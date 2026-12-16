@@ -3262,6 +3262,21 @@ impl StructuredQueryResult {
         self.into_display(null_text)
     }
 
+    /// [`StructuredQueryResult::into_sql_display`] for the engines that look
+    /// the columns of an empty result up after the fact (sqlx `describe`): a
+    /// result with no row has no header row either (tables print nothing, as
+    /// they always did), and its columns travel in `empty_columns` for json
+    /// and Python.
+    pub fn into_sql_display_keeping_columns(self, null_text: &str) -> DisplayRows {
+        if self.rows.is_empty() {
+            return DisplayRows {
+                empty_columns: self.columns,
+                ..DisplayRows::default()
+            };
+        }
+        self.into_display(null_text)
+    }
+
     /// Display rows (header first) **and** the cells that were NULL.
     ///
     /// Table, expanded and CSV output use `rows` alone: a NULL cell holds
@@ -3280,6 +3295,7 @@ impl StructuredQueryResult {
         DisplayRows {
             rows: display,
             nulls,
+            empty_columns: Vec::new(),
         }
     }
 }
@@ -3356,6 +3372,12 @@ impl NullMask {
 pub struct DisplayRows {
     pub rows: Vec<Vec<String>>,
     pub nulls: NullMask,
+    /// The columns of a statement that returned a result set with **no row**,
+    /// when the engine could tell. `rows` stays empty (table output of an
+    /// empty result is unchanged); `-o json` and Python read the columns from
+    /// here. Empty for a statement without a result set (DDL, INSERT) and for
+    /// a result with rows.
+    pub empty_columns: Vec<String>,
 }
 
 impl DisplayRows {
@@ -3363,7 +3385,7 @@ impl DisplayRows {
     pub fn without_nulls(rows: Vec<Vec<String>>) -> Self {
         Self {
             rows,
-            nulls: NullMask::default(),
+            ..Self::default()
         }
     }
 }

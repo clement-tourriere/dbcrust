@@ -20,9 +20,15 @@ impl CursorSet {
     /// two parts, turning the cells its mask marks into `None`. An empty
     /// response is a set with no columns and no rows.
     pub fn from_display(display: DisplayRows) -> Self {
-        let DisplayRows { rows, nulls } = display;
+        let DisplayRows {
+            rows,
+            nulls,
+            empty_columns,
+        } = display;
         let mut records = rows.into_iter();
-        let columns = records.next().unwrap_or_default();
+        // a result with no row has no header row: its columns, when known,
+        // travel on their own
+        let columns = records.next().unwrap_or(empty_columns);
         Self {
             columns,
             rows: records

@@ -672,6 +672,115 @@ fn infer_pieces(
     (pieces.len() >= 2).then_some(pieces)
 }
 
+/// The lower-case words of a statement, skipping quoted text (`'…'`, `"…"`,
+/// `` `…` ``) and comments (`-- …`, `/* … */`).
+pub fn words_outside_quotes_and_comments(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut i = 0;
+    let flush = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word).to_lowercase());
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '-' && next == Some('-') {
+            flush(&mut word, &mut words);
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            flush(&mut word, &mut words);
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if matches!(c, '\'' | '"' | '`') {
+            flush(&mut word, &mut words);
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    // a doubled quote is an escaped quote
+                    if chars.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            i += 1;
+        } else {
+            flush(&mut word, &mut words);
+            i += 1;
+        }
+    }
+    flush(&mut word, &mut words);
+    words
+}
+
+/// Can `sql` answer with a result set? True for the statements that read or
+/// describe (`SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN`,
+/// `DESCRIBE`, `PRAGMA`, `FROM …` and a `CALL`), and for anything with a
+/// `RETURNING` clause. DDL and plain `INSERT`/`UPDATE`/`DELETE` have none.
+/// A word-level guess for deciding whether an empty answer is "a result set
+/// with no row" or "nothing to show"; never used to decide what may run.
+pub fn statement_may_return_rows(sql: &str) -> bool {
+    let words = words_outside_quotes_and_comments(sql);
+    let Some(first) = words.first() else {
+        return false;
+    };
+    matches!(
+        first.as_str(),
+        "select"
+            | "with"
+            | "values"
+            | "table"
+            | "show"
+            | "explain"
+            | "describe"
+            | "desc"
+            | "pragma"
+            | "from"
+            | "call"
+            | "summarize"
+            // the MongoDB shell: db.<collection>.find(…) / aggregate(…) / stats()
+            | "db"
+    ) || words.iter().any(|word| word == "returning")
+}
+
+#[cfg(test)]
+mod may_return_rows_tests {
+    use super::statement_may_return_rows;
+
+    #[rstest::rstest]
+    #[case("SELECT 1", true)]
+    #[case("  -- c\n select * from t", true)]
+    #[case("WITH x AS (SELECT 1) SELECT * FROM x", true)]
+    #[case("SHOW TABLES", true)]
+    #[case("PRAGMA table_info(t)", true)]
+    #[case("db.users.find({})", true)]
+    #[case("INSERT INTO t VALUES (1) RETURNING id", true)]
+    #[case("CREATE TABLE t (a int)", false)]
+    #[case("INSERT INTO t VALUES (1)", false)]
+    #[case("UPDATE t SET a = 1", false)]
+    #[case("DROP TABLE t", false)]
+    // text in quotes or comments is not a keyword
+    #[case("INSERT INTO t VALUES ('returning')", false)]
+    #[case("/* select */ DELETE FROM t", false)]
+    #[case("", false)]
+    fn the_statement_kind(#[case] sql: &str, #[case] expected: bool) {
+        assert_eq!(statement_may_return_rows(sql), expected, "{sql:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
