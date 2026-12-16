@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::JoinHandle;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const PATH_BEGIN: &str = "__DBCRUST_PATH_BEGIN__";
@@ -27,7 +27,7 @@ pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> Option<V
 /// does something else.
 pub struct PendingOutput {
     child: Child,
-    reader: JoinHandle<Vec<u8>>,
+    output: mpsc::Receiver<Vec<u8>>,
     deadline: Instant,
 }
 
@@ -47,14 +47,15 @@ pub fn spawn_with_timeout(command: &mut Command, timeout: Duration) -> Option<Pe
         let _ = child.wait();
         return None;
     };
-    let reader = std::thread::spawn(move || {
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut buffer = Vec::new();
         let _ = stdout.read_to_end(&mut buffer);
-        buffer
+        let _ = sender.send(buffer);
     });
     Some(PendingOutput {
         child,
-        reader,
+        output,
         deadline,
     })
 }
@@ -76,10 +77,16 @@ impl PendingOutput {
                 }
             }
         };
-        // On timeout/failure the reader is left detached: a grandchild may still
-        // hold the pipe open, and joining would block on it.
+        // The reader is never joined: a background process started by the
+        // command may hold the pipe open long after the command is gone, so the
+        // output too is only waited for until the deadline.
         match status {
-            Some(status) if status.success() => self.reader.join().ok(),
+            Some(status) if status.success() => {
+                let left = self.deadline.saturating_duration_since(Instant::now());
+                self.output
+                    .recv_timeout(left.max(Duration::from_millis(50)))
+                    .ok()
+            }
             _ => None,
         }
     }
@@ -261,6 +268,17 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(failing.is_none());
+    }
+
+    #[test]
+    fn a_background_process_holding_stdout_does_not_outlive_the_deadline() {
+        let started = Instant::now();
+        let out = output_with_timeout(
+            Command::new("/bin/sh").args(["-c", "sleep 5 & printf hello"]),
+            Duration::from_millis(300),
+        );
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

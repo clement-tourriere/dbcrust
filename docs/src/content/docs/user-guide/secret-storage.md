@@ -56,7 +56,7 @@ Scripts and `--no-input` never ask. They fail with `secret storage is locked`. R
 dbcrust secrets unlock
 ```
 
-In the desktop app, attempting to save a password or connect to an entry that needs the locked store opens an in-app passphrase dialog (you can also unlock, create a passphrase, or lock the store in **Settings → Connections**). Canceling the dialog continues without saved passwords, and the passphrase is kept in memory for the session only (and cached in the kernel session keyring when available).
+In the desktop app, attempting to save a password or connect to an entry that needs the locked store opens an in-app passphrase dialog (you can also unlock, create a passphrase, or lock the store in **Settings → Connections**). Canceling the dialog continues without saved passwords. The passphrase itself is not kept: DBCrust keeps the key derived from it in memory, and on Linux in the kernel session keyring, until you log out or lock the store.
 
 `dbcrust secrets lock` forgets the key. To be asked each time, set `secrets.file_unlock_cache` to `false`.
 

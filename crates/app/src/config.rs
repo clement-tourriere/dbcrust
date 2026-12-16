@@ -263,6 +263,42 @@ pub fn connection_binding(
     ))
 }
 
+/// Host and port a connection is stored under when it names none: the AWS
+/// connectors have no host (AWS) and no port unless a custom endpoint is given,
+/// everything else is `localhost` on the engine's port.
+fn stored_address(info: &dbcrust_core::database::ConnectionInfo) -> (String, u16) {
+    let aws = info.database_type.is_aws();
+    let host = info
+        .host
+        .clone()
+        .unwrap_or_else(|| if aws { "" } else { "localhost" }.to_string());
+    let port = info
+        .port
+        .or_else(|| info.default_port())
+        .unwrap_or(if aws { 0 } else { 5432 });
+    (host, port)
+}
+
+/// The store binding of a parsed connection: the one a session saved from it,
+/// or its entry in the recent connections, looks its password up with.
+/// `None` for Docker containers and engines without a password.
+pub fn binding_for_connection_info(
+    info: &dbcrust_core::database::ConnectionInfo,
+) -> Option<dbcrust_secrets::TargetBinding> {
+    if info.is_docker_connection() {
+        return None;
+    }
+    let (host, port) = stored_address(info);
+    connection_binding(
+        &info.database_type,
+        &host,
+        port,
+        info.database.as_deref().unwrap_or(""),
+        info.username.as_deref().unwrap_or(""),
+        tls_mode_from_options(&info.options).as_deref(),
+    )
+}
+
 /// TLS mode named by connection options (`sslmode`, `ssl`, `tls`, `secure`).
 ///
 /// SQL Server (`encrypt`, always present once a URL is parsed) also puts into
@@ -503,6 +539,40 @@ impl RecentConnection {
         scrubbed
     }
 
+    /// The connection this entry names: its URL plus the options kept beside it.
+    fn target_info(&self) -> Result<dbcrust_core::database::ConnectionInfo, String> {
+        let mut info = dbcrust_core::database::ConnectionInfo::parse_url(&self.connection_url)
+            .map_err(|e| {
+                format!(
+                    "Failed to parse recent connection URL '{}': {e}",
+                    dbcrust_core::password_sanitizer::redact_url(&self.connection_url)
+                )
+            })?;
+        info.options.extend(
+            self.options
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        Ok(info)
+    }
+
+    /// The stored secret that reopening this entry reads, if it reads one.
+    pub fn secret_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
+        if ["docker://", "vault://"]
+            .iter()
+            .any(|scheme| self.connection_url.starts_with(scheme))
+            || self.display_name.contains("Docker:")
+            || self.database_type.is_file_based()
+        {
+            return None;
+        }
+        let info = self.target_info().ok()?;
+        if password_command_from_options(&info.options).is_some() {
+            return None;
+        }
+        binding_for_connection_info(&info)
+    }
+
     pub fn reconstruct_connection_url(&self) -> Result<String, String> {
         let original_url = &self.connection_url;
 
@@ -580,16 +650,10 @@ impl RecentConnection {
             )
         })?;
 
-        let host = parsed_url.host_str().unwrap_or("localhost").to_string();
-        let port = match parsed_url
-            .port()
-            .or_else(|| self.database_type.default_port())
-        {
-            Some(port) => port,
-            None => return Ok(original_url.clone()),
-        };
-        let username = parsed_url.username().to_string();
-        let database = parsed_url.path().trim_start_matches('/').to_string();
+        if self.database_type.default_port().is_none() {
+            return Ok(original_url.clone());
+        }
+        let info = self.target_info()?;
         let password_command = password_command_from_options(&self.options)
             .map(str::to_string)
             .or_else(|| {
@@ -604,30 +668,30 @@ impl RecentConnection {
         let password = if let Some(command) = password_command {
             Some(resolve_password_command(&command)?)
         } else {
+            let (host, port) = stored_address(&info);
             lookup_connection_password(
                 &self.database_type,
                 &host,
                 port,
-                &database,
-                &username,
-                tls_mode_from_options(&self.options)
-                    .or_else(|| {
-                        parsed_url
-                            .query_pairs()
-                            .find(|(key, _)| key.eq_ignore_ascii_case("sslmode"))
-                            .map(|(_, value)| value.to_lowercase())
-                    })
-                    .as_deref(),
+                info.database.as_deref().unwrap_or(""),
+                info.username.as_deref().unwrap_or(""),
+                tls_mode_from_options(&info.options).as_deref(),
             )
         };
 
+        // A unix socket URL has no authority: its password is a query value
+        let socket = self.database_type == DatabaseType::Redis && info.file_path.is_some();
         if let Some(password) = password {
-            parsed_url.set_password(Some(&password)).map_err(|_| {
-                format!(
-                    "Failed to reconstruct credentials for '{}'",
-                    dbcrust_core::password_sanitizer::redact_url(original_url)
-                )
-            })?;
+            if socket {
+                parsed_url.query_pairs_mut().append_pair("pass", &password);
+            } else {
+                parsed_url.set_password(Some(&password)).map_err(|_| {
+                    format!(
+                        "Failed to reconstruct credentials for '{}'",
+                        dbcrust_core::password_sanitizer::redact_url(original_url)
+                    )
+                })?;
+            }
         } else if parsed_url.password().is_some() {
             parsed_url.set_password(None).map_err(|_| {
                 format!(
@@ -948,6 +1012,25 @@ impl SavedSession {
             && self.user == other.user
             && self.dbname == other.dbname
             && self.file_path == other.file_path
+    }
+
+    /// The stored secret that opening this session reads, if it reads one.
+    pub fn secret_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
+        if self.host.starts_with("DOCKER:")
+            || self.options.contains_key("vault_mount")
+            || self.database_type.is_file_based()
+            || password_command_from_options(&self.options).is_some()
+        {
+            return None;
+        }
+        connection_binding(
+            &self.database_type,
+            &self.host,
+            self.port,
+            &self.dbname,
+            &self.user,
+            tls_mode_from_options(&self.options).as_deref(),
+        )
     }
 
     /// The enabled SSH tunnel saved with this session, if any.
@@ -3393,24 +3476,11 @@ impl Config {
                     .clone(),
             )
         } else {
-            // For regular connections, use the actual connection details.
-            // The AWS connectors have no host (AWS) and no port unless a custom
-            // endpoint is given: empty and 0 then, not localhost:5432
-            let s3 = connection_info.database_type.is_aws();
+            // For regular connections, use the actual connection details
+            let (host, port) = stored_address(connection_info);
             (
-                connection_info
-                    .host
-                    .as_ref()
-                    .unwrap_or(&if s3 {
-                        String::new()
-                    } else {
-                        "localhost".to_string()
-                    })
-                    .clone(),
-                connection_info
-                    .port
-                    .or_else(|| connection_info.default_port())
-                    .unwrap_or(if s3 { 0 } else { 5432 }),
+                host,
+                port,
                 connection_info
                     .username
                     .as_ref()
@@ -4801,6 +4871,58 @@ mod tests {
         assert_eq!(session.database_type, DatabaseType::PostgreSQL);
         assert_eq!(session.file_path, None);
         assert_eq!(session.options.len(), 0);
+    }
+
+    /// One binding per target, however it is reopened: the password saved for
+    /// a URL is found by the session saved from it and by its recent entry.
+    #[rstest]
+    #[case("postgres://alice@db.example/shop")]
+    #[case("postgres://alice@db.example:6000/shop?sslmode=require")]
+    #[case("postgres://al%40ice@db.example/shop")]
+    #[case("mysql://root@db.example/shop")]
+    #[case("rediss://app@cache.example/2")]
+    #[case("redis+unix:///run/redis.sock?db=2&user=app")]
+    #[case("mssql://sa@sql.example/master?trustServerCertificate=true")]
+    #[case("libsql://db.example")]
+    #[case("influxdb2://h.example/bucket?org=acme")]
+    #[case("s3://AKIAEXAMPLE@bucket/prefix?region=eu-west-1")]
+    fn a_saved_password_is_found_again_by_session_and_recent(#[case] url: &str) {
+        let _env_lock = env_lock().lock().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _dbcrust_pass =
+            ScopedEnvVar::set_path("DBCRUST_PASSFILE", &temp_dir.path().join("none"));
+        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
+        dbcrust_secrets::with_store_override(store.clone(), || {
+            let info = ConnectionInfo::parse_url(url).unwrap();
+            let binding = binding_for_connection_info(&info).expect("binding");
+            store
+                .put_connection_secret(&binding, "s3cret-pw", Default::default())
+                .unwrap();
+
+            let mut config = get_test_config();
+            config
+                .save_session_from_connection_info("again", &info)
+                .unwrap();
+            let session = config.get_session("again").unwrap();
+            assert_eq!(session.secret_binding().as_ref(), Some(&binding));
+            let reopened = session.reconstruct_connection_url().unwrap();
+            let reopened = ConnectionInfo::parse_url(&reopened).unwrap();
+            assert_eq!(reopened.password.as_deref(), Some("s3cret-pw"));
+
+            let recent = RecentConnection {
+                connection_url: url.to_string(),
+                display_name: "x".into(),
+                timestamp: Utc::now(),
+                database_type: info.database_type.clone(),
+                success: true,
+                options: HashMap::new(),
+            }
+            .scrubbed();
+            assert_eq!(recent.secret_binding().as_ref(), Some(&binding));
+            let reopened = recent.reconstruct_connection_url().unwrap();
+            let reopened = ConnectionInfo::parse_url(&reopened).unwrap();
+            assert_eq!(reopened.password.as_deref(), Some("s3cret-pw"));
+        });
     }
 
     #[rstest]

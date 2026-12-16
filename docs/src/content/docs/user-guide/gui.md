@@ -44,7 +44,7 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 
 Make sure `~/.local/bin` is on your `PATH`. To upgrade, extract the newer archive over `~/.local`. To uninstall, delete `~/.local/bin/dbcrust-gui`, `~/.local/share/applications/dev.dbcrust.DBCrust.desktop`, `~/.local/share/metainfo/dev.dbcrust.DBCrust.metainfo.xml`, `~/.local/share/icons/hicolor/*/apps/dev.dbcrust.DBCrust.*`, and `~/.local/share/doc/dbcrust-gui`.
 
-**Graphics drivers:** DBCrust renders on the GPU and needs a Vulkan driver (or Mesa's software renderer `lavapipe` from `mesa-vulkan-drivers`). On a machine or VM without a GPU driver, install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
+**Graphics drivers:** DBCrust renders on the GPU and needs a Vulkan driver (or Mesa's software renderer `lavapipe` from `mesa-vulkan-drivers`). On a machine or VM without a GPU driver, install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).
 
 **Tray icon on GNOME:** KDE Plasma shows tray icons out of the box. GNOME needs the AppIndicator extension; without it, closing the window quits the app instead of hiding to the tray.
 
@@ -68,7 +68,7 @@ Get-Content .\DBCrust-windows-x86_64-setup.exe.sha256
 
 **Graphics drivers:** DBCrust requires a DirectX 12 or Vulkan graphics driver.
 
-**Upgrade and uninstall:** Run the newer installer to upgrade in place (or replace `DBCrust.exe` from the zip). To uninstall, open **Settings → Apps → Installed apps**, find **DBCrust**, and choose **Uninstall** (or delete the extracted zip folder). Your settings stay in the `dbcrust` folder inside `%APPDATA%`.
+**Upgrade and uninstall:** Run the newer installer to upgrade in place (or replace `DBCrust.exe` from the zip). To uninstall, open **Settings → Apps → Installed apps**, find **DBCrust**, and choose **Uninstall** (or delete the extracted zip folder). Your settings stay in `%USERPROFILE%\.config\dbcrust`.
 
 ## Open a connection
 
@@ -173,4 +173,4 @@ To add DuckDB:
 cargo install --path gui --bin dbcrust-gui --locked --features duckdb
 ```
 
-**The window does not open on a Linux machine without a graphics card.** The app needs a Vulkan driver. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
+**The window does not open on a Linux machine without a graphics card.** The app needs a Vulkan driver. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).

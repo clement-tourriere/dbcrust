@@ -13,7 +13,7 @@ use crate::dialogs::Dialog;
 use crate::home::attempts::{self, AttemptKind};
 use crate::icons;
 use crate::widgets;
-use dbcrust_gui_core::dbcrust_app::config::{connection_binding, tls_mode_from_options};
+use dbcrust_gui_core::dbcrust_app::config::binding_for_connection_info;
 use dbcrust_gui_core::dbcrust_core::database::ConnectionInfo;
 use dbcrust_gui_core::dbcrust_secrets::{
     self, BackendKind, BackendState, BackendStatus, MIN_PASSPHRASE_CHARS, SecretError, SecretStore,
@@ -130,23 +130,7 @@ pub fn active_store(s: &App) -> Arc<SecretStore> {
 /// Target binding for a parsed connection URL (`None` for engines without passwords).
 pub fn binding_for_url(url: &str) -> Option<TargetBinding> {
     let info = ConnectionInfo::parse_url(url).ok()?;
-    binding_for_info(&info)
-}
-
-pub fn binding_for_info(info: &ConnectionInfo) -> Option<TargetBinding> {
-    let host = info.host.as_deref().unwrap_or("");
-    let port = info.port.unwrap_or(0);
-    let database = info.database.as_deref().unwrap_or("");
-    let user = info.username.as_deref().unwrap_or("");
-    let tls = tls_mode_from_options(&info.options);
-    connection_binding(
-        &info.database_type,
-        host,
-        port,
-        database,
-        user,
-        tls.as_deref(),
-    )
+    binding_for_connection_info(&info)
 }
 
 /// Resolve the expected `TargetBinding` for `request`, if one can be determined
@@ -156,32 +140,12 @@ fn binding_needing_secret(
     config_store: &dbcrust_gui_core::ConfigStore,
 ) -> Option<TargetBinding> {
     match &request.target {
-        ConnectTarget::Session(name) => config_store.read(|config| {
-            let session = config.get_session(name)?;
-            let tls = tls_mode_from_options(&session.options);
-            connection_binding(
-                &session.database_type,
-                &session.host,
-                session.port,
-                &session.dbname,
-                &session.user,
-                tls.as_deref(),
-            )
-        }),
-        ConnectTarget::Recent(entry) => binding_for_url(&entry.url),
-        ConnectTarget::Url(url) => {
-            let info = ConnectionInfo::parse_url(url).ok()?;
-            if !info.password.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            binding_for_info(&info)
+        ConnectTarget::Session(name) => {
+            config_store.read(|config| config.get_session(name)?.secret_binding())
         }
-        ConnectTarget::Info(info) => {
-            if !info.password.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            binding_for_info(info)
-        }
+        ConnectTarget::Recent(entry) => entry.connection.secret_binding(),
+        // Opened exactly as given: no stored password is read for them
+        ConnectTarget::Url(_) | ConnectTarget::Info(_) => None,
     }
 }
 
@@ -401,20 +365,6 @@ pub fn lock_store(s: &mut App) {
     );
 }
 
-/// Refresh the cached backend status shown in Settings.
-pub fn refresh_status(s: &mut App) {
-    if s.demo {
-        return;
-    }
-    let secret_store = active_store(s);
-    s.tasks.blocking(
-        move || secret_store.status().backend,
-        |s, status, _| {
-            s.settings.secret_status = Some(status);
-        },
-    );
-}
-
 /// Dismiss the dialog and continue without unlocking/saving the secret.
 pub fn cancel(s: &mut App) {
     let Some(Dialog::Secrets(mut dialog)) = s.dialog.take() else {
@@ -533,7 +483,9 @@ fn finish_submit(
             if let Some(Dialog::Secrets(d)) = s.dialog.as_mut() {
                 d.busy = false;
                 d.error = Some(match err {
-                    SecretError::Denied(_) if mode == Mode::Unlock => {
+                    SecretError::Denied(ref message)
+                        if mode == Mode::Unlock && message == "wrong passphrase" =>
+                    {
                         "Wrong passphrase. Try again.".into()
                     }
                     other => other.to_string(),
@@ -665,7 +617,7 @@ pub fn view(d: &SecretsDialog, k: &Kit, layer: &mut Vec<El>) {
     }
 
     body = body.child(
-        text("Kept in memory for this session only. Your passphrase is never logged or written to disk.")
+        text("Unlocked until you log out or lock the store. Your passphrase is never logged or written to disk.")
             .font(k.ty.text_small)
             .color(c.text_faint)
             .wrap(),

@@ -1230,11 +1230,25 @@ pub async fn refresh_cached_role(
 }
 
 /// A resolved Vault database login ready to connect with.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedVaultLogin {
     pub connection_url: String,
     pub connection_info: dbcrust_core::database::ConnectionInfo,
     pub lease: VaultLeaseInfo,
+}
+
+impl std::fmt::Debug for ResolvedVaultLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL carries the issued password
+        f.debug_struct("ResolvedVaultLogin")
+            .field(
+                "connection_url",
+                &dbcrust_core::password_sanitizer::redact_url(&self.connection_url),
+            )
+            .field("connection_info", &self.connection_info)
+            .field("lease", &self.lease)
+            .finish()
+    }
 }
 
 /// Resolve a Vault database login for `(mount_path, db_config_name, role_name)`.
@@ -2992,5 +3006,20 @@ mod tests {
         );
         assert!(cache_path.exists(), "open mode caches the lease");
         config.clear_vault_credentials().unwrap();
+    }
+
+    #[test]
+    fn a_resolved_login_never_prints_its_password() {
+        let url = "postgres://v-user:s3cret-pw@db.example/shop";
+        let login = ResolvedVaultLogin {
+            connection_url: url.into(),
+            connection_info: dbcrust_core::database::ConnectionInfo::parse_url(url).unwrap(),
+            lease: VaultLeaseInfo {
+                lease_id: String::new(),
+                lease_duration: 60,
+                renewable: false,
+            },
+        };
+        assert!(!format!("{login:?}").contains("s3cret-pw"));
     }
 }
