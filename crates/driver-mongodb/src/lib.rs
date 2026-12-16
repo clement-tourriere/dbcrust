@@ -457,8 +457,7 @@ impl MongoDBClient {
             .await
             .map_err(|e| DatabaseError::QueryError(format!("Cursor error: {e}")))?
         {
-            let doc_json = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
-            let machine = serde_json::to_string(&doc).unwrap_or_else(|_| doc_json.clone());
+            let (doc_json, machine) = aggregate_texts(doc);
             if machine != doc_json {
                 notes.machine.push((results.len() - 1, 0, machine));
             }
@@ -1217,6 +1216,21 @@ fn base64_text(bytes: &[u8]) -> String {
     text
 }
 
+/// An aggregation result document as `(table text, machine text)`: pretty JSON
+/// for tables, compact MongoDB Extended JSON (a binary keeps its subtype, as in
+/// a find) for json/jsonl/csv/Python.
+fn aggregate_texts(doc: Document) -> (String, String) {
+    let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
+    let machine = extended_json(&Bson::Document(doc));
+    (pretty, machine)
+}
+
+/// A BSON value as `serde_json` writes it: what tables show. (A binary is a
+/// bare array of numbers there.)
+fn plain_json(value: &Bson) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("{value:?}"))
+}
+
 /// A BSON value as MongoDB Extended JSON text, binary included: `serde_json`
 /// alone writes a binary as a bare array of numbers, which reads as an array
 /// and loses the subtype. Built as text so a document keeps its field order.
@@ -1269,16 +1283,17 @@ pub(crate) fn bson_cell(field: &str, value: Option<&Bson>) -> BsonCell {
         Some(Bson::ObjectId(oid)) => (oid.to_hex(), None),
         Some(Bson::DateTime(dt)) => (date_text(*dt), None),
         Some(nested @ (Bson::Array(_) | Bson::Document(_))) => {
-            let json = extended_json(nested);
-            // the machine text is that JSON itself: compact, complete (an
-            // ObjectId or a date inside is MongoDB Extended JSON), whatever
-            // the display settings
-            (json.clone(), Some(json))
+            // the display text is what tables have always shown (a binary is a
+            // list of numbers there, `[97, 98, 99] (3)`); the machine text is
+            // that value's compact MongoDB Extended JSON, complete (an ObjectId
+            // or a date inside is Extended JSON, a binary keeps its subtype),
+            // whatever the display settings
+            (plain_json(nested), Some(extended_json(nested)))
         }
         Some(other) => {
-            // For other BSON types, Extended JSON ({"$numberDecimal": …},
-            // {"$binary": …})
-            (extended_json(other), None)
+            // other BSON types: `{"$numberDecimal": …}`, a binary (shown as
+            // its bytes in tables, Extended JSON for machines)
+            (plain_json(other), Some(extended_json(other)))
         }
     };
 
@@ -1569,6 +1584,8 @@ mod tests {
             bytes: vec![0, 1, 2],
         });
         let top = bson_cell("blob", Some(&binary));
+        // the table keeps showing it the way v0.40.0 did
+        assert_eq!(top.display.as_deref(), Some("[0, 1, 2] (3)"));
         // tables may decorate it as JSON; json/csv/Python get this text
         assert_eq!(
             top.machine.as_deref().or(top.display.as_deref()),
@@ -1582,6 +1599,25 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#""list":[{"$binary""#), "{text}");
+    }
+
+    /// An aggregation document's machine text is Extended JSON like a find's:
+    /// the same binary is `{"$binary": …}`, never a list of numbers.
+    #[test]
+    fn an_aggregate_document_uses_extended_json_for_a_binary() {
+        let document = doc! {
+            "_id": 1,
+            "blob": Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: b"abc".to_vec(),
+            }),
+        };
+        let (table, machine) = aggregate_texts(document);
+        assert_eq!(
+            machine,
+            r#"{"_id":1,"blob":{"$binary":{"base64":"YWJj","subType":"00"}}}"#
+        );
+        assert!(table.contains("97"), "the table text is unchanged: {table}");
     }
 
     /// A cell shows the complex display in tables; json/jsonl/csv/Python get

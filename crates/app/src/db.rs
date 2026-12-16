@@ -1741,7 +1741,7 @@ impl Database {
             let client_cut = (auto_limit.is_none()
                 && self.default_limit > 0
                 && self.default_limit < PROBE_LIMIT_CEILING
-                && limit_blocked_by_trailing_clause(&self.get_database_type(), query))
+                && cut_on_the_rows(&self.get_database_type(), query))
             .then_some(self.default_limit);
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
@@ -2816,7 +2816,10 @@ fn add_engine_default_limit(
     query: &str,
     default_limit: usize,
 ) -> String {
-    if limit_blocked_by_trailing_clause(db_type, query) {
+    // A limit past the largest bigint cuts nothing and is a syntax error or an
+    // overflow for several engines (`LIMIT 18446744073709551615`): the limit
+    // is clamped to "no limit". `--max-rows` takes any usize.
+    if default_limit > PROBE_LIMIT_CEILING || limit_blocked_by_trailing_clause(db_type, query) {
         return query.to_string();
     }
     match db_type {
@@ -2836,6 +2839,14 @@ fn add_engine_default_limit(
         }
         _ => add_default_limit(query, default_limit),
     }
+}
+
+/// Statements whose automatic limit is applied to the rows the engine sends
+/// back instead of to the text.
+fn cut_on_the_rows(db_type: &dbcrust_core::database::DatabaseType, query: &str) -> bool {
+    limit_blocked_by_trailing_clause(db_type, query)
+        || (*db_type == dbcrust_core::database::DatabaseType::MongoDB
+            && bare_mongodb_collection(query))
 }
 
 /// Whether a `SELECT` ends in a clause that must come after `LIMIT` (or that a
@@ -2868,9 +2879,11 @@ fn limit_blocked_by_trailing_clause(
 }
 
 /// MongoDB shell text without a `.limit()` of its own gets `.limit(n)` (a bare
-/// `db.<collection>` becomes a find); aggregations, stats and anything the
-/// shell grammar does not read are left alone. Anything that is not shell text
-/// is SQL for the `SELECT` translation.
+/// `db.<collection>`, or a bare collection name, becomes a find); an
+/// aggregation gets a final `{"$limit": n}` stage unless it writes (`$out`,
+/// `$merge`: a limit would cut what is written); stats and anything the shell
+/// grammar does not read are left alone. Anything that is not shell text is
+/// SQL for the `SELECT` translation.
 fn add_default_limit_mongodb(query: &str, default_limit: usize) -> String {
     use dbcrust_core::mongodb_command::{MongoCommand, is_shell_input, parse};
     if default_limit == 0 {
@@ -2887,8 +2900,42 @@ fn add_default_limit_mongodb(query: &str, default_limit: usize) -> String {
         Ok(MongoCommand::Collection(collection)) => {
             format!("db.{collection}.find({{}}).limit({default_limit})")
         }
+        Ok(MongoCommand::Aggregate(aggregate)) if !aggregate.writes => {
+            // the pipeline text stays as typed (key order matters in `$sort`):
+            // the stage is added before its closing bracket
+            let pipeline = aggregate.pipeline.trim_end();
+            match pipeline.strip_suffix(']') {
+                Some(body) => {
+                    let stage = format!("{{\"$limit\": {default_limit}}}");
+                    let separator = if body.trim_start().trim_start_matches('[').trim().is_empty() {
+                        ""
+                    } else {
+                        ", "
+                    };
+                    format!(
+                        "db.{}.aggregate({}{separator}{stage}])",
+                        aggregate.collection,
+                        body.trim_end()
+                    )
+                }
+                None => query.to_string(),
+            }
+        }
         _ => query.to_string(),
     }
+}
+
+/// A bare collection name (`orders`): no whitespace, no call or document, not
+/// shell text. The driver reads it as "every document, and say so if there is
+/// no such collection", which no `.limit()` can be added to without losing the
+/// second half: the cut is made on the rows (see `client_cut`).
+fn bare_mongodb_collection(query: &str) -> bool {
+    let name = query.trim().trim_end_matches(';').trim_end();
+    !name.is_empty()
+        && !dbcrust_core::mongodb_command::is_shell_input(query)
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || "(){}[]\"'".contains(c))
 }
 
 /// Append `LIMIT n` only to statements whose leading keyword is SELECT.
@@ -3109,7 +3156,20 @@ mod limit_and_timeout_tests {
     #[case::own_limit("db.big.find({}).limit(2)", "db.big.find({}).limit(2)")]
     #[case::aggregate(
         "db.big.aggregate([{\"$match\": {}}])",
-        "db.big.aggregate([{\"$match\": {}}])"
+        "db.big.aggregate([{\"$match\": {}}, {\"$limit\": 5}])"
+    )]
+    #[case::aggregate_empty("db.big.aggregate([])", "db.big.aggregate([{\"$limit\": 5}])")]
+    #[case::aggregate_keeps_key_order(
+        "db.big.aggregate([{\"$sort\": {\"b\": 1, \"a\": -1}}]);",
+        "db.big.aggregate([{\"$sort\": {\"b\": 1, \"a\": -1}}, {\"$limit\": 5}])"
+    )]
+    #[case::aggregate_out_is_left_alone(
+        "db.big.aggregate([{\"$match\": {}}, {\"$out\": \"copy\"}])",
+        "db.big.aggregate([{\"$match\": {}}, {\"$out\": \"copy\"}])"
+    )]
+    #[case::aggregate_merge_is_left_alone(
+        "db.big.aggregate([{\"$merge\": {\"into\": \"copy\"}}])",
+        "db.big.aggregate([{\"$merge\": {\"into\": \"copy\"}}])"
     )]
     #[case::stats("db.stats()", "db.stats()")]
     #[case::sql("SELECT * FROM big", "SELECT * FROM big LIMIT 5")]
@@ -3120,6 +3180,43 @@ mod limit_and_timeout_tests {
     ) {
         assert_eq!(add_default_limit_mongodb(query, 5), expected);
         assert_eq!(add_default_limit_mongodb(query, 0), query, "0 = no limit");
+    }
+
+    /// A bare collection name is cut on the rows (the driver says when the
+    /// collection does not exist, which a rewritten find would not).
+    #[rstest]
+    #[case::bare("big", true)]
+    #[case::bare_terminated("big;", true)]
+    #[case::dotted("system.views", true)]
+    #[case::shell("db.big", false)]
+    #[case::find("db.big.find({})", false)]
+    #[case::aggregate("db.big.aggregate([])", false)]
+    #[case::sql("SELECT * FROM big", false)]
+    #[case::ddl("DROP COLLECTION big", false)]
+    fn a_bare_mongodb_collection_is_cut_on_the_rows(#[case] query: &str, #[case] cut: bool) {
+        assert_eq!(
+            cut_on_the_rows(&DatabaseType::MongoDB, query),
+            cut,
+            "{query}"
+        );
+        assert!(!cut_on_the_rows(&DatabaseType::PostgreSQL, query));
+    }
+
+    /// `--max-rows` past the largest bigint is "no limit" on every engine: the
+    /// statement is sent as typed, never with a `LIMIT` the engine rejects.
+    #[rstest]
+    #[case::sqlite(DatabaseType::SQLite)]
+    #[case::postgres(DatabaseType::PostgreSQL)]
+    #[case::mysql(DatabaseType::MySQL)]
+    #[case::mongodb(DatabaseType::MongoDB)]
+    #[case::clickhouse(DatabaseType::ClickHouse)]
+    #[case::sql_server(DatabaseType::SqlServer)]
+    fn a_limit_past_the_largest_bigint_adds_no_limit(#[case] db_type: DatabaseType) {
+        let sql = "SELECT * FROM t";
+        for limit in [usize::MAX, i64::MAX as usize + 1] {
+            assert_eq!(add_engine_default_limit(&db_type, sql, limit), sql);
+        }
+        assert!(add_engine_default_limit(&db_type, sql, 100) != sql);
     }
 
     /// Extreme values never overflow: no probe past the largest bigint, and a
