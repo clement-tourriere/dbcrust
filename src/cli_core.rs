@@ -430,6 +430,24 @@ impl CliCore {
         }
     }
 
+    /// Say on standard error that a connection failed, in words for a person:
+    /// the failure and the (sanitised) URL. Under `-o json|jsonl` stderr holds
+    /// the one JSON error of the failure, which carries the same message, and
+    /// nothing else, so nothing is printed here.
+    fn report_connection_failure(&self, headline: &str, url: &str) {
+        if matches!(
+            self.run_overrides.format,
+            crate::cli::OutputFormat::Json | crate::cli::OutputFormat::Jsonl
+        ) {
+            return;
+        }
+        self.emit_stderr(headline);
+        self.emit_stderr(&format!(
+            "Connection URL: {}",
+            crate::password_sanitizer::sanitize_connection_url(url)
+        ));
+    }
+
     /// One line (or block) on standard error.
     fn emit_stderr(&self, text: &str) {
         #[cfg(test)]
@@ -1029,10 +1047,9 @@ impl CliCore {
                 // Check if this is an authentication error
                 if ambient_s3 || !Self::is_authentication_error(&error_msg) {
                     // Not an auth error, return the original error
-                    eprintln!("Failed to connect to database: {}", redact_error(&e));
-                    eprintln!(
-                        "Connection URL: {}",
-                        crate::password_sanitizer::sanitize_connection_url(original_url)
+                    self.report_connection_failure(
+                        &format!("Failed to connect to database: {}", redact_error(&e)),
+                        original_url,
                     );
                     return Err(CliError::ConnectionError(e.to_string()));
                 }
@@ -1207,13 +1224,12 @@ impl CliCore {
                 Ok((database, None))
             }
             Err(e) => {
-                eprintln!(
-                    "❌ Connection failed with provided password: {}",
-                    redact_error(&e)
-                );
-                eprintln!(
-                    "Connection URL: {}",
-                    crate::password_sanitizer::sanitize_connection_url(original_url)
+                self.report_connection_failure(
+                    &format!(
+                        "❌ Connection failed with provided password: {}",
+                        redact_error(&e)
+                    ),
+                    original_url,
                 );
                 Err(CliError::ConnectionError(format!(
                     "Authentication failed: {e}"
@@ -1722,10 +1738,9 @@ impl CliCore {
                 )
                 .await
                 .map_err(|e| {
-                    eprintln!("Failed to connect to database: {}", redact_error(&e));
-                    eprintln!(
-                        "Connection URL: {}",
-                        crate::password_sanitizer::sanitize_connection_url(&full_url_str)
+                    self.report_connection_failure(
+                        &format!("Failed to connect to database: {}", redact_error(&e)),
+                        &full_url_str,
                     );
                     CliError::ConnectionError(e.to_string())
                 })?
@@ -3588,6 +3603,41 @@ mod tests {
                 && !error.contains("Password input error"),
             "{error}"
         );
+    }
+
+    /// Round 4, item 12: under `-o json|jsonl` a connection failure prints no
+    /// plain-text lines of its own (stderr carries the one JSON error); table
+    /// mode keeps them.
+    #[rstest::rstest]
+    #[case(crate::cli::OutputFormat::Json, false)]
+    #[case(crate::cli::OutputFormat::Jsonl, false)]
+    #[case(crate::cli::OutputFormat::Table, true)]
+    #[tokio::test]
+    async fn a_connection_failure_prints_plain_lines_only_in_text_mode(
+        #[case] format: crate::cli::OutputFormat,
+        #[case] plain_lines: bool,
+    ) {
+        if !crate::drivers::is_compiled(&crate::database::DatabaseType::Redis) {
+            return;
+        }
+        let mut core = CliCore::new();
+        core.run_overrides.format = format;
+        *core.captured.lock().unwrap() = Some(CapturedOutput::default());
+        let result = core
+            .connect_with_password_management("redis://app@127.0.0.1:1/0", None)
+            .await;
+        assert!(result.is_err());
+        let captured = core.captured.lock().unwrap().take().unwrap();
+        let stderr = captured.stderr.join("\n");
+        assert_eq!(
+            stderr.contains("Failed to connect to database")
+                && stderr.contains("Connection URL: redis://"),
+            plain_lines,
+            "{stderr}"
+        );
+        if !plain_lines {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
     }
 
     fn one_shot_args(url: &str, commands: Vec<String>) -> Args {
