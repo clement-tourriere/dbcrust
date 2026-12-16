@@ -80,52 +80,9 @@ pub fn parse_database_list(rows: Vec<Vec<String>>) -> Vec<String> {
         .collect()
 }
 
-pub use dbcrust_core::ident::{is_default_schema, quote_identifier};
-
-/// `schema.table` reference for generated SQL. The schema is omitted when
-/// it is the engine's default (`public`, `main`) or absent.
-pub fn table_reference(db_type: &DatabaseType, entry: &TableEntry) -> String {
-    let table = quote_identifier(db_type, &entry.name);
-    match entry.schema.as_deref() {
-        Some(schema) if !is_default_schema(db_type, schema) => {
-            format!("{}.{table}", quote_identifier(db_type, schema))
-        }
-        _ => table,
-    }
-}
-
-/// Engine catalog/system objects, listed after user objects.
-pub fn is_system_object(db_type: &DatabaseType, entry: &TableEntry) -> bool {
-    let name = entry.name.to_lowercase();
-    let schema = entry.schema.as_deref().unwrap_or("").to_lowercase();
-    match db_type {
-        DatabaseType::PostgreSQL => {
-            schema == "pg_catalog"
-                || schema.starts_with("information_schema")
-                || name.starts_with("pg_")
-        }
-        DatabaseType::Redshift => {
-            schema == "pg_catalog"
-                || schema == "pg_internal"
-                || schema.starts_with("information_schema")
-                || name.starts_with("pg_")
-                || name.starts_with("stl_")
-                || name.starts_with("stv_")
-                || name.starts_with("svv_")
-                || name.starts_with("svl_")
-        }
-        DatabaseType::MySQL => matches!(
-            schema.as_str(),
-            "information_schema" | "performance_schema" | "mysql" | "sys"
-        ),
-        DatabaseType::SQLite | DatabaseType::LibSql => name.starts_with("sqlite_"),
-        DatabaseType::ClickHouse => schema == "system" || schema == "information_schema",
-        DatabaseType::MongoDB => name.starts_with("system."),
-        DatabaseType::Elasticsearch => name.starts_with('.'),
-        DatabaseType::DuckDB => name.starts_with("duckdb_") || name.starts_with("sqlite_"),
-        _ => false,
-    }
-}
+pub use dbcrust_core::ident::{
+    is_default_schema, is_system_object, quote_identifier, table_reference,
+};
 
 // ---------------------------------------------------------------------------
 // Generated SQL

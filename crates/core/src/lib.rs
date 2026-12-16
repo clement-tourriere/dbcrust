@@ -9,6 +9,7 @@
 
 pub mod ai_config; // AI config types shared by `config` and `ai`
 pub mod cloudwatch_command; // CloudWatch Logs input language: Logs Insights queries over a time window + typed read-only commands (shared by the driver, the guard and completion)
+pub mod completion; // Pure SQL completion engine (tokenizer, clause/table/alias/CTE analysis, candidate ranking; shared by CLI and desktop app)
 pub mod complex_display; // Unified display system for complex data types
 pub mod database; // `DatabaseClient`/`MetadataProvider` traits, `ConnectionInfo`, `DatabaseError`
 pub mod ddl; // `TableCatalog`, `collect_table_names`, `format_table_ddl` (`\ddl` + AI schema context)

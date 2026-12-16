@@ -457,6 +457,24 @@ pub enum SqlDialect {
     ClickHouse,
 }
 
+impl SqlDialect {
+    /// The SQL grammar to read statements of `db_type` with. Engines without a
+    /// dedicated grammar (files via DataFusion, Elasticsearch SQL, White
+    /// Dragon) use the generic one.
+    pub fn of(db_type: Option<&crate::database::DatabaseType>) -> Self {
+        use crate::database::DatabaseType;
+        match db_type {
+            Some(DatabaseType::PostgreSQL | DatabaseType::Redshift | DatabaseType::DuckDB) => {
+                SqlDialect::PostgreSql
+            }
+            Some(DatabaseType::MySQL) => SqlDialect::MySql,
+            Some(DatabaseType::SQLite | DatabaseType::LibSql) => SqlDialect::Sqlite,
+            Some(DatabaseType::ClickHouse) => SqlDialect::ClickHouse,
+            _ => SqlDialect::Generic,
+        }
+    }
+}
+
 /// How [`split_statement_spans_with`] finds statement boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SplitMode {

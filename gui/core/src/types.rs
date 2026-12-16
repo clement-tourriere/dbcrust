@@ -217,64 +217,7 @@ pub struct ExplainRaw {
     pub elapsed: Duration,
 }
 
-/// Kind of schema object in the explorer.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TableKind {
-    Table,
-    View,
-    MaterializedView,
-    ForeignTable,
-    Collection,
-    Index,
-    Other(String),
-}
-
-impl TableKind {
-    pub fn from_label(label: &str) -> Self {
-        let lower = label.trim().to_lowercase();
-        match lower.as_str() {
-            "table" | "base table" | "base_table" | "r" | "" => TableKind::Table,
-            "view" | "v" | "system view" => TableKind::View,
-            "materialized view" | "materialized_view" | "m" => TableKind::MaterializedView,
-            "foreign table" | "f" => TableKind::ForeignTable,
-            "collection" => TableKind::Collection,
-            "index" => TableKind::Index,
-            _ => TableKind::Other(label.trim().to_string()),
-        }
-    }
-
-    pub fn label(&self) -> &str {
-        match self {
-            TableKind::Table => "table",
-            TableKind::View => "view",
-            TableKind::MaterializedView => "materialized view",
-            TableKind::ForeignTable => "foreign table",
-            TableKind::Collection => "collection",
-            TableKind::Index => "index",
-            TableKind::Other(label) => label,
-        }
-    }
-}
-
-/// One object in the schema explorer.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TableEntry {
-    /// `None` for engines without schemas (SQLite, MongoDB, files, …).
-    pub schema: Option<String>,
-    pub name: String,
-    pub kind: TableKind,
-    pub owner: Option<String>,
-}
-
-impl TableEntry {
-    /// `schema.name`, or `name` when there is no schema.
-    pub fn qualified_name(&self) -> String {
-        match &self.schema {
-            Some(schema) => format!("{schema}.{}", self.name),
-            None => self.name.clone(),
-        }
-    }
-}
+pub use dbcrust_core::model::{TableEntry, TableKind};
 
 /// Full description of a table, as returned by DBCrust core.
 pub type TableDetails = dbcrust_app::db::TableDetails;
