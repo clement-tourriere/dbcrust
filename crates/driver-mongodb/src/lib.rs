@@ -1198,6 +1198,53 @@ fn date_text(date: bson::DateTime) -> String {
     })
 }
 
+/// Standard base64 with padding (the one MongoDB Extended JSON uses).
+fn base64_text(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = u32::from(chunk[0]) << 16
+            | u32::from(chunk.get(1).copied().unwrap_or(0)) << 8
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for position in 0..4 {
+            if position <= chunk.len() {
+                text.push(ALPHABET[(group >> (18 - 6 * position) & 0x3f) as usize] as char);
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
+/// A BSON value as MongoDB Extended JSON text, binary included: `serde_json`
+/// alone writes a binary as a bare array of numbers, which reads as an array
+/// and loses the subtype. Built as text so a document keeps its field order.
+fn extended_json(value: &Bson) -> String {
+    match value {
+        Bson::Binary(binary) => format!(
+            r#"{{"$binary":{{"base64":"{}","subType":"{:02x}"}}}}"#,
+            base64_text(&binary.bytes),
+            u8::from(binary.subtype)
+        ),
+        Bson::Array(items) => {
+            let items: Vec<String> = items.iter().map(extended_json).collect();
+            format!("[{}]", items.join(","))
+        }
+        Bson::Document(document) => {
+            let fields: Vec<String> = document
+                .iter()
+                .map(|(key, value)| {
+                    let key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("{key}:{}", extended_json(value))
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}")),
+    }
+}
+
 pub(crate) fn bson_cell(field: &str, value: Option<&Bson>) -> BsonCell {
     let display_only = |display: Option<String>| BsonCell {
         display,
@@ -1222,23 +1269,16 @@ pub(crate) fn bson_cell(field: &str, value: Option<&Bson>) -> BsonCell {
         Some(Bson::ObjectId(oid)) => (oid.to_hex(), None),
         Some(Bson::DateTime(dt)) => (date_text(*dt), None),
         Some(nested @ (Bson::Array(_) | Bson::Document(_))) => {
-            let json = match nested {
-                Bson::Array(arr) => {
-                    serde_json::to_string(arr).unwrap_or_else(|_| format!("[{} items]", arr.len()))
-                }
-                _ => serde_json::to_string(nested).unwrap_or_else(|_| "{}".to_string()),
-            };
+            let json = extended_json(nested);
             // the machine text is that JSON itself: compact, complete (an
             // ObjectId or a date inside is MongoDB Extended JSON), whatever
             // the display settings
             (json.clone(), Some(json))
         }
         Some(other) => {
-            // For other BSON types, try to serialize as JSON
-            (
-                serde_json::to_string(other).unwrap_or_else(|_| format!("{other:?}")),
-                None,
-            )
+            // For other BSON types, Extended JSON ({"$numberDecimal": …},
+            // {"$binary": …})
+            (extended_json(other), None)
         }
     };
 
@@ -1509,6 +1549,39 @@ mod tests {
             cell_from_bson(field, document.get(field)),
             expected.map(str::to_string)
         );
+    }
+
+    /// A binary is MongoDB Extended JSON (base64 and subtype), at the top and
+    /// inside documents and arrays; never a bare array of numbers.
+    #[test]
+    fn a_binary_is_extended_json_not_an_array_of_numbers() {
+        for (bytes, expected) in [
+            (vec![], ""),
+            (vec![0u8], "AA=="),
+            (vec![0u8, 1], "AAE="),
+            (vec![0u8, 1, 2], "AAEC"),
+            (b"hello".to_vec(), "aGVsbG8="),
+        ] {
+            assert_eq!(base64_text(&bytes), expected);
+        }
+        let binary = Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![0, 1, 2],
+        });
+        let top = bson_cell("blob", Some(&binary));
+        // tables may decorate it as JSON; json/csv/Python get this text
+        assert_eq!(
+            top.machine.as_deref().or(top.display.as_deref()),
+            Some(r#"{"$binary":{"base64":"AAEC","subType":"00"}}"#)
+        );
+        let document = doc! { "blob": binary.clone(), "list": [binary] };
+        let nested = bson_cell("doc", Some(&Bson::Document(document)));
+        let text = nested.machine.expect("a document has a machine text");
+        assert!(
+            text.contains(r#""blob":{"$binary":{"base64":"AAEC","subType":"00"}}"#),
+            "{text}"
+        );
+        assert!(text.contains(r#""list":[{"$binary""#), "{text}");
     }
 
     /// A cell shows the complex display in tables; json/jsonl/csv/Python get
