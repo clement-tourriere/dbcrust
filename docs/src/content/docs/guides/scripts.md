@@ -62,7 +62,7 @@ The exact rules, per type and per engine, are in [Stability](/dbcrust/reference/
 
 A plain `SELECT` without a limit receives `LIMIT 100`. A query that starts with `WITH`, contains `count(` or already has the word `limit` is sent as you wrote it.
 
-Use `--max-rows` to choose the number yourself. It then holds for every query, and `truncated` is `true` when rows were left out.
+Use `--max-rows` to choose the number yourself. It then holds for every query that has no `LIMIT` of its own, and `truncated` is `true` when rows were left out.
 
 ```sh
 dbc ./shop.db -o json --max-rows 2 -c "SELECT id, total FROM orders"

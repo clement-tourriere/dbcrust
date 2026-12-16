@@ -33,7 +33,7 @@ A flag such as `--max-rows` or `--timeout` wins over the file for one run.
 | `metadata_timeout_seconds` | `10` | Time limit for each schema lookup made by completion, from 1 to 86,400. `\d`, `\dt`, the schema browser and the desktop app wait at least 60 seconds. Read when a connection opens. |
 | `read_only_default` | `false` | Starts every run as if you wrote `--read-only` |
 | `explain_mode_default` | `false` | Starts with `\e` on, where the engine has query plans |
-| `test_named_query_before_saving` | `true` | Asks the database to plan a query before `\ns` saves it |
+| `test_named_query_before_saving` | `true` | Asks the database to plan a query before `\ns` saves it. A query with parameters is not tested |
 | `max_recent_connections` | `10` | How many recent connections are kept |
 
 ## Display

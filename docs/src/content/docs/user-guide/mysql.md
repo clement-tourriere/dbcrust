@@ -69,10 +69,9 @@ id | status  | total
 | `\c shop` | Switches to another database |
 | `\dt` | Tables |
 | `\d orders` | Columns, indexes and foreign keys of a table |
+| `\di` | Indexes of all tables |
 | `\du` | Users |
 | `\ddl orders` | Compact `CREATE TABLE` text |
-
-`\di` does not list indexes here: use `\d orders` or `SHOW INDEX FROM orders`.
 
 ## Values
 

@@ -89,6 +89,6 @@ In EXPLAIN mode you see the plan of each `SELECT` and `WITH` instead of its rows
 | MySQL, MariaDB | JSON plan |
 | SQLite | `EXPLAIN QUERY PLAN` |
 | ClickHouse | `EXPLAIN`; `\er` prints the rewritten query |
-| MongoDB | Not available: `\e` is refused |
+| MongoDB, Redis, White Dragon, S3, DynamoDB, CloudWatch Logs | Not available: `\e` is refused |
 
 Other engines are described in their own page, from [the engine list](/dbcrust/engines/).

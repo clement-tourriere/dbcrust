@@ -20,6 +20,7 @@ In your shell:
 ```bash
 dbc ./shop.db                    # a path
 dbc sqlite:///srv/data/shop.db   # an absolute path has three slashes
+dbc sqlite://./shop.db           # a relative path starts with a dot
 dbc sqlite://:memory:            # an empty database that ends with the run
 ```
 

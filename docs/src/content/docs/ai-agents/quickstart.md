@@ -88,7 +88,7 @@ dbcrust session://dev --read-only --no-input --timeout 30 --max-rows 500 -o json
 | `--read-only` | Refuses statements that write. See [its limits](#read-only-limits). |
 | `--no-input` | Fails instead of waiting for a password |
 | `--timeout 30` | Stops a slow statement |
-| `--max-rows 500` | Prints at most 500 rows of each result |
+| `--max-rows 500` | Prints at most 500 rows of each result. A `LIMIT` in the query wins over it |
 | `-o json` | Gives a result a program can read |
 
 `\ddl` prints every table as `CREATE TABLE` text: useful on a small database, long on a large one. A file works the same way: `dbcrust ./orders.csv -o json -c "SELECT …"`.

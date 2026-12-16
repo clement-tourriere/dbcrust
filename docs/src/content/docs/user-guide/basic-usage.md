@@ -55,7 +55,7 @@ A statement stops after `query_timeout_seconds` (30 by default). Change it with 
 | `\dt` | Tables |
 | `\d orders` | Columns, indexes and constraints of one table |
 | `\ddl orders` | The table as `CREATE TABLE` text; without a name, every table |
-| `\di` | Indexes |
+| `\di` | Indexes, on MySQL, SQLite and SQL Server |
 | `\du` | Users |
 | `\sv` | A full-screen schema browser |
 | `\h` | Every command |

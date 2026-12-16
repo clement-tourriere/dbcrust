@@ -61,7 +61,8 @@ save a session instead.
 
 - One statement per call, only the columns you need, with filters or aggregates.
 - Always write an explicit LIMIT in the dialect's syntax. `--max-rows` bounds
-  the rows you receive, not always the rows the server has to read.
+  the rows you receive, not always the rows the server has to read, and your own
+  LIMIT wins over it.
 - `truncated: true` means rows were left out: the `--max-rows` limit was
   reached with more rows behind it, or the output guards cut the result. Say so,
   and narrow the query or count to check. A statement with your own `LIMIT` is

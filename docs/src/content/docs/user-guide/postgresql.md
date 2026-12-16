@@ -75,9 +75,10 @@ COMMIT;
 | `\c shop` | Switches to another database |
 | `\dt` | Tables |
 | `\d orders` | Columns, indexes and constraints of a table |
-| `\di` | Indexes |
 | `\du` | Roles |
 | `\ddl orders` | Compact `CREATE TABLE` text |
+
+`\di` does not list indexes here: use `\d orders`, or `SELECT * FROM pg_indexes`.
 
 ## Values
 
@@ -86,14 +87,14 @@ Tables shorten long JSON, arrays and vectors; `\cd` and `\vd` change how. In `js
 | Type | You get |
 |---|---|
 | `json`, `jsonb` | Compact JSON text |
-| Arrays | PostgreSQL's own text, which the server can read back: `{a,"b,c"}`, `{{1,2},{3,4}}` |
+| Arrays | PostgreSQL's own text, which the server can read back: `{a,"b,c"}`, `{{1,2},{3,4}}`. Also for enums, domains, composites, `citext` and network addresses |
 | pgvector | `[1,2,3]` |
 | `bytea` | `\xdeadbeef` |
 | `boolean` | `true`, `false` |
 | `timetz` | `12:34:56+02`, `08:00:00-03:30`, with fractional seconds when there are any |
 | `NULL` | `null` in JSON, an empty cell in tables and CSV |
 
-A value DBCrust cannot decode is an error that names the column. Select it as text, for example `SELECT col::text`.
+A value DBCrust cannot decode is an error that names the column. Select it as text, for example `SELECT col::text`. An array of an extension type such as `ltree[]` needs this.
 
 ## Read-only
 

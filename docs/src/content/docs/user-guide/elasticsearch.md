@@ -26,6 +26,7 @@ dbc docker://my-elasticsearch
 - The port defaults to 9200.
 - Without `ssl=true` the connection is plain HTTP, and the password travels unencrypted.
 - With `ssl=true` the certificate is checked. `verify_certs=false` turns the check off; keep it for a local test server.
+- `timeout=60` stops a request after 60 seconds, the first connection included. The most is 86400. The limit of a statement, 30 seconds by default, still applies: raise it with `--timeout`.
 - Leave the password out of the URL: DBCrust asks for it and keeps it in its [secret store](/dbcrust/user-guide/secret-storage/).
 - For a container, DBCrust reads `ELASTIC_USERNAME`, `ELASTIC_PASSWORD` and `ELASTIC_INDEX`, or the same names with `ES_`.
 

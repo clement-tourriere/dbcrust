@@ -11,7 +11,7 @@ dbc postgres://alice@db.example.com:5432/shop
 
 ## The same as psql
 
-- `\l`, `\c`, `\dt`, `\d table`, `\di`, `\du`, `\x` and `\q`
+- `\l`, `\c`, `\dt`, `\d table`, `\du`, `\x` and `\q`
 - `-c`
 - Passwords from `~/.pgpass`, when you have not saved one in DBCrust
 - SQL goes to the server as you type it, apart from the limit below
@@ -26,6 +26,7 @@ dbc postgres://alice@db.example.com:5432/shop
 | `\w file` saves the last query | `\w file` saves a script from `\ed` or `\i`. Do it before you run the script. |
 | `\?` lists the commands | `\h` |
 | `\dt pattern` filters | `\dt` lists every table |
+| `\di` lists the indexes | `\d table` shows those of one table, `SELECT * FROM pg_indexes` shows all |
 | `\copy` to a file | `dbc URL -o csv -c "SELECT …" > file.csv` |
 | `-A -t` for scripts | `-o csv`, `-o json` or `-o jsonl` |
 | `\timing`, `\watch`, `\set`, `\gset`, `\df`, `\dn`, `\dv`, `\!` | Not available. Query `pg_catalog`, or use your shell. |

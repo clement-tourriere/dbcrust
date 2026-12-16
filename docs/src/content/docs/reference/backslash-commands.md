@@ -26,7 +26,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 | `\dt` | List tables |
 | `\d TABLE` | Show the columns, indexes and keys of a table. Without a name, list the tables. |
 | `\ddl [TABLE …]` | Print the schema as compact SQL: all tables, up to 100, or the ones you name |
-| `\di` | List indexes |
+| `\di` | List indexes, on MySQL, SQLite, SQL Server and DuckDB. On PostgreSQL use `\d TABLE`. |
 | `\du` | List users and roles |
 | `\dp` | List SQLite pragmas and their values |
 | `\sv` | Open the schema browser, full screen. Terminal only. |
@@ -53,7 +53,7 @@ A command that belongs to another engine, such as `\collections` on SQLite, answ
 
 | Command | What it does |
 |---|---|
-| `\e` | Show the plan of each `SELECT` instead of its rows, or stop. While it is on, a write is refused. |
+| `\e` | Show the plan of each `SELECT` instead of its rows, or stop. While it is on, a write is refused. An engine without query plans refuses `\e`. |
 | `\ev` | Open plans in a full-screen viewer, or stop. PostgreSQL, in a terminal. |
 | `\er QUERY` | Print the raw plan of one query |
 | `\ef QUERY` | Print its formatted plan |

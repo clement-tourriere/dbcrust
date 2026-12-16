@@ -16,7 +16,7 @@ It needs Python 3.10 or later.
 ```python
 import dbcrust
 
-rows = dbcrust.quick_query("sqlite:///shop.db", "SELECT id, total FROM orders")
+rows = dbcrust.quick_query("sqlite://./shop.db", "SELECT id, total FROM orders")
 for row in rows:
     print(row[0], row.get("total"))
 ```
@@ -34,10 +34,12 @@ You get every row: the `LIMIT 100` of the command line does not apply. Some engi
 
 `quick_script(url, sql)` runs several statements separated by `;`. It returns the number of rows they returned, `0` for an insert or DDL.
 
+Three slashes make a path absolute: `sqlite:///srv/data/shop.db`.
+
 ## Keep a connection open
 
 ```python
-with dbcrust.connect("sqlite:///shop.db") as connection:
+with dbcrust.connect("sqlite://./shop.db") as connection:
     with connection.cursor() as cursor:
         cursor.execute("SELECT id, total FROM orders")
         print(cursor.description)      # the column names
@@ -85,16 +87,16 @@ except dbcrust.DbcrustError as error:
 These take the same arguments as [`dbcrust`](/dbcrust/reference/cli/), print what it prints, and return its exit code. Wrong arguments raise `DbcrustArgumentError`.
 
 ```python
-code = dbcrust.run_command(["dbcrust", "sqlite:///shop.db", "-o", "json", "-c", "SELECT 1 AS one"])
+code = dbcrust.run_command(["dbcrust", "sqlite://./shop.db", "-o", "json", "-c", "SELECT 1 AS one"])
 code = dbcrust.run_with_url("session://shop", ["--read-only", "-c", "\\dt"])
-dbcrust.run_cli("sqlite:///shop.db")     # opens the prompt
+dbcrust.run_cli("sqlite://./shop.db")     # opens the prompt
 ```
 
 ## Also there
 
 These work, but [1.x does not promise](/dbcrust/reference/stability/#not-covered) to keep them:
 
-- `connect(host=…, port=…, user=…, password=…, database=…)`. `host` is required. Port 3306 means MySQL and any other port PostgreSQL. Prefer a URL, above all for a file: `connect("sqlite:///shop.db")`.
+- `connect(host=…, port=…, user=…, password=…, database=…)`. `host` is required. Port 3306 means MySQL and any other port PostgreSQL. Prefer a URL, above all for a file: `connect("sqlite://./shop.db")`.
 - `connection.execute_immediate(sql)`, which runs one statement without a cursor.
 - `version_major`, `version_minor`, `supports_transactions` and `supports_roles` on `get_server_info()`.
 

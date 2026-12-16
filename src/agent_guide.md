@@ -58,7 +58,7 @@ agent runs as the user and the password path is the user's own.
 | `recent://`, bare `file://` | interactive pickers — do NOT use non-interactively |
 
 List saved sessions with `dbcrust -c '\s'`. A file literally named like a
-subcommand (`agents`, `config`) must be opened as `sqlite://agents`.
+subcommand (`agents`, `config`) must be opened as `sqlite://./agents`.
 
 ## Execute
 

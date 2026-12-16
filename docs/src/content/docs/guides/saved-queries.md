@@ -8,6 +8,7 @@ Save a query with `\ns`, then call it by name.
 ```text
 unknown@shop=> \ns by_status SELECT id, total FROM orders WHERE status = '$1'
 Named query 'by_status' saved successfully (scope: session).
+Not tested before saving: the query has parameters ($1, $*, $@), so its SQL is only known when it is called.
 unknown@shop=> by_status paid
 id | total
 ---+------
@@ -65,7 +66,7 @@ The flag goes before the name or after the query. If the same name exists in sev
 
 ## When a save or a call fails
 
-**`Query test failed`.** DBCrust checks a new query against the database before it saves it. A parameter the check cannot understand, or a table that does not exist yet, makes it fail. A query with `$@` inside `IN (…)` cannot be checked: DBCrust saves it and says so. Turn the check off with `\config set test_named_query_before_saving false`.
+**`Query test failed`.** DBCrust checks a new query against the database before it saves it. A mistake in the SQL, or a table that does not exist yet, makes it fail. A query with parameters is saved without a check. Turn the check off with `\config set test_named_query_before_saving false`.
 
 **The name runs as SQL.** A name that is the first word of a statement (`select`, `show`, `insert` and so on) is always SQL. Choose another name.
 
