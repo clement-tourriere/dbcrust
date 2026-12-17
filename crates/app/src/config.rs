@@ -3007,10 +3007,7 @@ impl Config {
             content.push_str(
                 "# your ChatGPT plan instead of an API key (OpenAI only — run \\ai login).\n",
             );
-            content.push_str(&format!(
-                "auth_method = {}\n\n",
-                toml_string(&self.ai.auth_method)
-            ));
+            content.push_str(&format!("auth_method = \"{}\"\n\n", self.ai.auth_method));
             content
                 .push_str("# Optional custom endpoint base URL (self-hosted, Ollama, LM Studio,\n");
             content.push_str(
@@ -3100,7 +3097,7 @@ impl Config {
             content.push_str("# ================================================================================\n\n");
             content.push_str("[logging]\n");
             content.push_str("# Log level: \"trace\", \"debug\", \"info\", \"warn\", \"error\" (default: info)\n");
-            content.push_str(&format!("level = {}\n\n", toml_string(&self.logging.level)));
+            content.push_str(&format!("level = \"{}\"\n\n", self.logging.level));
             content.push_str("# Output logs to console (default: true)\n");
             content.push_str(&format!(
                 "console_output = {}\n\n",
