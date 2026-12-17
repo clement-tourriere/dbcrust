@@ -89,32 +89,34 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), SecretError
     if let Some(parent) = parent {
         create_private_dir(parent)?;
     }
-    let temp = temp_sibling(path);
-    let result = (|| -> Result<(), SecretError> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = parent {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
+    crate::paths::retry_while_busy(|| {
+        let temp = temp_sibling(path);
+        let result = (|| {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
             }
+            let mut file = options.open(&temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        result
+    })?;
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
-    result
+    Ok(())
 }
 
 /// Validate a raw key file: regular file, not a symlink, owned by this user,

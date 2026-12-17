@@ -1871,6 +1871,12 @@ fn default_file_output() -> bool {
     false
 }
 
+/// `text` as a TOML string, quotes included: a Windows path is full of
+/// backslashes, which a plain `"…"` reads as escapes.
+fn toml_string(text: &str) -> String {
+    toml::Value::String(text.to_string()).to_string()
+}
+
 fn default_log_file_path() -> String {
     // Use config directory + logs/dbcrust.log
     if let Ok(config_dir) = Config::get_config_dir() {
@@ -2680,8 +2686,8 @@ impl Config {
 
             content.push_str("# Indicator for multiline prompts (default: empty)\n");
             content.push_str(&format!(
-                "multiline_prompt_indicator = \"{}\"\n\n",
-                self.multiline_prompt_indicator
+                "multiline_prompt_indicator = {}\n\n",
+                toml_string(&self.multiline_prompt_indicator)
             ));
 
             content.push_str(
@@ -2718,7 +2724,10 @@ impl Config {
             content.push_str(&format!("pager_enabled = {}\n\n", self.pager_enabled));
 
             content.push_str("# Pager command (default: \"less -R\")\n");
-            content.push_str(&format!("pager_command = \"{}\"\n\n", self.pager_command));
+            content.push_str(&format!(
+                "pager_command = {}\n\n",
+                toml_string(&self.pager_command)
+            ));
 
             content.push_str("# Lines before triggering pager, 0 = terminal height (default: 0)\n");
             content.push_str(&format!(
@@ -2979,7 +2988,10 @@ impl Config {
             );
             content
                 .push_str("# gemini, ollama, groq, ...) to force one regardless of the model.\n");
-            content.push_str(&format!("provider = \"{}\"\n\n", self.ai.provider));
+            content.push_str(&format!(
+                "provider = {}\n\n",
+                toml_string(&self.ai.provider)
+            ));
             content.push_str(
                 "# Model identifier. With provider = \"auto\" the provider is inferred\n",
             );
@@ -2989,7 +3001,7 @@ impl Config {
             content.push_str(
                 "# Powered by the genai crate — 25+ providers, no hardcoded model lists.\n",
             );
-            content.push_str(&format!("model = \"{}\"\n\n", self.ai.model));
+            content.push_str(&format!("model = {}\n\n", toml_string(&self.ai.model)));
             content
                 .push_str("# Authentication: api_key (default), or chatgpt_subscription to use\n");
             content.push_str(
@@ -3003,7 +3015,7 @@ impl Config {
             );
             match &self.ai.endpoint {
                 Some(url) if !url.is_empty() => {
-                    content.push_str(&format!("endpoint = \"{url}\"\n\n"))
+                    content.push_str(&format!("endpoint = {}\n\n", toml_string(url)))
                 }
                 _ => content.push_str("# endpoint = \"http://localhost:11434\"\n\n"),
             }
@@ -3094,7 +3106,10 @@ impl Config {
             content.push_str("# Output logs to file (default: false)\n");
             content.push_str(&format!("file_output = {}\n\n", self.logging.file_output));
             content.push_str("# Log file path (default: ~/.config/dbcrust/logs/dbcrust.log)\n");
-            content.push_str(&format!("file_path = \"{}\"\n\n", self.logging.file_path));
+            content.push_str(&format!(
+                "file_path = {}\n\n",
+                toml_string(&self.logging.file_path)
+            ));
             content.push_str("# Maximum log file size in MB before rotation (default: 10)\n");
             content.push_str(&format!(
                 "max_file_size_mb = {}\n\n",
@@ -3749,7 +3764,9 @@ impl Config {
 
         // Try to canonicalize, fall back to the absolute path if that fails (e.g., file doesn't exist)
         match absolute_path.canonicalize() {
-            Ok(canonical) => Ok(canonical.to_string_lossy().to_string()),
+            Ok(canonical) => Ok(dbcrust_core::database::native_file_path(
+                canonical.to_string_lossy().to_string(),
+            )),
             Err(_) => Ok(absolute_path.to_string_lossy().to_string()),
         }
     }
@@ -4529,6 +4546,21 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_documented_config_with_backslashes_and_quotes_reads_back() {
+        let mut config = Config::default_settings();
+        config.logging.file_path = r"C:\Users\me\.config\dbcrust\logs\dbcrust.log".to_string();
+        config.pager_command = r#""C:\Program Files\less.exe" -R 'x'"#.to_string();
+        config.multiline_prompt_indicator = "\\".to_string();
+        let read: Config = toml::from_str(&config.render_documented_config()).unwrap();
+        assert_eq!(read.logging.file_path, config.logging.file_path);
+        assert_eq!(read.pager_command, config.pager_command);
+        assert_eq!(
+            read.multiline_prompt_indicator,
+            config.multiline_prompt_indicator
+        );
+    }
 
     #[test]
     fn test_config_legacy_queries_migrate_without_overwriting_global_queries() {

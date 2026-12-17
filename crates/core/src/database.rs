@@ -1397,6 +1397,46 @@ fn relative_path_as_typed(url_str: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// `C:/dir/x.db` for the spellings of a Windows drive path that reach us:
+/// `C:\dir\x.db`, `/C:/dir/x.db` (a URL's path) and `\\?\C:\dir\x.db` (what
+/// `canonicalize` returns). Windows reads `/C:/x` as a file on another drive.
+fn windows_drive_path(text: &str) -> Option<String> {
+    let text = text.trim_start_matches('/');
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let is_drive = matches!(
+        text.as_bytes(),
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    is_drive.then(|| text.replace('\\', "/"))
+}
+
+/// A path read from a URL or from `canonicalize`, as this system's file
+/// functions want it.
+pub fn native_file_path(path: String) -> String {
+    if cfg!(windows) {
+        windows_drive_path(&path).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+/// `sqlite://C:\dir\x.db?mode=ro` as `sqlite:///C:/dir/x.db?mode=ro`: the `url`
+/// crate takes the drive for a host and the rest for its port.
+fn windows_drive_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !DatabaseType::from_scheme(scheme).is_ok_and(|engine| engine.is_file_based()) {
+        return None;
+    }
+    // The `?` of `\\?\` does not start the options
+    let rest = rest.trim_start_matches('/');
+    let rest = rest.strip_prefix(r"\\?\").unwrap_or(rest);
+    let (path, options) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    Some(format!(
+        "{scheme}:///{}{options}",
+        windows_drive_path(path)?
+    ))
+}
+
 /// `sqlite:///shop.db` (exactly three slashes, no dot segment): the two files
 /// it can mean, the absolute `/shop.db` and `shop.db` in the current
 /// directory. Four slashes, `sqlite://./x`, `:memory:` and every other scheme
@@ -1416,6 +1456,7 @@ pub fn sqlite_three_slash_paths(url_str: &str) -> Option<(std::path::PathBuf, st
         || decoded.starts_with("./")
         || decoded.starts_with("../")
         || decoded == ":memory:"
+        || (cfg!(windows) && windows_drive_path(&decoded).is_some())
     {
         return None;
     }
@@ -2661,7 +2702,10 @@ impl ConnectionInfo {
         let url_str = escape_sqlserver_instance_backslash(url_str);
         let url_str = escape_duckdb_memory_authority(url_str.as_ref());
         let url_str = escape_aws_empty_authority(url_str.as_ref());
-        let url_str = url_str.as_ref();
+        let drive_url = cfg!(windows)
+            .then(|| windows_drive_url(url_str.as_ref()))
+            .flatten();
+        let url_str = drive_url.as_deref().unwrap_or(url_str.as_ref());
         let url = Url::parse(url_str)
             .map_err(|e| DatabaseError::InvalidUrl(format!("Failed to parse URL: {e}")))?;
 
@@ -2778,7 +2822,7 @@ impl ConnectionInfo {
             {
                 DUCKDB_MEMORY_PATH.to_string()
             } else {
-                file_path
+                native_file_path(file_path)
             };
 
             connection_info.file_path = Some(file_path);
@@ -5777,6 +5821,44 @@ mod tests {
         // not for DuckDB, not for :memory:
         assert!(sqlite_three_slash_paths("duckdb:///x.db").is_none());
         assert!(sqlite_three_slash_paths("sqlite:///:memory:").is_none());
+    }
+
+    #[rstest]
+    #[case(r"C:\dir\x.db", Some("C:/dir/x.db"))]
+    #[case("/C:/dir/x.db", Some("C:/dir/x.db"))]
+    #[case("//c:/x.db", Some("c:/x.db"))]
+    #[case(r"\\?\C:\dir\x.db", Some("C:/dir/x.db"))]
+    #[case(r"/\\?\C:\x.db", Some("C:/x.db"))]
+    #[case("/home/me/x.db", None)]
+    #[case("x.db", None)]
+    #[case(":memory:", None)]
+    #[case("C:x.db", None)]
+    fn windows_drive_paths(#[case] typed: &str, #[case] expected: Option<&str>) {
+        assert_eq!(windows_drive_path(typed).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case(r"sqlite://C:\a b\x.db?mode=ro", Some("sqlite:///C:/a b/x.db?mode=ro"))]
+    #[case("sqlite:////C:/x.db", Some("sqlite:///C:/x.db"))]
+    #[case(r"csv://\\?\C:\x.csv?header=true", Some("csv:///C:/x.csv?header=true"))]
+    #[case("parquet:///C:/d/*.parquet", Some("parquet:///C:/d/*.parquet"))]
+    #[case("sqlite:///home/x.db", None)]
+    #[case("postgres://c:/db", None)]
+    fn windows_drive_urls(#[case] typed: &str, #[case] expected: Option<&str>) {
+        assert_eq!(windows_drive_url(typed).as_deref(), expected);
+    }
+
+    #[cfg(windows)]
+    #[rstest]
+    #[case(r"sqlite://C:\a b\x.db")]
+    #[case("sqlite:///C:/a%20b/x.db")]
+    #[case("sqlite:////C:%5Ca%20b%5Cx.db")]
+    #[case("sqlite:////%5C%5C%3F%5CC:%5Ca%20b%5Cx.db")]
+    fn a_windows_path_is_opened_where_it_is(#[case] url: &str) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(info.file_path.as_deref(), Some("C:/a b/x.db"));
+        let again = ConnectionInfo::parse_url(&info.to_url()).unwrap();
+        assert_eq!(again.file_path, info.file_path);
     }
 
     #[rstest]
