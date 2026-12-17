@@ -3749,7 +3749,9 @@ impl Config {
 
         // Try to canonicalize, fall back to the absolute path if that fails (e.g., file doesn't exist)
         match absolute_path.canonicalize() {
-            Ok(canonical) => Ok(canonical.to_string_lossy().to_string()),
+            Ok(canonical) => Ok(dbcrust_core::database::native_file_path(
+                canonical.to_string_lossy().to_string(),
+            )),
             Err(_) => Ok(absolute_path.to_string_lossy().to_string()),
         }
     }

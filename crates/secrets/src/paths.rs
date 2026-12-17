@@ -198,12 +198,28 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         if let Ok(metadata) = fs::metadata(&target) {
             fs::set_permissions(&temp, metadata.permissions())?;
         }
-        fs::rename(&temp, &target)
+        replace_file(&temp, &target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// `fs::rename`. On Windows it is refused while something else (a virus
+/// scanner, the search indexer) has the target open, usually for a few
+/// milliseconds, so it is tried again.
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempts = if cfg!(windows) { 10 } else { 1 };
+    loop {
+        attempts -= 1;
+        match fs::rename(from, to) {
+            Err(error) if attempts > 0 && error.kind() == io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]
