@@ -23,6 +23,8 @@ SQLx 0.8.6 → 0.9.1 in both lockfiles. It removes the two exceptions of
   know `typtype` `m`; 0.8 did). The driver reads such a result in the text
   format instead (`fetch_all_or_text`). Drop that once SQLx is fixed. Until
   then an *empty* result with a multirange column shows no column names.
+- SQLx 0.9 ends PostgreSQL errors with `at line N`, a line of the server's C
+  source. The PostgreSQL and Redshift drivers leave it out (`ReadableError`).
 - MySQL connections no longer force `utf8mb4_unicode_ci`: literals compare with
   the server's default collation, as in the `mysql` client.
 - `aws-lc-rs` is still absent, and every new crate is more than 24 hours old.

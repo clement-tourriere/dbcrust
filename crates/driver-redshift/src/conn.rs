@@ -27,8 +27,31 @@ pub(crate) const DEFAULT_DATABASE: &str = "dev";
 /// A refused connection is retried until it elapses, so tests shorten it.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
+/// An sqlx error as the user reads it. sqlx 0.9 ends a server error with
+/// `at line N`, where N is a line of PostgreSQL's own C source (the `L` field):
+/// next to a SQL script it reads as a line of the script, so it is left out.
+#[derive(Debug)]
+pub(crate) struct ReadableError(pub(crate) sqlx::Error);
+
+impl std::fmt::Display for ReadableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            sqlx::Error::Database(db) => {
+                write!(f, "error returned from database: {}", db.message())
+            }
+            other => other.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 pub(crate) fn db_err(error: sqlx::Error) -> DatabaseError {
-    DatabaseError::driver(DatabaseType::Redshift, error)
+    DatabaseError::driver(DatabaseType::Redshift, ReadableError(error))
 }
 
 pub(crate) fn ssl_mode(info: &ConnectionInfo) -> PgSslMode {
@@ -114,7 +137,7 @@ pub(crate) async fn open_pool(info: &ConnectionInfo) -> Result<PgPool, DatabaseE
         })
         .connect_with(connect_options(info))
         .await
-        .map_err(|e| DatabaseError::ConnectionError(e.to_string()))
+        .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))
 }
 
 /// State of the pinned per-session connection.
@@ -188,7 +211,10 @@ async fn run_statement_read_only(
     Executor::execute(&mut *conn, "BEGIN READ ONLY")
         .await
         .map_err(|e| {
-            sqlx::Error::Protocol(format!("could not start a READ ONLY transaction: {e}"))
+            sqlx::Error::Protocol(format!(
+                "could not start a READ ONLY transaction: {}",
+                ReadableError(e)
+            ))
         })?;
     let result = run_statement(conn, sql).await;
     // The transaction is always closed: after an error it is aborted, and
@@ -222,7 +248,7 @@ impl RedshiftClient {
                 .pool
                 .acquire()
                 .await
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+                .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
             let pid = pinned_backend_pid(&mut conn).await?;
             debug!("[RedshiftClient] Pinned session connection (backend pid {pid})");
             session.conn = Some(conn);
@@ -337,7 +363,7 @@ impl RedshiftClient {
                             t.as_secs()
                         )))
                     }
-                    _ => Err(DatabaseError::QueryError(error.to_string())),
+                    _ => Err(DatabaseError::QueryError(ReadableError(error).to_string())),
                 }
             }
         }
@@ -357,7 +383,7 @@ impl RedshiftClient {
 async fn pinned_backend_pid(conn: &mut PgConnection) -> Result<i32, DatabaseError> {
     let rows = Executor::fetch_all(&mut *conn, "SELECT pg_backend_pid()")
         .await
-        .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+        .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
     rows.first()
         .and_then(|row| value::cell(row, 0))
         .and_then(|text| text.trim().parse().ok())

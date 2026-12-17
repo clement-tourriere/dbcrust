@@ -21,9 +21,32 @@ use sqlx::types::ipnetwork::IpNetwork;
 use sqlx::{Column, Row, TypeInfo};
 use tracing::debug;
 
+/// An sqlx error as the user reads it. sqlx 0.9 ends a server error with
+/// `at line N`, where N is a line of PostgreSQL's own C source (the `L` field):
+/// next to a SQL script it reads as a line of the script, so it is left out.
+#[derive(Debug)]
+struct ReadableError(sqlx::Error);
+
+impl std::fmt::Display for ReadableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            sqlx::Error::Database(db) => {
+                write!(f, "error returned from database: {}", db.message())
+            }
+            other => other.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// PostgreSQL's sqlx errors as a [`DatabaseError`] (`SQLx error: …`, secrets redacted).
 fn db_err(error: sqlx::Error) -> DatabaseError {
-    DatabaseError::driver(DatabaseType::PostgreSQL, error)
+    DatabaseError::driver(DatabaseType::PostgreSQL, ReadableError(error))
 }
 
 /// Check if a type name is a built-in PostgreSQL type
@@ -1092,7 +1115,7 @@ impl PostgreSQLClient {
             .test_before_acquire(false) // Skip connection tests
             .connect_with(connect_options)
             .await
-            .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+            .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
 
         let metadata_provider = PostgreSQLMetadataProvider::new(pool.clone());
 
@@ -1137,12 +1160,12 @@ impl PostgreSQLClient {
                 .pool
                 .acquire()
                 .await
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+                .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .persistent(false)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+                .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
             debug!("[PostgreSQLClient] Pinned session connection (backend pid {pid})");
             session.conn = Some(conn);
             session.backend_pid = Some(pid);
@@ -1263,7 +1286,7 @@ impl PostgreSQLClient {
                             t.as_secs()
                         )))
                     }
-                    _ => Err(DatabaseError::QueryError(e.to_string())),
+                    _ => Err(DatabaseError::QueryError(ReadableError(e).to_string())),
                 }
             }
         }
@@ -1561,7 +1584,8 @@ impl DatabaseClient for PostgreSQLClient {
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(DatabaseError::QueryError(format!(
-                "Query validation failed: {e}"
+                "Query validation failed: {}",
+                ReadableError(e)
             ))),
             Err(_) => Err(DatabaseError::QueryError(
                 "Query validation timed out".to_string(),
@@ -1652,7 +1676,10 @@ impl DatabaseClient for PostgreSQLClient {
             .fetch_one(&self.pool)
             .await
             .map_err(|e| {
-                DatabaseError::QueryError(format!("Failed to get PostgreSQL version: {e}"))
+                DatabaseError::QueryError(format!(
+                    "Failed to get PostgreSQL version: {}",
+                    ReadableError(e)
+                ))
             })?;
 
         let version_string: String = version_row.get(0);
@@ -4563,6 +4590,29 @@ mod tests {
             "{} prepared statements left on the session after 60 queries",
             after - before
         );
+    }
+
+    #[tokio::test]
+    async fn live_a_server_error_names_no_line_of_the_servers_source() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        let expected = "error returned from database: syntax error at or near \"x\"";
+        let error = client.execute_query("SELECT 1\nfrm x").await.unwrap_err();
+        assert!(error.to_string().ends_with(expected), "{error}");
+        let error = client.test_query("SELECT 1\nfrm x").await.unwrap_err();
+        assert!(error.to_string().ends_with(expected), "{error}");
+        let error = db_err(
+            unnamed_query("SELECT 1\nfrm x")
+                .execute(&client.pool)
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.to_string().ends_with(expected), "{error}");
     }
 
     /// sqlx 0.9.1 cannot describe a multirange. Such a statement still answers,

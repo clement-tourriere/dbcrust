@@ -129,7 +129,8 @@ impl DatabaseClient for RedshiftClient {
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(DatabaseError::QueryError(format!(
-                "Query validation failed: {e}"
+                "Query validation failed: {}",
+                conn::ReadableError(e)
             ))),
             Err(_) => Err(DatabaseError::QueryError(
                 "Query validation timed out".to_string(),
@@ -203,7 +204,10 @@ ORDER BY d.datname";
         let row = Executor::fetch_one(&self.pool, "SELECT version(), current_user")
             .await
             .map_err(|e| {
-                DatabaseError::QueryError(format!("Failed to get Redshift version: {e}"))
+                DatabaseError::QueryError(format!(
+                    "Failed to get Redshift version: {}",
+                    conn::ReadableError(e)
+                ))
             })?;
         let banner = value::cell(&row, 0).unwrap_or_default();
         debug!("[RedshiftClient::get_server_info] Raw version string: {banner}");
