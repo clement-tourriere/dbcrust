@@ -92,9 +92,15 @@ Tables shorten long JSON, arrays and vectors; `\cd` and `\vd` change how. In `js
 | `bytea` | `\xdeadbeef` |
 | `boolean` | `true`, `false` |
 | `timetz` | `12:34:56+02`, `08:00:00-03:30`, with fractional seconds when there are any |
+| `date`, `timestamp`, `time` | Every value PostgreSQL accepts, with `infinity`, `24:00:00` and years `BC` |
+| `timestamptz` | UTC: `2026-01-01T12:34:56+00:00` |
+| `numeric` | Every digit, `NaN` and `Infinity` |
+| Ranges, geometry, `bit`, `tsvector`, `tsquery`, `macaddr`, `pg_lsn`, `hstore`, `ltree`, `cube` | PostgreSQL's own text: `[1,5)`, `(1,2)`, `'fat':2 'rat':3A` |
+| `money` | The plain amount with two decimals: `-1234567.89`. The server does not send its currency or its number of decimals; use `col::text` when `lc_monetary` is a currency without cents |
+| `regclass` and other `reg…` types | The OID: that is all the server sends. `col::text` gives the name |
 | `NULL` | `null` in JSON, an empty cell in tables and CSV |
 
-A value DBCrust cannot decode is an error that names the column. Select it as text, for example `SELECT col::text`. An array of an extension type such as `ltree[]` needs this.
+A value of an extension type DBCrust does not know is shown as the text the server sent, or as `\x…` when it is not text. An array of such a type is an error that names the column. Select either as text, for example `SELECT col::text`.
 
 ## Read-only
 
