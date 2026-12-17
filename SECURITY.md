@@ -16,7 +16,7 @@ Fixes are released as a new version. They are not backported.
 
 Report it privately through GitHub's private vulnerability reporting: open the *Security* tab of the repository and choose *Report a vulnerability* ([direct link](https://github.com/clement-tourriere/dbcrust/security/advisories/new)).
 
-If that button or link is not there, private reporting is not switched on yet. Do not put the details in a public issue. Open an issue that only says you have a security report, with no details, and I will arrange a private way to receive it.
+Do not put the details in a public issue.
 
 Never include real passwords, tokens or production data. A good report has:
 

@@ -37,8 +37,16 @@ body:
         - ClickHouse
         - MongoDB
         - Elasticsearch
+        - Redis / Valkey
+        - SQL Server
+        - Amazon Redshift
+        - libSQL / Turso
+        - InfluxDB
+        - White Dragon
+        - Build-only engines (DuckDB, S3, DynamoDB, CloudWatch Logs)
         - SQL over files (Parquet/CSV/JSON)
         - AI assistant
+        - Agent broker / MCP
         - Django analyzer
         - Python API
         - Desktop GUI
