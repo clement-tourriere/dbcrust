@@ -166,7 +166,7 @@ These can change in any release.
 
 ## Building from source
 
-DBCrust 1.0 builds with Rust 1.91 or later. The AWS connectors need Rust 1.94.1 or later. The minimum Rust version can rise in a minor release, never in a patch release. Cargo feature names (`standard`, `bundled`, one per engine) are stable. What `bundled` contains can grow.
+DBCrust builds with Rust 1.94 or later (1.0 and 1.1: 1.91). The AWS connectors need Rust 1.94.1 or later. The minimum Rust version can rise in a minor release, never in a patch release. Cargo feature names (`standard`, `bundled`, one per engine) are stable. What `bundled` contains can grow.
 
 ## Deprecation
 

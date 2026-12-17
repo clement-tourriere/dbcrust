@@ -120,9 +120,9 @@ fn fetch_all_any_protocol<'a>(
     sql: &'a str,
 ) -> Fut<'a, Result<Vec<MySqlRow>, sqlx::Error>> {
     Box::pin(async move {
-        match drain(sqlx::query(sql).fetch(&mut *conn)).await {
+        match drain(sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(&mut *conn)).await {
             Err(error) if is_unsupported_in_prepared_protocol(&error) => {
-                drain(sqlx::raw_sql(sql).fetch(&mut *conn)).await
+                drain(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch(&mut *conn)).await
             }
             other => other,
         }
@@ -152,13 +152,15 @@ fn open_connection<'a>(
             // MySQL: milliseconds, SELECT only; MariaDB: seconds
             // under another name. Each is best effort.
             let _ = conn
-                .execute(&*format!(
+                .execute(sqlx::AssertSqlSafe(format!(
                     "SET SESSION max_execution_time = {}",
                     secs * 1000
-                ))
+                )))
                 .await;
             let _ = conn
-                .execute(&*format!("SET SESSION max_statement_time = {secs}"))
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "SET SESSION max_statement_time = {secs}"
+                )))
                 .await;
         }
         let id: (u64,) = sqlx::query_as("SELECT CONNECTION_ID()")
@@ -172,7 +174,8 @@ fn open_connection<'a>(
 fn send_kill(options: MySqlConnectOptions, id: u64) -> Fut<'static, Result<(), sqlx::Error>> {
     Box::pin(async move {
         let mut side = options.connect().await?;
-        side.execute(&*format!("KILL QUERY {id}")).await?;
+        side.execute(sqlx::AssertSqlSafe(format!("KILL QUERY {id}")))
+            .await?;
         // dropped, not closed: a close may wait on a peer that is gone
         Ok(())
     })
@@ -187,7 +190,12 @@ fn try_set<'a>(
 ) -> Fut<'a, Result<bool, sqlx::Error>> {
     Box::pin(async move {
         let statement = format!("SET SESSION {variable} = {value}");
-        match tokio::time::timeout(PING_LIMIT, drain(sqlx::raw_sql(&statement).fetch(conn))).await {
+        match tokio::time::timeout(
+            PING_LIMIT,
+            drain(sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).fetch(conn)),
+        )
+        .await
+        {
             Ok(Ok(_)) => Ok(true),
             Ok(Err(sqlx::Error::Database(_))) => Ok(false),
             Ok(Err(other)) => Err(other),
@@ -202,9 +210,11 @@ fn describe_columns<'a>(
     sql: &'a str,
 ) -> Fut<'a, Result<Vec<String>, sqlx::Error>> {
     Box::pin(async move {
-        use sqlx::Column;
-        let description = conn.describe(sql).await?;
-        Ok(description
+        use sqlx::{Column, Statement};
+        let statement = conn
+            .prepare(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+            .await?;
+        Ok(statement
             .columns()
             .iter()
             .map(|column| column.name().to_string())

@@ -5,7 +5,7 @@ description: Build DBCrust yourself, to add DuckDB or an AWS service or to leave
 
 Build from source to get DuckDB, S3, DynamoDB or CloudWatch Logs, which are not in the release programs, or a smaller program. For anything else, [the installer](/dbcrust/installation/) is faster.
 
-You need [Rust](https://rustup.rs/) 1.91 or later, and a C compiler.
+You need [Rust](https://rustup.rs/) 1.94 or later, and a C compiler.
 
 ```sh
 git clone https://github.com/clement-tourriere/dbcrust.git

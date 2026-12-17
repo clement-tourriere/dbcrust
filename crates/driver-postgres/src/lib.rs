@@ -898,17 +898,19 @@ enum CancelReason {
 
 /// `sqlx::query` that never leaves a prepared statement on the connection.
 ///
-/// With `statement_cache_capacity(0)` sqlx 0.8 still gives every persistent
+/// With `statement_cache_capacity(0)` sqlx still gives every persistent
 /// query a *named* server-side statement and never closes it (the cache that
 /// would evict it is off), so a long session grew `pg_prepared_statements`
 /// without bound. A non-persistent query uses the unnamed statement, which
 /// the next Parse replaces. Every query of this driver goes through here.
-fn unnamed_query(sql: &str) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    sqlx::query(sql).persistent(false)
+fn unnamed_query(
+    sql: &str,
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false)
 }
 
 /// Close the named statements sqlx prepared on `conn` (`sqlx_s_<n>`, only
-/// `describe` makes them now). A user's own `PREPARE` is never touched.
+/// `prepare` makes them now). A user's own `PREPARE` is never touched.
 async fn close_sqlx_statements(conn: &mut sqlx::PgConnection) {
     let names: Vec<String> = match unnamed_query(
         "SELECT name FROM pg_prepared_statements WHERE name LIKE 'sqlx\\_s\\_%'",
@@ -1388,7 +1390,7 @@ impl PostgreSQLClient {
     /// temp tables and search_path apply). Empty when it has none or the
     /// server cannot say.
     async fn described_columns(&self, sql: &str) -> Vec<String> {
-        use sqlx::Executor;
+        use sqlx::{Executor, Statement};
         // An error would abort an open transaction: only a statement that can
         // answer with rows is described (DDL and plain DML never are)
         if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
@@ -1401,12 +1403,14 @@ impl PostgreSQLClient {
         let Some(conn) = session.conn.as_mut() else {
             return Vec::new();
         };
-        let described = (&mut **conn).describe(sql).await;
-        // `describe` prepares a named statement whatever the cache says
-        // (sqlx 0.8 has no non-persistent describe): close what it left
+        let described = (&mut **conn)
+            .prepare(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+            .await;
+        // `prepare` makes a named statement whatever the cache says
+        // (sqlx has no non-persistent prepare): close what it left
         close_sqlx_statements(conn).await;
         match described {
-            Ok(description) => description
+            Ok(statement) => statement
                 .columns()
                 .iter()
                 .map(|column| column.name().to_string())
@@ -2404,6 +2408,35 @@ fn format_binary_array_of(
     Ok(out)
 }
 
+/// `infinity` and `-infinity`, which a DATE or TIMESTAMP can hold and `chrono`
+/// cannot: PostgreSQL sends them as the largest and the smallest integer.
+fn format_infinity_cell(
+    row: &sqlx::postgres::PgRow,
+    column_index: usize,
+) -> Result<String, DatabaseError> {
+    let wrong = || DatabaseError::QueryError("not an infinite date".to_string());
+    let raw = row.try_get_raw(column_index).map_err(|_| wrong())?;
+    let bytes = raw.as_bytes().map_err(|_| wrong())?;
+    infinity_text(bytes).map(str::to_string).ok_or_else(wrong)
+}
+
+fn infinity_text(bytes: &[u8]) -> Option<&'static str> {
+    let (max, min) = if let Ok(b) = <[u8; 4]>::try_from(bytes) {
+        let days = i32::from_be_bytes(b);
+        (days == i32::MAX, days == i32::MIN)
+    } else if let Ok(b) = <[u8; 8]>::try_from(bytes) {
+        let micros = i64::from_be_bytes(b);
+        (micros == i64::MAX, micros == i64::MIN)
+    } else {
+        return None;
+    };
+    match (max, min) {
+        (true, _) => Some("infinity"),
+        (_, true) => Some("-infinity"),
+        _ => None,
+    }
+}
+
 /// A `TIMETZ` cell, shown the way PostgreSQL prints it (`12:34:56.5+02`,
 /// `08:00:00-03:30`). NULL is the empty string like every other type.
 fn format_timetz_cell(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
@@ -2553,14 +2586,17 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
         "TIMESTAMPTZ" => row
             .try_get::<chrono::DateTime<chrono::Utc>, _>(column_index)
             .map(|v| v.to_rfc3339())
+            .or_else(|_| format_infinity_cell(row, column_index))
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "TIMESTAMP" => row
             .try_get::<chrono::NaiveDateTime, _>(column_index)
             .map(|v| v.to_string())
+            .or_else(|_| format_infinity_cell(row, column_index))
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "DATE" => row
             .try_get::<chrono::NaiveDate, _>(column_index)
             .map(|v| v.to_string())
+            .or_else(|_| format_infinity_cell(row, column_index))
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "TIME" => row
             .try_get::<chrono::NaiveTime, _>(column_index)
@@ -4433,7 +4469,35 @@ mod tests {
         }
     }
 
-    /// With `statement_cache_capacity(0)` sqlx 0.8 still names a prepared
+    /// sqlx 0.8 panicked on these values
+    #[tokio::test]
+    async fn live_infinite_dates_print_the_way_psql_prints_them() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        let info = ConnectionInfo::parse_url(&database_url).unwrap();
+        let client = PostgreSQLClient::new(info).await.unwrap();
+        let rows = client
+            .execute_query(
+                "SELECT 'infinity'::timestamptz, '-infinity'::timestamp, \
+                 'infinity'::date, '-infinity'::date, '2026-01-02'::date",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[1],
+            [
+                "infinity",
+                "-infinity",
+                "infinity",
+                "-infinity",
+                "2026-01-02"
+            ]
+        );
+    }
+
+    /// With `statement_cache_capacity(0)` sqlx still names a prepared
     /// statement per query and never closes it: a long session grew
     /// `pg_prepared_statements` without bound. No query of the session
     /// connection (statements and the `describe` behind column names) may

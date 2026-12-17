@@ -106,7 +106,8 @@ pub(crate) async fn open_pool(info: &ConnectionInfo) -> Result<PgPool, DatabaseE
             let setup = setup.clone();
             Box::pin(async move {
                 for statement in &setup {
-                    conn.execute(statement.as_str()).await?;
+                    conn.execute(sqlx::AssertSqlSafe(statement.as_str()))
+                        .await?;
                 }
                 Ok(())
             })
@@ -159,7 +160,7 @@ pub(crate) struct Fetched {
 /// `a; b` string is accepted; the rest is read and dropped so the connection
 /// stays in sync).
 async fn run_statement(conn: &mut PgConnection, sql: &str) -> Result<Vec<PgRow>, sqlx::Error> {
-    let mut stream = Executor::fetch_many(&mut *conn, sql);
+    let mut stream = Executor::fetch_many(&mut *conn, sqlx::AssertSqlSafe(sql));
     let mut first: Option<Vec<PgRow>> = None;
     let mut current: Vec<PgRow> = Vec::new();
     while let Some(item) = stream.try_next().await? {
@@ -286,7 +287,7 @@ impl RedshiftClient {
                                 Duration::from_secs(3),
                                 Executor::execute(
                                     &self.pool,
-                                    format!("SELECT pg_cancel_backend({backend_pid})").as_str(),
+                                    sqlx::AssertSqlSafe(format!("SELECT pg_cancel_backend({backend_pid})")),
                                 ),
                             )
                             .await;

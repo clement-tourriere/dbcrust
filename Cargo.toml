@@ -221,7 +221,7 @@ rstest = { workspace = true }
 # The broker's test fixtures seed a SQLite database directly and its end-to-end
 # tests (gated on DATABASE_URL) talk to PostgreSQL; the clients themselves live
 # in the `dbcrust-driver-*` crates, which own sqlx's runtime and type features
-sqlx = { workspace = true, features = ["sqlite", "postgres", "runtime-tokio-rustls"] }
+sqlx = { workspace = true, features = ["sqlite", "postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
@@ -268,10 +268,10 @@ default-members = [
 # `version.workspace = true`; Commitizen (.cz.toml) bumps this line.
 version = "1.1.1"
 edition = "2024"
-# usage-rs 6 requires Rust >= 1.91 (edition 2024 alone needs 1.85) — declared
+# sqlx 0.9 requires Rust >= 1.94 (edition 2024 alone needs 1.85) — declared
 # so `cargo install` on older toolchains fails with a clear message instead of
 # a cryptic build error
-rust-version = "1.91"
+rust-version = "1.94"
 authors = ["dbcrust authors"]
 license = "MIT"
 repository = "https://github.com/clement-tourriere/dbcrust"
@@ -345,7 +345,7 @@ dbcrust-driver-duckdb = { path = "crates/driver-duckdb" }
 # driver crates. Versions and the always-needed features live here; members add
 # engine-specific features (sqlx, pgvector, reqwest) on their own line.
 async-trait = { version = "0.1", default-features = false }
-sqlx = { version = "0.8", default-features = false }
+sqlx = { version = "0.9.1", default-features = false }
 pgvector = { version = "0.4", default-features = false }
 reqwest = { version = "0.12.28", default-features = false }
 # DuckDB's engine version is encoded in the crate version (1.10506.x = DuckDB

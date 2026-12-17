@@ -2,7 +2,7 @@
 name = "dbcrust-aws"
 version.workspace = true
 edition.workspace = true
-# The AWS SDK crates declare Rust 1.94.1 (the rest of the workspace keeps 1.91):
+# The AWS SDK crates declare Rust 1.94.1 (the rest of the workspace is on 1.94):
 # enabling `aws`/`s3` on the root needs that toolchain, a default build does not
 # compile this crate at all
 rust-version = "1.94.1"

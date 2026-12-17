@@ -189,7 +189,9 @@ impl RedshiftMetadataProvider {
     }
 
     async fn query(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DatabaseError> {
-        let rows = Executor::fetch_all(&self.pool, sql).await.map_err(db_err)?;
+        let rows = Executor::fetch_all(&self.pool, sqlx::AssertSqlSafe(sql))
+            .await
+            .map_err(db_err)?;
         Ok(rows
             .iter()
             .map(|row| {

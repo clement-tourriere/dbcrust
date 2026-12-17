@@ -6,7 +6,7 @@ Found a security problem? Do not open an issue. Follow [SECURITY.md](SECURITY.md
 
 ## Set up
 
-You need [mise](https://mise.jdx.dev/) 2026.8.16 or later. It installs the pinned Rust toolchain (1.91 or later) and the other tools. Without mise, `./bin/mise` works the same way.
+You need [mise](https://mise.jdx.dev/) 2026.8.16 or later. It installs the pinned Rust toolchain (1.94 or later) and the other tools. Without mise, `./bin/mise` works the same way.
 
 ```bash
 git clone https://github.com/clement-tourriere/dbcrust.git
@@ -118,7 +118,7 @@ For committed changes, use `--base origin/main`. For the app, run `cargo update`
 
 Some choices need care:
 
-- **Advisories.** `.cargo/audit.toml` has one exception, for RSA in SQLx/MySQL, with its reason. Do not add another one to make CI pass.
+- **Advisories.** `.cargo/audit.toml` has no exception. Do not add one to make CI pass.
 - **`prettytable-rs`** is imported as `prettytable`. A tool that calls it unused is wrong.
 - **TLS** is rustls on ring only. The AWS crates and `tiberius` choose `aws-lc-rs` by default, so they are built without their default features. `third_party/tiberius` is a copy with a small patch: [DBCRUST_PATCH.md](third_party/tiberius/DBCRUST_PATCH.md) says how to update it.
 - **ClickHouse** stays at 0.15.1: 0.15.2 does not compile for 32-bit Linux.

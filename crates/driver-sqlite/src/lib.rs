@@ -248,7 +248,7 @@ impl SqliteMetadataProvider {
              WHERE m.type = 'table' AND p.\"table\" = ? \
              ORDER BY m.name, p.id, p.seq"
         );
-        let rows = match sqlx::query(&query)
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .bind(schema)
             .bind(table)
             .fetch_all(&self.pool)
@@ -324,7 +324,7 @@ impl MetadataProvider for SqliteMetadataProvider {
             "#
         );
 
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -356,7 +356,7 @@ impl MetadataProvider for SqliteMetadataProvider {
         // Use PRAGMA table_info to get column information
         let query = format!("PRAGMA {schema_name}.table_info({table})");
 
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -437,7 +437,7 @@ impl MetadataProvider for SqliteMetadataProvider {
         let table_exists_query = format!(
             "SELECT name FROM {schema_q}.sqlite_master WHERE type IN ('table', 'view') AND name=?"
         );
-        let table_exists = sqlx::query(&table_exists_query)
+        let table_exists = sqlx::query(sqlx::AssertSqlSafe(table_exists_query.as_str()))
             .bind(table)
             .fetch_optional(&self.pool)
             .await
@@ -451,7 +451,7 @@ impl MetadataProvider for SqliteMetadataProvider {
 
         // Get basic table info using PRAGMA table_info
         let query = format!("PRAGMA {schema_q}.table_info({table_q})");
-        let rows = sqlx::query(&query)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -480,7 +480,7 @@ impl MetadataProvider for SqliteMetadataProvider {
 
         // Get index information
         let index_query = format!("PRAGMA {schema_q}.index_list({table_q})");
-        let index_rows = sqlx::query(&index_query)
+        let index_rows = sqlx::query(sqlx::AssertSqlSafe(index_query.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -509,7 +509,7 @@ impl MetadataProvider for SqliteMetadataProvider {
             // Get index details
             let index_name_q = quote_sql_ident(&index_name);
             let detail_query = format!("PRAGMA {schema_q}.index_info({index_name_q})");
-            let detail_rows = sqlx::query(&detail_query)
+            let detail_rows = sqlx::query(sqlx::AssertSqlSafe(detail_query.as_str()))
                 .fetch_all(&self.pool)
                 .await
                 .map_err(db_err)?;
@@ -525,9 +525,9 @@ impl MetadataProvider for SqliteMetadataProvider {
             }
             let partial = index_row.try_get::<bool, _>("partial").unwrap_or(false);
             let stored_sql: Option<String> = if origin == "c" {
-                sqlx::query_scalar(&format!(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT sql FROM {schema_q}.sqlite_master WHERE type = 'index' AND name = ?"
-                ))
+                )))
                 .bind(&index_name)
                 .fetch_optional(&self.pool)
                 .await
@@ -570,7 +570,7 @@ impl MetadataProvider for SqliteMetadataProvider {
 
         // Get foreign key information
         let fk_query = format!("PRAGMA {schema_q}.foreign_key_list({table_q})");
-        let fk_rows = sqlx::query(&fk_query)
+        let fk_rows = sqlx::query(sqlx::AssertSqlSafe(fk_query.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
@@ -1073,12 +1073,15 @@ impl SqliteClient {
     /// The columns `sql` would return, from the prepared statement alone (it
     /// is not run). Empty when it has none or the engine cannot say.
     async fn described_columns(&self, sql: &str) -> Vec<String> {
-        use sqlx::Executor;
+        use sqlx::{Executor, Statement};
         if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
             return Vec::new();
         }
-        match (&self.pool).describe(sql).await {
-            Ok(description) => description
+        match (&self.pool)
+            .prepare(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+            .await
+        {
+            Ok(statement) => statement
                 .columns()
                 .iter()
                 .map(|column| column.name().to_string())
@@ -1115,7 +1118,9 @@ impl SqliteClient {
             return Err(DatabaseError::QueryError(LOST_TRANSACTION.to_string()));
         }
         let armed = self.clock.arm();
-        let fetched = sqlx::query(&sql).fetch_all(&mut *connection).await;
+        let fetched = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&mut *connection)
+            .await;
         armed.finish();
         let stopped = self.clock.take_stop();
         drop(connection);
@@ -1208,7 +1213,10 @@ impl DatabaseClient for SqliteClient {
         // For SQLite, we can use EXPLAIN QUERY PLAN to validate query syntax without executing it
         let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
 
-        match sqlx::query(&explain_sql).fetch_all(&self.pool).await {
+        match sqlx::query(sqlx::AssertSqlSafe(explain_sql.as_str()))
+            .fetch_all(&self.pool)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(e) => Err(DatabaseError::QueryError(format!(
                 "Query validation failed: {e}"
@@ -2162,7 +2170,10 @@ mod tests {
 
         let ddl = dbcrust_core::ddl::format_table_ddl(&details, &DatabaseType::SQLite);
         let copy = connect().await;
-        sqlx::raw_sql(&ddl).execute(&copy).await.expect(&ddl);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(ddl.as_str()))
+            .execute(&copy)
+            .await
+            .expect(&ddl);
         let stored: Vec<String> = sqlx::query_scalar(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name <> 'plain' ORDER BY name",
         )

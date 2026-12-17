@@ -20,7 +20,7 @@ hex = { workspace = true, features = ["std"] }
 # Vector/halfvec column decoding (the `vector` extension)
 pgvector = { workspace = true, features = ["sqlx", "halfvec"] }
 serde_json = { workspace = true, features = ["std"] }
-sqlx = { workspace = true, features = ["postgres", "runtime-tokio-rustls", "chrono", "json", "uuid", "ipnetwork", "rust_decimal"] }
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "chrono", "json", "uuid", "ipnetwork", "rust_decimal"] }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing = { workspace = true, features = ["std"] }
 

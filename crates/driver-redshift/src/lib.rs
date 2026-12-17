@@ -123,7 +123,7 @@ impl DatabaseClient for RedshiftClient {
         let explain = format!("EXPLAIN {}", explain_target(sql));
         match tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            Executor::fetch_all(&self.pool, explain.as_str()),
+            Executor::fetch_all(&self.pool, sqlx::AssertSqlSafe(explain)),
         )
         .await
         {
