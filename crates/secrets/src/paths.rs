@@ -207,19 +207,19 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// `fs::rename`. On Windows it is refused while something else (a virus
-/// scanner, the search indexer) has the target open, usually for a few
-/// milliseconds, so it is tried again.
+/// scanner, the search indexer, another DBCrust) has the target open, usually
+/// for a few milliseconds, so it is tried again for about a second.
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    let mut attempts = if cfg!(windows) { 10 } else { 1 };
-    loop {
-        attempts -= 1;
+    let retries = if cfg!(windows) { 14 } else { 0 };
+    for attempt in 1..=retries {
         match fs::rename(from, to) {
-            Err(error) if attempts > 0 && error.kind() == io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
             }
             result => return result,
         }
     }
+    fs::rename(from, to)
 }
 
 #[cfg(test)]

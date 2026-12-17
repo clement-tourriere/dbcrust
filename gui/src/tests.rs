@@ -483,7 +483,9 @@ fn the_palette_connects_entries_with_their_own_preferences() {
         crate::home::reload_from_store(s);
     });
     wait(&mut rt, "the disconnect", |s| s.conns.is_empty());
-    mark_read_only(&mut rt, launcher::recent_key(&recent));
+    // (the store keeps its own spelling of the path on Windows)
+    let stored = rt.state.store.recent_connections()[0].url.clone();
+    mark_read_only(&mut rt, launcher::recent_key(&stored));
     rt.update(|s, tx| crate::palette::run_label(s, "Connect to the file", tx));
     wait(&mut rt, "the recent connection", |s| s.conns.len() == 1);
     assert!(
