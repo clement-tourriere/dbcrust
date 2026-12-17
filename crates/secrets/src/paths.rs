@@ -179,52 +179,58 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     // Unique per write: concurrent writers (threads, processes) never share
     // a temp file, and `create_new` guarantees it starts with our mode
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let temp = target.with_file_name(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+    retry_while_busy(|| {
+        let temp = target.with_file_name(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = write_and_replace(&temp, &target, contents);
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        let mut file = options.open(&temp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        // Closed before it is renamed: Windows refuses to replace an open file
-        drop(file);
-        if let Ok(metadata) = fs::metadata(&target) {
-            fs::set_permissions(&temp, metadata.permissions())?;
-        }
-        replace_file(&temp, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+        result
+    })
 }
 
-/// `fs::rename`. On Windows it is refused while something else (a virus
-/// scanner, the search indexer, another DBCrust) has the target open, usually
-/// for a few milliseconds, so it is tried again for about a second.
-pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    // The threads of this process wait for each other instead
+fn write_and_replace(temp: &Path, target: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temp)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    // Closed before it is renamed: Windows may refuse to move an open file
+    drop(file);
+    if let Ok(metadata) = fs::metadata(target) {
+        fs::set_permissions(temp, metadata.permissions())?;
+    }
+    fs::rename(temp, target)
+}
+
+/// Run a file replacement. Windows refuses any of its steps while something
+/// else (a virus scanner, the search indexer, another DBCrust) has one of the
+/// files open, usually for a few milliseconds: there it is tried again for
+/// about a second, and the threads of this process take turns.
+pub(crate) fn retry_while_busy(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    if !cfg!(windows) {
+        return replace();
+    }
     static REPLACING: Mutex<()> = Mutex::new(());
-    let _one_at_a_time = cfg!(windows).then(|| REPLACING.lock().unwrap_or_else(|e| e.into_inner()));
-    let retries = if cfg!(windows) { 14 } else { 0 };
-    for attempt in 1..=retries {
-        match fs::rename(from, to) {
+    let _one_at_a_time = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
+    for attempt in 1..=14 {
+        match replace() {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
             }
             result => return result,
         }
     }
-    fs::rename(from, to)
+    replace()
 }
 
 #[cfg(test)]
