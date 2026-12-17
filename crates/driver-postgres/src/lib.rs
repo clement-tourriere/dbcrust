@@ -909,6 +909,29 @@ fn unnamed_query(
     sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false)
 }
 
+/// The rows of `sql`, in the text format when sqlx cannot describe their types.
+///
+/// sqlx 0.9.1 looks a type it does not know up in `pg_type` and fails on a
+/// multirange (`typtype` = `m`, PostgreSQL 14+), so a table with such a column
+/// could not be read at all. `fetch_all` decodes no cell of ours, hence a
+/// column decode error can only be that lookup. It happens between preparing
+/// and executing: the statement has not run, and running it as a simple query
+/// (no type lookup, every cell already text) runs it once.
+async fn fetch_all_or_text(
+    conn: &mut sqlx::PgConnection,
+    sql: &str,
+) -> Result<Vec<PgRow>, sqlx::Error> {
+    match unnamed_query(sql).fetch_all(&mut *conn).await {
+        Err(sqlx::Error::ColumnDecode { index, source }) => {
+            debug!("[PostgreSQL] type lookup failed ({index}: {source}), using the text format");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .fetch_all(conn)
+                .await
+        }
+        result => result,
+    }
+}
+
 /// Close the named statements sqlx prepared on `conn` (`sqlx_s_<n>`, only
 /// `prepare` makes them now). A user's own `PREPARE` is never touched.
 async fn close_sqlx_statements(conn: &mut sqlx::PgConnection) {
@@ -1143,7 +1166,7 @@ impl PostgreSQLClient {
         let mut cancel_expired = false;
 
         let result = {
-            let query_fut = unnamed_query(sql).fetch_all(&mut *conn);
+            let query_fut = fetch_all_or_text(&mut conn, sql);
             tokio::pin!(query_fut);
 
             loop {
@@ -4540,6 +4563,43 @@ mod tests {
             "{} prepared statements left on the session after 60 queries",
             after - before
         );
+    }
+
+    /// sqlx 0.9.1 cannot describe a multirange. Such a statement still answers,
+    /// runs once, and leaves the session and its open transaction in place.
+    #[tokio::test]
+    async fn live_a_multirange_column_is_read_and_its_statement_runs_once() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("CREATE TEMP TABLE spans (id serial, at int4multirange, note text)")
+            .await
+            .unwrap();
+        let rows = client
+            .execute_query(
+                "INSERT INTO spans (at) VALUES ('{[1,3),[5,8)}') \
+                 RETURNING *, true AS ok, ARRAY[1,NULL] AS list, 1.50 AS n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[0], ["id", "at", "note", "ok", "list", "n"]);
+        assert_eq!(
+            rows[1],
+            ["1", "{[1,3),[5,8)}", "", "true", "{1,NULL}", "1.50"]
+        );
+        // Same transaction (the table is still there), one row inserted
+        let rows = client
+            .execute_query("SELECT count(*) FROM spans")
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["1"]);
+        client.execute_query("ROLLBACK").await.unwrap();
     }
 
     /// Round 4, item 1: the same statement text must mean what it says NOW.

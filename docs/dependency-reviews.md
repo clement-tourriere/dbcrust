@@ -19,6 +19,10 @@ SQLx 0.8.6 → 0.9.1 in both lockfiles. It removes the two exceptions of
   and a number there.
 - SQLx 0.8 panicked on PostgreSQL's `infinity` dates. 0.9 returns an error and
   the driver now prints `infinity` and `-infinity`.
+- SQLx 0.9.1 fails on PostgreSQL's multiranges (its `pg_type` lookup does not
+  know `typtype` `m`; 0.8 did). The driver reads such a result in the text
+  format instead (`fetch_all_or_text`). Drop that once SQLx is fixed. Until
+  then an *empty* result with a multirange column shows no column names.
 - MySQL connections no longer force `utf8mb4_unicode_ci`: literals compare with
   the server's default collation, as in the `mysql` client.
 - `aws-lc-rs` is still absent, and every new crate is more than 24 hours old.
