@@ -431,6 +431,21 @@ jobs:
           Get-FileHash -Algorithm SHA256 dbcrust-${{ matrix.target }}.zip | ForEach-Object { "$($_.Hash.ToLower())  dbcrust-${{ matrix.target }}.zip" } | Out-File -Encoding ASCII dbcrust-${{ matrix.target }}.zip.sha256
         shell: powershell
 
+      - name: "Open local files by path"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "$PWD\target\${{ matrix.target }}\release\dbcrust.exe"
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\local files"
+          Set-Location $dir
+          Set-Content -Encoding ascii people.csv "id,name`n1,alice"
+          python -c "import sqlite3; c = sqlite3.connect('people.db'); c.execute('create table people (id, name)'); c.execute('insert into people values (1, ?)', ['alice']); c.commit()"
+          $targets = "people.csv", "$dir\people.csv", "csv://$dir\people.csv", "people.db", "$dir\people.db", "sqlite://$dir\people.db", "sqlite:///$($dir.FullName.Replace('\', '/'))/people.db"
+          foreach ($target in $targets) {
+            $out = (& $exe $target --no-input -o csv -c "SELECT name FROM people" 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch "alice" -or $out -match "TOML") { throw "$target failed: $out" }
+          }
+        shell: pwsh
+
       - name: "Check binary artifact sizes"
         run: python .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} binary)" dist-binaries
         shell: powershell

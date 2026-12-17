@@ -1520,7 +1520,7 @@ impl CliCore {
         let is_glob = expanded.contains('*') || expanded.contains('?') || expanded.contains('[');
         if !is_glob {
             if let Ok(abs) = std::fs::canonicalize(&expanded) {
-                return abs.to_string_lossy().into_owned();
+                return crate::database::native_file_path(abs.to_string_lossy().into_owned());
             }
         }
 
@@ -1593,7 +1593,7 @@ impl CliCore {
         if decoded.starts_with("/./") || decoded.starts_with("/../") || decoded.starts_with("//") {
             decoded[1..].to_string()
         } else {
-            decoded
+            crate::database::native_file_path(decoded)
         }
     }
 

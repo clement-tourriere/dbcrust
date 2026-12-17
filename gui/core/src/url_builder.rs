@@ -790,6 +790,7 @@ pub fn parse_url(url: &str) -> Option<ConnectionSpec> {
         } else {
             raw
         };
+        spec.path = dbcrust_core::database::native_file_path(spec.path);
         return Some(spec);
     }
 
@@ -1048,8 +1049,11 @@ pub fn resolve_file_path(path: &str, home: Option<&str>, cwd: Option<&str>) -> S
         }
         _ => path.to_string(),
     };
-    if expanded.is_empty() || expanded.starts_with('/') {
-        return expanded;
+    if expanded.is_empty()
+        || expanded.starts_with('/')
+        || std::path::Path::new(&expanded).is_absolute()
+    {
+        return dbcrust_core::database::native_file_path(expanded);
     }
     match cwd {
         Some(cwd) => {

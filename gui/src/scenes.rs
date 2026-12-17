@@ -597,13 +597,17 @@ fn library(s: &mut App) {
         ),
     ];
     for (name, sql, desc) in queries {
-        let _ = s.store.update_named_query(
+        // A scene is made again in the same store: the query is there already
+        let saved = s.store.update_named_query(
             None,
             name,
             sql,
             NamedQueryScope::Global,
             Some(desc.to_string()),
         );
+        if let Err(error) = saved {
+            eprintln!("scene: could not save {name}: {error}");
+        }
     }
 }
 
