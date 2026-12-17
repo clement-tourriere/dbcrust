@@ -34,8 +34,8 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Environment variable that forces the configuration directory (useful when
 /// a Python/Django process runs with a different `HOME`: Docker, systemd,
@@ -195,6 +195,8 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         let mut file = options.open(&temp)?;
         file.write_all(contents)?;
         file.sync_all()?;
+        // Closed before it is renamed: Windows refuses to replace an open file
+        drop(file);
         if let Ok(metadata) = fs::metadata(&target) {
             fs::set_permissions(&temp, metadata.permissions())?;
         }
@@ -209,7 +211,10 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// `fs::rename`. On Windows it is refused while something else (a virus
 /// scanner, the search indexer, another DBCrust) has the target open, usually
 /// for a few milliseconds, so it is tried again for about a second.
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    // The threads of this process wait for each other instead
+    static REPLACING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = cfg!(windows).then(|| REPLACING.lock().unwrap_or_else(|e| e.into_inner()));
     let retries = if cfg!(windows) { 14 } else { 0 };
     for attempt in 1..=retries {
         match fs::rename(from, to) {

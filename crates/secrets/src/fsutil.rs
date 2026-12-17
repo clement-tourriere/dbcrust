@@ -102,7 +102,7 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), SecretError
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
+        crate::paths::replace_file(&temp, path)?;
         #[cfg(unix)]
         if let Some(parent) = parent {
             if let Ok(dir) = fs::File::open(parent) {
