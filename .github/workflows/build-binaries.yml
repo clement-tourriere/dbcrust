@@ -42,10 +42,10 @@ jobs:
   sdist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -66,7 +66,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (sdist)" dist
 
       - name: "Upload sdist"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_sdist
           path: dist
@@ -89,7 +89,7 @@ jobs:
             test_wheel: true
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Rust"
         uses: dtolnay/rust-toolchain@stable
@@ -97,7 +97,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -118,7 +118,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} binary)" dist-binaries
 
       - name: "Upload binary artifacts"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binaries_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist-binaries
@@ -143,7 +143,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.wheel_artifact }} wheel)" dist-wheels
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-${{ matrix.wheel_artifact }}
           path: dist-wheels
@@ -163,10 +163,10 @@ jobs:
           - x86_64-unknown-linux-gnu
           - i686-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -198,7 +198,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} wheel)" dist
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist
@@ -206,10 +206,10 @@ jobs:
   linux-arm64:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -232,7 +232,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (aarch64-unknown-linux-gnu wheel)" dist
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-aarch64-unknown-linux-gnu
           path: dist
@@ -240,10 +240,10 @@ jobs:
   musllinux-x86_64:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -276,7 +276,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (x86_64-unknown-linux-musl wheel)" dist
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-x86_64-unknown-linux-musl
           path: dist
@@ -284,10 +284,10 @@ jobs:
   musllinux-arm64:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -308,7 +308,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (aarch64-unknown-linux-musl wheel)" dist
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-aarch64-unknown-linux-musl
           path: dist
@@ -325,7 +325,7 @@ jobs:
           - x86_64-unknown-linux-gnu
           - x86_64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Rust"
         uses: dtolnay/rust-toolchain@stable
@@ -359,7 +359,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} binary)" dist
 
       - name: "Upload binary artifacts"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binaries_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist
@@ -370,7 +370,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     container: quay.io/pypa/manylinux_2_28_aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Rust"
         uses: dtolnay/rust-toolchain@stable
@@ -394,7 +394,7 @@ jobs:
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (aarch64-unknown-linux-gnu binary)" dist
 
       - name: "Upload binary artifacts"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binaries_${{ env.PACKAGE_NAME }}-aarch64-unknown-linux-gnu
           path: dist
@@ -409,7 +409,7 @@ jobs:
         target:
           - x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: "Setup Rust"
         uses: dtolnay/rust-toolchain@stable
@@ -417,7 +417,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: "Setup Python"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -436,7 +436,7 @@ jobs:
         shell: powershell
 
       - name: "Upload binary artifacts"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binaries_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist-binaries
@@ -462,7 +462,7 @@ jobs:
         shell: powershell
 
       - name: "Upload wheels"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist-wheels
