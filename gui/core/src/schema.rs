@@ -2,8 +2,9 @@
 //! building safe identifiers for generated SQL.
 
 use crate::types::{TableDetails, TableEntry, TableKind};
-use dbcrust_app::db::{ColumnInfo, IndexInfo};
+use dbcrust_app::db::ColumnInfo;
 use dbcrust_core::database::DatabaseType;
+use dbcrust_core::ddl::{balanced_group, format_table_ddl_summary, split_top_level};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -79,155 +80,9 @@ pub fn parse_database_list(rows: Vec<Vec<String>>) -> Vec<String> {
         .collect()
 }
 
-/// Quote an identifier for `db_type` only when needed (keeps generated SQL
-/// readable): lower-case-safe names stay bare, everything else is quoted
-/// with the engine's quote character, doubling embedded quotes.
-pub fn quote_identifier(db_type: &DatabaseType, identifier: &str) -> String {
-    let backtick = matches!(db_type, DatabaseType::MySQL | DatabaseType::ClickHouse);
-    let brackets = matches!(db_type, DatabaseType::SqlServer);
-    let bare = !identifier.is_empty()
-        && !is_reserved_word(identifier)
-        && identifier.chars().enumerate().all(|(i, c)| {
-            let first_ok = c == '_' || c.is_ascii_alphabetic();
-            let rest_ok = first_ok || c.is_ascii_digit() || c == '$';
-            let case_ok = !matches!(db_type, DatabaseType::PostgreSQL | DatabaseType::Redshift)
-                || !c.is_ascii_uppercase();
-            (if i == 0 { first_ok } else { rest_ok }) && case_ok
-        });
-    if bare {
-        identifier.to_string()
-    } else if backtick {
-        format!("`{}`", identifier.replace('`', "``"))
-    } else if brackets {
-        format!("[{}]", identifier.replace(']', "]]"))
-    } else {
-        format!("\"{}\"", identifier.replace('"', "\"\""))
-    }
-}
-
-/// `schema.table` reference for generated SQL. The schema is omitted when
-/// it is the engine's default (`public`, `main`) or absent.
-pub fn table_reference(db_type: &DatabaseType, entry: &TableEntry) -> String {
-    let table = quote_identifier(db_type, &entry.name);
-    match entry.schema.as_deref() {
-        Some(schema) if !is_default_schema(db_type, schema) => {
-            format!("{}.{table}", quote_identifier(db_type, schema))
-        }
-        _ => table,
-    }
-}
-
-/// The schema objects live in when none is given.
-pub fn is_default_schema(db_type: &DatabaseType, schema: &str) -> bool {
-    match db_type {
-        DatabaseType::PostgreSQL | DatabaseType::Redshift => schema == "public",
-        DatabaseType::SQLite | DatabaseType::DuckDB | DatabaseType::LibSql => schema == "main",
-        DatabaseType::SqlServer => schema == "dbo",
-        DatabaseType::MongoDB | DatabaseType::Elasticsearch => true,
-        // A measurement belongs to the connected database; `"db"."x"` would
-        // name a retention policy in InfluxQL
-        DatabaseType::InfluxDB => true,
-        _ => false,
-    }
-}
-
-fn is_reserved_word(identifier: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "all",
-        "and",
-        "as",
-        "asc",
-        "by",
-        "case",
-        "check",
-        "column",
-        "constraint",
-        "create",
-        "cross",
-        "default",
-        "delete",
-        "desc",
-        "distinct",
-        "drop",
-        "else",
-        "end",
-        "exists",
-        "foreign",
-        "from",
-        "full",
-        "group",
-        "having",
-        "in",
-        "index",
-        "inner",
-        "insert",
-        "into",
-        "is",
-        "join",
-        "key",
-        "left",
-        "like",
-        "limit",
-        "not",
-        "null",
-        "offset",
-        "on",
-        "or",
-        "order",
-        "outer",
-        "primary",
-        "references",
-        "right",
-        "select",
-        "set",
-        "table",
-        "then",
-        "to",
-        "union",
-        "unique",
-        "update",
-        "user",
-        "using",
-        "values",
-        "when",
-        "where",
-        "with",
-    ];
-    RESERVED.contains(&identifier.to_ascii_lowercase().as_str())
-}
-
-/// Engine catalog/system objects, listed after user objects.
-pub fn is_system_object(db_type: &DatabaseType, entry: &TableEntry) -> bool {
-    let name = entry.name.to_lowercase();
-    let schema = entry.schema.as_deref().unwrap_or("").to_lowercase();
-    match db_type {
-        DatabaseType::PostgreSQL => {
-            schema == "pg_catalog"
-                || schema.starts_with("information_schema")
-                || name.starts_with("pg_")
-        }
-        DatabaseType::Redshift => {
-            schema == "pg_catalog"
-                || schema == "pg_internal"
-                || schema.starts_with("information_schema")
-                || name.starts_with("pg_")
-                || name.starts_with("stl_")
-                || name.starts_with("stv_")
-                || name.starts_with("svv_")
-                || name.starts_with("svl_")
-        }
-        DatabaseType::MySQL => matches!(
-            schema.as_str(),
-            "information_schema" | "performance_schema" | "mysql" | "sys"
-        ),
-        DatabaseType::SQLite | DatabaseType::LibSql => name.starts_with("sqlite_"),
-        DatabaseType::ClickHouse => schema == "system" || schema == "information_schema",
-        DatabaseType::MongoDB => name.starts_with("system."),
-        DatabaseType::Elasticsearch => name.starts_with('.'),
-        DatabaseType::DuckDB => name.starts_with("duckdb_") || name.starts_with("sqlite_"),
-        _ => false,
-    }
-}
+pub use dbcrust_core::ident::{
+    is_default_schema, is_system_object, quote_identifier, table_reference,
+};
 
 // ---------------------------------------------------------------------------
 // Generated SQL
@@ -529,19 +384,7 @@ pub fn foreign_keys(details: &TableDetails) -> Vec<ForeignKey> {
         .collect()
 }
 
-/// Column names of an index, from its `definition` (a full `CREATE INDEX`
-/// statement on PostgreSQL, `(a, b)` elsewhere). Expressions stay verbatim.
-pub fn index_columns(index: &IndexInfo) -> Vec<String> {
-    let definition = index.definition.as_str();
-    let lower = definition.to_ascii_lowercase();
-    let from = lower
-        .find(" using ")
-        .map(|at| at + " using ".len())
-        .unwrap_or(0);
-    balanced_group(definition, from)
-        .map(|(list, _)| split_top_level(&list))
-        .unwrap_or_default()
-}
+pub use dbcrust_core::ddl::index_columns;
 
 /// Columns of the primary key, empty when none is reported. (SQLite does not
 /// report the implicit `INTEGER PRIMARY KEY` rowid alias as an index.)
@@ -603,127 +446,7 @@ pub fn supports_ddl(db_type: &DatabaseType) -> bool {
 /// reports. It is a summary for reading and copying, not an exact dump:
 /// engine-specific storage options are not included.
 pub fn ddl_summary(db_type: &DatabaseType, details: &TableDetails) -> String {
-    let entry = TableEntry {
-        schema: Some(details.schema.clone()).filter(|schema| !schema.is_empty()),
-        name: details.name.clone(),
-        kind: TableKind::Table,
-        owner: None,
-    };
-    let reference = table_reference(db_type, &entry);
-
-    // (line, trailing comment)
-    let mut lines: Vec<(String, Option<String>)> = Vec::new();
-    for column in &details.columns {
-        let mut line = format!(
-            "{} {}",
-            quote_identifier(db_type, &column.name),
-            column.data_type
-        );
-        if !column.nullable {
-            line.push_str(" NOT NULL");
-        }
-        if let Some(default) = column.default_value.as_deref().filter(|d| !d.is_empty()) {
-            line.push_str(&format!(" DEFAULT {default}"));
-        }
-        let note = column
-            .enum_values
-            .as_ref()
-            .filter(|values| !values.is_empty())
-            .map(|values| format!("enum: {}", values.join(", ")));
-        lines.push((line, note));
-    }
-
-    let quoted_list = |columns: &[String]| {
-        columns
-            .iter()
-            .map(|column| quote_identifier(db_type, column))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let mut trailing_indexes: Vec<String> = Vec::new();
-    for index in &details.indexes {
-        let columns = index_columns(index);
-        if index.is_primary {
-            if !columns.is_empty() {
-                lines.push((format!("PRIMARY KEY ({})", quoted_list(&columns)), None));
-            }
-        } else if index.name.starts_with("sqlite_autoindex_") {
-            if !columns.is_empty() {
-                lines.push((format!("UNIQUE ({})", quoted_list(&columns)), None));
-            }
-        } else if index
-            .definition
-            .trim_start()
-            .to_ascii_uppercase()
-            .starts_with("CREATE ")
-        {
-            trailing_indexes.push(format!(
-                "{};",
-                index.definition.trim().trim_end_matches(';')
-            ));
-        } else if !columns.is_empty() {
-            let mut statement = format!(
-                "CREATE {}INDEX {} ON {reference} ({})",
-                if index.is_unique { "UNIQUE " } else { "" },
-                quote_identifier(db_type, &index.name),
-                columns.join(", ")
-            );
-            if let Some(predicate) = index.predicate.as_deref().filter(|p| !p.is_empty()) {
-                statement.push_str(&format!(" WHERE {predicate}"));
-            }
-            statement.push(';');
-            trailing_indexes.push(statement);
-        }
-    }
-
-    for fk in &details.foreign_keys {
-        lines.push((
-            format!(
-                "CONSTRAINT {} {}",
-                quote_identifier(db_type, &fk.name),
-                fk.definition.trim()
-            ),
-            None,
-        ));
-    }
-    for check in &details.check_constraints {
-        let definition = check.definition.trim();
-        let body = if definition.to_ascii_uppercase().starts_with("CHECK") {
-            definition.to_string()
-        } else {
-            format!("CHECK ({definition})")
-        };
-        lines.push((
-            format!(
-                "CONSTRAINT {} {body}",
-                quote_identifier(db_type, &check.name)
-            ),
-            None,
-        ));
-    }
-
-    let last = lines.len().saturating_sub(1);
-    let body = lines
-        .iter()
-        .enumerate()
-        .map(|(index, (line, note))| {
-            let comma = if index == last { "" } else { "," };
-            let note = note
-                .as_ref()
-                .map(|note| format!(" -- {note}"))
-                .unwrap_or_default();
-            format!("    {line}{comma}{note}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let mut ddl = format!("CREATE TABLE {reference} (\n{body}\n);");
-    for statement in trailing_indexes {
-        ddl.push_str("\n\n");
-        ddl.push_str(&statement);
-    }
-    ddl
+    format_table_ddl_summary(details, db_type)
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,83 +1048,6 @@ fn split_qualified(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Small text helpers
 // ---------------------------------------------------------------------------
-
-/// The text between the first `(` at or after `from` and its matching `)`,
-/// plus the index just past the `)`.
-fn balanced_group(text: &str, from: usize) -> Option<(String, usize)> {
-    let open = text.get(from..)?.find('(')? + from;
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    for (offset, c) in text[open..].char_indices() {
-        match (in_quote, c) {
-            (Some(quote), c) if c == quote => in_quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'' | '`') => in_quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let end = open + offset;
-                    return Some((text[open + 1..end].to_string(), end + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Split on commas outside parentheses and quotes; identifiers lose their
-/// surrounding quotes.
-fn split_top_level(list: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut current = String::new();
-    for c in list.chars() {
-        match (in_quote, c) {
-            (Some(quote), c) if c == quote => {
-                in_quote = None;
-                current.push(c);
-            }
-            (Some(_), _) => current.push(c),
-            (None, '"' | '\'' | '`') => {
-                in_quote = Some(c);
-                current.push(c);
-            }
-            (None, '(') => {
-                depth += 1;
-                current.push(c);
-            }
-            (None, ')') => {
-                depth = depth.saturating_sub(1);
-                current.push(c);
-            }
-            (None, ',') if depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-            }
-            _ => current.push(c),
-        }
-    }
-    parts.push(current);
-    parts
-        .into_iter()
-        .map(|part| unquote_identifier(part.trim()))
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-fn unquote_identifier(text: &str) -> String {
-    for quote in ['"', '`'] {
-        if let Some(inner) = text
-            .strip_prefix(quote)
-            .and_then(|rest| rest.strip_suffix(quote))
-        {
-            return inner.replace(&format!("{quote}{quote}"), &quote.to_string());
-        }
-    }
-    text.to_string()
-}
 
 #[cfg(test)]
 mod tests {

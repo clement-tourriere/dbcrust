@@ -83,15 +83,7 @@ impl SplitConfig {
 /// dedicated grammar (files via DataFusion, Elasticsearch SQL, White Dragon)
 /// use the generic one.
 pub fn dialect_of(db_type: Option<&DatabaseType>) -> SqlDialect {
-    match db_type {
-        Some(DatabaseType::PostgreSQL | DatabaseType::Redshift | DatabaseType::DuckDB) => {
-            SqlDialect::PostgreSql
-        }
-        Some(DatabaseType::MySQL) => SqlDialect::MySql,
-        Some(DatabaseType::SQLite | DatabaseType::LibSql) => SqlDialect::Sqlite,
-        Some(DatabaseType::ClickHouse) => SqlDialect::ClickHouse,
-        _ => SqlDialect::Generic,
-    }
+    SqlDialect::of(db_type)
 }
 
 /// The statements of one version of the buffer.

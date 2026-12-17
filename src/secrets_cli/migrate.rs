@@ -541,19 +541,7 @@ impl Migrator {
                         if options.is_empty() {
                             continue;
                         }
-                        let tls = crate::config::tls_mode_from_options(&session.options);
-                        let binding = if session.host.starts_with("DOCKER:") {
-                            None
-                        } else {
-                            crate::config::connection_binding(
-                                &session.database_type,
-                                &session.host,
-                                session.port,
-                                &session.dbname,
-                                &session.user,
-                                tls.as_deref(),
-                            )
-                        };
+                        let binding = session.target_binding();
                         let location =
                             format!("session \"{name}\" in {}", self.paths.sessions.display());
                         match binding {

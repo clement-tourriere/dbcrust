@@ -45,8 +45,8 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ID_LEN: usize = 512;
 const MAX_RECORD_CT: usize = 1024 * 1024;
 const MAX_RECORDS: u32 = 100_000;
-#[cfg(feature = "prompt")]
-const MIN_PASSPHRASE_CHARS: usize = 8;
+/// Minimum length (in Unicode scalar values) for a new secrets passphrase.
+pub const MIN_PASSPHRASE_CHARS: usize = 8;
 
 type Key = Zeroizing<[u8; 32]>;
 
@@ -775,6 +775,21 @@ impl PassphraseFileBackend {
         ))
     }
 
+    fn verify_and_remember(&self, header: &Header, passphrase: &str) -> Result<(), SecretError> {
+        if header.kdf != KDF_ARGON2ID {
+            return Err(SecretError::Denied(
+                "this store was created with a key file, not a passphrase".to_string(),
+            ));
+        }
+        let key = derive_key(passphrase, &header.salt, &header.params)?;
+        if key_matches(&key, header) {
+            self.remember(&header.store_id(), &key);
+            Ok(())
+        } else {
+            Err(SecretError::Denied("wrong passphrase".to_string()))
+        }
+    }
+
     fn write(&self, file: &StoreFile) -> Result<(), SecretError> {
         fsutil::write_private_atomic(&self.path, &file.serialize())
     }
@@ -916,6 +931,42 @@ impl SecretBackend for PassphraseFileBackend {
                     .to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn unlock_with_passphrase(&self, passphrase: &str) -> Result<(), SecretError> {
+        if let Some(file) = self.load()? {
+            return self.verify_and_remember(&file.header, passphrase);
+        }
+        if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+            return Err(SecretError::Denied(format!(
+                "passphrase must be at least {MIN_PASSPHRASE_CHARS} characters"
+            )));
+        }
+        let _lock = FileLock::acquire(&self.path)?;
+        if let Some(file) = self.load()? {
+            return self.verify_and_remember(&file.header, passphrase);
+        }
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let key = derive_key(passphrase, &salt, &self.kdf)?;
+        let mut header = Header {
+            version: FORMAT_VERSION,
+            kdf: KDF_ARGON2ID,
+            params: self.kdf,
+            salt,
+            check_nonce: [0; NONCE_LEN],
+            check_ct: Vec::new(),
+        };
+        let check = seal(&key, &header.prefix(), CHECK_PLAINTEXT)?;
+        header.check_nonce = check.nonce;
+        header.check_ct = check.ciphertext;
+        let file = StoreFile {
+            header,
+            records: BTreeMap::new(),
+        };
+        self.write(&file)?;
+        self.remember(&file.header.store_id(), &key);
         Ok(())
     }
 
@@ -1336,5 +1387,57 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = passphrase_backend(dir.path(), "correct horse");
         assert!(!format!("{backend:?}").contains("correct"));
+    }
+
+    #[test]
+    fn unlock_with_passphrase_creates_unlocks_and_rejects_wrong_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        // Non-interactive prompt source (just like the desktop app)
+        let backend = PassphraseFileBackend::in_dir(dir.path(), KeySource::prompt())
+            .with_kdf_params(KdfParams::INSECURE_FOR_TESTS);
+        assert_eq!(backend.status().state, BackendState::Empty);
+
+        // Creating a new store requires at least MIN_PASSPHRASE_CHARS
+        let short = backend.unlock_with_passphrase("short");
+        assert!(matches!(short, Err(SecretError::Denied(_))));
+        assert_eq!(backend.status().state, BackendState::Empty);
+
+        // Create and immediately write/read without prompting
+        backend
+            .unlock_with_passphrase("correct-horse-battery")
+            .unwrap();
+        assert_eq!(backend.status().state, BackendState::Ready);
+        backend.put("conn:pg", "s3cret").unwrap();
+        assert_eq!(
+            backend
+                .get("conn:pg")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("s3cret")
+        );
+
+        // Locking forgets the session key; a wrong passphrase is denied
+        backend.lock().unwrap();
+        assert_eq!(backend.status().state, BackendState::Locked);
+        assert!(matches!(
+            backend.unlock_with_passphrase("wrong-passphrase"),
+            Err(SecretError::Denied(_))
+        ));
+        assert_eq!(backend.status().state, BackendState::Locked);
+
+        // The right passphrase unlocks again for this session
+        backend
+            .unlock_with_passphrase("correct-horse-battery")
+            .unwrap();
+        assert_eq!(backend.status().state, BackendState::Ready);
+        assert_eq!(
+            backend
+                .get("conn:pg")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("s3cret")
+        );
     }
 }

@@ -372,7 +372,7 @@ pub fn view(s: &App, k: &Kit, cx: &mut Cx<App>, _layer: &mut Vec<El>) -> El {
     } else {
         hints = hints.child(widgets::hint(k, &["↵"], "Connect"));
         if wide {
-            hints = hints.child(widgets::hint(k, &["⇧", "↵"], "Read-only"));
+            hints = hints.child(widgets::hint(k, &[widgets::shift_key(), "↵"], "Read-only"));
         }
         if !matches!(e.source, Source::Docker(_)) {
             hints = hints.child(widgets::hint(k, &[widgets::mod_key(), "E"], "Edit"));
@@ -564,7 +564,7 @@ pub fn entry_menu(s: &App, e: &Entry, k: &Kit, layer: &mut Vec<El>) {
             menus::icon_item(&icons::LOCK, "Connect read-only", move |s, _| {
                 super::connect_key(s, &k2, Some(true))
             })
-            .shortcut("⇧↵")
+            .shortcut(widgets::shift_chord("↵"))
             .into(),
         ];
         if !is_docker {
@@ -572,7 +572,7 @@ pub fn entry_menu(s: &App, e: &Entry, k: &Kit, layer: &mut Vec<El>) {
                 menus::icon_item(&icons::PENCIL, "Edit", move |s, _| {
                     super::form::edit_entry(s, &k3, false)
                 })
-                .shortcut(format!("{}E", widgets::mod_key()))
+                .shortcut(widgets::mod_chord("E"))
                 .into(),
             );
         }

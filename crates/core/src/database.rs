@@ -154,6 +154,46 @@ pub fn escape_sql_string(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+/// Detect the database engine and default connection options for a data file
+/// path from its filename extension, ignoring one trailing compression suffix
+/// (`.gz`, `.gzip`, `.bz2`, `.xz`, `.zst`).
+///
+/// Returned option values are unencoded (for example `("delimiter", "\t")` for
+/// `.tsv`/`.tab`); URL builders are responsible for percent-encoding them into
+/// query strings.
+pub fn detect_file_engine(path: &str) -> Option<(DatabaseType, Vec<(&'static str, &'static str)>)> {
+    let file_name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let mut name = file_name.as_str();
+    for suffix in [".gz", ".gzip", ".bz2", ".xz", ".zst"] {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            name = stripped;
+            break;
+        }
+    }
+    let ends = |extensions: &[&str]| extensions.iter().any(|ext| name.ends_with(ext));
+    if ends(&[".parquet", ".parq"]) {
+        Some((DatabaseType::Parquet, vec![]))
+    } else if ends(&[".csv"]) {
+        Some((DatabaseType::CSV, vec![]))
+    } else if ends(&[".tsv", ".tab"]) {
+        Some((DatabaseType::CSV, vec![("delimiter", "\t")]))
+    } else if ends(&[".json", ".jsonl", ".ndjson"]) {
+        Some((DatabaseType::JSON, vec![]))
+    } else if ends(&[".sqlite", ".sqlite3", ".db", ".db3"]) {
+        Some((DatabaseType::SQLite, vec![]))
+    } else if ends(&[".duckdb", ".ddb"]) {
+        // Always inferred so a build without the DuckDB connector reports
+        // "DuckDB support is not compiled in" rather than guessing PostgreSQL.
+        Some((DatabaseType::DuckDB, vec![]))
+    } else {
+        None
+    }
+}
+
 /// Quote an identifier with double quotes (SQLite / standard SQL), escaping
 /// embedded quotes.
 pub fn quote_sql_ident(ident: &str) -> String {
@@ -5874,5 +5914,25 @@ mod tests {
         let violation =
             crate::safety::check_read_only("DELETE FROM t", &DatabaseType::SQLite).unwrap_err();
         assert_eq!(classify_failure(&violation), FailureKind::ReadOnlyViolation);
+    }
+
+    #[rstest]
+    #[case("/data/events.parquet", Some((DatabaseType::Parquet, vec![])))]
+    #[case("/data/events.PARQ.gz", Some((DatabaseType::Parquet, vec![])))]
+    #[case("C:\\exports\\sales.csv.zst", Some((DatabaseType::CSV, vec![])))]
+    #[case("/data/metrics.tsv", Some((DatabaseType::CSV, vec![("delimiter", "\t")])))]
+    #[case("/data/metrics.TAB.gz", Some((DatabaseType::CSV, vec![("delimiter", "\t")])))]
+    #[case("/data/logs.jsonl.bz2", Some((DatabaseType::JSON, vec![])))]
+    #[case("/data/logs.ndjson", Some((DatabaseType::JSON, vec![])))]
+    #[case("/data/app.sqlite3", Some((DatabaseType::SQLite, vec![])))]
+    #[case("/data/app.db3", Some((DatabaseType::SQLite, vec![])))]
+    #[case("/data/warehouse.duckdb", Some((DatabaseType::DuckDB, vec![])))]
+    #[case("/data/warehouse.ddb", Some((DatabaseType::DuckDB, vec![])))]
+    #[case("/data/readme.txt", None)]
+    fn test_detect_file_engine(
+        #[case] path: &str,
+        #[case] expected: Option<(DatabaseType, Vec<(&'static str, &'static str)>)>,
+    ) {
+        assert_eq!(detect_file_engine(path), expected);
     }
 }

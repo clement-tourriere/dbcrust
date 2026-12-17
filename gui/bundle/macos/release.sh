@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Turn a built DBCrust.app into the DMG people download: sign with Developer ID
-# (hardened runtime), notarize, staple, package, notarize the DMG, verify.
+# Turn a built universal DBCrust.app into the DMGs people download (universal,
+# Apple Silicon, and Intel): sign with Developer ID (hardened runtime),
+# notarize, staple, package as ULMO DMGs, notarize each DMG, verify.
 #
 #   release.sh --adhoc [APP] [OUT_DIR]   package only: no certificate, no Apple
 #   release.sh [APP] [OUT_DIR]           the real thing
@@ -24,7 +25,6 @@ if [ "${1:-}" = "--adhoc" ]; then
 fi
 app="${1:-${CARGO_TARGET_DIR:-gui/target}/gui-release/bundle/DBCrust.app}"
 out="${2:-${CARGO_TARGET_DIR:-gui/target}/gui-release/dist}"
-dmg="$out/DBCrust-macos-universal.dmg"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -40,7 +40,14 @@ foreign=$(otool -arch all -L "$app/Contents/MacOS/DBCrust" |
 [ -z "$foreign" ] || die "the app needs libraries outside macOS: $foreign"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+mounted=""
+cleanup() {
+    if [ -n "$mounted" ]; then
+        hdiutil detach "$mounted" -force >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
 mkdir -p "$out"
 
 if [ "$adhoc" -eq 1 ]; then
@@ -87,52 +94,85 @@ staple() { # file
     die "could not staple $1"
 }
 
-# 1. The app: one executable, nothing nested, so one signature (never --deep)
-staged="$work/dmg/DBCrust.app"
-mkdir -p "$work/dmg"
-ditto "$app" "$staged"
-xattr -cr "$staged"
-codesign --force --options runtime "${stamp[@]}" --sign "$identity" "$staged"
-codesign --verify --strict --verbose=2 "$staged"
-
-# Stapled, so the first launch works offline once it is out of the DMG
-if [ "$adhoc" -eq 0 ]; then
-    ditto -c -k --keepParent "$staged" "$work/DBCrust.zip"
-    notarize "$work/DBCrust.zip"
-    staple "$staged"
-fi
-
-# 2. The DMG: the app beside a link to /Applications
-ln -s /Applications "$work/dmg/Applications"
-rm -f "$dmg" "$dmg.sha256"
-# hdiutil fails with "Resource busy" at random on CI runners
-for try in 1 2 3 4 5; do
-    hdiutil create -volname DBCrust -srcfolder "$work/dmg" -fs HFS+ -format UDZO -ov "$dmg" && break
-    [ "$try" -lt 5 ] || die "hdiutil could not create the DMG"
-    sleep $((try * 5))
+# 1. The apps: universal + per-architecture slices thinned from it.
+# One executable, nothing nested, so one signature per bundle (never --deep).
+variants=(universal arm64 x86_64)
+for variant in "${variants[@]}"; do
+    staged="$work/stage/$variant/DBCrust.app"
+    mkdir -p "$work/stage/$variant"
+    ditto "$app" "$staged"
+    if [ "$variant" != "universal" ]; then
+        lipo -thin "$variant" "$staged/Contents/MacOS/DBCrust" -output "$staged/Contents/MacOS/DBCrust.thin"
+        mv "$staged/Contents/MacOS/DBCrust.thin" "$staged/Contents/MacOS/DBCrust"
+    fi
+    xattr -cr "$staged"
+    codesign --force --options runtime "${stamp[@]}" --sign "$identity" "$staged"
+    codesign --verify --strict --verbose=2 "$staged"
 done
-codesign --force "${stamp[@]}" --sign "$identity" "$dmg"
+
+# Stapled, so the first launch works offline once out of the DMG.
+# Submitting all three bundles in one zip notarizes every CDHash in one trip.
 if [ "$adhoc" -eq 0 ]; then
-    notarize "$dmg"
-    staple "$dmg"
+    ditto -c -k --keepParent "$work/stage" "$work/DBCrust-apps.zip"
+    notarize "$work/DBCrust-apps.zip"
+    for variant in "${variants[@]}"; do
+        staple "$work/stage/$variant/DBCrust.app"
+    done
 fi
 
-# 3. What a user's Mac will check, on the app as it sits in the DMG
-mount="$work/mount"
-mkdir "$mount"
-hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount" >/dev/null
-trap 'hdiutil detach "$mount" -force >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
-codesign --verify --strict --verbose=2 "$mount/DBCrust.app"
-if [ "$adhoc" -eq 1 ]; then
-    # It starts under the hardened runtime (headless: no window, no user files).
-    # Rehearsals only: the app never runs where the signing credentials are.
-    "$mount/DBCrust.app/Contents/MacOS/DBCrust" --list-scenes >/dev/null
-else
-    xcrun stapler validate "$mount/DBCrust.app"
-    xcrun stapler validate "$dmg"
-    spctl --assess --type execute --verbose=2 "$mount/DBCrust.app"
-    spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-fi
+# 2. The DMGs (ULMO/LZMA; macOS 13+ already required) and verification.
+host_arch=$(uname -m)
+for variant in "${variants[@]}"; do
+    dmg="$out/DBCrust-macos-$variant.dmg"
+    ln -s /Applications "$work/stage/$variant/Applications"
+    rm -f "$dmg" "$dmg.sha256"
+    # hdiutil fails with "Resource busy" at random on CI runners
+    for try in 1 2 3 4 5; do
+        hdiutil create -volname DBCrust -srcfolder "$work/stage/$variant" -fs HFS+ -format ULMO -ov "$dmg" && break
+        [ "$try" -lt 5 ] || die "hdiutil could not create $dmg"
+        sleep $((try * 5))
+    done
+    codesign --force "${stamp[@]}" --sign "$identity" "$dmg"
+    if [ "$adhoc" -eq 0 ]; then
+        notarize "$dmg"
+        staple "$dmg"
+    fi
 
-(cd "$out" && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
-echo "Ready: $dmg"
+    # 3. What a user's Mac will check, on the app as it sits in the DMG
+    mount="$work/mount-$variant"
+    mkdir "$mount"
+    hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount" >/dev/null
+    mounted="$mount"
+    codesign --verify --strict --verbose=2 "$mount/DBCrust.app"
+    if [ "$variant" != "universal" ]; then
+        [ "$(lipo -archs "$mount/DBCrust.app/Contents/MacOS/DBCrust")" = "$variant" ] ||
+            die "$dmg did not contain only $variant"
+    fi
+    if [ "$adhoc" -eq 1 ]; then
+        # It starts under the hardened runtime (headless: no window, no user files).
+        # Rehearsals only: the app never runs where the signing credentials are.
+        # Skip executing the non-native single-arch slice (Rosetta may be absent on CI).
+        if [ "$variant" = "universal" ] || [ "$variant" = "$host_arch" ]; then
+            "$mount/DBCrust.app/Contents/MacOS/DBCrust" --version >/dev/null
+            "$mount/DBCrust.app/Contents/MacOS/DBCrust" --self-check >/dev/null
+        fi
+    else
+        xcrun stapler validate "$mount/DBCrust.app"
+        xcrun stapler validate "$dmg"
+        spctl --assess --type execute --verbose=2 "$mount/DBCrust.app"
+        spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+    fi
+    # Spotlight or a scanner can hold the volume for a moment
+    for try in 1 2 3 4 5; do
+        hdiutil detach "$mount" >/dev/null && break
+        if [ "$try" -eq 5 ]; then
+            hdiutil detach "$mount" -force >/dev/null
+        else
+            sleep $((try * 2))
+        fi
+    done
+    mounted=""
+
+    (cd "$out" && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+    echo "Ready: $dmg"
+done

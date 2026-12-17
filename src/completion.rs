@@ -10,14 +10,16 @@ use crate::completion_provider::TableInfo;
 use crate::config::Config;
 use crate::database::{DatabaseType, MetadataProvider};
 use crate::db::Database;
-use crate::sql_parser::{ExpectedElement, SqlClause, SqlContext};
-use crate::sql_parser_trait::{
-    CompletionHintCategory, EnhancedSqlContext, SqlParserEngine, SqlParserFactory,
+use dbcrust_core::completion::{
+    Candidate, CandidateKind, Clause, ColumnCandidate, CompletionNames, Context, SchemaView,
+    analyze_with_mode, suggest_prepared,
 };
+use dbcrust_core::model::{TableEntry, TableKind};
+use dbcrust_core::sql_buffer::SplitMode;
 use nu_ansi_term::{Color, Style};
 use reedline::{Completer, Span, Suggestion};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
@@ -43,6 +45,8 @@ pub struct SqlCompleter {
     table_cache: HashMap<String, Vec<TableInfo>>,
     /// Cache for columns by table
     column_cache: HashMap<String, Vec<String>>,
+    /// Prepared table entries and folded names for the shared SQL engine
+    prepared_tables: Option<(DatabaseType, Vec<TableEntry>, CompletionNames)>,
     /// Last database name for cache invalidation
     last_db_name: Option<String>,
     /// Shared state to access full line buffer content
@@ -117,19 +121,6 @@ enum CommandCompletionType {
     DirectCompletion(String),
 }
 
-/// FROM clause completion states
-#[derive(Debug, PartialEq)]
-enum FromClauseState {
-    /// Right after FROM keyword - expecting table name
-    ExpectingTable,
-    /// Partially typing a table name (e.g., "cat" → "categories")
-    TypingTable,
-    /// Complete table specified - expecting keywords (WHERE, JOIN, etc.)
-    AfterTable,
-    /// Partially typing a keyword after table (e.g., "wh" → "WHERE")
-    TypingKeyword,
-}
-
 impl SqlCompleter {
     pub fn new(database: Arc<Mutex<Database>>, config: Arc<Mutex<Config>>) -> Self {
         let command_manager =
@@ -142,6 +133,7 @@ impl SqlCompleter {
             schema_cache: None,
             table_cache: HashMap::new(),
             column_cache: HashMap::new(),
+            prepared_tables: None,
             last_db_name: None,
             full_line_buffer: Arc::new(Mutex::new(None)),
             backoff: LookupBackoff::default(),
@@ -163,6 +155,7 @@ impl SqlCompleter {
             schema_cache: None,
             table_cache: HashMap::new(),
             column_cache: HashMap::new(),
+            prepared_tables: None,
             last_db_name: None,
             full_line_buffer,
             backoff: LookupBackoff::default(),
@@ -174,6 +167,7 @@ impl SqlCompleter {
         self.schema_cache = None;
         self.table_cache.clear();
         self.column_cache.clear();
+        self.prepared_tables = None;
         self.backoff.clear();
     }
 
@@ -376,85 +370,19 @@ impl SqlCompleter {
         }
     }
 
-    /// Analyze the current state in FROM clause for accurate completion
-    fn analyze_from_clause_state(
-        &self,
-        _sql: &str,
-        cursor_pos: usize,
-        context: &SqlContext,
-        current_word: &str,
-    ) -> FromClauseState {
-        // If no tables parsed yet, we're expecting/typing a table name
-        if context.tables.is_empty() {
-            if current_word.is_empty() {
-                return FromClauseState::ExpectingTable;
-            } else {
-                return FromClauseState::TypingTable;
-            }
-        }
-
-        // We have parsed tables - check if cursor is after a complete table reference
-        for table_ref in &context.tables {
-            let table_end_pos = table_ref.position + table_ref.table.len();
-
-            // Add alias length if present
-            let total_table_ref_end = if let Some(alias) = &table_ref.alias {
-                // Account for "table alias" pattern (table + space + alias)
-                table_end_pos + 1 + alias.len()
-            } else {
-                table_end_pos
-            };
-
-            // If cursor is after this table reference
-            if cursor_pos > total_table_ref_end {
-                // Check if we're typing a keyword
-                if !current_word.is_empty() {
-                    // Check if current word could be a SQL keyword
-                    if self.could_be_sql_keyword(current_word) {
-                        return FromClauseState::TypingKeyword;
-                    }
-                }
-                return FromClauseState::AfterTable;
-            }
-        }
-
-        // Fallback: if we have tables but cursor position analysis failed
-        if current_word.is_empty() {
-            FromClauseState::AfterTable
-        } else if self.could_be_sql_keyword(current_word) {
-            FromClauseState::TypingKeyword
-        } else {
-            FromClauseState::TypingTable
-        }
-    }
-
     /// Format a metadata table name for insertion into SQL.
     fn format_table_completion(name: &str, database_type: DatabaseType) -> String {
-        if database_type == DatabaseType::Elasticsearch
-            && crate::database::elasticsearch_index_needs_quoting(name)
-        {
-            return format!("\"{}\"", name.replace('"', "\"\""));
+        // Quote-aware split so packed names like `analytics."v1.events"`
+        // round-trip instead of becoming a 3-part reference.
+        let (schema, table) = dbcrust_core::model::listed_table_parts(name, &database_type);
+        let quoted_table = crate::ident::quote_identifier(&database_type, &table);
+        match schema {
+            Some(schema) => format!(
+                "{}.{quoted_table}",
+                crate::ident::quote_identifier(&database_type, &schema)
+            ),
+            None => quoted_table,
         }
-        if database_type == DatabaseType::PostgreSQL {
-            // Quote-aware split so packed names like `analytics."v1.events"`
-            // round-trip instead of becoming a 3-part reference.
-            let (schema, table) = crate::db::metadata_table_parts(name, &database_type);
-            let quoted_table = crate::sql_parser_trait::parsing_utils::quote_identifier(
-                &table,
-                database_type.clone(),
-            );
-            return match schema {
-                Some(schema) => format!(
-                    "{}.{quoted_table}",
-                    crate::sql_parser_trait::parsing_utils::quote_identifier(
-                        &schema,
-                        database_type
-                    )
-                ),
-                None => quoted_table,
-            };
-        }
-        crate::sql_parser_trait::parsing_utils::quote_identifier(name, database_type)
     }
 
     /// Format a column/field name for insertion into SQL.
@@ -464,6 +392,7 @@ impl SqlCompleter {
     /// the head segment is itself a column). A flat DataFusion column whose
     /// name contains a literal dot must be quoted whole — `"price"."usd"`
     /// resolves as relation.column, `"price.usd"` as the column.
+    #[cfg(test)]
     fn format_column_completion(
         name: &str,
         database_type: DatabaseType,
@@ -479,21 +408,17 @@ impl SqlCompleter {
         if split_dotted && name.contains('.') {
             return name
                 .split('.')
-                .map(|part| {
-                    crate::sql_parser_trait::parsing_utils::quote_identifier(
-                        part,
-                        database_type.clone(),
-                    )
-                })
+                .map(|part| crate::ident::quote_identifier(&database_type, part))
                 .collect::<Vec<_>>()
                 .join(".");
         }
-        crate::sql_parser_trait::parsing_utils::quote_identifier(name, database_type)
+        crate::ident::quote_identifier(&database_type, name)
     }
 
     /// True when a dotted name is a nested/struct path — its head segment
     /// exists as a column of the same table (e.g. Parquet struct `data` with
     /// path `data.inner`), as opposed to a flat name containing a dot.
+    #[cfg(test)]
     fn dotted_head_is_known_column(name: &str, columns: &[String]) -> bool {
         match name.split_once('.') {
             Some((head, _)) => columns.iter().any(|column| column == head),
@@ -501,76 +426,62 @@ impl SqlCompleter {
         }
     }
 
-    /// Build table name suggestions filtered by substring match with backend quoting.
-    fn build_table_suggestions(
-        &mut self,
-        lower_prefix: &str,
-        word_start: usize,
-        pos: usize,
-    ) -> Vec<Suggestion> {
-        let mut suggestions = Vec::new();
-        let tables = self.get_tables(None);
-        let database_type = self.get_database_type();
-
-        for table in tables {
-            if lower_prefix.is_empty() || table.name.to_lowercase().contains(lower_prefix) {
-                let clean_name = if let Some(hint_pos) = table.name.find(" (use ") {
-                    &table.name[..hint_pos]
-                } else {
-                    &table.name
-                };
-
-                let value = Self::format_table_completion(clean_name, database_type.clone());
-
-                suggestions.push(Suggestion {
-                    value,
-                    description: Some("Table".to_string()),
-                    span: Span {
-                        start: word_start,
-                        end: pos,
-                    },
-                    append_whitespace: true,
-                    extra: None,
-                    style: Some(Style::new().fg(Color::Green)),
-                    ..Default::default()
-                });
-            }
+    fn default_schema_name(database_type: &DatabaseType) -> Option<&'static str> {
+        match database_type {
+            DatabaseType::PostgreSQL | DatabaseType::Redshift => Some("public"),
+            DatabaseType::SQLite | DatabaseType::LibSql | DatabaseType::DuckDB => Some("main"),
+            DatabaseType::SqlServer => Some("dbo"),
+            _ => None,
         }
-
-        suggestions
     }
 
-    /// Check if a partial word could be a SQL keyword
-    fn could_be_sql_keyword(&self, word: &str) -> bool {
-        let upper_word = word.to_uppercase();
-        let sql_keywords = [
-            "WHERE",
-            "JOIN",
-            "INNER",
-            "LEFT",
-            "RIGHT",
-            "FULL",
-            "OUTER",
-            "CROSS",
-            "ON",
-            "USING",
-            "GROUP",
-            "ORDER",
-            "HAVING",
-            "LIMIT",
-            "OFFSET",
-            "UNION",
-            "INTERSECT",
-            "EXCEPT",
-            "AND",
-            "OR",
-            "NOT",
-        ];
+    /// Convert cached table names into `TableEntry`s + pre-folded names for the
+    /// shared `dbcrust_core::completion` engine.
+    fn ensure_prepared_tables(&mut self, database_type: &DatabaseType) {
+        if self
+            .prepared_tables
+            .as_ref()
+            .is_some_and(|(cached_type, _, _)| cached_type == database_type)
+        {
+            return;
+        }
+        let raw_tables = self.get_tables(None);
+        if raw_tables.is_empty() {
+            return;
+        }
+        let entries = Self::table_entries(raw_tables, database_type);
+        let names = CompletionNames::new(&entries);
+        self.prepared_tables = Some((database_type.clone(), entries, names));
+    }
 
-        // Check if any SQL keyword starts with this word
-        sql_keywords
-            .iter()
-            .any(|keyword| keyword.starts_with(&upper_word))
+    fn table_entries(listed: Vec<TableInfo>, database_type: &DatabaseType) -> Vec<TableEntry> {
+        let default_schema = Self::default_schema_name(database_type);
+        listed
+            .into_iter()
+            .map(|table| {
+                let clean_name = table
+                    .name
+                    .find(" (use ")
+                    .map_or(table.name.as_str(), |idx| &table.name[..idx]);
+                let (schema, name) =
+                    dbcrust_core::model::listed_table_parts(clean_name, database_type);
+                let schema = table
+                    .schema
+                    .or(schema)
+                    .or_else(|| default_schema.map(str::to_string));
+                let kind = match database_type {
+                    DatabaseType::MongoDB => TableKind::Collection,
+                    DatabaseType::Elasticsearch => TableKind::Index,
+                    _ => TableKind::Table,
+                };
+                TableEntry {
+                    schema,
+                    name,
+                    kind,
+                    owner: None,
+                }
+            })
+            .collect()
     }
 
     /// Get columns for a table (with caching)
@@ -1176,1112 +1087,344 @@ impl SqlCompleter {
         }
     }
 
-    /// Get enhanced SQL keywords based on context using database-specific parser
-    fn get_enhanced_contextual_keywords(
-        &self,
-        context: &EnhancedSqlContext,
-        parser: &dyn SqlParserEngine,
-    ) -> Vec<&'static str> {
-        // Use database-specific keywords based on the current clause, but prioritize basic SQL structure
-        use crate::sql_parser_trait::KeywordCategory;
+    /// Prefix-only DDL object-type completion for the single word right after
+    /// `DROP `, `CREATE `, or `ALTER `. Once a second word is started (e.g.
+    /// `DROP TABLE |`), returns `None` so the shared SQL engine completes
+    /// table/object names.
+    fn complete_ddl_object_type(
+        sql_part: &str,
+        sql_pos: usize,
+        offset: usize,
+    ) -> Option<Vec<Suggestion>> {
+        let prefix = sql_part.get(..sql_pos)?;
+        let upper = prefix.to_ascii_uppercase();
+        let (word_start, objects): (usize, &[(&str, &str)]) = if upper.starts_with("DROP ") {
+            (
+                5,
+                &[
+                    ("TABLE", "Drop a table"),
+                    ("DATABASE", "Drop a database"),
+                    ("INDEX", "Drop an index"),
+                    ("VIEW", "Drop a view"),
+                    ("SCHEMA", "Drop a schema"),
+                    ("FUNCTION", "Drop a function"),
+                    ("PROCEDURE", "Drop a procedure"),
+                    ("TRIGGER", "Drop a trigger"),
+                    ("SEQUENCE", "Drop a sequence"),
+                    ("TYPE", "Drop a type"),
+                    ("ROLE", "Drop a role"),
+                    ("USER", "Drop a user"),
+                ],
+            )
+        } else if upper.starts_with("CREATE ") {
+            (
+                7,
+                &[
+                    ("TABLE", "Create a new table"),
+                    ("DATABASE", "Create a new database"),
+                    ("INDEX", "Create a new index"),
+                    ("VIEW", "Create a new view"),
+                    ("SCHEMA", "Create a new schema"),
+                    ("FUNCTION", "Create a new function"),
+                    ("PROCEDURE", "Create a new procedure"),
+                    ("TRIGGER", "Create a new trigger"),
+                    ("SEQUENCE", "Create a new sequence"),
+                    ("TYPE", "Create a new type"),
+                    ("ROLE", "Create a new role"),
+                    ("USER", "Create a new user"),
+                    ("OR REPLACE", "Create or replace object"),
+                ],
+            )
+        } else if upper.starts_with("ALTER ") {
+            (
+                6,
+                &[
+                    ("TABLE", "Alter a table"),
+                    ("DATABASE", "Alter a database"),
+                    ("INDEX", "Alter an index"),
+                    ("VIEW", "Alter a view"),
+                    ("SCHEMA", "Alter a schema"),
+                    ("FUNCTION", "Alter a function"),
+                    ("PROCEDURE", "Alter a procedure"),
+                    ("SEQUENCE", "Alter a sequence"),
+                    ("TYPE", "Alter a type"),
+                    ("ROLE", "Alter a role"),
+                    ("USER", "Alter a user"),
+                    ("SYSTEM", "Alter system settings"),
+                ],
+            )
+        } else {
+            return None;
+        };
 
-        match context.base_context.current_clause {
-            SqlClause::Select => {
-                // For SELECT, prioritize structural keywords, then add functions
-                let mut keywords = vec![
-                    "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "UNION", "DISTINCT", "*",
-                ];
-                let functions = parser.get_keywords_by_category(KeywordCategory::Functions);
-                keywords.extend(functions);
-                keywords
-            }
-            SqlClause::From => {
-                // Only suggest keywords after a table has been specified
-                vec![
-                    "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
-                ]
-            }
-            SqlClause::Where => {
-                let mut keywords = vec![
-                    "AND", "OR", "NOT", "IN", "EXISTS", "BETWEEN", "LIKE", "IS", "NULL", "ORDER",
-                    "GROUP",
-                ];
-                let operators = parser.get_keywords_by_category(KeywordCategory::Operators);
-                keywords.extend(operators);
-                keywords
-            }
-            SqlClause::Join => vec!["ON", "USING", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING"],
-            SqlClause::On => {
-                let mut keywords = vec!["AND", "OR"];
-                let operators = parser.get_keywords_by_category(KeywordCategory::Operators);
-                keywords.extend(operators);
-                keywords
-            }
-            SqlClause::OrderBy => vec!["ASC", "DESC", "LIMIT"],
-            SqlClause::GroupBy => vec!["HAVING", "ORDER"],
-            SqlClause::Having => {
-                let mut keywords = vec!["AND", "OR", "ORDER"];
-                let operators = parser.get_keywords_by_category(KeywordCategory::Operators);
-                keywords.extend(operators);
-                keywords
-            }
-            SqlClause::Update => vec!["SET"],
-            SqlClause::UpdateSet => vec!["WHERE"],
-            SqlClause::Insert => vec!["INTO", "VALUES"],
-            SqlClause::Delete => vec!["FROM"],
-            _ => {
-                let mut keywords = vec![
-                    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
-                ];
-                let dml = parser.get_keywords_by_category(KeywordCategory::DML);
-                keywords.extend(dml);
-                keywords
-            }
+        let current_word = &prefix[word_start..];
+        if current_word.contains(char::is_whitespace) {
+            return None;
         }
-    }
-
-    /// Generate suggestions based on enhanced SQL context with database-specific parsing
-    fn generate_enhanced_sql_suggestions(
-        &mut self,
-        context: &EnhancedSqlContext,
-        parser: &dyn SqlParserEngine,
-        current_word: &str,
-        word_start: usize,
-        pos: usize,
-        sql: &str,
-    ) -> Vec<Suggestion> {
-        let mut suggestions = Vec::new();
-        let lower_word = current_word.to_lowercase();
-        // Constant for the whole pass; fetching it per suggestion would lock
-        // the shared Database mutex once per emitted column.
-        let database_type = self.get_database_type();
-
-        // PRIORITY 1: Columns first in WHERE clause, then handle specific context logic
-        let mut columns_added = false;
-
-        // Add columns first if we're in WHERE clause
-        if context.base_context.current_clause == SqlClause::Where {
-            debug!("[SqlCompleter] WHERE clause: prioritizing columns over keywords");
-            for table_ref in &context.base_context.tables {
-                debug!(
-                    "[SqlCompleter] Fetching columns for table: {}",
-                    table_ref.table
-                );
-                let columns = self.get_columns(&table_ref.table);
-                debug!(
-                    "[SqlCompleter] Got {} columns from {}",
-                    columns.len(),
-                    table_ref.table
-                );
-
-                // If user typed table prefix (e.g., "users.") or nested fields (e.g., "data.", "data.exact_paths.")
-                if current_word.contains('.') {
-                    // Find the last dot to support multi-level nested fields
-                    if let Some(last_dot_pos) = current_word.rfind('.') {
-                        let parent_path = &current_word[..last_dot_pos];
-                        let child_filter = &current_word[last_dot_pos + 1..];
-
-                        // Check if parent_path is a column name (for nested field access at any level)
-                        let is_nested_field_access = columns.iter().any(|c| c == parent_path);
-
-                        if is_nested_field_access {
-                            debug!(
-                                "[SqlCompleter] Multi-level nested field completion in WHERE: {}.{}",
-                                parent_path, child_filter
-                            );
-
-                            // Complete nested struct fields at any depth
-                            let mut added_count = 0;
-                            for column in &columns {
-                                // Match columns that start with "parent_path." (nested fields)
-                                if column.starts_with(&format!("{parent_path}.")) {
-                                    // Extract the path after the parent
-                                    let remaining_path = &column[parent_path.len() + 1..];
-
-                                    // Only show DIRECT children (no additional dots)
-                                    let field_name = if let Some(dot_pos) = remaining_path.find('.')
-                                    {
-                                        &remaining_path[..dot_pos]
-                                    } else {
-                                        remaining_path
-                                    };
-
-                                    // Build full path for this direct child
-                                    let full_path = format!("{parent_path}.{field_name}");
-
-                                    // Check if matches partial input and not already added (avoid duplicates)
-                                    if field_name
-                                        .to_lowercase()
-                                        .contains(&child_filter.to_lowercase())
-                                        && !suggestions
-                                            .iter()
-                                            .any(|s: &Suggestion| s.value == full_path)
-                                    {
-                                        suggestions.push(Suggestion {
-                                            value: Self::format_column_completion(
-                                                &full_path,
-                                                database_type.clone(),
-                                                true,
-                                            ),
-                                            description: Some(format!(
-                                                "Nested field from {parent_path}"
-                                            )),
-                                            span: Span {
-                                                start: word_start,
-                                                end: pos,
-                                            },
-                                            append_whitespace: false,
-                                            extra: None,
-                                            style: Some(Style::new().fg(Color::Magenta)), // Different color for nested fields
-                                            ..Default::default()
-                                        });
-                                        added_count += 1;
-                                        columns_added = true;
-                                    }
-                                }
-                            }
-                            debug!(
-                                "[SqlCompleter] Added {} nested field suggestions",
-                                added_count
-                            );
-                        } else {
-                            // Original table.column logic
-                            let table_prefix = parent_path;
-                            let column_prefix = child_filter;
-
-                            debug!(
-                                "[SqlCompleter] Table-qualified column completion: {}.{}",
-                                table_prefix, column_prefix
-                            );
-
-                            // Check if this table matches
-                            let matches = table_ref
-                                .alias
-                                .as_ref()
-                                .map(|a| a == table_prefix)
-                                .unwrap_or(false)
-                                || table_ref.table == table_prefix;
-
-                            debug!(
-                                "[SqlCompleter] Table match for '{}': {}",
-                                table_prefix, matches
-                            );
-
-                            if matches {
-                                let mut added_count = 0;
-                                for column in &columns {
-                                    if column
-                                        .to_lowercase()
-                                        .contains(&column_prefix.to_lowercase())
-                                    {
-                                        suggestions.push(Suggestion {
-                                            value: format!(
-                                                "{table_prefix}.{}",
-                                                Self::format_column_completion(
-                                                    column,
-                                                    database_type.clone(),
-                                                    Self::dotted_head_is_known_column(
-                                                        column, &columns
-                                                    ),
-                                                )
-                                            ),
-                                            description: Some(format!(
-                                                "Column from {}",
-                                                table_ref.table
-                                            )),
-                                            span: Span {
-                                                start: word_start,
-                                                end: pos,
-                                            },
-                                            append_whitespace: false,
-                                            extra: None,
-                                            style: Some(Style::new().fg(Color::Cyan)),
-                                            ..Default::default()
-                                        });
-                                        added_count += 1;
-                                        columns_added = true;
-                                    }
-                                }
-                                debug!(
-                                    "[SqlCompleter] Added {} qualified column suggestions",
-                                    added_count
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    // No table prefix, suggest all columns
-                    debug!(
-                        "[SqlCompleter] Unqualified column completion, filtering with: '{}'",
-                        lower_word
-                    );
-                    let mut added_count = 0;
-
-                    for column in &columns {
-                        if lower_word.is_empty() || column.to_lowercase().contains(&lower_word) {
-                            let desc = if let Some(alias) = &table_ref.alias {
-                                format!("Column from {} ({})", alias, table_ref.table)
-                            } else {
-                                format!("Column from {}", table_ref.table)
-                            };
-
-                            debug!(
-                                "[SqlCompleter] Adding column suggestion: {} -> {}",
-                                column, desc
-                            );
-                            suggestions.push(Suggestion {
-                                value: Self::format_column_completion(
-                                    column,
-                                    database_type.clone(),
-                                    Self::dotted_head_is_known_column(column, &columns),
-                                ),
-                                description: Some(desc),
-                                span: Span {
-                                    start: word_start,
-                                    end: pos,
-                                },
-                                append_whitespace: false,
-                                extra: None,
-                                style: Some(Style::new().fg(Color::Cyan)),
-                                ..Default::default()
-                            });
-                            added_count += 1;
-                            columns_added = true;
-                        }
-                    }
-                    debug!(
-                        "[SqlCompleter] Added {} unqualified column suggestions from {}",
-                        added_count, table_ref.table
-                    );
-                }
-            }
-        }
-
-        // PRIORITY 2: Context-specific logic - handle different SQL clauses
-        match context.base_context.current_clause {
-            SqlClause::From => {
-                // Use the enhanced FROM clause state machine
-                let state =
-                    self.analyze_from_clause_state(sql, pos, &context.base_context, current_word);
-                debug!("[SqlCompleter] FROM clause state: {:?}", state);
-
-                match state {
-                    FromClauseState::ExpectingTable | FromClauseState::TypingTable => {
-                        // Only show tables, no keywords
-                        debug!("[SqlCompleter] FROM clause: showing tables only");
-                        suggestions.extend(self.build_table_suggestions(
-                            &lower_word,
-                            word_start,
-                            pos,
-                        ));
-                    }
-                    FromClauseState::AfterTable | FromClauseState::TypingKeyword => {
-                        // After table name, show JOIN/WHERE keywords only
-                        debug!("[SqlCompleter] FROM clause: showing keywords only");
-                        let from_keywords = vec![
-                            "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "ORDER", "GROUP",
-                            "LIMIT",
-                        ];
-                        for keyword in from_keywords {
-                            if keyword.to_lowercase().starts_with(&lower_word) {
-                                suggestions.push(Suggestion {
-                                    value: keyword.to_string(),
-                                    description: Some("SQL Keyword".to_string()),
-                                    span: Span {
-                                        start: word_start,
-                                        end: pos,
-                                    },
-                                    append_whitespace: true,
-                                    extra: None,
-                                    style: Some(Style::new().fg(Color::Blue)),
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            SqlClause::Where => {
-                // Add WHERE keywords after columns (columns already added above)
-                debug!("[SqlCompleter] WHERE clause: adding keywords after columns");
-                let where_keywords = vec![
-                    "AND", "OR", "NOT", "IN", "EXISTS", "BETWEEN", "LIKE", "IS", "NULL", "ORDER",
-                    "GROUP",
-                ];
-                for keyword in where_keywords {
-                    if keyword.to_lowercase().starts_with(&lower_word) {
-                        suggestions.push(Suggestion {
-                            value: keyword.to_string(),
-                            description: Some("SQL Keyword".to_string()),
-                            span: Span {
-                                start: word_start,
-                                end: pos,
-                            },
-                            append_whitespace: true,
-                            extra: None,
-                            style: Some(Style::new().fg(Color::Blue)),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            SqlClause::Select => {
-                // PRIORITY 1: Add columns from future tables (forward-looking completion)
-
-                let mut columns_added = false;
-                let mut total_columns_found = 0;
-
-                for (i, table_ref) in context.base_context.future_tables.iter().enumerate() {
-                    debug!(
-                        "[SqlCompleter] Processing future table {}: {} (alias: {:?})",
-                        i, table_ref.table, table_ref.alias
-                    );
-                    let columns = self.get_columns(&table_ref.table);
-                    debug!(
-                        "[SqlCompleter] Got {} columns from future table {}",
-                        columns.len(),
-                        table_ref.table
-                    );
-                    total_columns_found += columns.len();
-
-                    // Handle table-qualified columns (e.g., "users.") or nested fields (e.g., "data.", "data.exact_paths.")
-                    if current_word.contains('.') {
-                        // Find the last dot to support multi-level nested fields
-                        if let Some(last_dot_pos) = current_word.rfind('.') {
-                            let parent_path = &current_word[..last_dot_pos];
-                            let child_filter = &current_word[last_dot_pos + 1..];
-
-                            // Check if parent_path is a column name (for nested field access at any level)
-                            let is_nested_field_access = columns.iter().any(|c| c == parent_path);
-
-                            if is_nested_field_access {
-                                debug!(
-                                    "[SqlCompleter] Multi-level nested field completion in SELECT: {}.{}",
-                                    parent_path, child_filter
-                                );
-
-                                // Complete nested struct fields at any depth
-                                let mut added_count = 0;
-                                for column in &columns {
-                                    // Match columns that start with "parent_path." (nested fields)
-                                    if column.starts_with(&format!("{parent_path}.")) {
-                                        // Extract the path after the parent
-                                        let remaining_path = &column[parent_path.len() + 1..];
-
-                                        // Only show DIRECT children (no additional dots)
-                                        let field_name =
-                                            if let Some(dot_pos) = remaining_path.find('.') {
-                                                &remaining_path[..dot_pos]
-                                            } else {
-                                                remaining_path
-                                            };
-
-                                        // Build full path for this direct child
-                                        let full_path = format!("{parent_path}.{field_name}");
-
-                                        // Check if matches partial input and not already added (avoid duplicates)
-                                        if field_name
-                                            .to_lowercase()
-                                            .contains(&child_filter.to_lowercase())
-                                            && !suggestions
-                                                .iter()
-                                                .any(|s: &Suggestion| s.value == full_path)
-                                        {
-                                            suggestions.push(Suggestion {
-                                                value: Self::format_column_completion(
-                                                    &full_path,
-                                                    database_type.clone(),
-                                                    true,
-                                                ),
-                                                description: Some(format!(
-                                                    "Nested field from {parent_path}"
-                                                )),
-                                                span: Span {
-                                                    start: word_start,
-                                                    end: pos,
-                                                },
-                                                append_whitespace: false,
-                                                extra: None,
-                                                style: Some(Style::new().fg(Color::Magenta)),
-                                                ..Default::default()
-                                            });
-                                            added_count += 1;
-                                            columns_added = true;
-                                        }
-                                    }
-                                }
-                                debug!(
-                                    "[SqlCompleter] Added {} nested field suggestions in SELECT",
-                                    added_count
-                                );
-                            } else {
-                                // Original table.column logic
-                                let table_prefix = parent_path;
-                                let column_prefix = child_filter;
-
-                                debug!(
-                                    "[SqlCompleter] Table-qualified column completion for future table: {}.{}",
-                                    table_prefix, column_prefix
-                                );
-
-                                // Check if this table matches
-                                let matches = table_ref
-                                    .alias
-                                    .as_ref()
-                                    .map(|a| a == table_prefix)
-                                    .unwrap_or(false)
-                                    || table_ref.table == table_prefix;
-
-                                debug!(
-                                    "[SqlCompleter] Future table match for '{}': {}",
-                                    table_prefix, matches
-                                );
-
-                                if matches {
-                                    let mut added_count = 0;
-                                    for column in &columns {
-                                        if column
-                                            .to_lowercase()
-                                            .contains(&column_prefix.to_lowercase())
-                                        {
-                                            suggestions.push(Suggestion {
-                                                value: format!(
-                                                    "{table_prefix}.{}",
-                                                    Self::format_column_completion(
-                                                        column,
-                                                        database_type.clone(),
-                                                        Self::dotted_head_is_known_column(
-                                                            column, &columns
-                                                        ),
-                                                    )
-                                                ),
-                                                description: Some(format!(
-                                                    "Column from {} (forward-looking)",
-                                                    table_ref.table
-                                                )),
-                                                span: Span {
-                                                    start: word_start,
-                                                    end: pos,
-                                                },
-                                                append_whitespace: false,
-                                                extra: None,
-                                                style: Some(Style::new().fg(Color::Cyan)),
-                                                ..Default::default()
-                                            });
-                                            added_count += 1;
-                                        }
-                                    }
-                                    debug!(
-                                        "[SqlCompleter] Added {} qualified column suggestions from future table",
-                                        added_count
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        // Unqualified columns from future tables
-                        debug!(
-                            "[SqlCompleter] Unqualified column completion for future table, filtering with: '{}'",
-                            lower_word
-                        );
-                        let mut added_count = 0;
-
-                        for column in &columns {
-                            if lower_word.is_empty() || column.to_lowercase().contains(&lower_word)
-                            {
-                                let desc = if let Some(alias) = &table_ref.alias {
-                                    format!(
-                                        "Column from {} ({}) - forward-looking",
-                                        alias, table_ref.table
-                                    )
-                                } else {
-                                    format!("Column from {} - forward-looking", table_ref.table)
-                                };
-
-                                debug!(
-                                    "[SqlCompleter] ✅ Adding forward-looking column suggestion: {} -> {}",
-                                    column, desc
-                                );
-                                suggestions.push(Suggestion {
-                                    value: Self::format_column_completion(
-                                        column,
-                                        database_type.clone(),
-                                        Self::dotted_head_is_known_column(column, &columns),
-                                    ),
-                                    description: Some(desc),
-                                    span: Span {
-                                        start: word_start,
-                                        end: pos,
-                                    },
-                                    append_whitespace: false,
-                                    extra: None,
-                                    style: Some(Style::new().fg(Color::Cyan)),
-                                    ..Default::default()
-                                });
-                                added_count += 1;
-                                columns_added = true;
-                            }
-                        }
-                        debug!(
-                            "[SqlCompleter] Added {} unqualified column suggestions from future table {}",
-                            added_count, table_ref.table
-                        );
-                    }
-                }
-
-                debug!("[SqlCompleter] Forward-looking completion summary:");
-                debug!(
-                    "[SqlCompleter] - Total columns found: {}",
-                    total_columns_found
-                );
-                debug!(
-                    "[SqlCompleter] - Columns added to suggestions: {}",
-                    columns_added
-                );
-                debug!(
-                    "[SqlCompleter] - Current suggestions count: {}",
-                    suggestions.len()
-                );
-
-                // PRIORITY 2: Add structural keywords (but only if no columns were found)
-                if !columns_added || total_columns_found == 0 {
-                    debug!("[SqlCompleter] No columns added, adding SQL keywords as fallback");
-                    let select_keywords = vec![
-                        "FROM",
-                        "WHERE",
-                        "GROUP",
-                        "ORDER",
-                        "LIMIT",
-                        "UNION",
-                        "INTERSECT",
-                        "EXCEPT",
-                    ];
-                    for keyword in select_keywords {
-                        if keyword.to_lowercase().starts_with(&lower_word) {
-                            debug!("[SqlCompleter] Adding SQL keyword fallback: {}", keyword);
-                            suggestions.push(Suggestion {
-                                value: keyword.to_string(),
-                                description: Some("SQL Clause".to_string()),
-                                span: Span {
-                                    start: word_start,
-                                    end: pos,
-                                },
-                                append_whitespace: true,
-                                extra: None,
-                                style: Some(Style::new().fg(Color::Blue)),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                } else {
-                    debug!(
-                        "[SqlCompleter] ✅ Columns were added, skipping SQL keywords to prioritize column completion"
-                    );
-                }
-            }
-            SqlClause::Join | SqlClause::On => {
-                // In JOIN or ON clauses, add both join-specific keywords AND clause transition keywords
-                debug!(
-                    "[SqlCompleter] JOIN/ON clause: adding join keywords AND clause transition keywords"
-                );
-                let join_keywords = vec![
-                    // Join-specific keywords
-                    "ON",
-                    "USING",
-                    "AND",
-                    "OR",
-                    // Clause transition keywords (the missing piece!)
-                    "WHERE",
-                    "GROUP",
-                    "ORDER",
-                    "LIMIT",
-                    "HAVING",
-                    "UNION",
-                    "INTERSECT",
-                    "EXCEPT",
-                ];
-
-                for keyword in join_keywords {
-                    if keyword.to_lowercase().starts_with(&lower_word) {
-                        suggestions.push(Suggestion {
-                            value: keyword.to_string(),
-                            description: Some("SQL Keyword".to_string()),
-                            span: Span {
-                                start: word_start,
-                                end: pos,
-                            },
-                            append_whitespace: true,
-                            extra: None,
-                            style: Some(Style::new().fg(Color::Blue)),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            SqlClause::Update | SqlClause::Delete => {
-                // UPDATE and DELETE expect a table name right after the keyword
-                debug!(
-                    "[SqlCompleter] {:?} clause: showing tables",
-                    context.base_context.current_clause
-                );
-                suggestions.extend(self.build_table_suggestions(&lower_word, word_start, pos));
-
-                // Also add contextual keywords (SET for UPDATE, FROM for DELETE)
-                let keywords = self.get_enhanced_contextual_keywords(context, parser);
-                for keyword in keywords {
-                    if keyword.to_lowercase().starts_with(&lower_word) && !keyword.is_empty() {
-                        suggestions.push(Suggestion {
-                            value: keyword.to_string(),
-                            description: Some("SQL Keyword".to_string()),
-                            span: Span {
-                                start: word_start,
-                                end: pos,
-                            },
-                            append_whitespace: true,
-                            extra: None,
-                            style: Some(Style::new().fg(Color::Blue)),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            _ => {
-                // For other clauses, add contextual keywords
-                let basic_keywords = self.get_enhanced_contextual_keywords(context, parser);
-                for keyword in basic_keywords {
-                    if keyword.to_lowercase().starts_with(&lower_word) && !keyword.is_empty() {
-                        suggestions.push(Suggestion {
-                            value: keyword.to_string(),
-                            description: Some("SQL Keyword".to_string()),
-                            span: Span {
-                                start: word_start,
-                                end: pos,
-                            },
-                            append_whitespace: true,
-                            extra: None,
-                            style: Some(Style::new().fg(Color::Blue)),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-        }
-
-        // Process each expected element type (using base context for compatibility)
-        for expected in &context.base_context.expecting {
-            match expected {
-                ExpectedElement::Table => {
-                    suggestions.extend(self.build_table_suggestions(&lower_word, word_start, pos));
-                }
-                ExpectedElement::Column => {
-                    // Skip if we already added columns for WHERE clause
-                    if context.base_context.current_clause == SqlClause::Where && columns_added {
-                        debug!(
-                            "[SqlCompleter] Skipping duplicate column processing for WHERE clause"
-                        );
-                        continue;
-                    }
-
-                    debug!("[SqlCompleter] Processing Column suggestions for non-WHERE clause");
-                    // Get columns from tables in context
-                    for table_ref in &context.base_context.tables {
-                        debug!(
-                            "[SqlCompleter] Fetching columns for table: {}",
-                            table_ref.table
-                        );
-                        let columns = self.get_columns(&table_ref.table);
-                        debug!(
-                            "[SqlCompleter] Got {} columns from {}",
-                            columns.len(),
-                            table_ref.table
-                        );
-
-                        // If user typed table prefix (e.g., "users.") or nested fields (e.g., "data.", "data.exact_paths.")
-                        if current_word.contains('.') {
-                            // Find the last dot to support multi-level nested fields
-                            if let Some(last_dot_pos) = current_word.rfind('.') {
-                                let parent_path = &current_word[..last_dot_pos];
-                                let child_filter = &current_word[last_dot_pos + 1..];
-
-                                // Check if parent_path is a column name (for nested field access at any level)
-                                let is_nested_field_access =
-                                    columns.iter().any(|c| c == parent_path);
-
-                                if is_nested_field_access {
-                                    debug!(
-                                        "[SqlCompleter] Multi-level nested field completion: {}.{}",
-                                        parent_path, child_filter
-                                    );
-
-                                    // Complete nested struct fields at any depth
-                                    let mut added_count = 0;
-                                    for column in &columns {
-                                        // Match columns that start with "parent_path." (nested fields)
-                                        if column.starts_with(&format!("{parent_path}.")) {
-                                            // Extract the path after the parent
-                                            let remaining_path = &column[parent_path.len() + 1..];
-
-                                            // Only show DIRECT children (no additional dots)
-                                            let field_name =
-                                                if let Some(dot_pos) = remaining_path.find('.') {
-                                                    &remaining_path[..dot_pos]
-                                                } else {
-                                                    remaining_path
-                                                };
-
-                                            // Build full path for this direct child
-                                            let full_path = format!("{parent_path}.{field_name}");
-
-                                            // Check if matches partial input and not already added (avoid duplicates)
-                                            if field_name
-                                                .to_lowercase()
-                                                .contains(&child_filter.to_lowercase())
-                                                && !suggestions
-                                                    .iter()
-                                                    .any(|s: &Suggestion| s.value == full_path)
-                                            {
-                                                suggestions.push(Suggestion {
-                                                    value: Self::format_column_completion(
-                                                        &full_path,
-                                                        database_type.clone(),
-                                                        true,
-                                                    ),
-                                                    description: Some(format!(
-                                                        "Nested field from {parent_path}"
-                                                    )),
-                                                    span: Span {
-                                                        start: word_start,
-                                                        end: pos,
-                                                    },
-                                                    append_whitespace: false,
-                                                    extra: None,
-                                                    style: Some(Style::new().fg(Color::Magenta)),
-                                                    ..Default::default()
-                                                });
-                                                added_count += 1;
-                                                columns_added = true;
-                                            }
-                                        }
-                                    }
-                                    debug!(
-                                        "[SqlCompleter] Added {} nested field suggestions",
-                                        added_count
-                                    );
-                                } else {
-                                    // Original table.column logic
-                                    let table_prefix = parent_path;
-                                    let column_prefix = child_filter;
-
-                                    debug!(
-                                        "[SqlCompleter] Table-qualified column completion: {}.{}",
-                                        table_prefix, column_prefix
-                                    );
-
-                                    // Check if this table matches
-                                    let matches = table_ref
-                                        .alias
-                                        .as_ref()
-                                        .map(|a| a == table_prefix)
-                                        .unwrap_or(false)
-                                        || table_ref.table == table_prefix;
-
-                                    debug!(
-                                        "[SqlCompleter] Table match for '{}': {}",
-                                        table_prefix, matches
-                                    );
-
-                                    if matches {
-                                        let mut added_count = 0;
-                                        for column in &columns {
-                                            if column
-                                                .to_lowercase()
-                                                .contains(&column_prefix.to_lowercase())
-                                            {
-                                                suggestions.push(Suggestion {
-                                                    value: format!(
-                                                        "{table_prefix}.{}",
-                                                        Self::format_column_completion(
-                                                            column,
-                                                            database_type.clone(),
-                                                            Self::dotted_head_is_known_column(
-                                                                column, &columns
-                                                            ),
-                                                        )
-                                                    ),
-                                                    description: Some(format!(
-                                                        "Column from {}",
-                                                        table_ref.table
-                                                    )),
-                                                    span: Span {
-                                                        start: word_start,
-                                                        end: pos,
-                                                    },
-                                                    append_whitespace: false,
-                                                    extra: None,
-                                                    style: Some(Style::new().fg(Color::Cyan)),
-                                                    ..Default::default()
-                                                });
-                                                added_count += 1;
-                                            }
-                                        }
-                                        debug!(
-                                            "[SqlCompleter] Added {} qualified column suggestions",
-                                            added_count
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            // No table prefix, suggest all columns
-                            debug!(
-                                "[SqlCompleter] Unqualified column completion, filtering with: '{}'",
-                                lower_word
-                            );
-                            let mut added_count = 0;
-                            let mut filtered_count = 0;
-
-                            if columns.is_empty() {
-                                debug!(
-                                    "[SqlCompleter] WARNING: No columns available for table '{}'",
-                                    table_ref.table
-                                );
-                            }
-
-                            for column in &columns {
-                                if lower_word.is_empty()
-                                    || column.to_lowercase().contains(&lower_word)
-                                {
-                                    let desc = if let Some(alias) = &table_ref.alias {
-                                        format!("Column from {} ({})", alias, table_ref.table)
-                                    } else {
-                                        format!("Column from {}", table_ref.table)
-                                    };
-
-                                    debug!(
-                                        "[SqlCompleter] Adding column suggestion: {} -> {}",
-                                        column, desc
-                                    );
-                                    suggestions.push(Suggestion {
-                                        value: Self::format_column_completion(
-                                            column,
-                                            database_type.clone(),
-                                            Self::dotted_head_is_known_column(column, &columns),
-                                        ),
-                                        description: Some(desc),
-                                        span: Span {
-                                            start: word_start,
-                                            end: pos,
-                                        },
-                                        append_whitespace: false,
-                                        extra: None,
-                                        style: Some(Style::new().fg(Color::Cyan)),
-                                        ..Default::default()
-                                    });
-                                    added_count += 1;
-                                } else {
-                                    filtered_count += 1;
-                                }
-                            }
-                            debug!(
-                                "[SqlCompleter] Added {} unqualified column suggestions from {} (filtered out {})",
-                                added_count, table_ref.table, filtered_count
-                            );
-                        }
-                    }
-                }
-                ExpectedElement::Keyword(keywords) => {
-                    for keyword in keywords {
-                        if keyword.to_lowercase().starts_with(&lower_word) {
-                            suggestions.push(Suggestion {
-                                value: keyword.to_string(),
-                                description: Some("SQL Keyword".to_string()),
-                                span: Span {
-                                    start: word_start,
-                                    end: pos,
-                                },
-                                append_whitespace: true,
-                                extra: None,
-                                style: Some(Style::new().fg(Color::Blue)),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-                ExpectedElement::Function => {
-                    // Use database-specific functions instead of hardcoded ones
-                    let functions = parser.get_functions();
-                    for func_name in functions {
-                        if func_name.to_lowercase().contains(&lower_word) {
-                            let requires_parens = parser.database_type()
-                                != DatabaseType::PostgreSQL
-                                || !matches!(
-                                    func_name.to_uppercase().as_str(),
-                                    "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP"
-                                );
-                            let display_name = if requires_parens && !func_name.ends_with('(') {
-                                format!("{func_name}(")
-                            } else {
-                                func_name.to_string()
-                            };
-
-                            suggestions.push(Suggestion {
-                                value: display_name,
-                                description: Some(format!("{func_name} function")),
-                                span: Span {
-                                    start: word_start,
-                                    end: pos,
-                                },
-                                append_whitespace: !requires_parens,
-                                extra: None,
-                                style: Some(Style::new().fg(Color::Magenta)),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-                _ => {} // Value, Operator, Identifier handled elsewhere
-            }
-        }
-
-        // PRIORITY 3: Get database-specific completion hints (lower priority)
-        let hints = parser.get_completion_hints(context);
-
-        // Convert hints to suggestions
-        for hint in hints {
-            if hint.text.to_lowercase().contains(&lower_word) {
-                // Skip if we already have this suggestion
-                if suggestions.iter().any(|s| s.value == hint.text) {
-                    continue;
-                }
-
-                let style = match hint.category {
-                    CompletionHintCategory::Keyword => Some(Style::new().fg(Color::Blue)),
-                    CompletionHintCategory::Function => Some(Style::new().fg(Color::Magenta)),
-                    CompletionHintCategory::Operator => Some(Style::new().fg(Color::Yellow)),
-                    CompletionHintCategory::DataType => Some(Style::new().fg(Color::Green)),
-                    CompletionHintCategory::DatabaseSpecific => Some(Style::new().fg(Color::Cyan)),
-                    _ => Some(Style::new().fg(Color::White)),
-                };
-
-                suggestions.push(Suggestion {
-                    value: hint.text,
-                    description: Some(hint.description),
-                    span: Span {
-                        start: word_start,
-                        end: pos,
-                    },
-                    append_whitespace: !hint.requires_parentheses,
-                    extra: None,
-                    style,
-                    ..Default::default()
-                });
-            }
-        }
-
-        // PRIORITY 4: Get database-specific context suggestions
-        let context_suggestions = parser.get_context_suggestions(context, current_word);
-        for suggestion_text in context_suggestions {
-            if !suggestions.iter().any(|s| s.value == suggestion_text) {
-                suggestions.push(Suggestion {
-                    value: suggestion_text.clone(),
-                    description: Some("Database-specific suggestion".to_string()),
-                    span: Span {
-                        start: word_start,
-                        end: pos,
-                    },
+        let upper_word = current_word.to_ascii_uppercase();
+        let span = Span {
+            start: word_start + offset,
+            end: sql_pos + offset,
+        };
+        Some(
+            objects
+                .iter()
+                .filter(|(obj_type, _)| obj_type.starts_with(&upper_word))
+                .map(|(obj_type, desc)| Suggestion {
+                    value: (*obj_type).to_string(),
+                    description: Some((*desc).to_string()),
+                    span,
                     append_whitespace: true,
                     extra: None,
-                    style: Some(Style::new().fg(Color::Cyan)),
+                    style: Some(Style::new().fg(Color::Blue)),
                     ..Default::default()
-                });
-            }
-        }
-
-        // Remove duplicates while preserving order
-        let mut seen = HashSet::new();
-        suggestions.retain(|s| seen.insert(s.value.clone()));
-
-        suggestions
+                })
+                .collect(),
+        )
     }
 
-    /// Complete SQL query - reuses the main SQL completion logic for SQL-based commands
+    fn candidate_to_suggestion(candidate: Candidate, span: Span) -> Suggestion {
+        let (fallback_desc, color, append_whitespace) = match candidate.kind {
+            CandidateKind::Table => ("Table", Color::Green, false),
+            CandidateKind::View => ("View", Color::Green, false),
+            CandidateKind::Schema => ("Schema", Color::Green, false),
+            CandidateKind::Cte => ("CTE", Color::Green, false),
+            CandidateKind::Column => ("Column", Color::Cyan, false),
+            CandidateKind::Alias => ("Alias", Color::Cyan, false),
+            CandidateKind::Function => ("Function", Color::Magenta, false),
+            CandidateKind::Keyword => ("SQL Keyword", Color::Blue, true),
+            CandidateKind::SavedQuery => ("Saved query", Color::Yellow, false),
+        };
+        let description = if candidate.detail.is_empty() {
+            fallback_desc.to_string()
+        } else {
+            candidate.detail
+        };
+        Suggestion {
+            value: candidate.insert,
+            description: Some(description),
+            span,
+            append_whitespace,
+            extra: None,
+            style: Some(Style::new().fg(color)),
+            ..Default::default()
+        }
+    }
+
+    /// Complete a SQL statement using the shared `dbcrust_core::completion`
+    /// engine, shifting replacement spans by `offset` (non-zero for `\ef`,
+    /// `\er`, `\ex`, and `\ns`).
     fn complete_sql_query(
         &mut self,
         sql_part: &str,
         sql_pos: usize,
         offset: usize,
     ) -> Vec<Suggestion> {
-        debug!(
-            "SQL completion for command: sql_part='{}', sql_pos={}, offset={}",
-            sql_part, sql_pos, offset
-        );
+        let sql_pos = sql_pos.min(sql_part.len());
+        if let Some(ddl_suggestions) = Self::complete_ddl_object_type(sql_part, sql_pos, offset) {
+            return ddl_suggestions;
+        }
 
-        // Reuse the same logic as the main complete method but adjust spans for the offset
-        let full_line = sql_part.to_string();
-
-        // Determine word boundaries for SQL completion
-        let word_start = sql_part[..sql_pos]
-            .rfind(|c: char| c.is_whitespace() || c == '(' || c == ',')
-            .map_or(0, |idx| idx + 1);
-        let current_word = &sql_part[word_start..sql_pos];
-
-        // Get database type and create appropriate parser
         let database_type = self.get_database_type();
-        let parser = SqlParserFactory::create_parser(database_type.clone());
-
-        // Parse SQL context using database-specific parser
-        let enhanced_context = parser.parse_at_cursor(&full_line, sql_pos);
-        debug!("[SqlCompleter] SQL Command Context Analysis:");
-        debug!("  Database type: {:?}", enhanced_context.database_type);
-        debug!(
-            "  Current clause: {:?}",
-            enhanced_context.base_context.current_clause
-        );
-        debug!(
-            "  Tables in context: {} tables",
-            enhanced_context.base_context.tables.len()
-        );
-        for (i, table) in enhanced_context.base_context.tables.iter().enumerate() {
-            debug!(
-                "    Table {}: {} (alias: {:?}, schema: {:?})",
-                i, table.table, table.alias, table.schema
-            );
-        }
-        debug!("  Expecting: {:?}", enhanced_context.base_context.expecting);
-        debug!("  Current word: '{}'", current_word);
-
-        // Generate suggestions based on enhanced context
-        let mut suggestions = self.generate_enhanced_sql_suggestions(
-            &enhanced_context,
-            parser.as_ref(),
-            current_word,
-            word_start,
+        let unsplit = database_type == DatabaseType::MongoDB;
+        let Some(plan) = analyze_with_mode(
+            sql_part,
             sql_pos,
-            &full_line,
-        );
+            Some(&database_type),
+            SplitMode::Semicolons,
+            unsplit,
+        ) else {
+            return Vec::new();
+        };
 
-        // Adjust the spans to account for the command prefix offset
-        for suggestion in &mut suggestions {
-            suggestion.span.start += offset;
-            suggestion.span.end += offset;
+        let needs_catalog = !matches!(plan.context, Context::StatementStart | Context::Clause);
+        let mut extra_tables: Option<Vec<TableEntry>> = None;
+        if needs_catalog {
+            self.ensure_prepared_tables(&database_type);
+
+            // A schema the statement names but the default listing lacks (MySQL
+            // lists the current database only): ask the catalog for that one
+            if database_type != DatabaseType::MongoDB {
+                let listed = self
+                    .prepared_tables
+                    .as_ref()
+                    .map_or(&[][..], |(_, entries, _)| entries.as_slice());
+                let mut fetched = Vec::new();
+                for schema in plan.missing_schemas(listed) {
+                    let found = self.get_tables(Some(&schema));
+                    fetched.extend(Self::table_entries(found, &database_type));
+                }
+                if !fetched.is_empty() {
+                    if let Some((_, entries, _)) = &self.prepared_tables {
+                        fetched.extend(entries.iter().cloned());
+                    }
+                    extra_tables = Some(fetched);
+                }
+            }
+        }
+
+        let catalog: &[TableEntry] = match (&extra_tables, &self.prepared_tables) {
+            (Some(tables), _) => tables,
+            (None, Some((cached_type, tables, _))) if *cached_type == database_type => tables,
+            _ => &[],
+        };
+
+        // Tables no listing shows (system catalogs, temporary or just created
+        // tables, aliases, or all of them if the listing failed) are asked for
+        // by name; those that have columns join the listing
+        let unlisted = plan.unlisted_tables(catalog, Some(&database_type));
+        let mut found: Vec<TableEntry> = unlisted
+            .into_iter()
+            .filter(|entry| {
+                let lookup = dbcrust_core::ident::table_reference(&database_type, entry);
+                !self.get_columns(&lookup).is_empty()
+            })
+            .collect();
+        if !found.is_empty() {
+            found.extend(
+                extra_tables
+                    .take()
+                    .or_else(|| {
+                        self.prepared_tables
+                            .as_ref()
+                            .map(|(_, tables, _)| tables.clone())
+                    })
+                    .unwrap_or_default(),
+            );
+            extra_tables = Some(found);
+        }
+        let catalog: &[TableEntry] = match (&extra_tables, &self.prepared_tables) {
+            (Some(tables), _) => tables,
+            (None, Some((cached_type, tables, _))) if *cached_type == database_type => tables,
+            _ => &[],
+        };
+        let needed_lookups: Vec<(String, String)> = plan
+            .needed_tables(catalog, Some(&database_type))
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.qualified_name(),
+                    dbcrust_core::ident::table_reference(&database_type, entry),
+                )
+            })
+            .collect();
+
+        let mut columns: HashMap<String, Vec<ColumnCandidate>> = HashMap::new();
+        for (qualified_name, lookup_name) in needed_lookups {
+            let cols = self.get_columns(&lookup_name);
+            if !cols.is_empty() {
+                columns.insert(
+                    qualified_name,
+                    cols.into_iter()
+                        .map(|name| ColumnCandidate::new(name, String::new()))
+                        .collect(),
+                );
+            }
+        }
+
+        let candidates = if let Some(ref tables) = extra_tables {
+            let schema = SchemaView {
+                db_type: Some(&database_type),
+                tables,
+                columns: &columns,
+            };
+            suggest_prepared(&plan, &schema, None)
+        } else if let Some((ref cached_type, ref tables, ref names)) = self.prepared_tables
+            && *cached_type == database_type
+        {
+            let schema = SchemaView {
+                db_type: Some(&database_type),
+                tables,
+                columns: &columns,
+            };
+            suggest_prepared(&plan, &schema, Some(names))
+        } else {
+            let schema = SchemaView {
+                db_type: Some(&database_type),
+                tables: &[],
+                columns: &columns,
+            };
+            suggest_prepared(&plan, &schema, None)
+        };
+
+        // Reedline puts the cursor in the wrong place when a span goes past it,
+        // so what follows the cursor stays; a quoted name is replaced whole,
+        // or its closing quote would be there twice
+        let end = if plan.quote.is_some() {
+            plan.replace.end
+        } else {
+            plan.replace.end.min(sql_pos)
+        };
+        let span = Span {
+            start: plan.replace.start + offset,
+            end: end + offset,
+        };
+        let mut suggestions: Vec<Suggestion> = candidates
+            .into_iter()
+            .map(|candidate| Self::candidate_to_suggestion(candidate, span))
+            .collect();
+
+        // Offer `*` in an empty SELECT projection slot (`SELECT |` or `SELECT | FROM ...`).
+        if plan.clause == Clause::Select
+            && plan.context == Context::Columns
+            && plan.prefix.is_empty()
+            && plan.quote.is_none()
+            && !suggestions.iter().any(|s| s.value == "*")
+        {
+            let star = Suggestion {
+                value: "*".to_string(),
+                description: Some("All columns".to_string()),
+                span,
+                append_whitespace: true,
+                extra: None,
+                style: Some(Style::new().fg(Color::Blue)),
+                ..Default::default()
+            };
+            let insert_at = if plan.tables.is_empty() {
+                0
+            } else {
+                suggestions
+                    .iter()
+                    .position(|s| s.style != Some(Style::new().fg(Color::Cyan)))
+                    .unwrap_or(suggestions.len())
+            };
+            suggestions.insert(insert_at, star);
+        }
+
+        // When no catalog metadata is loaded (e.g. disconnected/empty test DB),
+        // keep basic SQL keyword hints available in table positions.
+        if plan.context == Context::Tables
+            && suggestions.is_empty()
+            && plan.prefix.is_empty()
+            && plan.quote.is_none()
+        {
+            let fallbacks: &[&str] = match plan.clause {
+                Clause::Update => &["SET"],
+                Clause::From | Clause::Join => match database_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => &["LATERAL", "ONLY"],
+                    _ => &["SELECT"],
+                },
+                _ => &[],
+            };
+            for keyword in fallbacks {
+                suggestions.push(Suggestion {
+                    value: (*keyword).to_string(),
+                    description: Some("SQL Keyword".to_string()),
+                    span,
+                    append_whitespace: true,
+                    extra: None,
+                    style: Some(Style::new().fg(Color::Blue)),
+                    ..Default::default()
+                });
+            }
         }
 
         debug!(
-            "[SqlCompleter] SQL Command results: Generated {} suggestions",
+            "[SqlCompleter] Shared engine ({:?}/{:?}): {} suggestions",
+            plan.context,
+            plan.clause,
             suggestions.len()
         );
-        for (i, suggestion) in suggestions.iter().enumerate() {
-            debug!(
-                "  Suggestion {}: '{}' - {}",
-                i,
-                suggestion.value,
-                suggestion
-                    .description
-                    .as_ref()
-                    .unwrap_or(&"No description".to_string())
-            );
-        }
-
         suggestions
     }
 }
@@ -2654,201 +1797,7 @@ impl SqlCompleter {
             return self.complete_white_dragon_qualifier(line, pos);
         }
 
-        // Fallback to existing SQL completion logic
-        let full_line = line.to_string();
-
-        // Check for SQL commands that need special completion
-        if line.to_uppercase().starts_with("DROP ") && pos >= 5 {
-            let word_start = 5; // After "DROP "
-            let current_word = if pos > word_start {
-                &line[word_start..pos]
-            } else {
-                ""
-            };
-
-            let drop_objects = vec![
-                ("TABLE", "Drop a table"),
-                ("DATABASE", "Drop a database"),
-                ("INDEX", "Drop an index"),
-                ("VIEW", "Drop a view"),
-                ("SCHEMA", "Drop a schema"),
-                ("FUNCTION", "Drop a function"),
-                ("PROCEDURE", "Drop a procedure"),
-                ("TRIGGER", "Drop a trigger"),
-                ("SEQUENCE", "Drop a sequence"),
-                ("TYPE", "Drop a type"),
-                ("ROLE", "Drop a role"),
-                ("USER", "Drop a user"),
-            ];
-
-            let mut suggestions = Vec::new();
-            for (obj_type, desc) in drop_objects {
-                if obj_type.starts_with(&current_word.to_uppercase()) {
-                    suggestions.push(Suggestion {
-                        value: obj_type.to_string(),
-                        description: Some(desc.to_string()),
-                        span: Span {
-                            start: word_start,
-                            end: pos,
-                        },
-                        append_whitespace: true,
-                        extra: None,
-                        style: Some(Style::new().fg(Color::Blue)),
-                        ..Default::default()
-                    });
-                }
-            }
-            return suggestions;
-        }
-
-        if line.to_uppercase().starts_with("CREATE ") && pos >= 7 {
-            let word_start = 7; // After "CREATE "
-            let current_word = if pos > word_start {
-                &line[word_start..pos]
-            } else {
-                ""
-            };
-
-            let create_objects = vec![
-                ("TABLE", "Create a new table"),
-                ("DATABASE", "Create a new database"),
-                ("INDEX", "Create a new index"),
-                ("VIEW", "Create a new view"),
-                ("SCHEMA", "Create a new schema"),
-                ("FUNCTION", "Create a new function"),
-                ("PROCEDURE", "Create a new procedure"),
-                ("TRIGGER", "Create a new trigger"),
-                ("SEQUENCE", "Create a new sequence"),
-                ("TYPE", "Create a new type"),
-                ("ROLE", "Create a new role"),
-                ("USER", "Create a new user"),
-                ("OR REPLACE", "Create or replace object"),
-            ];
-
-            let mut suggestions = Vec::new();
-            for (obj_type, desc) in create_objects {
-                if obj_type.starts_with(&current_word.to_uppercase()) {
-                    suggestions.push(Suggestion {
-                        value: obj_type.to_string(),
-                        description: Some(desc.to_string()),
-                        span: Span {
-                            start: word_start,
-                            end: pos,
-                        },
-                        append_whitespace: true,
-                        extra: None,
-                        style: Some(Style::new().fg(Color::Blue)),
-                        ..Default::default()
-                    });
-                }
-            }
-            return suggestions;
-        }
-
-        if line.to_uppercase().starts_with("ALTER ") && pos >= 6 {
-            let word_start = 6; // After "ALTER "
-            let current_word = if pos > word_start {
-                &line[word_start..pos]
-            } else {
-                ""
-            };
-
-            let alter_objects = vec![
-                ("TABLE", "Alter a table"),
-                ("DATABASE", "Alter a database"),
-                ("INDEX", "Alter an index"),
-                ("VIEW", "Alter a view"),
-                ("SCHEMA", "Alter a schema"),
-                ("FUNCTION", "Alter a function"),
-                ("PROCEDURE", "Alter a procedure"),
-                ("SEQUENCE", "Alter a sequence"),
-                ("TYPE", "Alter a type"),
-                ("ROLE", "Alter a role"),
-                ("USER", "Alter a user"),
-                ("SYSTEM", "Alter system settings"),
-            ];
-
-            let mut suggestions = Vec::new();
-            for (obj_type, desc) in alter_objects {
-                if obj_type.starts_with(&current_word.to_uppercase()) {
-                    suggestions.push(Suggestion {
-                        value: obj_type.to_string(),
-                        description: Some(desc.to_string()),
-                        span: Span {
-                            start: word_start,
-                            end: pos,
-                        },
-                        append_whitespace: true,
-                        extra: None,
-                        style: Some(Style::new().fg(Color::Blue)),
-                        ..Default::default()
-                    });
-                }
-            }
-            return suggestions;
-        }
-
-        // Determine word boundaries for SQL completion
-        let word_start = line[..pos]
-            .rfind(|c: char| c.is_whitespace() || c == '(' || c == ',')
-            .map_or(0, |idx| idx + 1);
-        let current_word = &line[word_start..pos];
-
-        // Get database type and create appropriate parser
-        let database_type = self.get_database_type();
-        let parser = SqlParserFactory::create_parser(database_type.clone());
-
-        // Parse SQL context using database-specific parser
-        let enhanced_context = parser.parse_at_cursor(&full_line, pos);
-        debug!("[SqlCompleter] Enhanced SQL Context Analysis:");
-        debug!("  Database type: {:?}", enhanced_context.database_type);
-        debug!(
-            "  Current clause: {:?}",
-            enhanced_context.base_context.current_clause
-        );
-        debug!(
-            "  Tables in context: {} tables",
-            enhanced_context.base_context.tables.len()
-        );
-        for (i, table) in enhanced_context.base_context.tables.iter().enumerate() {
-            debug!(
-                "    Table {}: {} (alias: {:?}, schema: {:?})",
-                i, table.table, table.alias, table.schema
-            );
-        }
-        debug!("  Expecting: {:?}", enhanced_context.base_context.expecting);
-        debug!(
-            "  Database-specific context: {:?}",
-            enhanced_context.database_context
-        );
-        debug!("  Current word: '{}'", current_word);
-
-        // Generate suggestions based on enhanced context
-        let suggestions = self.generate_enhanced_sql_suggestions(
-            &enhanced_context,
-            parser.as_ref(),
-            current_word,
-            word_start,
-            pos,
-            &full_line,
-        );
-
-        debug!(
-            "[SqlCompleter] Final results: Generated {} suggestions",
-            suggestions.len()
-        );
-        for (i, suggestion) in suggestions.iter().enumerate() {
-            debug!(
-                "  Suggestion {}: '{}' - {}",
-                i,
-                suggestion.value,
-                suggestion
-                    .description
-                    .as_ref()
-                    .unwrap_or(&"No description".to_string())
-            );
-        }
-        suggestions
+        self.complete_sql_query(line, pos, 0)
     }
 }
 
@@ -3448,5 +2397,1532 @@ mod tests {
             !suggestions.iter().any(|s| s.value == "\\config"),
             "Backslash commands should use prefix matching"
         );
+    }
+
+    mod characterisation {
+        use super::*;
+        use crate::database::{
+            ConnectionInfo, DatabaseClient, DatabaseError, ServerInfo, StructuredQueryResult,
+        };
+        use crate::model::TableDetails;
+        use async_trait::async_trait;
+
+        struct FixtureMeta {
+            db_type: DatabaseType,
+        }
+
+        impl FixtureMeta {
+            fn default_schema_name(&self) -> Option<&'static str> {
+                match self.db_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => Some("public"),
+                    DatabaseType::SQLite | DatabaseType::LibSql => Some("main"),
+                    DatabaseType::SqlServer => Some("dbo"),
+                    _ => None,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl MetadataProvider for FixtureMeta {
+            async fn get_schemas(&self) -> Result<Vec<String>, DatabaseError> {
+                Ok(match self.db_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => {
+                        vec!["public".into(), "sales".into(), "analytics".into()]
+                    }
+                    DatabaseType::SqlServer => vec!["dbo".into(), "sales".into()],
+                    DatabaseType::ClickHouse => vec!["default".into(), "analytics".into()],
+                    DatabaseType::SQLite => vec!["main".into()],
+                    DatabaseType::MySQL => vec!["shop".into()],
+                    _ => vec![],
+                })
+            }
+
+            async fn get_tables(&self, schema: Option<&str>) -> Result<Vec<String>, DatabaseError> {
+                let tables: Vec<(&str, Option<&str>)> = match self.db_type {
+                    DatabaseType::PostgreSQL | DatabaseType::Redshift => vec![
+                        ("orders", Some("public")),
+                        ("customers", Some("public")),
+                        ("order_items", Some("public")),
+                        ("Orders", Some("public")),
+                        ("sales.events", Some("sales")),
+                        ("analytics.metrics", Some("analytics")),
+                    ],
+                    DatabaseType::SqlServer => vec![
+                        ("orders", Some("dbo")),
+                        ("customers", Some("dbo")),
+                        ("order_items", Some("dbo")),
+                        ("Order Items", Some("dbo")),
+                        ("sales.events", Some("sales")),
+                    ],
+                    DatabaseType::ClickHouse => vec![
+                        ("orders", Some("default")),
+                        ("customers", Some("default")),
+                        ("order_items", Some("default")),
+                        ("analytics.metrics", Some("analytics")),
+                    ],
+                    DatabaseType::MySQL => vec![
+                        ("orders", None),
+                        ("customers", None),
+                        ("order_items", None),
+                        ("order items", None),
+                        ("analytics.metrics", Some("analytics")),
+                    ],
+                    DatabaseType::SQLite => vec![
+                        ("orders", Some("main")),
+                        ("customers", Some("main")),
+                        ("order_items", Some("main")),
+                        ("sqlite_sequence", Some("main")),
+                        ("events.2026", Some("main")),
+                    ],
+                    _ => vec![("orders", None), ("customers", None)],
+                };
+                Ok(tables
+                    .into_iter()
+                    .filter(|(_, s)| match schema {
+                        Some(want) => s.is_some_and(|have| have.eq_ignore_ascii_case(want)),
+                        // Only these drivers list every schema by default
+                        None => {
+                            matches!(
+                                self.db_type,
+                                DatabaseType::PostgreSQL
+                                    | DatabaseType::Redshift
+                                    | DatabaseType::SqlServer
+                            ) || !matches!(s, Some("analytics"))
+                        }
+                    })
+                    .map(|(name, _)| {
+                        if let Some(want) = schema {
+                            name.strip_prefix(&format!("{want}."))
+                                .unwrap_or(name)
+                                .to_string()
+                        } else {
+                            name.to_string()
+                        }
+                    })
+                    .collect())
+            }
+
+            async fn get_columns(
+                &self,
+                table: &str,
+                schema: Option<&str>,
+            ) -> Result<Vec<String>, DatabaseError> {
+                let cols: &[&str] = match (schema, table) {
+                    (Some("sales"), "events") | (None, "sales.events") => &["event_id", "payload"],
+                    (Some("analytics"), "metrics") | (None, "analytics.metrics") => &["ts", "val"],
+                    (_, "orders") => &["id", "customer_id", "status", "total"],
+                    (_, "customers") => &["id", "name", "email"],
+                    (_, "order_items") => &["id", "order_id", "price"],
+                    (_, "events.2026") => &["day"],
+                    (_, "Orders") => &["Id", "Label"],
+                    (Some("pg_catalog"), "pg_class") | (None, "pg_catalog.pg_class") => {
+                        &["relname"]
+                    }
+                    (_, "scratch") => &["tmp_id"],
+                    (_, "order items") | (_, "Order Items") => &["item_id"],
+                    (_, "events") if schema.is_none() => &["event_id", "payload"],
+                    _ => &[],
+                };
+                Ok(cols.iter().map(|c| (*c).to_string()).collect())
+            }
+
+            async fn get_functions(
+                &self,
+                _schema: Option<&str>,
+            ) -> Result<Vec<String>, DatabaseError> {
+                Ok(vec![])
+            }
+
+            async fn get_table_details(
+                &self,
+                _table: &str,
+                _schema: Option<&str>,
+            ) -> Result<TableDetails, DatabaseError> {
+                Err(DatabaseError::MetadataError("unused in fixture".into()))
+            }
+
+            fn supports_explain(&self) -> bool {
+                false
+            }
+
+            fn default_schema(&self) -> Option<String> {
+                self.default_schema_name().map(str::to_string)
+            }
+        }
+
+        struct FixtureClient {
+            meta: FixtureMeta,
+            info: ConnectionInfo,
+        }
+
+        impl FixtureClient {
+            fn new(db_type: DatabaseType) -> Self {
+                Self {
+                    meta: FixtureMeta {
+                        db_type: db_type.clone(),
+                    },
+                    info: ConnectionInfo {
+                        database_type: db_type,
+                        ..ConnectionInfo::default()
+                    },
+                }
+            }
+        }
+
+        #[async_trait]
+        impl DatabaseClient for FixtureClient {
+            async fn execute_query_structured(
+                &self,
+                _sql: &str,
+            ) -> Result<StructuredQueryResult, DatabaseError> {
+                Ok(StructuredQueryResult::from_display_rows(vec![]))
+            }
+            async fn test_query(&self, _sql: &str) -> Result<(), DatabaseError> {
+                Ok(())
+            }
+            async fn explain_query(&self, _sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {
+                Ok(vec![])
+            }
+            async fn explain_query_raw(
+                &self,
+                _sql: &str,
+            ) -> Result<Vec<Vec<String>>, DatabaseError> {
+                Ok(vec![])
+            }
+            async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError> {
+                Ok(vec![])
+            }
+            async fn connect_to_database(&mut self, _database: &str) -> Result<(), DatabaseError> {
+                Ok(())
+            }
+            fn get_current_database(&self) -> String {
+                "shop".into()
+            }
+            fn get_connection_info(&self) -> &ConnectionInfo {
+                &self.info
+            }
+            fn get_metadata_provider(&self) -> &dyn MetadataProvider {
+                &self.meta
+            }
+            async fn is_connected(&self) -> bool {
+                true
+            }
+            async fn close(&mut self) -> Result<(), DatabaseError> {
+                Ok(())
+            }
+            async fn get_server_info(&self) -> Result<ServerInfo, DatabaseError> {
+                Err(DatabaseError::ConnectionError("fixture".into()))
+            }
+        }
+
+        fn completer_for(db_type: DatabaseType) -> SqlCompleter {
+            let mut db = Database::new_for_test();
+            db.install_client_for_test(
+                Box::new(FixtureClient::new(db_type)),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            );
+            SqlCompleter::new(
+                Arc::new(Mutex::new(db)),
+                Arc::new(Mutex::new(Config::default())),
+            )
+        }
+
+        fn at_caret(marked: &str) -> (String, usize) {
+            let caret = marked.find('|').expect("caret marker |");
+            (marked.replacen('|', "", 1), caret)
+        }
+
+        fn values(db_type: DatabaseType, marked: &str) -> Vec<String> {
+            let (line, pos) = at_caret(marked);
+            completer_for(db_type)
+                .complete(&line, pos)
+                .into_iter()
+                .map(|s| s.value)
+                .collect()
+        }
+
+        /// MySQL and ClickHouse list the current database only: a table of
+        /// another one, named in full, still offers its columns.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn columns_of_a_table_outside_the_default_listing() {
+            for db_type in [DatabaseType::MySQL, DatabaseType::ClickHouse] {
+                for sql in [
+                    "SELECT m.| FROM analytics.metrics AS m",
+                    "SELECT | FROM analytics.metrics m JOIN orders o ON true",
+                ] {
+                    let found = values(db_type.clone(), sql);
+                    for column in ["ts", "val"] {
+                        assert!(
+                            found.iter().any(|v| v == column),
+                            "{db_type:?} {sql}: {found:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A table that no listing shows is looked up by its name.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn columns_of_an_unlisted_table() {
+            for (db_type, sql, column) in [
+                (
+                    DatabaseType::PostgreSQL,
+                    "SELECT c.| FROM pg_catalog.pg_class c",
+                    "relname",
+                ),
+                (
+                    DatabaseType::PostgreSQL,
+                    "SELECT * FROM scratch WHERE |",
+                    "tmp_id",
+                ),
+                (
+                    DatabaseType::SQLite,
+                    "SELECT s.| FROM scratch s JOIN orders o ON true",
+                    "tmp_id",
+                ),
+                (DatabaseType::MySQL, "INSERT INTO scratch (|", "tmp_id"),
+                // The current database, named, while its tables are listed bare
+                (
+                    DatabaseType::MySQL,
+                    "SELECT o.| FROM shop.orders o",
+                    "status",
+                ),
+            ] {
+                let found = values(db_type, sql);
+                assert!(found.iter().any(|v| v == column), "{sql}: {found:?}");
+            }
+            // A CTE is not a table of the database, a typo has no columns
+            for sql in [
+                "WITH scratch AS (SELECT 1) SELECT s.| FROM scratch s",
+                "SELECT t.| FROM typo t",
+            ] {
+                let found = values(DatabaseType::PostgreSQL, sql);
+                assert!(!found.iter().any(|v| v == "tmp_id"), "{sql}: {found:?}");
+            }
+        }
+
+        /// The word is replaced up to the cursor, never past it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn spans_end_at_the_cursor() {
+            let (line, pos) = at_caret("SELECT * FROM cust|om");
+            let found = completer_for(DatabaseType::SQLite).complete(&line, pos);
+            assert!(!found.is_empty());
+            assert!(found.iter().all(|s| s.span.end == pos));
+        }
+
+        /// A dot in a SQLite table name is part of the name.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_dotted_sqlite_table_is_one_name() {
+            let found = values(DatabaseType::SQLite, "SELECT * FROM ev|");
+            assert!(found.iter().any(|v| v == "\"events.2026\""), "{found:?}");
+            let found = values(DatabaseType::SQLite, "SELECT e.| FROM \"events.2026\" e");
+            assert!(found.iter().any(|v| v == "day"), "{found:?}");
+        }
+
+        /// The 78-position caret matrix shared with `gui/core/src/completion.rs`.
+        const MATRIX: &[(&str, DatabaseType, &str)] = &[
+            // Group A: SELECT
+            ("A01_select_empty", DatabaseType::PostgreSQL, "SELECT |"),
+            (
+                "A02_select_fwd_cols",
+                DatabaseType::PostgreSQL,
+                "SELECT | FROM orders",
+            ),
+            (
+                "A03_select_fwd_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT st| FROM orders",
+            ),
+            (
+                "A04_select_fwd_alias",
+                DatabaseType::PostgreSQL,
+                "SELECT o.| FROM orders o",
+            ),
+            (
+                "A05_select_fwd_join",
+                DatabaseType::PostgreSQL,
+                "SELECT | FROM orders o JOIN customers c ON o.customer_id = c.id",
+            ),
+            (
+                "A06_select_schema_tbl_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT sales.events.| FROM sales.events",
+            ),
+            (
+                "A07_select_func_arg",
+                DatabaseType::PostgreSQL,
+                "SELECT count(| FROM orders",
+            ),
+            (
+                "A08_select_comma_sqlite",
+                DatabaseType::SQLite,
+                "SELECT id, na| FROM customers",
+            ),
+            // Group B: FROM
+            (
+                "B09_from_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM |",
+            ),
+            (
+                "B10_from_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM ord|",
+            ),
+            (
+                "B11_from_after_table",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders |",
+            ),
+            (
+                "B12_from_after_alias",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o |",
+            ),
+            (
+                "B13_from_comma",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders, |",
+            ),
+            (
+                "B14_from_mysql_backticks",
+                DatabaseType::MySQL,
+                "SELECT * FROM |",
+            ),
+            // Group C: JOIN & ON
+            (
+                "C15_join_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders JOIN |",
+            ),
+            (
+                "C16_left_outer_join_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders LEFT OUTER JOIN cust|",
+            ),
+            (
+                "C17_join_after_alias",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c |",
+            ),
+            (
+                "C18_on_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c ON |",
+            ),
+            (
+                "C19_on_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c ON o.customer_id = c.|",
+            ),
+            (
+                "C20_on_and",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o JOIN customers c ON o.id = c.id AND |",
+            ),
+            (
+                "C21_on_mysql_alias_dot",
+                DatabaseType::MySQL,
+                "SELECT * FROM orders o INNER JOIN customers c ON o.|",
+            ),
+            // Group D: WHERE
+            (
+                "D22_where_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE |",
+            ),
+            (
+                "D23_where_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE st|",
+            ),
+            (
+                "D24_where_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders o WHERE o.|",
+            ),
+            (
+                "D25_where_after_and",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE status = 'open' AND |",
+            ),
+            (
+                "D26_where_mysql_op",
+                DatabaseType::MySQL,
+                "SELECT * FROM orders WHERE status REG|",
+            ),
+            (
+                "D27_where_sqlite",
+                DatabaseType::SQLite,
+                "SELECT * FROM orders WHERE |",
+            ),
+            // Group E: GROUP BY & HAVING
+            (
+                "E28_group_by_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT status, count(*) FROM orders GROUP BY |",
+            ),
+            (
+                "E29_group_by_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders GROUP BY st|",
+            ),
+            (
+                "E30_having_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT status FROM orders GROUP BY status HAVING |",
+            ),
+            (
+                "E31_group_by_clickhouse",
+                DatabaseType::ClickHouse,
+                "SELECT status, count(*) FROM orders GROUP BY |",
+            ),
+            // Group F: ORDER BY
+            (
+                "F32_order_by_empty",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders ORDER BY |",
+            ),
+            (
+                "F33_order_by_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders ORDER BY tot|",
+            ),
+            (
+                "F34_order_by_dir",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders ORDER BY total |",
+            ),
+            (
+                "F35_order_by_sqlite",
+                DatabaseType::SQLite,
+                "SELECT * FROM orders ORDER BY |",
+            ),
+            // Group G: INSERT
+            (
+                "G36_insert_into_table",
+                DatabaseType::PostgreSQL,
+                "INSERT INTO |",
+            ),
+            (
+                "G37_insert_cols_open",
+                DatabaseType::PostgreSQL,
+                "INSERT INTO orders (|",
+            ),
+            (
+                "G38_insert_cols_comma",
+                DatabaseType::PostgreSQL,
+                "INSERT INTO orders (id, |",
+            ),
+            (
+                "G39_insert_values_mysql",
+                DatabaseType::MySQL,
+                "INSERT INTO orders (id) VALUES (|",
+            ),
+            // Group H: UPDATE
+            ("H40_update_table", DatabaseType::PostgreSQL, "UPDATE |"),
+            (
+                "H41_update_after_table",
+                DatabaseType::PostgreSQL,
+                "UPDATE orders |",
+            ),
+            (
+                "H42_update_set_empty",
+                DatabaseType::PostgreSQL,
+                "UPDATE orders SET |",
+            ),
+            (
+                "H43_update_where",
+                DatabaseType::PostgreSQL,
+                "UPDATE orders SET status = 'done' WHERE |",
+            ),
+            // Group I: DELETE
+            ("I44_delete_empty", DatabaseType::PostgreSQL, "DELETE |"),
+            ("I45_delete_from", DatabaseType::PostgreSQL, "DELETE FROM |"),
+            (
+                "I46_delete_where",
+                DatabaseType::PostgreSQL,
+                "DELETE FROM orders WHERE |",
+            ),
+            // Group J: CTE
+            (
+                "J47_cte_from",
+                DatabaseType::PostgreSQL,
+                "WITH active AS (SELECT * FROM orders) SELECT * FROM |",
+            ),
+            (
+                "J48_cte_select",
+                DatabaseType::PostgreSQL,
+                "WITH active AS (SELECT * FROM orders) SELECT | FROM active",
+            ),
+            (
+                "J49_cte_body_select",
+                DatabaseType::PostgreSQL,
+                "WITH recent AS (SELECT | FROM orders) SELECT * FROM recent",
+            ),
+            (
+                "J50_cte_sqlite_prefix",
+                DatabaseType::SQLite,
+                "WITH recent AS (SELECT 1) SELECT * FROM rec|",
+            ),
+            // Group K: Subquery
+            (
+                "K51_subquery_from",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM (SELECT | FROM orders) sub",
+            ),
+            (
+                "K52_subquery_in",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE customer_id IN (SELECT | FROM customers)",
+            ),
+            (
+                "K53_subquery_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM (SELECT id FROM orders) sub WHERE sub.|",
+            ),
+            // Group L: Quoted names
+            (
+                "L54_quoted_pg_table",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM \"Ord|\"",
+            ),
+            (
+                "L55_quoted_mysql_backtick",
+                DatabaseType::MySQL,
+                "SELECT * FROM `ord|",
+            ),
+            (
+                "L56_quoted_mssql_bracket",
+                DatabaseType::SqlServer,
+                "SELECT * FROM [Ord|",
+            ),
+            (
+                "L57_quoted_pg_alias_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT \"o\".| FROM orders \"o\"",
+            ),
+            (
+                "L58_quoted_pg_schema_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM \"sales\".|",
+            ),
+            // Group M: Schema-qualified
+            (
+                "M59_schema_pg_dot",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM sales.|",
+            ),
+            (
+                "M60_schema_pg_partial",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM sales.ev|",
+            ),
+            (
+                "M61_schema_pg_select_cols",
+                DatabaseType::PostgreSQL,
+                "SELECT | FROM sales.events",
+            ),
+            (
+                "M62_schema_mssql_dbo",
+                DatabaseType::SqlServer,
+                "SELECT * FROM dbo.|",
+            ),
+            (
+                "M63_schema_redshift",
+                DatabaseType::Redshift,
+                "SELECT * FROM analytics.|",
+            ),
+            (
+                "M64_schema_clickhouse",
+                DatabaseType::ClickHouse,
+                "SELECT * FROM analytics.|",
+            ),
+            // Group N: Multi-statement
+            (
+                "N65_multi_stmt_isolation",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM customers; SELECT | FROM orders",
+            ),
+            (
+                "N66_multi_stmt_start",
+                DatabaseType::PostgreSQL,
+                "SELECT 1; |",
+            ),
+            (
+                "N67_multi_stmt_from",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM customers; SELECT * FROM |",
+            ),
+            // Group O: Comments & literals
+            (
+                "O68_leading_line_comment",
+                DatabaseType::PostgreSQL,
+                "-- note\nSELECT * FROM |",
+            ),
+            (
+                "O69_inline_block_comment",
+                DatabaseType::PostgreSQL,
+                "SELECT /* inline */ | FROM orders",
+            ),
+            (
+                "O70_inside_line_comment",
+                DatabaseType::PostgreSQL,
+                "SELECT 1 -- inside comment|",
+            ),
+            (
+                "O71_inside_block_comment",
+                DatabaseType::PostgreSQL,
+                "SELECT /* block| */ 1",
+            ),
+            (
+                "O72_inside_string_literal",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE status = 'op|'",
+            ),
+            // Group P: Incomplete SQL & dialects
+            (
+                "P73_incomplete_stmt_start",
+                DatabaseType::PostgreSQL,
+                "sel|",
+            ),
+            (
+                "P74_inside_number",
+                DatabaseType::PostgreSQL,
+                "SELECT * FROM orders WHERE a = 12|",
+            ),
+            (
+                "P75_mssql_top",
+                DatabaseType::SqlServer,
+                "SELECT TOP 10 | FROM orders",
+            ),
+            (
+                "P76_redshift_ilike",
+                DatabaseType::Redshift,
+                "SELECT * FROM orders WHERE status IL|",
+            ),
+            (
+                "P77_clickhouse_from_partial",
+                DatabaseType::ClickHouse,
+                "SELECT * FROM ord|",
+            ),
+            ("P78_sqlite_pragma", DatabaseType::SQLite, "PRAG|"),
+        ];
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn cli_characterisation_matrix_snapshot() {
+            // Post-unification snapshot of the CLI completion adapter over
+            // `dbcrust_core::completion` across all 78 caret positions (6
+            // engines: PostgreSQL, MySQL, SQLite, SQL Server, Redshift,
+            // ClickHouse). Each entry records `(id, suggestion_count,
+            // top_suggestions_up_to_8)`.
+            //
+            // Documented behaviour improvements over the legacy CLI engine:
+            // - A01/A02/J48/J49/K51/M61/N65/O69/P75: CLI still offers `*` in
+            //   empty SELECT projection slots (`SELECT |` and `SELECT | FROM …`)
+            //   and `DISTINCT`, now alongside the shared engine's columns,
+            //   aliases, dialect functions, and keywords.
+            // - A03/D23/E29: Prefix matches (`status`) now rank ahead of
+            //   substring matches (`customer_id`).
+            // - A04/C19/C21/D24: Qualified `alias.|` now replaces only after
+            //   the dot (offering `*` + bare column names) instead of rewriting
+            //   `alias.col`, matching the desktop app.
+            // - A05/K52: Ambiguous columns across joined/subquery tables (`id`)
+            //   are now inserted qualified (`o.id`, `c.id`, `orders.id`).
+            // - A06: `SELECT sales.events.|` now resolves `*`, `event_id`, `payload` (was 0).
+            // - B09/B10/I45/P77: Table positions no longer mix stray keywords
+            //   (`LATERAL`, `ORDER`) ahead of actual table names when tables are present.
+            // - B13: `FROM orders, |` now offers tables instead of keywords.
+            // - C15/C18/C20/E28/E30/E31/F32/F34/F35/H42: `JOIN |` offers tables,
+            //   and `ON`/`GROUP BY`/`ORDER BY`/`HAVING`/`SET` put columns before keywords.
+            // - G36/G37/G38: `INSERT INTO |` and `INSERT INTO orders (|` now
+            //   complete tables and target columns (previously DML keywords only).
+            // - H40/H41/I44: `UPDATE |` offers tables; `UPDATE orders |` and
+            //   `DELETE |` offer clause keywords (`SET`, `FROM`, `JOIN`, …).
+            // - J47/J50: CTEs (`active`, `recent`) now complete first after `FROM`.
+            // - L54/L55/L56/L57/L58: Double-quoted, backtick-quoted, and SQL
+            //   Server bracket-quoted tables, aliases, and schemas now complete
+            //   cleanly (all five returned 0 previously).
+            // - M59/M60/M62/M63/M64: Schema-qualified `schema.|` lists bare
+            //   tables in that schema (`dbo.|` fixed from 0; Redshift/ClickHouse
+            //   `analytics.|` no longer mis-quoted as a single identifier).
+            // - N65/N66/N67: Multi-statement buffers scope to the statement
+            //   under the caret; previous statements' tables no longer leak across `;`.
+            // - P73: Keyword case now follows the typed prefix (`sel|` -> `select`).
+            const EXPECTED: &[(&str, usize, &[&str])] = &[
+                (
+                    "A01_select_empty",
+                    132,
+                    &[
+                        "*", "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "NULLIF",
+                    ],
+                ),
+                (
+                    "A02_select_fwd_cols",
+                    137,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "*",
+                        "COUNT",
+                        "SUM",
+                    ],
+                ),
+                (
+                    "A03_select_fwd_partial",
+                    33,
+                    &[
+                        "status",
+                        "string_agg",
+                        "customer_id",
+                        "offset",
+                        "intersect",
+                        "set",
+                        "select",
+                        "fetch first",
+                    ],
+                ),
+                (
+                    "A04_select_fwd_alias",
+                    5,
+                    &["*", "id", "customer_id", "status", "total"],
+                ),
+                (
+                    "A05_select_fwd_join",
+                    141,
+                    &[
+                        "o.id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "c.id",
+                        "name",
+                        "email",
+                        "o",
+                    ],
+                ),
+                (
+                    "A06_select_schema_tbl_dot",
+                    3,
+                    &["*", "event_id", "payload"],
+                ),
+                (
+                    "A07_select_func_arg",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "A08_select_comma_sqlite",
+                    12,
+                    &[
+                        "name",
+                        "natural join",
+                        "union all",
+                        "concat",
+                        "julianday",
+                        "group_concat",
+                        "current_date",
+                        "dense_rank",
+                    ],
+                ),
+                (
+                    "B09_from_empty",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "B10_from_partial",
+                    3,
+                    &["orders", "\"Orders\"", "order_items"],
+                ),
+                (
+                    "B11_from_after_table",
+                    72,
+                    &[
+                        "JOIN",
+                        "INNER JOIN",
+                        "LEFT JOIN",
+                        "LEFT OUTER JOIN",
+                        "RIGHT JOIN",
+                        "FULL JOIN",
+                        "CROSS JOIN",
+                        "NATURAL JOIN",
+                    ],
+                ),
+                (
+                    "B12_from_after_alias",
+                    72,
+                    &[
+                        "JOIN",
+                        "INNER JOIN",
+                        "LEFT JOIN",
+                        "LEFT OUTER JOIN",
+                        "RIGHT JOIN",
+                        "FULL JOIN",
+                        "CROSS JOIN",
+                        "NATURAL JOIN",
+                    ],
+                ),
+                (
+                    "B13_from_comma",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "B14_from_mysql_backticks",
+                    4,
+                    &["orders", "customers", "order_items", "`order items`"],
+                ),
+                (
+                    "C15_join_empty",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                ("C16_left_outer_join_partial", 1, &["customers"]),
+                (
+                    "C17_join_after_alias",
+                    72,
+                    &[
+                        "JOIN",
+                        "INNER JOIN",
+                        "LEFT JOIN",
+                        "LEFT OUTER JOIN",
+                        "RIGHT JOIN",
+                        "FULL JOIN",
+                        "CROSS JOIN",
+                        "NATURAL JOIN",
+                    ],
+                ),
+                (
+                    "C18_on_empty",
+                    140,
+                    &[
+                        "o.id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "c.id",
+                        "name",
+                        "email",
+                        "o",
+                    ],
+                ),
+                ("C19_on_alias_dot", 4, &["*", "id", "name", "email"]),
+                (
+                    "C20_on_and",
+                    140,
+                    &[
+                        "o.id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "c.id",
+                        "name",
+                        "email",
+                        "o",
+                    ],
+                ),
+                (
+                    "C21_on_mysql_alias_dot",
+                    5,
+                    &["*", "id", "customer_id", "status", "total"],
+                ),
+                (
+                    "D22_where_empty",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "D23_where_partial",
+                    33,
+                    &[
+                        "status",
+                        "string_agg",
+                        "customer_id",
+                        "offset",
+                        "intersect",
+                        "set",
+                        "select",
+                        "fetch first",
+                    ],
+                ),
+                (
+                    "D24_where_alias_dot",
+                    5,
+                    &["*", "id", "customer_id", "status", "total"],
+                ),
+                (
+                    "D25_where_after_and",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                ("D26_where_mysql_op", 1, &["REGEXP"]),
+                (
+                    "D27_where_sqlite",
+                    120,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "E28_group_by_empty",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "E29_group_by_partial",
+                    33,
+                    &[
+                        "status",
+                        "string_agg",
+                        "customer_id",
+                        "offset",
+                        "intersect",
+                        "set",
+                        "select",
+                        "fetch first",
+                    ],
+                ),
+                (
+                    "E30_having_empty",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "E31_group_by_clickhouse",
+                    93,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "F32_order_by_empty",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "F33_order_by_partial",
+                    5,
+                    &[
+                        "total",
+                        "pg_total_relation_size",
+                        "left outer join",
+                        "to_timestamp",
+                        "to_date",
+                    ],
+                ),
+                (
+                    "F34_order_by_dir",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "F35_order_by_sqlite",
+                    120,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "G36_insert_into_table",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "G37_insert_cols_open",
+                    4,
+                    &["id", "customer_id", "status", "total"],
+                ),
+                (
+                    "G38_insert_cols_comma",
+                    4,
+                    &["id", "customer_id", "status", "total"],
+                ),
+                (
+                    "G39_insert_values_mysql",
+                    117,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "H40_update_table",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "H41_update_after_table",
+                    72,
+                    &[
+                        "JOIN",
+                        "INNER JOIN",
+                        "LEFT JOIN",
+                        "LEFT OUTER JOIN",
+                        "RIGHT JOIN",
+                        "FULL JOIN",
+                        "CROSS JOIN",
+                        "NATURAL JOIN",
+                    ],
+                ),
+                (
+                    "H42_update_set_empty",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "H43_update_where",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "I44_delete_empty",
+                    72,
+                    &[
+                        "JOIN",
+                        "INNER JOIN",
+                        "LEFT JOIN",
+                        "LEFT OUTER JOIN",
+                        "RIGHT JOIN",
+                        "FULL JOIN",
+                        "CROSS JOIN",
+                        "NATURAL JOIN",
+                    ],
+                ),
+                (
+                    "I45_delete_from",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "I46_delete_where",
+                    136,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "COUNT",
+                        "SUM",
+                        "AVG",
+                    ],
+                ),
+                (
+                    "J47_cte_from",
+                    7,
+                    &[
+                        "active",
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "J48_cte_select",
+                    138,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "active",
+                        "*",
+                        "COUNT",
+                    ],
+                ),
+                (
+                    "J49_cte_body_select",
+                    138,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "recent",
+                        "*",
+                        "COUNT",
+                    ],
+                ),
+                ("J50_cte_sqlite_prefix", 1, &["recent"]),
+                (
+                    "K51_subquery_from",
+                    138,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "sub",
+                        "*",
+                        "COUNT",
+                    ],
+                ),
+                (
+                    "K52_subquery_in",
+                    141,
+                    &[
+                        "orders.id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "customers.id",
+                        "name",
+                        "email",
+                        "orders",
+                    ],
+                ),
+                ("K53_subquery_alias_dot", 0, &[]),
+                (
+                    "L54_quoted_pg_table",
+                    3,
+                    &["\"orders\"", "\"Orders\"", "\"order_items\""],
+                ),
+                (
+                    "L55_quoted_mysql_backtick",
+                    3,
+                    &["`orders`", "`order_items`", "`order items`"],
+                ),
+                (
+                    "L56_quoted_mssql_bracket",
+                    3,
+                    &["[orders]", "[order_items]", "[Order Items]"],
+                ),
+                (
+                    "L57_quoted_pg_alias_dot",
+                    5,
+                    &["*", "id", "customer_id", "status", "total"],
+                ),
+                ("L58_quoted_pg_schema_dot", 1, &["events"]),
+                ("M59_schema_pg_dot", 1, &["events"]),
+                ("M60_schema_pg_partial", 1, &["events"]),
+                (
+                    "M61_schema_pg_select_cols",
+                    135,
+                    &[
+                        "event_id", "payload", "events", "*", "COUNT", "SUM", "AVG", "MIN",
+                    ],
+                ),
+                (
+                    "M62_schema_mssql_dbo",
+                    4,
+                    &["orders", "customers", "order_items", "[Order Items]"],
+                ),
+                ("M63_schema_redshift", 1, &["metrics"]),
+                ("M64_schema_clickhouse", 1, &["metrics"]),
+                (
+                    "N65_multi_stmt_isolation",
+                    137,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "*",
+                        "COUNT",
+                        "SUM",
+                    ],
+                ),
+                (
+                    "N66_multi_stmt_start",
+                    26,
+                    &[
+                        "SELECT",
+                        "WITH",
+                        "INSERT INTO",
+                        "UPDATE",
+                        "DELETE FROM",
+                        "CREATE TABLE",
+                        "CREATE INDEX",
+                        "CREATE VIEW",
+                    ],
+                ),
+                (
+                    "N67_multi_stmt_from",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "O68_leading_line_comment",
+                    6,
+                    &[
+                        "orders",
+                        "customers",
+                        "order_items",
+                        "\"Orders\"",
+                        "sales.events",
+                        "analytics.metrics",
+                    ],
+                ),
+                (
+                    "O69_inline_block_comment",
+                    137,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "*",
+                        "COUNT",
+                        "SUM",
+                    ],
+                ),
+                ("O70_inside_line_comment", 0, &[]),
+                ("O71_inside_block_comment", 0, &[]),
+                ("O72_inside_string_literal", 0, &[]),
+                ("P73_incomplete_stmt_start", 1, &["select"]),
+                ("P74_inside_number", 0, &[]),
+                (
+                    "P75_mssql_top",
+                    94,
+                    &[
+                        "id",
+                        "customer_id",
+                        "status",
+                        "total",
+                        "orders",
+                        "*",
+                        "COUNT",
+                        "SUM",
+                    ],
+                ),
+                (
+                    "P76_redshift_ilike",
+                    12,
+                    &[
+                        "ILIKE",
+                        "UNION ALL",
+                        "CEIL",
+                        "NTILE",
+                        "JSONB_BUILD_OBJECT",
+                        "JSON_BUILD_OBJECT",
+                        "FIRST_VALUE",
+                        "IS NULL",
+                    ],
+                ),
+                ("P77_clickhouse_from_partial", 2, &["orders", "order_items"]),
+                ("P78_sqlite_pragma", 1, &["PRAGMA"]),
+            ];
+            assert_eq!(MATRIX.len(), EXPECTED.len());
+
+            let mut completers: HashMap<String, SqlCompleter> = HashMap::new();
+            for ((id, db_type, marked), (exp_id, exp_len, exp_top)) in MATRIX.iter().zip(EXPECTED) {
+                assert_eq!(id, exp_id);
+                let completer = completers
+                    .entry(format!("{db_type:?}"))
+                    .or_insert_with(|| completer_for(db_type.clone()));
+                let (sql, caret) = at_caret(marked);
+                let suggestions = completer.complete(&sql, caret);
+                let vals: Vec<&str> = suggestions.iter().map(|s| s.value.as_str()).collect();
+                let preview: Vec<&str> = vals.iter().copied().take(8).collect();
+                assert_eq!(
+                    (vals.len(), preview.as_slice()),
+                    (*exp_len, *exp_top),
+                    "CLI snapshot mismatch on {id} ({db_type:?}): {marked}"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn drop_table_completes_tables_via_shared_engine() {
+            let mut completer = completer_for(DatabaseType::PostgreSQL);
+            let suggestions = completer.complete("DROP TABLE ord", 14);
+            let vals: Vec<&str> = suggestions.iter().map(|s| s.value.as_str()).collect();
+            assert_eq!(vals, vec!["orders", "\"Orders\"", "order_items"]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn perf_500_line_buffer_baseline() {
+            let mut completer = completer_for(DatabaseType::PostgreSQL);
+            // Warm caches once (steady-state keystroke cost)
+            let _ = completer.complete("SELECT * FROM orders WHERE ", 27);
+            let mut buf = String::new();
+            for i in 0..495 {
+                buf.push_str(&format!("SELECT id, status FROM orders WHERE id = {i};\n"));
+            }
+            buf.push_str("SELECT o.id, c.name\nFROM orders o\nJOIN customers c ON o.customer_id = c.id\nWHERE o.st");
+            let caret = buf.len();
+            let iters = 20;
+            let start = Instant::now();
+            for _ in 0..iters {
+                let s = completer.complete(&buf, caret);
+                std::hint::black_box(s);
+            }
+            let per_call = start.elapsed() / iters;
+            println!(
+                "PERF_500_CLI: {:?} per keystroke ({} bytes)",
+                per_call,
+                buf.len()
+            );
+        }
     }
 }

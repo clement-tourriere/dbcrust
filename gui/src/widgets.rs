@@ -273,3 +273,30 @@ pub fn mod_key() -> &'static str {
         "Ctrl"
     }
 }
+
+/// The Shift modifier glyph (`⇧` on macOS, `Shift` elsewhere).
+pub fn shift_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⇧"
+    } else {
+        "Shift"
+    }
+}
+
+/// Format a primary-modifier shortcut label (`"⌘C"` on macOS, `"Ctrl+C"` elsewhere).
+pub fn mod_chord(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// Format a Shift shortcut label (`"⇧↵"` on macOS, `"Shift+↵"` elsewhere).
+pub fn shift_chord(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⇧{key}")
+    } else {
+        format!("Shift+{key}")
+    }
+}

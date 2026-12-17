@@ -175,7 +175,7 @@ impl Chord {
             ChordKey::Char('.') => ".".into(),
             ChordKey::Char(c) => c.to_ascii_uppercase().to_string(),
             ChordKey::Enter => "↵".into(),
-            ChordKey::Tab => "⇥".into(),
+            ChordKey::Tab => if mac { "⇥" } else { "Tab" }.into(),
             ChordKey::F(n) => format!("F{n}"),
             ChordKey::PageUp => "PgUp".into(),
             ChordKey::PageDown => "PgDn".into(),
@@ -540,6 +540,30 @@ mod tests {
                 assert!(!chords.contains(&ch), "{c:?} reuses {}", ch.label());
                 chords.push(ch);
             }
+        }
+    }
+
+    #[test]
+    fn shortcuts_match_platform_conventions() {
+        for c in Command::iter() {
+            if let Some(sc) = c.shortcut() {
+                if cfg!(target_os = "macos") {
+                    assert!(!sc.contains("Ctrl+"), "{c:?}: {sc}");
+                } else {
+                    for glyph in ['⌘', '⇧', '⌥', '⌃', '⇥'] {
+                        assert!(!sc.contains(glyph), "{c:?} leaked macOS glyph: {sc}");
+                    }
+                }
+            }
+        }
+        let copy = crate::widgets::mod_chord("C");
+        let ro = crate::widgets::shift_chord("↵");
+        if cfg!(target_os = "macos") {
+            assert_eq!(copy, "⌘C");
+            assert_eq!(ro, "⇧↵");
+        } else {
+            assert_eq!(copy, "Ctrl+C");
+            assert_eq!(ro, "Shift+↵");
         }
     }
 }

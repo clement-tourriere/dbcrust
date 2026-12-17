@@ -1,13 +1,14 @@
 # Distributing DBCrust.app
 
-People download `DBCrust-macos-universal.dmg` from the GitHub Release: one app for Apple
-Silicon and Intel, macOS 13 or later, signed with Developer ID and notarized by Apple. It is
-not on the Mac App Store: the sandbox would block Docker, Vault, SSH and `password_command`.
+People download `DBCrust-macos-arm64.dmg` (Apple Silicon), `DBCrust-macos-x86_64.dmg` (Intel),
+or `DBCrust-macos-universal.dmg` (both architectures) from the GitHub Release: macOS 13 or
+later, ULMO-compressed, signed with Developer ID and notarized by Apple. It is not on the Mac
+App Store: the sandbox would block Docker, Vault, SSH and `password_command`.
 
 | File | Role |
 |---|---|
-| `bundle.sh` | Builds `DBCrust.app` (`mise run gui:bundle`, `-- --universal` for both architectures) |
-| `release.sh` | Signs, notarizes, staples and packages it as a DMG; `--adhoc` rehearses without a certificate |
+| `bundle.sh` | Builds `DBCrust.app` (`mise run gui:bundle`, `-- --universal` for both architectures, or `--slices BIN...` to lipo prebuilt slices) |
+| `release.sh` | Signs, notarizes, staples and packages the universal and per-architecture DMGs; `--adhoc` rehearses without a certificate |
 | `signing-setup.sh` | One-time setup: key, certificate checks, GitHub secrets |
 | `.github/workflows/macos-app.yml` | Runs it all on `v*` tags, or by hand |
 

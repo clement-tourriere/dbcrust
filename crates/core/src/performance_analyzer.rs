@@ -1,5 +1,9 @@
 //! Performance analyzer for database query plans
 //! Provides standardized performance analysis across PostgreSQL, MySQL, and SQLite
+use crate::explain_plan::{
+    NodeKind, PlanNodeModel, Severity, classify_sqlite_detail, parse_mysql_json_plan,
+    parse_sqlite_plan_rows,
+};
 use nu_ansi_term::Color;
 use serde_json::Value as JsonValue;
 
@@ -646,137 +650,102 @@ impl PerformanceAnalyzer {
         }
     }
 
-    /// Analyze MySQL EXPLAIN JSON output
+    /// Analyze MySQL EXPLAIN JSON output using the shared [`crate::explain_plan`] parser.
     pub fn analyze_mysql_plan(plan_json: &JsonValue) -> Vec<PerformanceMetrics> {
-        let mut metrics = Vec::new();
+        let Some(model) = parse_mysql_json_plan(plan_json) else {
+            return Vec::new();
+        };
+        let Some(tree) = model.tree() else {
+            return Vec::new();
+        };
 
-        if let JsonValue::Object(obj) = plan_json {
-            if let Some(query_block) = obj.get("query_block") {
-                Self::analyze_mysql_query_block(query_block, &mut metrics);
+        let mut metrics = Vec::new();
+        for node in &tree.nodes {
+            // Skip pure structural wrappers (e.g. a plain Nested loop join)
+            // that carry neither a table relation nor findings.
+            if node.relation.is_none()
+                && node.warnings.is_empty()
+                && node.recommendations.is_empty()
+                && node.severity < Severity::Warning
+            {
+                continue;
             }
+            metrics.push(Self::mysql_node_to_metrics(node));
         }
 
         metrics
     }
 
-    /// Analyze MySQL query block
-    fn analyze_mysql_query_block(query_block: &JsonValue, metrics: &mut Vec<PerformanceMetrics>) {
-        if let Some(obj) = query_block.as_object() {
-            // Analyze table information
-            if let Some(table) = obj.get("table") {
-                Self::analyze_mysql_table(table, metrics);
-            }
+    fn mysql_node_to_metrics(node: &PlanNodeModel) -> PerformanceMetrics {
+        let mut metric = PerformanceMetrics::new(node.title.clone());
+        metric.table_name = node.relation.clone();
+        metric.index_name = node.index_name.clone();
+        metric.sql_fragment = node.detail.clone();
+        metric.cost_score = node.exclusive_cost.or(node.total_cost).unwrap_or(0.0);
+        metric.rows_examined = node.plan_rows;
 
-            // Analyze nested loops
-            if let Some(JsonValue::Array(nested_loop)) = obj.get("nested_loop") {
-                for table in nested_loop {
-                    if let Some(table_obj) = table.get("table") {
-                        Self::analyze_mysql_table(table_obj, metrics);
-                    }
-                }
-            }
+        if let Some(produced) = node
+            .properties
+            .iter()
+            .find(|group| group.title == "Access")
+            .and_then(|group| {
+                group
+                    .items
+                    .iter()
+                    .find(|prop| prop.key == "rows_produced_per_join")
+            })
+            .and_then(|prop| prop.value.trim().parse::<u64>().ok())
+        {
+            metric.rows_returned = Some(produced);
         }
+        metric.calculate_efficiency();
+
+        metric.performance_level = Self::mysql_node_performance_level(node);
+        metric.warnings = node.warnings.clone();
+        metric.recommendations = node.recommendations.clone();
+
+        if node.title == "Full index scan" && metric.warnings.is_empty() {
+            metric.add_warning("Full index scan detected".to_string());
+            metric.add_recommendation("Consider adding a more selective index".to_string());
+        }
+
+        if let Some(efficiency) = metric.efficiency_percent
+            && efficiency < 10.0
+            && !metric
+                .warnings
+                .iter()
+                .any(|w| w.contains("survive the filter"))
+        {
+            metric.add_warning(format!("Poor filtering efficiency: {efficiency:.1}%"));
+            metric
+                .add_recommendation("Consider adding more selective WHERE conditions".to_string());
+        }
+
+        metric
     }
 
-    /// Analyze MySQL table information
-    fn analyze_mysql_table(table: &JsonValue, metrics: &mut Vec<PerformanceMetrics>) {
-        if let Some(obj) = table.as_object() {
-            let table_name = obj
-                .get("table_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown");
-
-            let mut metric = PerformanceMetrics::new(format!("Table: {table_name}"));
-
-            // Extract access type
-            let access_type = obj
-                .get("access_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-
-            // Extract cost information
-            if let Some(cost_info) = obj.get("cost_info") {
-                if let Some(cost_obj) = cost_info.as_object() {
-                    if let Some(JsonValue::Number(read_cost)) = cost_obj.get("read_cost") {
-                        metric.cost_score = read_cost.as_f64().unwrap_or(0.0);
-                    }
-                }
-            }
-
-            // Extract row information
-            if let Some(JsonValue::Number(rows_examined)) = obj.get("rows_examined_per_scan") {
-                metric.rows_examined = rows_examined.as_u64();
-            }
-
-            if let Some(JsonValue::Number(rows_produced)) = obj.get("rows_produced_per_join") {
-                metric.rows_returned = rows_produced.as_u64();
-            }
-
-            metric.calculate_efficiency();
-
-            // Calculate performance level
-            metric.performance_level =
-                Self::calculate_mysql_performance_level(&metric, access_type);
-
-            // Add MySQL-specific recommendations
-            Self::add_mysql_recommendations(&mut metric, access_type, obj);
-
-            metrics.push(metric);
-        }
-    }
-
-    /// Calculate performance level for MySQL operations
-    fn calculate_mysql_performance_level(
-        _metric: &PerformanceMetrics,
-        access_type: &str,
-    ) -> PerformanceLevel {
-        // Check access type
-        match access_type {
-            "ALL" => PerformanceLevel::Critical,
-            "index" => PerformanceLevel::Warning,
-            "range" => PerformanceLevel::Good,
-            "ref" => PerformanceLevel::Good,
-            "eq_ref" => PerformanceLevel::Excellent,
-            "const" | "system" => PerformanceLevel::Excellent,
+    fn mysql_node_performance_level(node: &PlanNodeModel) -> PerformanceLevel {
+        match (node.title.as_str(), node.kind, node.severity) {
+            ("Full table scan", _, _) => PerformanceLevel::Critical,
+            ("Unique key lookup" | "Constant row", _, _) => PerformanceLevel::Excellent,
+            (_, _, Severity::Critical) => PerformanceLevel::Critical,
+            (_, _, Severity::Warning) => PerformanceLevel::Warning,
             _ => PerformanceLevel::Good,
         }
     }
 
-    /// Add MySQL-specific recommendations
-    fn add_mysql_recommendations(
-        metric: &mut PerformanceMetrics,
+    /// Calculate performance level for a MySQL access type via the shared classifier.
+    #[cfg(test)]
+    fn calculate_mysql_performance_level(
+        _metric: &PerformanceMetrics,
         access_type: &str,
-        obj: &serde_json::Map<String, JsonValue>,
-    ) {
-        match access_type {
-            "ALL" => {
-                metric.add_warning("Full table scan detected".to_string());
-                if let Some(JsonValue::String(table_name)) = obj.get("table_name") {
-                    metric.add_recommendation(format!("Add an index to table '{table_name}'"));
-                }
-            }
-            "index" => {
-                metric.add_warning("Full index scan detected".to_string());
-                metric.add_recommendation("Consider adding a more selective index".to_string());
-            }
-            _ => {}
-        }
-
-        // Check filtering efficiency
-        if let Some(efficiency) = metric.efficiency_percent {
-            if efficiency < 10.0 {
-                metric.add_warning(format!("Poor filtering efficiency: {efficiency:.1}%"));
-                metric.add_recommendation(
-                    "Consider adding more selective WHERE conditions".to_string(),
-                );
-            }
-        }
+    ) -> PerformanceLevel {
+        let node = crate::explain_plan::classify_mysql_access(access_type, None, None, None);
+        Self::mysql_node_performance_level(&node)
     }
 
-    /// Analyze SQLite EXPLAIN QUERY PLAN output
+    /// Analyze SQLite EXPLAIN QUERY PLAN output using the shared [`crate::explain_plan`] parser.
     pub fn analyze_sqlite_plan(plan_rows: &[Vec<String>]) -> Vec<PerformanceMetrics> {
-        let mut metrics = Vec::new();
-
         // Skip header row if present
         let data_rows = if plan_rows.len() > 1
             && plan_rows[0].iter().any(|col| {
@@ -787,55 +756,54 @@ impl PerformanceAnalyzer {
             plan_rows
         };
 
-        for (i, row) in data_rows.iter().enumerate() {
-            if row.len() >= 4 {
-                let detail = &row[3];
-                let mut metric = PerformanceMetrics::new(format!("Step {}", i + 1));
+        if let Some(tree) = parse_sqlite_plan_rows(data_rows) {
+            return tree
+                .nodes
+                .iter()
+                .map(Self::sqlite_node_to_metrics)
+                .collect();
+        }
 
-                // Calculate performance level based on operation
-                metric.performance_level = Self::calculate_sqlite_performance_level(detail);
+        data_rows
+            .iter()
+            .filter_map(|row| row.get(3).or_else(|| row.last()))
+            .map(|detail| {
+                let node = classify_sqlite_detail(detail);
+                Self::sqlite_node_to_metrics(&node)
+            })
+            .collect()
+    }
 
-                // Add SQLite-specific recommendations
-                Self::add_sqlite_recommendations(&mut metric, detail);
+    fn sqlite_node_to_metrics(node: &PlanNodeModel) -> PerformanceMetrics {
+        let mut metric = PerformanceMetrics::new(node.title.clone());
+        metric.table_name = node.relation.clone();
+        metric.index_name = node.index_name.clone();
+        metric.sql_fragment = node.detail.clone();
+        metric.performance_level = Self::sqlite_node_performance_level(node);
+        metric.warnings = node.warnings.clone();
+        metric.recommendations = node.recommendations.clone();
+        metric
+    }
 
-                metrics.push(metric);
+    fn sqlite_node_performance_level(node: &PlanNodeModel) -> PerformanceLevel {
+        match (node.title.as_str(), node.kind, node.severity) {
+            (_, NodeKind::Scan, Severity::Warning | Severity::Critical) => {
+                PerformanceLevel::Critical
             }
+            ("Covering index search" | "Primary key lookup" | "Covering index scan", _, _) => {
+                PerformanceLevel::Excellent
+            }
+            (_, _, Severity::Critical) => PerformanceLevel::Critical,
+            (_, _, Severity::Warning) => PerformanceLevel::Warning,
+            _ => PerformanceLevel::Good,
         }
-
-        metrics
     }
 
-    /// Calculate performance level for SQLite operations
+    /// Calculate performance level for SQLite operations via the shared classifier.
+    #[cfg(test)]
     fn calculate_sqlite_performance_level(detail: &str) -> PerformanceLevel {
-        let detail_lower = detail.to_lowercase();
-
-        if detail_lower.contains("using covering index")
-            || detail_lower.contains("using integer primary key")
-        {
-            PerformanceLevel::Excellent
-        } else if detail_lower.contains("using index") || detail_lower.contains("search table") {
-            PerformanceLevel::Good
-        } else if detail_lower.contains("scan table") {
-            PerformanceLevel::Critical
-        } else if detail_lower.contains("using temporary b-tree") {
-            PerformanceLevel::Warning
-        } else {
-            PerformanceLevel::Good
-        }
-    }
-
-    /// Add SQLite-specific recommendations
-    fn add_sqlite_recommendations(metric: &mut PerformanceMetrics, detail: &str) {
-        let detail_lower = detail.to_lowercase();
-
-        if detail_lower.contains("scan table") && !detail_lower.contains("using index") {
-            metric.add_warning("Full table scan detected".to_string());
-            metric
-                .add_recommendation("Consider adding an index to improve performance".to_string());
-        } else if detail_lower.contains("using temporary b-tree") {
-            metric.add_warning("Temporary B-tree created for sorting".to_string());
-            metric.add_recommendation("Consider adding an index to avoid sorting".to_string());
-        }
+        let node = classify_sqlite_detail(detail);
+        Self::sqlite_node_performance_level(&node)
     }
 
     /// Calculate overall performance score (0-100)
@@ -1480,6 +1448,142 @@ mod tests {
             ),
             PerformanceLevel::Excellent
         );
+        // Modern SQLite 3.36+ wording (omits TABLE, uses USE TEMP B-TREE)
+        assert_eq!(
+            PerformanceAnalyzer::calculate_sqlite_performance_level("SCAN users"),
+            PerformanceLevel::Critical
+        );
+        assert_eq!(
+            PerformanceAnalyzer::calculate_sqlite_performance_level(
+                "SEARCH users USING INDEX idx_users_email (email=?)"
+            ),
+            PerformanceLevel::Good
+        );
+        assert_eq!(
+            PerformanceAnalyzer::calculate_sqlite_performance_level(
+                "SEARCH users USING COVERING INDEX idx_users_email (email=?)"
+            ),
+            PerformanceLevel::Excellent
+        );
+        assert_eq!(
+            PerformanceAnalyzer::calculate_sqlite_performance_level(
+                "SEARCH users USING INTEGER PRIMARY KEY (rowid=?)"
+            ),
+            PerformanceLevel::Excellent
+        );
+        assert_eq!(
+            PerformanceAnalyzer::calculate_sqlite_performance_level("USE TEMP B-TREE FOR ORDER BY"),
+            PerformanceLevel::Warning
+        );
+        assert_eq!(
+            PerformanceAnalyzer::calculate_sqlite_performance_level(
+                "USING TEMPORARY B-TREE FOR ORDER BY"
+            ),
+            PerformanceLevel::Warning
+        );
+    }
+
+    #[test]
+    fn test_analyze_sqlite_plan_modern_wording_populates_findings() {
+        let rows = vec![
+            vec![
+                "id".into(),
+                "parent".into(),
+                "notused".into(),
+                "detail".into(),
+            ],
+            vec!["2".into(), "0".into(), "0".into(), "SCAN users".into()],
+            vec![
+                "5".into(),
+                "0".into(),
+                "0".into(),
+                "SEARCH orders USING INDEX idx_orders_user (user_id=?)".into(),
+            ],
+            vec![
+                "9".into(),
+                "0".into(),
+                "0".into(),
+                "USE TEMP B-TREE FOR ORDER BY".into(),
+            ],
+        ];
+
+        let metrics = PerformanceAnalyzer::analyze_sqlite_plan(&rows);
+        assert_eq!(metrics.len(), 3);
+
+        assert_eq!(metrics[0].operation_type, "Full table scan");
+        assert_eq!(metrics[0].table_name.as_deref(), Some("users"));
+        assert_eq!(metrics[0].performance_level, PerformanceLevel::Critical);
+        assert!(!metrics[0].warnings.is_empty());
+
+        assert_eq!(metrics[1].operation_type, "Index search");
+        assert_eq!(metrics[1].table_name.as_deref(), Some("orders"));
+        assert_eq!(metrics[1].index_name.as_deref(), Some("idx_orders_user"));
+        assert_eq!(metrics[1].performance_level, PerformanceLevel::Good);
+        assert!(metrics[1].warnings.is_empty());
+
+        assert_eq!(metrics[2].operation_type, "Temporary B-tree");
+        assert_eq!(metrics[2].performance_level, PerformanceLevel::Warning);
+        assert!(!metrics[2].warnings.is_empty());
+    }
+
+    #[test]
+    fn test_analyze_mysql_plan_traverses_nested_wrappers_and_string_costs() {
+        let plan = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "12.50" },
+                "ordering_operation": {
+                    "using_filesort": true,
+                    "nested_loop": [
+                        {
+                            "table": {
+                                "table_name": "customers",
+                                "access_type": "ALL",
+                                "rows_examined_per_scan": 1000,
+                                "filtered": "5.00",
+                                "cost_info": {
+                                    "read_cost": "10.00",
+                                    "eval_cost": "100.00",
+                                    "prefix_cost": "110.00"
+                                }
+                            }
+                        },
+                        {
+                            "table": {
+                                "table_name": "orders",
+                                "access_type": "ref",
+                                "key": "idx_customer",
+                                "rows_examined_per_scan": 3,
+                                "cost_info": {
+                                    "read_cost": "2.00",
+                                    "eval_cost": "1.00",
+                                    "prefix_cost": "400.00"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let metrics = PerformanceAnalyzer::analyze_mysql_plan(&plan);
+        assert_eq!(metrics.len(), 3);
+
+        assert_eq!(metrics[0].operation_type, "Sort");
+        assert_eq!(metrics[0].performance_level, PerformanceLevel::Warning);
+        assert!(metrics[0].warnings.iter().any(|w| w.contains("filesort")));
+
+        assert_eq!(metrics[1].operation_type, "Full table scan");
+        assert_eq!(metrics[1].table_name.as_deref(), Some("customers"));
+        assert_eq!(metrics[1].performance_level, PerformanceLevel::Critical);
+        assert_eq!(metrics[1].cost_score, 110.0);
+        assert!(!metrics[1].warnings.is_empty());
+
+        assert_eq!(metrics[2].operation_type, "Index lookup");
+        assert_eq!(metrics[2].table_name.as_deref(), Some("orders"));
+        assert_eq!(metrics[2].index_name.as_deref(), Some("idx_customer"));
+        assert_eq!(metrics[2].performance_level, PerformanceLevel::Good);
+        assert_eq!(metrics[2].cost_score, 3.0);
     }
 
     #[test]

@@ -63,8 +63,8 @@ pub mod testing;
 
 pub use default::{default_store, reset_default_store, with_store_override};
 pub use file::{
-    FixedPassphrase, KdfParams, KeySource, PassphraseFileBackend, PassphraseProvider,
-    PromptPassphrase, SECRETS_FILE_NAME, UnlockCache,
+    FixedPassphrase, KdfParams, KeySource, MIN_PASSPHRASE_CHARS, PassphraseFileBackend,
+    PassphraseProvider, PromptPassphrase, SECRETS_FILE_NAME, UnlockCache,
 };
 pub use index::{IndexEntry, IndexFile, SECRETS_INDEX_FILE_NAME, SecretsIndex};
 pub use keychain::KeychainBackend;
@@ -76,10 +76,10 @@ pub use record::{
 pub use store::{
     BackendChoice, IndexDrift, RecordCounts, SecretStore, SecretsConfig, StoreSettings, StoreStatus,
 };
+pub use zeroize::Zeroizing;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 /// Hint appended to [`SecretError::Locked`] messages.
 pub const UNLOCK_HINT: &str = "run \"dbcrust secrets unlock\"";
@@ -203,6 +203,17 @@ pub trait SecretBackend: Send + Sync {
     fn unlock(&self) -> Result<(), SecretError> {
         Err(SecretError::Unavailable(format!(
             "the {} backend has no lock to open",
+            self.kind().label()
+        )))
+    }
+
+    /// Unlock an existing encrypted store with `passphrase`, or create an
+    /// empty store protected by `passphrase` when the file does not exist yet.
+    /// Keeps the derived key in memory for this session (and in the configured
+    /// unlock cache, if any); never logs or persists the passphrase.
+    fn unlock_with_passphrase(&self, _passphrase: &str) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable(format!(
+            "the {} backend does not use a passphrase",
             self.kind().label()
         )))
     }

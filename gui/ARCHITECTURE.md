@@ -52,7 +52,7 @@ check, `cargo audit --file gui/Cargo.lock` and
 | `store.rs` | `ConfigStore`: the single in-process owner of DBCrust's `Config` (settings, sessions, recents, saved queries). `save_unsaved_settings()` keeps documentation comments. |
 | `statements.rs` | What "Run" executes: `StatementIndex` (selection, the statement under the caret, everything; smart blank-line splitting; `with_calls` keeps a call of a saved query on its own paragraph a statement of its own — judged by `sql_buffer::judge_paragraphs`: it splits beside complete reads, refuses beside a write, stays SQL between halves of one query — and `all()` keeps the known names for a selection). |
 | `calls.rs` | A statement that is a call of a saved query (`name arg "arg 2"`): `expand_statement` → the SQL to run (one `Step` per statement of the saved text) or a `Refused` (wrong argument count, call glued to other text). Text that is not a call always ends in `named_query::glued_call`, the one fail-closed write check over the exact text about to be sent (the splitting judgement before it is only convenience). Pure text over `dbcrust_core::named_query`, which the command line shares: the app sends the expanded SQL through its normal path, so the read-only guard, history and results see what ran. Callable queries per connection: `ConfigStore::callable_queries` (session → engine → global → legacy, memoised per catalogue). |
-| `schema.rs`, `explain.rs`, `export.rs`, `completion.rs`, `history.rs`, `launcher.rs`, `url_builder.rs`, `sql_format.rs` | Pure models: identifiers and catalog SQL, plan trees, CSV/TSV/JSON/Markdown, completion candidates, history, the Connections page's list and identities, the connection form's URLs, the formatter. |
+| `schema.rs`, `explain.rs`, `export.rs`, `completion.rs`, `history.rs`, `launcher.rs`, `url_builder.rs`, `sql_format.rs` | Pure models: identifiers and catalog SQL, plan trees, CSV/TSV/JSON/Markdown, desktop adapter over `dbcrust_core::completion` (`StatementIndex`, `StatementSeparators`, `call_before_caret`), history, the Connections page's list and identities, the connection form's URLs, the formatter. |
 | `gui_state.rs` | Desktop-only persisted state (`~/.config/dbcrust/gui_state.toml`): drafts, theme mode, sidebar, editor font size, separators, Connections page labels. |
 | `docker.rs`, `vault.rs`, `env.rs` | Discovery (each on a short-lived runtime thread) and the login-shell `PATH`. |
 
@@ -75,7 +75,7 @@ are `GuiError` (`Clone`, user-facing); `GuiError::Cancelled` is a notice, not a 
 | `settings/` | Every `config_editor::schema()` field on exactly one page (`page_for`), desktop preferences, the saved queries manager and SSH tunnels. Edits apply in memory at once; `config.toml` is written 400 ms after a burst, one save at a time. |
 | `commands.rs`, `menubar.rs`, `palette.rs` | The command catalogue (strum `EnumIter`: label, category, icon, chords) → key bindings, the macOS menu bar / Dock menu, and the ⌘K palette (commands, tabs, connections, tables, saved queries; fuzzy). |
 | `tray.rs`, `tray/model.rs` | The menu bar / tray icon (macOS, Windows, Linux StatusNotifierItem). `model.rs` is pure and tested: the menu, its ids and labels (names only), the wording per desktop, `close_decision` and the host grace period. `tray.rs` installs the icon, turns the model into Rune's `TrayItem`s and performs the picks; `poll` rebuilds the menu only when its snapshot changes. |
-| `dialogs.rs`, `notices.rs`, `menus.rs`, `lifecycle.rs`, `files.rs`, `prefs.rs` | Confirmations and small forms, toasts, dropdown / context menus (one open at a time, `App::menu`), the window's lifecycle (close, hide, reveal, quit, disconnect with running statements), `.sql` files and saved queries, the `gui_state.toml` writer. |
+| `dialogs.rs`, `secrets.rs`, `notices.rs`, `menus.rs`, `lifecycle.rs`, `files.rs`, `prefs.rs` | Confirmations and small forms, the in-app passphrase unlock/create dialog for encrypted `secrets.enc` stores (`Argon2id` off the UI thread via `Tasks::blocking`), toasts, dropdown / context menus (one open at a time, `App::menu`), the window's lifecycle (close, hide, reveal, quit, disconnect with running statements), `.sql` files and saved queries, the `gui_state.toml` writer. |
 | `writes.rs` | What a newer write or a quit must not overtake: state-file revisions, atomic per-file `.sql` and export writes, the order of saved-query writes, and the bounded wait for these and other pending writes. |
 | `motion.rs` | The one rule for movement (see "Motion" below): `instant`, the modal `entrance`, and `layers`, which normalises the overlay layer before `rune_kit::root`. |
 | `theme.rs`, `icons.rs`, `widgets.rs` | The OpenCode kit plus DBCrust's hues (engines, connection accents, environments), Lucide icons, shared pieces (badges, chips, key hints, empty states). |
@@ -138,9 +138,10 @@ implements them.
   on request; every quit goes through one path, and a running query is always asked about.
 - Close (the close button, `⌘W` on macOS) is decided in `on_close_request`, before the window
   goes: with `keep_running`, Rune does not consult the quit hook for a close.
-- `main` takes `rune::single_instance` (one per config directory in effect, `.dev` in debug builds),
-  so a second launch reveals the first. Headless runs don't.
-- The tray icons are committed PNGs, regenerated by `gui/scripts/tray-icons.sh`.
+- `main` takes `rune::single_instance` (one per config directory in effect, `.dev` in debug builds) using the unified `APP_ID` (`dev.dbcrust.DBCrust`, matching Wayland `app_id`, X11 `WM_CLASS`, the Linux `.desktop` entry and AppStream metainfo), so a second launch reveals the first. Headless runs don't.
+- On Windows, release builds use `windows_subsystem = "windows"` (attaching to a parent console only for `--version` / headless flags while preserving redirected handles), embed the `.ico` and version metadata via `gui/build.rs` (`winresource`, Windows-only build dependency), and suppress child console windows in GUI mode via `dbcrust_app::process` (`CREATE_NO_WINDOW`).
+- App icons (`.png` sizes and `.ico`) are committed under `gui/assets/brand/` and regenerated by `gui/scripts/app-icons.sh`; tray icons are regenerated by `gui/scripts/tray-icons.sh`.
+- Platform packaging lives under `gui/bundle/macos/` (signed universal DMG), `gui/bundle/linux/` (`.tar.gz` and `.deb` via `bundle.sh`), and `gui/bundle/windows/` (`.zip` and per-user Inno Setup installer via `bundle.ps1` + `DBCrust.iss`).
 - Known limits of Rune's tray, at the pinned revision: the Linux StatusNotifierItem worker can
   end (the session bus going away) without a `HostChanged` event, so `host_shown()` may keep
   saying yes; launching DBCrust again still reveals the window. And `MenuOpened` cannot
@@ -167,10 +168,11 @@ Inter for the interface and IBM Plex Mono for SQL, identifiers and values.
 
 ## Headless scenes
 
-`dbcrust-gui --list-scenes` lists them; `--snap out.png --scene query --size 1440x900 --theme
-dark` renders one (`home`, `home-new`, `home-first-run`, `home-docker-failed`, `query`,
-`query-statements`, `query-error`, `explorer`, `explain`, `inspector`, `settings`,
-`settings-general`, `first-close`, `saved-queries`, `palette`). Scripts drive them (`--script s.json`: `tap`, `secondary-click`,
-`type`, `key` by element key). Rendering needs a Vulkan driver; on a machine without a GPU use
-Mesa's lavapipe (`mesa-vulkan-drivers`, `VK_ICD_FILENAMES=…/lvp_icd.json`).
-`mise run gui:screenshots` regenerates the documentation's images.
+`dbcrust-gui --list-scenes` lists them (available in all builds, alongside `--version` and the
+headless `--self-check` smoke test used by packaging scripts). Rendering flags (`--snap out.png
+--scene query --size 1440x900 --theme dark`, `--tree`, `--script s.json`: `tap`, `secondary-click`,
+`type`, `key` by element key) are always enabled in debug and test builds, and opt-in for release
+builds via `--features tooling` (`mise run gui:screenshots` passes it automatically). Rendering
+needs a Vulkan driver; on a machine without a GPU use Mesa's lavapipe (`mesa-vulkan-drivers`,
+`VK_ICD_FILENAMES=…/lvp_icd.json`). `mise run gui:screenshots` regenerates the documentation's
+images.

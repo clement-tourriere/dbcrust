@@ -1,0 +1,62 @@
+name: Nightly
+
+on:
+  schedule:
+    # 02:23 UTC daily
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Always audits both lockfiles daily (even when main has not moved), and
+  # decides whether the full CI suite needs to run.
+  audit-and-gate:
+    name: Nightly · cargo audit & activity gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_full: ${{ steps.gate.outputs.run_full }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@84f5ac3124727fb3d284d4d22ee9ab3654fd09a6 # v2.87.7
+        with:
+          tool: cargo-audit@0.22.1
+          fallback: none
+      - name: Audit Cargo.lock
+        run: cargo audit
+      - name: Audit gui/Cargo.lock
+        run: cargo audit --file gui/Cargo.lock
+      - name: Skip the suite if the last successful nightly tested this commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tested=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            # Unreadable history means: run everything
+            tested=$(gh run list --workflow nightly.yml --branch main --status success \
+              --limit 1 --json headSha --jq '.[0].headSha // ""') || tested=""
+          fi
+          if [ "$tested" = "$GITHUB_SHA" ]; then
+            echo "run_full=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_full=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    name: Nightly · full CI
+    needs: audit-and-gate
+    if: needs.audit-and-gate.outputs.run_full == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true

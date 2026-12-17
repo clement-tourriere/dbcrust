@@ -9,14 +9,16 @@
 
 pub mod ai_config; // AI config types shared by `config` and `ai`
 pub mod cloudwatch_command; // CloudWatch Logs input language: Logs Insights queries over a time window + typed read-only commands (shared by the driver, the guard and completion)
+pub mod completion; // Pure SQL completion engine (tokenizer, clause/table/alias/CTE analysis, candidate ranking; shared by CLI and desktop app)
 pub mod complex_display; // Unified display system for complex data types
 pub mod database; // `DatabaseClient`/`MetadataProvider` traits, `ConnectionInfo`, `DatabaseError`
 pub mod ddl; // `TableCatalog`, `collect_table_names`, `format_table_ddl` (`\ddl` + AI schema context)
 pub mod docker_target; // `docker://` target parsing/rendering (pure, no daemon access)
 pub mod dynamodb_command; // DynamoDB input language: PartiQL SELECT + typed read-only commands (shared by the DynamoDB driver, the guard and completion)
-pub mod explain_plan; // PostgreSQL EXPLAIN plan tree + parser (UI-independent)
+pub mod explain_plan; // Multi-engine EXPLAIN plan models, parsers & grading (UI-independent)
 pub mod format; // Query-result and metadata rendering
 pub mod geojson_display; // GeoJSON display implementation
+pub mod ident; // Engine-aware SQL identifier quoting, reserved words and default schemas
 pub mod json_display; // JSON display implementation
 pub mod model; // Metadata DTOs (TableDetails, ColumnInfo, …)
 pub mod mongodb_command; // MongoDB shell input language: typed find/aggregate/stats commands (shared by the MongoDB driver, the guard and the \find/\aggregate commands)
@@ -31,7 +33,6 @@ pub mod regex_operators; // Cross-backend translation of PG-style regex operator
 pub mod s3_command; // S3 command language: typed read-only commands (shared by the S3 driver, the guard and completion)
 pub mod safety; // Read-only statement classification (--read-only + AI agent guard)
 pub mod sql_buffer; // Statement splitting / completeness lexer (the REPL validator is in root)
-pub mod sql_parser; // Enhanced SQL parser for autocompletion
 #[cfg(feature = "tls")]
 pub mod tls; // Process-wide rustls crypto provider (ring)
 pub mod vector_display; // Vector visualization for PostgreSQL extensions

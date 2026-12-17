@@ -94,13 +94,16 @@ impl TargetBinding {
     /// default port, trim everything. Idempotent.
     pub fn normalized(&self) -> Self {
         let engine = normalize_engine(&self.engine);
-        let host = self
-            .host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_lowercase();
+        let host = self.host.trim();
+        let host = if host.starts_with("unix:/") {
+            // A socket path: case counts, and nothing in it is syntax
+            host.to_string()
+        } else {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_lowercase()
+        };
         let port = self.port.or_else(|| default_port_for_engine(&engine));
         let tls_mode = self
             .tls_mode

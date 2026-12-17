@@ -20,6 +20,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.system_dark.set(cx.system_dark());
     let dark = s.dark(cx.system_dark());
     let k = theme::kit(dark);
+    cx.caption_color(k.c.text_base);
+    let insets = cx.chrome_insets();
     let mut layer: Vec<El> = Vec::new();
 
     let reduced = cx.is_reduced_motion();
@@ -27,12 +29,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // moves when the sidebar opens or closes.
     let main = crate::motion::instant(main_panel(s, k, cx, &mut layer));
     let tabs = crate::motion::instant(tab_strip(s, k, cx, &mut layer));
-    let actions = crate::motion::instant(toolbar_actions(s, k));
+    let actions = crate::motion::instant(toolbar_actions(s, k, insets.trailing));
     let side = crate::motion::instant(sidebar(s, k, cx, &mut layer));
     let split = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, side)
         .toolbar(Toolbar::new().leading(tabs).trailing(actions))
-        .titlebar_inset(cx.titlebar_inset())
+        .titlebar_inset(insets.leading.max(cx.titlebar_inset()))
         .frame_inset(8.0)
         .toolbar_in_panel()
         .sidebar_padding(10.0, 10.0)
@@ -205,16 +207,24 @@ fn sidebar(s: &App, k: &Kit, cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
         .child(footer)
 }
 
-fn toolbar_actions(s: &App, k: &Kit) -> El {
+fn toolbar_actions(s: &App, k: &Kit, trailing_inset: f32) -> El {
     let dark_now = k.dark;
     let theme_help = if dark_now {
         "Switch to the light theme"
     } else {
         "Switch to the dark theme"
     };
+    let palette_help = format!(
+        "Command palette ({})",
+        Command::CommandPalette.shortcut().unwrap_or_default()
+    );
     let _ = s;
+    // Toolbar already has 12pt right padding plus the 8pt panel frame inset
+    // (20pt total); pad further when OS caption buttons occupy the top-right.
     row()
+        .key("toolbar-actions")
         .gap(2.0)
+        .pr((trailing_inset - 12.0).max(0.0))
         .center_y()
         .child(widgets::icon_button(
             k,
@@ -222,12 +232,12 @@ fn toolbar_actions(s: &App, k: &Kit) -> El {
             theme_help,
             |s: &mut App, tx| crate::lifecycle::toggle_theme(s, tx),
         ))
-        .child(widgets::icon_button(
-            k,
-            &icons::COMMAND,
-            "Command palette",
-            |s: &mut App, _| crate::palette::open(s, crate::palette::Mode::All),
-        ))
+        .child(
+            widgets::icon_button(k, &icons::COMMAND, &palette_help, |s: &mut App, _| {
+                crate::palette::open(s, crate::palette::Mode::All)
+            })
+            .key("toolbar-palette"),
+        )
 }
 
 /// What a tab shows in the strip.
@@ -668,4 +678,37 @@ fn status_line(s: &App, k: &Kit) -> El {
         )
         .child(row().grow(1.0).min_w(0.0).child(left))
         .child(right)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::{rect_of, scene_runtime};
+
+    #[test]
+    fn toolbar_actions_clear_trailing_window_controls() {
+        let width = 1280.0;
+        let trailing = 138.0; // Windows 11 three 46pt caption buttons
+        let mut rt = scene_runtime("home", (width, 800.0), 1.0, true);
+        let [x0, _, w0, _] = rect_of(&rt, "toolbar-palette");
+        assert!(
+            x0 + w0 > width - trailing,
+            "without trailing chrome insets, palette button should sit near the right edge"
+        );
+
+        let mut insets = rune::ChromeInsets::default();
+        insets.trailing = trailing;
+        insets.height = 56.0;
+        rt.set_chrome_insets(insets);
+        // Let SplitView's toolbar spring settle after the inset change.
+        for _ in 0..45 {
+            rt.frame(1.0 / 30.0);
+        }
+        let [x, _, w, _] = rect_of(&rt, "toolbar-palette");
+        let buttons_right = x + w;
+        assert!(
+            buttons_right <= width - trailing,
+            "toolbar palette button right edge {buttons_right} overlaps caption region starting at {}",
+            width - trailing
+        );
+    }
 }

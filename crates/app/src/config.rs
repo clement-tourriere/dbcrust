@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use dbcrust_core::database::{DatabaseType, DatabaseTypeExt};
+use dbcrust_core::database::{ConnectionInfo, DatabaseType, DatabaseTypeExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -68,7 +68,10 @@ pub fn resolve_password_command(command_str: &str) -> Result<String, String> {
     }
 
     let output = if cfg!(target_os = "windows") {
-        Command::new("cmd").args(["/C", command_str]).output()
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", command_str]);
+        crate::process::suppress_console_window(&mut cmd);
+        cmd.output()
     } else {
         Command::new("sh").args(["-c", command_str]).output()
     }
@@ -258,6 +261,59 @@ pub fn connection_binding(
         user,
         tls_mode,
     ))
+}
+
+/// Host and port a connection is stored under when it names none: the AWS
+/// connectors have no host (AWS) and no port unless a custom endpoint is given,
+/// everything else is `localhost` on the engine's port.
+fn stored_address(info: &dbcrust_core::database::ConnectionInfo) -> (String, u16) {
+    let aws = info.database_type.is_aws();
+    let host = info
+        .host
+        .clone()
+        .unwrap_or_else(|| if aws { "" } else { "localhost" }.to_string());
+    let port = info
+        .port
+        .or_else(|| info.default_port())
+        .unwrap_or(if aws { 0 } else { 5432 });
+    (host, port)
+}
+
+/// The host a secret is bound to. A Redis server on a unix socket is its socket
+/// path: every socket (and TCP on localhost) is a target of its own, so a
+/// password saved for one is never sent to another.
+fn secret_host(database_type: &DatabaseType, host: &str, file_path: Option<&str>) -> String {
+    match file_path {
+        Some(socket) if *database_type == DatabaseType::Redis => format!("unix:{socket}"),
+        _ => host.to_string(),
+    }
+}
+
+/// Host and port that the secrets of a parsed connection are bound to.
+pub fn secret_address(info: &dbcrust_core::database::ConnectionInfo) -> (String, u16) {
+    let (host, port) = stored_address(info);
+    let host = secret_host(&info.database_type, &host, info.file_path.as_deref());
+    (host, port)
+}
+
+/// The store binding of a parsed connection: the one a session saved from it,
+/// or its entry in the recent connections, looks its password up with.
+/// `None` for Docker containers and engines without a password.
+pub fn binding_for_connection_info(
+    info: &dbcrust_core::database::ConnectionInfo,
+) -> Option<dbcrust_secrets::TargetBinding> {
+    if info.is_docker_connection() {
+        return None;
+    }
+    let (host, port) = secret_address(info);
+    connection_binding(
+        &info.database_type,
+        &host,
+        port,
+        info.database.as_deref().unwrap_or(""),
+        info.username.as_deref().unwrap_or(""),
+        tls_mode_from_options(&info.options).as_deref(),
+    )
 }
 
 /// TLS mode named by connection options (`sslmode`, `ssl`, `tls`, `secure`).
@@ -500,6 +556,40 @@ impl RecentConnection {
         scrubbed
     }
 
+    /// The connection this entry names: its URL plus the options kept beside it.
+    fn target_info(&self) -> Result<dbcrust_core::database::ConnectionInfo, String> {
+        let mut info = dbcrust_core::database::ConnectionInfo::parse_url(&self.connection_url)
+            .map_err(|e| {
+                format!(
+                    "Failed to parse recent connection URL '{}': {e}",
+                    dbcrust_core::password_sanitizer::redact_url(&self.connection_url)
+                )
+            })?;
+        info.options.extend(
+            self.options
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        Ok(info)
+    }
+
+    /// The stored secret that reopening this entry reads, if it reads one.
+    pub fn secret_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
+        if ["docker://", "vault://"]
+            .iter()
+            .any(|scheme| self.connection_url.starts_with(scheme))
+            || self.display_name.contains("Docker:")
+            || self.database_type.is_file_based()
+        {
+            return None;
+        }
+        let info = self.target_info().ok()?;
+        if password_command_from_options(&info.options).is_some() {
+            return None;
+        }
+        binding_for_connection_info(&info)
+    }
+
     pub fn reconstruct_connection_url(&self) -> Result<String, String> {
         let original_url = &self.connection_url;
 
@@ -537,13 +627,7 @@ impl RecentConnection {
         // S3, DynamoDB: the host of the URL is the bucket or the region, so the
         // generic lookup below would bind the secret to the wrong target
         if self.database_type.is_aws() {
-            let info =
-                dbcrust_core::database::ConnectionInfo::parse_url(original_url).map_err(|e| {
-                    format!(
-                        "Failed to parse recent connection URL '{}': {e}",
-                        dbcrust_core::password_sanitizer::redact_url(original_url)
-                    )
-                })?;
+            let info = self.target_info()?;
             let user = info.username.clone().unwrap_or_default();
             let bucket = info.database.clone().unwrap_or_default();
             let credentials = lookup_connection_credentials(
@@ -577,16 +661,10 @@ impl RecentConnection {
             )
         })?;
 
-        let host = parsed_url.host_str().unwrap_or("localhost").to_string();
-        let port = match parsed_url
-            .port()
-            .or_else(|| self.database_type.default_port())
-        {
-            Some(port) => port,
-            None => return Ok(original_url.clone()),
-        };
-        let username = parsed_url.username().to_string();
-        let database = parsed_url.path().trim_start_matches('/').to_string();
+        if self.database_type.default_port().is_none() {
+            return Ok(original_url.clone());
+        }
+        let info = self.target_info()?;
         let password_command = password_command_from_options(&self.options)
             .map(str::to_string)
             .or_else(|| {
@@ -601,30 +679,30 @@ impl RecentConnection {
         let password = if let Some(command) = password_command {
             Some(resolve_password_command(&command)?)
         } else {
+            let (host, port) = secret_address(&info);
             lookup_connection_password(
                 &self.database_type,
                 &host,
                 port,
-                &database,
-                &username,
-                tls_mode_from_options(&self.options)
-                    .or_else(|| {
-                        parsed_url
-                            .query_pairs()
-                            .find(|(key, _)| key.eq_ignore_ascii_case("sslmode"))
-                            .map(|(_, value)| value.to_lowercase())
-                    })
-                    .as_deref(),
+                info.database.as_deref().unwrap_or(""),
+                info.username.as_deref().unwrap_or(""),
+                tls_mode_from_options(&info.options).as_deref(),
             )
         };
 
+        // A unix socket URL has no authority: its password is a query value
+        let socket = self.database_type == DatabaseType::Redis && info.file_path.is_some();
         if let Some(password) = password {
-            parsed_url.set_password(Some(&password)).map_err(|_| {
-                format!(
-                    "Failed to reconstruct credentials for '{}'",
-                    dbcrust_core::password_sanitizer::redact_url(original_url)
-                )
-            })?;
+            if socket {
+                parsed_url.query_pairs_mut().append_pair("pass", &password);
+            } else {
+                parsed_url.set_password(Some(&password)).map_err(|_| {
+                    format!(
+                        "Failed to reconstruct credentials for '{}'",
+                        dbcrust_core::password_sanitizer::redact_url(original_url)
+                    )
+                })?;
+            }
         } else if parsed_url.password().is_some() {
             parsed_url.set_password(None).map_err(|_| {
                 format!(
@@ -917,17 +995,10 @@ impl SavedSession {
                 Zeroizing::new(password.clone()),
             );
         }
-        if secrets.is_empty() || self.host.starts_with("DOCKER:") {
+        if secrets.is_empty() {
             return;
         }
-        let Some(binding) = connection_binding(
-            &self.database_type,
-            &self.host,
-            self.port,
-            &self.dbname,
-            &self.user,
-            tls_mode_from_options(&self.options).as_deref(),
-        ) else {
+        let Some(binding) = self.target_binding() else {
             return;
         };
         if let Err(e) = dbcrust_secrets::default_store().merge_connection_options(&binding, secrets)
@@ -945,6 +1016,36 @@ impl SavedSession {
             && self.user == other.user
             && self.dbname == other.dbname
             && self.file_path == other.file_path
+    }
+
+    /// The stored secret that opening this session reads, if it reads one.
+    pub fn secret_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
+        if self.options.contains_key("vault_mount")
+            || self.database_type.is_file_based()
+            || password_command_from_options(&self.options).is_some()
+        {
+            return None;
+        }
+        self.target_binding()
+    }
+
+    fn secret_host(&self) -> String {
+        secret_host(&self.database_type, &self.host, self.file_path.as_deref())
+    }
+
+    /// What the secrets of this session are bound to (`None` for a container).
+    pub fn target_binding(&self) -> Option<dbcrust_secrets::TargetBinding> {
+        if self.host.starts_with("DOCKER:") {
+            return None;
+        }
+        connection_binding(
+            &self.database_type,
+            &self.secret_host(),
+            self.port,
+            &self.dbname,
+            &self.user,
+            tls_mode_from_options(&self.options).as_deref(),
+        )
     }
 
     /// The enabled SSH tunnel saved with this session, if any.
@@ -1092,7 +1193,7 @@ impl SavedSession {
                     }
                     let password = lookup_connection_password(
                         &self.database_type,
-                        &self.host,
+                        &self.secret_host(),
                         self.port,
                         &self.dbname,
                         &self.user,
@@ -1194,6 +1295,75 @@ pub enum NamedQueryScope {
     Session(String), // session identifier from SessionId
 }
 
+impl NamedQueryScope {
+    /// Resolution rank of a saved query for the active connection context,
+    /// where lower ranks win: `0` = matching session, `1` = matching engine,
+    /// `2` = global, `3` = legacy unscoped entry.
+    ///
+    /// Returns `None` when the scope does not apply to the context.
+    pub fn precedence_for(
+        &self,
+        is_legacy: bool,
+        current_database_type: Option<&DatabaseType>,
+        current_session_id: Option<&str>,
+    ) -> Option<u8> {
+        if is_legacy {
+            return Some(3);
+        }
+        match self {
+            NamedQueryScope::Session(id) => (Some(id.as_str()) == current_session_id).then_some(0),
+            NamedQueryScope::DatabaseType(db_type) => {
+                (Some(db_type) == current_database_type).then_some(1)
+            }
+            NamedQueryScope::Global => Some(2),
+        }
+    }
+
+    /// Scopes to probe in descending precedence order (session → engine →
+    /// global) when looking up a name in [`NamedQueriesStorage`].
+    pub fn lookup_order(
+        current_database_type: Option<&DatabaseType>,
+        current_session_id: Option<&str>,
+    ) -> Vec<NamedQueryScope> {
+        let mut scopes = Vec::with_capacity(3);
+        if let Some(session_id) = current_session_id {
+            scopes.push(NamedQueryScope::Session(session_id.to_string()));
+        }
+        if let Some(db_type) = current_database_type {
+            scopes.push(NamedQueryScope::DatabaseType(db_type.clone()));
+        }
+        scopes.push(NamedQueryScope::Global);
+        scopes
+    }
+}
+
+/// Pick one winning entry per name using [`NamedQueryScope::precedence_for`]
+/// (session → engine → global → legacy), preserving the order of first-seen
+/// names.
+pub fn resolve_by_scope_precedence<'a, T>(
+    entries: impl IntoIterator<Item = &'a T>,
+    name_of: impl Fn(&T) -> &str,
+    scope_of: impl Fn(&T) -> (&NamedQueryScope, bool),
+    current_database_type: Option<&DatabaseType>,
+    current_session_id: Option<&str>,
+) -> Vec<&'a T> {
+    let mut winners: Vec<(u8, &'a T)> = Vec::new();
+    for entry in entries {
+        let (scope, is_legacy) = scope_of(entry);
+        let Some(rank) = scope.precedence_for(is_legacy, current_database_type, current_session_id)
+        else {
+            continue;
+        };
+        let name = name_of(entry);
+        match winners.iter_mut().find(|(_, w)| name_of(w) == name) {
+            Some(held) if rank < held.0 => *held = (rank, entry),
+            Some(_) => {}
+            None => winners.push((rank, entry)),
+        }
+    }
+    winners.into_iter().map(|(_, entry)| entry).collect()
+}
+
 /// A named query with scope and metadata
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NamedQuery {
@@ -1265,40 +1435,10 @@ impl NamedQueriesStorage {
         self.queries
             .iter()
             .filter_map(|(key, query)| {
-                let is_available = match &query.scope {
-                    NamedQueryScope::Global => true,
-                    NamedQueryScope::DatabaseType(db_type) => current_database_type
-                        .map(|current| current == db_type)
-                        .unwrap_or(false),
-                    NamedQueryScope::Session(session_id) => current_session_id
-                        .map(|current| current == session_id)
-                        .unwrap_or(false),
-                };
-
-                if is_available {
-                    // Extract the actual name from the key
-                    let name = match &query.scope {
-                        NamedQueryScope::Global => key.strip_prefix("global::").unwrap_or(key),
-                        NamedQueryScope::DatabaseType(_) => {
-                            if let Some(pos) = key.find("::") {
-                                &key[pos + 2..]
-                            } else {
-                                key
-                            }
-                        }
-                        NamedQueryScope::Session(_) => {
-                            // Format: "session::{session_id}::{name}"
-                            if let Some(pos) = key.rfind("::") {
-                                &key[pos + 2..]
-                            } else {
-                                key
-                            }
-                        }
-                    };
-                    Some((name.to_string(), query))
-                } else {
-                    None
-                }
+                query
+                    .scope
+                    .precedence_for(false, current_database_type, current_session_id)
+                    .map(|_| (Self::name_in_key(key, &query.scope).to_string(), query))
             })
             .collect()
     }
@@ -1310,25 +1450,9 @@ impl NamedQueriesStorage {
         current_database_type: Option<&DatabaseType>,
         current_session_id: Option<&str>,
     ) -> Option<&NamedQuery> {
-        // Try session scope first (most specific)
-        if let Some(session_id) = current_session_id {
-            let session_scope = NamedQueryScope::Session(session_id.to_string());
-            if let Some(query) = self.get(name, &session_scope) {
-                return Some(query);
-            }
-        }
-
-        // Try database type scope
-        if let Some(db_type) = current_database_type {
-            let db_scope = NamedQueryScope::DatabaseType(db_type.clone());
-            if let Some(query) = self.get(name, &db_scope) {
-                return Some(query);
-            }
-        }
-
-        // Try global scope last
-        let global_scope = NamedQueryScope::Global;
-        self.get(name, &global_scope)
+        NamedQueryScope::lookup_order(current_database_type, current_session_id)
+            .iter()
+            .find_map(|scope| self.get(name, scope))
     }
 
     /// Delete a query by name and scope, returns true if query existed
@@ -3302,25 +3426,7 @@ impl Config {
             .queries
             .iter()
             .map(|(key, query)| {
-                // Extract the actual name from the key
-                let name = match &query.scope {
-                    NamedQueryScope::Global => key.strip_prefix("global::").unwrap_or(key),
-                    NamedQueryScope::DatabaseType(_) => {
-                        if let Some(pos) = key.find("::") {
-                            &key[pos + 2..]
-                        } else {
-                            key
-                        }
-                    }
-                    NamedQueryScope::Session(_) => {
-                        // Format: "session::{session_id}::{name}"
-                        if let Some(pos) = key.rfind("::") {
-                            &key[pos + 2..]
-                        } else {
-                            key
-                        }
-                    }
-                };
+                let name = NamedQueriesStorage::name_in_key(key, &query.scope);
                 (name.to_string(), query.query.clone())
             })
             .collect()
@@ -3385,24 +3491,11 @@ impl Config {
                     .clone(),
             )
         } else {
-            // For regular connections, use the actual connection details.
-            // The AWS connectors have no host (AWS) and no port unless a custom
-            // endpoint is given: empty and 0 then, not localhost:5432
-            let s3 = connection_info.database_type.is_aws();
+            // For regular connections, use the actual connection details
+            let (host, port) = stored_address(connection_info);
             (
-                connection_info
-                    .host
-                    .as_ref()
-                    .unwrap_or(&if s3 {
-                        String::new()
-                    } else {
-                        "localhost".to_string()
-                    })
-                    .clone(),
-                connection_info
-                    .port
-                    .or_else(|| connection_info.default_port())
-                    .unwrap_or(if s3 { 0 } else { 5432 }),
+                host,
+                port,
                 connection_info
                     .username
                     .as_ref()
@@ -3570,9 +3663,10 @@ impl Config {
 
                 // Execute the command
                 let output = if cfg!(target_os = "windows") {
-                    Command::new("cmd")
-                        .args(["/C", command_str])
-                        .output()
+                    let mut cmd = Command::new("cmd");
+                    cmd.args(["/C", command_str]);
+                    crate::process::suppress_console_window(&mut cmd);
+                    cmd.output()
                         .map_err(|e| format!("Failed to execute command '{command_str}': {e}"))?
                 } else {
                     Command::new("sh")
@@ -3881,6 +3975,59 @@ impl Config {
 
     pub fn get_recent_connections(&self) -> &Vec<RecentConnection> {
         &self.recent_connections_storage.connections
+    }
+
+    /// Record an opened connection in the recent connections list.
+    ///
+    /// Shared by the CLI and desktop app so both record the same canonical URL,
+    /// display name, and options for Vault, Docker, SQLite, and standard
+    /// connections.
+    pub fn record_connection(
+        &mut self,
+        url: &str,
+        database_type: DatabaseType,
+        connection_info: Option<&ConnectionInfo>,
+    ) -> Result<(), Box<dyn Error>> {
+        if url.starts_with("vault://") {
+            return match connection_info {
+                Some(info) => self.add_recent_connection_with_options(
+                    complete_vault_url(info, url),
+                    DatabaseType::PostgreSQL,
+                    true,
+                    info.options.clone(),
+                ),
+                None => Ok(()),
+            };
+        }
+
+        if let Some(target) = connection_info
+            .and_then(dbcrust_core::docker_target::DockerTarget::from_connection_info)
+        {
+            let db_type = connection_info
+                .map(|info| info.database_type.clone())
+                .unwrap_or(database_type);
+            return self.add_recent_connection(
+                target.render(),
+                docker_display_name(&target),
+                db_type,
+                true,
+            );
+        }
+
+        if let Some(info) = connection_info {
+            return self.add_recent_connection_auto_display(
+                dbcrust_core::password_sanitizer::sanitize_connection_url(&info.to_url()),
+                info.database_type.clone(),
+                true,
+            );
+        }
+
+        let resolved = resolved_sqlite_history_url(url);
+        self.add_recent_connection_auto_display(
+            dbcrust_core::password_sanitizer::sanitize_connection_url(&resolved),
+            database_type,
+            true,
+        )
     }
 
     /// Remove the recent connection stored under exactly `connection_url`
@@ -4285,6 +4432,49 @@ impl Config {
 // in `secrets::paths` (they must be shared with the secret store, which has no
 // dependency on this module); these re-exports keep the historical paths.
 pub use dbcrust_secrets::paths::{is_test_mode, set_config_dir_override, write_file_atomically};
+
+/// Rebuild a `vault://role@mount/database` URL from resolved Vault metadata in
+/// `info`, falling back to `fallback` when the metadata is absent.
+pub fn complete_vault_url(info: &ConnectionInfo, fallback: &str) -> String {
+    match (
+        info.options.get("vault_mount"),
+        info.options.get("vault_database"),
+        info.options.get("vault_role"),
+    ) {
+        (Some(mount), Some(database), Some(role)) if role.is_empty() => {
+            format!("vault://{mount}/{database}")
+        }
+        (Some(mount), Some(database), Some(role)) => format!("vault://{role}@{mount}/{database}"),
+        _ => fallback.to_string(),
+    }
+}
+
+/// `user@container/database (Docker: container)`: the display name a Docker
+/// recent connection is listed under.
+pub fn docker_display_name(target: &dbcrust_core::docker_target::DockerTarget) -> String {
+    let mut name = String::new();
+    if let Some(user) = target.user.as_deref().filter(|u| !u.is_empty()) {
+        name.push_str(user);
+        name.push('@');
+    }
+    name.push_str(&target.container);
+    if let Some(database) = target.database.as_deref().filter(|d| !d.is_empty()) {
+        name.push('/');
+        name.push_str(database);
+    }
+    format!("{name} (Docker: {})", target.container)
+}
+
+/// `sqlite:///shop.db` may have opened `./shop.db`: the recent connection must
+/// name the file that was opened, not the typed text.
+pub fn resolved_sqlite_history_url(url: &str) -> String {
+    if dbcrust_core::database::sqlite_three_slash_paths(url).is_none() {
+        return url.to_string();
+    }
+    ConnectionInfo::parse_url(url)
+        .map(|info| info.to_url())
+        .unwrap_or_else(|_| url.to_string())
+}
 
 fn get_config_path() -> Option<PathBuf> {
     Config::get_config_file_path().ok()
@@ -4696,6 +4886,75 @@ mod tests {
         assert_eq!(session.database_type, DatabaseType::PostgreSQL);
         assert_eq!(session.file_path, None);
         assert_eq!(session.options.len(), 0);
+    }
+
+    /// One binding per target, however it is reopened: the password saved for
+    /// a URL is found by the session saved from it and by its recent entry.
+    #[rstest]
+    #[case("postgres://alice@db.example/shop")]
+    #[case("postgres://alice@db.example:6000/shop?sslmode=require")]
+    #[case("postgres://al%40ice@db.example/shop")]
+    #[case("mysql://root@db.example/shop")]
+    #[case("rediss://app@cache.example/2")]
+    #[case("redis+unix:///run/redis.sock?db=2&user=app")]
+    #[case("mssql://sa@sql.example/master?trustServerCertificate=true")]
+    #[case("libsql://db.example")]
+    #[case("influxdb2://h.example/bucket?org=acme")]
+    #[case("s3://AKIAEXAMPLE@bucket/prefix?region=eu-west-1")]
+    fn a_saved_password_is_found_again_by_session_and_recent(#[case] url: &str) {
+        let _env_lock = env_lock().lock().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _dbcrust_pass =
+            ScopedEnvVar::set_path("DBCRUST_PASSFILE", &temp_dir.path().join("none"));
+        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
+        dbcrust_secrets::with_store_override(store.clone(), || {
+            let info = ConnectionInfo::parse_url(url).unwrap();
+            let binding = binding_for_connection_info(&info).expect("binding");
+            store
+                .put_connection_secret(&binding, "s3cret-pw", Default::default())
+                .unwrap();
+
+            let mut config = get_test_config();
+            config
+                .save_session_from_connection_info("again", &info)
+                .unwrap();
+            let session = config.get_session("again").unwrap();
+            assert_eq!(session.secret_binding().as_ref(), Some(&binding));
+            let reopened = session.reconstruct_connection_url().unwrap();
+            let reopened = ConnectionInfo::parse_url(&reopened).unwrap();
+            assert_eq!(reopened.password.as_deref(), Some("s3cret-pw"));
+
+            let recent = RecentConnection {
+                connection_url: url.to_string(),
+                display_name: "x".into(),
+                timestamp: Utc::now(),
+                database_type: info.database_type.clone(),
+                success: true,
+                options: HashMap::new(),
+            }
+            .scrubbed();
+            assert_eq!(recent.secret_binding().as_ref(), Some(&binding));
+            let reopened = recent.reconstruct_connection_url().unwrap();
+            let reopened = ConnectionInfo::parse_url(&reopened).unwrap();
+            assert_eq!(reopened.password.as_deref(), Some("s3cret-pw"));
+        });
+    }
+
+    /// A password goes to the socket it was saved for, and nowhere else.
+    #[test]
+    fn redis_sockets_and_tcp_are_separate_secret_targets() {
+        let binding = |url: &str| {
+            binding_for_connection_info(&ConnectionInfo::parse_url(url).unwrap()).unwrap()
+        };
+        let a = binding("redis+unix:///run/redis-a.sock?db=2&user=app");
+        for other in [
+            "redis+unix:///run/redis-b.sock?db=2&user=app",
+            "redis+unix:///run/Redis-a.sock?db=2&user=app",
+            "redis://app@localhost:6379/2",
+        ] {
+            assert!(!a.matches(&binding(other)), "{other}");
+            assert_ne!(a.record_id(), binding(other).record_id(), "{other}");
+        }
     }
 
     #[rstest]
@@ -7311,6 +7570,112 @@ mod tests {
         assert!(result.is_none());
     }
 
+    #[test]
+    fn test_named_query_scope_precedence_and_lookup_order_agree() {
+        let pg = DatabaseType::PostgreSQL;
+        let mysql = DatabaseType::MySQL;
+        let session = "PostgreSQL:localhost:5432:u:db";
+
+        let order = NamedQueryScope::lookup_order(Some(&pg), Some(session));
+        let ranks: Vec<Option<u8>> = order
+            .iter()
+            .map(|scope| scope.precedence_for(false, Some(&pg), Some(session)))
+            .collect();
+        assert_eq!(ranks, vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(
+            NamedQueryScope::Global.precedence_for(true, Some(&pg), Some(session)),
+            Some(3)
+        );
+        assert_eq!(
+            NamedQueryScope::DatabaseType(mysql.clone()).precedence_for(
+                false,
+                Some(&pg),
+                Some(session)
+            ),
+            None
+        );
+        assert_eq!(
+            NamedQueryScope::Session("other".into()).precedence_for(
+                false,
+                Some(&pg),
+                Some(session)
+            ),
+            None
+        );
+
+        #[derive(Debug)]
+        struct Entry {
+            name: &'static str,
+            sql: &'static str,
+            scope: NamedQueryScope,
+            legacy: bool,
+        }
+        let entries = vec![
+            Entry {
+                name: "q",
+                sql: "legacy",
+                scope: NamedQueryScope::Global,
+                legacy: true,
+            },
+            Entry {
+                name: "q",
+                sql: "global",
+                scope: NamedQueryScope::Global,
+                legacy: false,
+            },
+            Entry {
+                name: "q",
+                sql: "pg",
+                scope: NamedQueryScope::DatabaseType(pg.clone()),
+                legacy: false,
+            },
+            Entry {
+                name: "q",
+                sql: "session",
+                scope: NamedQueryScope::Session(session.into()),
+                legacy: false,
+            },
+            Entry {
+                name: "mysql_only",
+                sql: "mysql",
+                scope: NamedQueryScope::DatabaseType(mysql.clone()),
+                legacy: false,
+            },
+            Entry {
+                name: "legacy_only",
+                sql: "legacy_only",
+                scope: NamedQueryScope::Global,
+                legacy: true,
+            },
+        ];
+        let pick = |db: Option<&DatabaseType>, sess: Option<&str>| -> Vec<(&str, &str)> {
+            resolve_by_scope_precedence(&entries, |e| e.name, |e| (&e.scope, e.legacy), db, sess)
+                .into_iter()
+                .map(|e| (e.name, e.sql))
+                .collect()
+        };
+        assert_eq!(
+            pick(Some(&pg), Some(session)),
+            vec![("q", "session"), ("legacy_only", "legacy_only")]
+        );
+        assert_eq!(
+            pick(Some(&pg), None),
+            vec![("q", "pg"), ("legacy_only", "legacy_only")]
+        );
+        assert_eq!(
+            pick(Some(&mysql), None),
+            vec![
+                ("q", "global"),
+                ("mysql_only", "mysql"),
+                ("legacy_only", "legacy_only")
+            ]
+        );
+        assert_eq!(
+            pick(None, None),
+            vec![("q", "global"), ("legacy_only", "legacy_only")]
+        );
+    }
+
     #[rstest]
     fn test_named_queries_insert_multiple_scopes() {
         let mut storage = NamedQueriesStorage::default();
@@ -8433,5 +8798,114 @@ role_name = "reader"
             let row: Row = toml::from_str(&format!("database_type = \"{name}\"")).unwrap();
             assert_eq!(row.database_type, expected);
         }
+    }
+
+    #[test]
+    fn test_complete_vault_url_rebuilds_from_metadata() {
+        let with_role = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            options: HashMap::from([
+                ("vault_mount".to_string(), "database".to_string()),
+                ("vault_database".to_string(), "orders".to_string()),
+                ("vault_role".to_string(), "ro".to_string()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            complete_vault_url(&with_role, "vault://database"),
+            "vault://ro@database/orders"
+        );
+
+        let empty_role = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            options: HashMap::from([
+                ("vault_mount".to_string(), "database".to_string()),
+                ("vault_database".to_string(), "orders".to_string()),
+                ("vault_role".to_string(), String::new()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            complete_vault_url(&empty_role, "vault://database"),
+            "vault://database/orders"
+        );
+
+        let missing = ConnectionInfo::default();
+        assert_eq!(
+            complete_vault_url(&missing, "vault://fallback"),
+            "vault://fallback"
+        );
+    }
+
+    #[test]
+    fn test_record_connection_handles_vault_docker_and_standard_uniformly() {
+        let mut config = Config::default();
+
+        // Vault: rebuilt URL + preserved options (including sslmode)
+        let vault_info = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            options: HashMap::from([
+                ("vault_mount".to_string(), "db".to_string()),
+                ("vault_database".to_string(), "app".to_string()),
+                ("vault_role".to_string(), "reader".to_string()),
+                ("sslmode".to_string(), "verify-full".to_string()),
+            ]),
+            ..Default::default()
+        };
+        config
+            .record_connection("vault://db", DatabaseType::PostgreSQL, Some(&vault_info))
+            .unwrap();
+        let vault_recent = &config.get_recent_connections()[0];
+        assert_eq!(vault_recent.connection_url, "vault://reader@db/app");
+        assert_eq!(
+            vault_recent.options.get("sslmode").map(String::as_str),
+            Some("verify-full")
+        );
+
+        // Docker: canonical docker:// URL (no password, no relay port) + display name
+        let docker_info = ConnectionInfo {
+            database_type: DatabaseType::PostgreSQL,
+            host: Some("127.0.0.1".to_string()),
+            port: Some(54321),
+            username: Some("app".to_string()),
+            password: Some("secret-pw".to_string()),
+            database: Some("analytics".to_string()),
+            docker_container: Some("pg-dev".to_string()),
+            options: HashMap::from([("sslmode".to_string(), "require".to_string())]),
+            ..Default::default()
+        };
+        config
+            .record_connection(
+                "docker://app:secret-pw@pg-dev",
+                DatabaseType::PostgreSQL,
+                Some(&docker_info),
+            )
+            .unwrap();
+        let docker_recent = &config.get_recent_connections()[0];
+        assert_eq!(
+            docker_recent.connection_url,
+            "docker://app@pg-dev/analytics?sslmode=require"
+        );
+        assert_eq!(
+            docker_recent.display_name,
+            "app@pg-dev/analytics (Docker: pg-dev)"
+        );
+        assert!(!docker_recent.connection_url.contains("secret-pw"));
+        assert!(!docker_recent.connection_url.contains("54321"));
+
+        // Standard URL without ConnectionInfo: password scrubbed
+        config
+            .record_connection(
+                "postgres://alice:hunter2@db.example.com:5432/shop",
+                DatabaseType::PostgreSQL,
+                None,
+            )
+            .unwrap();
+        let pg_recent = &config.get_recent_connections()[0];
+        assert!(!pg_recent.connection_url.contains("hunter2"));
+        assert_eq!(
+            pg_recent.connection_url,
+            "postgres://alice@db.example.com:5432/shop"
+        );
     }
 }

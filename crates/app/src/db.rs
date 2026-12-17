@@ -3057,49 +3057,13 @@ fn is_harmless_unexplainable(query: &str, database_type: &DatabaseType) -> bool 
 /// opening parentheses: `/* x */ select 1`, `-- x\nselect 1` and `(select 1)`
 /// all start with `select`.
 fn leading_statement_keyword(query: &str) -> Option<String> {
-    let mut rest = query;
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix('(') {
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map(|(_, tail)| tail)?;
-        } else {
-            break;
-        }
-    }
-    let keyword: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    (!keyword.is_empty()).then(|| keyword.to_lowercase())
+    dbcrust_core::sql_buffer::leading_statement_keyword(query).map(str::to_ascii_lowercase)
 }
 
 /// First SQL keyword of a statement, lowercased, skipping leading whitespace
 /// and `--`/`/* */` comments.
 fn leading_sql_keyword(query: &str) -> Option<String> {
-    let mut rest = query;
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map(|(_, tail)| tail)?;
-        } else {
-            break;
-        }
-    }
-    let keyword: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    if keyword.is_empty() {
-        None
-    } else {
-        Some(keyword.to_lowercase())
-    }
+    dbcrust_core::sql_buffer::leading_keyword(query).map(str::to_ascii_lowercase)
 }
 
 /// The auto-LIMIT of an engine's dialect.
@@ -4026,6 +3990,9 @@ mod tests {
         for query in [
             "/* select */ delete from t",
             "-- select\ninsert into t values (1)",
+            "/* a /* b */ select */ delete from t",
+            "/*!50000 select */ delete from t",
+            "\u{feff}SELECT 1",
         ] {
             assert!(!is_query_explainable(query), "{query}");
         }
@@ -4112,6 +4079,16 @@ mod tests {
         );
         assert_eq!(leading_sql_keyword("-- only a comment"), None);
         assert_eq!(leading_sql_keyword("/* unterminated"), None);
+        assert_eq!(
+            leading_sql_keyword("/* a /* b */ select */ delete from t"),
+            None
+        );
+        assert_eq!(
+            leading_sql_keyword("/*!50000 select */ delete from t"),
+            None
+        );
+        assert_eq!(leading_sql_keyword("\u{feff}SELECT 1"), None);
+        assert_eq!(leading_sql_keyword("(SELECT 1)"), None);
         assert_eq!(leading_sql_keyword(""), None);
     }
 

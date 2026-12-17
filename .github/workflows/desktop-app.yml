@@ -1,0 +1,321 @@
+# The desktop app for Linux (x86_64, aarch64) and Windows (x86_64): unsigned
+# beta packages attached to the GitHub Release. Apart from release.yml on
+# purpose: a desktop packaging failure must not hold back the CLI or PyPI.
+name: "Desktop app (Linux & Windows)"
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "gui/bundle/linux/**"
+      - "gui/bundle/windows/**"
+      - ".github/workflows/desktop-app.yml"
+      - ".github/artifact-size-budgets.toml"
+      - ".github/scripts/check_artifact_sizes.py"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach packages to (empty: rehearsal from this branch, nothing published)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-app-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            deb_arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - name: Check tag matches gui/Cargo.toml version
+        if: github.event_name == 'push' || inputs.tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' gui/Cargo.toml | head -1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG, but gui/Cargo.toml says $version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Install build and smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev \
+            desktop-file-utils \
+            appstream \
+            mesa-vulkan-drivers \
+            xvfb \
+            xauth
+
+      # Fat LTO holds the whole program in memory: without swap the arm64 runner
+      # runs out and GitHub drops it ("lost communication with the server")
+      - name: Add swap for the link step
+        run: |
+          sudo swapoff -a
+          # The build itself needs the room on /: use the runner's second disk if
+          # there is one
+          swap=/swapfile-lto
+          if mountpoint -q /mnt &&
+            [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)" ]; then
+            swap=/mnt/swapfile-lto
+          fi
+          echo "LTO_SWAP=$swap" >> "$GITHUB_ENV"
+          sudo fallocate -l 16G "$swap"
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          nproc
+          free -h
+          df -h
+
+      - name: Build desktop app (gui-release)
+        run: cargo build --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --profile gui-release
+
+      - name: Remove the swap
+        run: |
+          sudo swapoff "$LTO_SWAP"
+          sudo rm -f "$LTO_SWAP"
+
+      - name: Package .tar.gz and .deb (glibc 2.35 floor)
+        env:
+          MAX_GLIBC: "2.35"
+        run: bash gui/bundle/linux/bundle.sh gui/target/gui-release/dbcrust-gui dist
+
+      - name: Smoke-test the .deb and .tar.gz packages
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          TAR_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y "./dist/DBCrust-linux-${DEB_ARCH}.deb"
+
+          grep -q '^dbcrust-gui ' < <(dbcrust-gui --version)
+          grep -q '^ok$' < <(dbcrust-gui --self-check)
+          grep -q '^home$' < <(dbcrust-gui --list-scenes)
+
+          lvp_icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)
+          test -n "$lvp_icd"
+
+          smoke_cfg=$(mktemp -d)
+          trap 'rm -rf "$smoke_cfg"' EXIT
+          printf 'keep_running_in_tray = false\n' > "$smoke_cfg/gui_state.toml"
+          # The window must still be open after 5 s, then end on SIGTERM: by
+          # itself (0) or by the signal's default action (143), nothing else
+          cat > "$smoke_cfg/smoke.sh" <<'SMOKE'
+          dbcrust-gui &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid" 2> /dev/null; then
+            wait "$pid"
+            echo "::error::dbcrust-gui ended within 5 s with status $?"
+            exit 1
+          fi
+          kill -TERM "$pid"
+          ( sleep 10; kill -KILL "$pid" 2> /dev/null ) &
+          wait "$pid"
+          rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then
+            echo "::error::dbcrust-gui ended with status $rc after SIGTERM"
+            exit 1
+          fi
+          SMOKE
+          DBCRUST_CONFIG_DIR="$smoke_cfg" VK_ICD_FILENAMES="$lvp_icd" \
+            xvfb-run -a -s "-screen 0 1280x800x24" bash "$smoke_cfg/smoke.sh"
+
+          # Also verify the tarball extracts cleanly and runs
+          tar_dir=$(mktemp -d)
+          tar -xzf "dist/DBCrust-linux-${TAR_ARCH}.tar.gz" -C "$tar_dir"
+          grep -q '^dbcrust-gui ' < <("$tar_dir/bin/dbcrust-gui" --version)
+          grep -q '^ok$' < <("$tar_dir/bin/dbcrust-gui" --self-check)
+          grep -q '^home$' < <("$tar_dir/bin/dbcrust-gui" --list-scenes)
+          rm -rf "$tar_dir"
+
+      - name: Check artifact sizes
+        run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (Linux ${{ matrix.arch }} desktop)" dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-linux-${{ matrix.arch }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - name: Check tag matches gui/Cargo.toml version
+        if: github.event_name == 'push' || inputs.tag
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $toml = Get-Content -Path "gui/Cargo.toml" -Raw
+          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "missing version" }
+          $version = $Matches[1]
+          if ($env:TAG -ne "v$version") {
+            Write-Error "tag $($env:TAG), but gui/Cargo.toml says $version"
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build and package Windows .zip and Inno Setup installer
+        shell: pwsh
+        run: pwsh -File gui/bundle/windows/bundle.ps1 -OutDir dist
+
+      - name: Smoke-test silent install, --version, window launch, and silent uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # PowerShell does not wait for a GUI-subsystem program it calls with `&`
+          function Assert-Version([string]$Path) {
+            $out = Join-Path $env:RUNNER_TEMP "dbcrust-version.txt"
+            $p = Start-Process -FilePath $Path -ArgumentList "--version" -RedirectStandardOutput $out -Wait -PassThru
+            $text = (Get-Content -Path $out -Raw) ?? ""
+            if ($p.ExitCode -ne 0 -or $text -notmatch '^dbcrust-gui ') {
+              throw "Unexpected --version output of ${Path}: '$text' (exit $($p.ExitCode))"
+            }
+            Write-Host "${Path}: $text"
+          }
+
+          # The default folder, beside a CLI from docs/public/install.ps1: on
+          # Windows `dbcrust.exe` and `DBCrust.exe` are one file name
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\DBCrust Desktop"
+          $cli = Join-Path $env:LOCALAPPDATA "Programs\dbcrust\dbcrust.exe"
+          New-Item -ItemType Directory -Force -Path (Split-Path $cli) | Out-Null
+          Set-Content -Path $cli -Value "the CLI"
+          $setup = (Resolve-Path "dist/DBCrust-windows-x86_64-setup.exe").Path
+
+          # Silent per-user install (no admin)
+          $inst = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Silent install failed with $($inst.ExitCode)" }
+
+          $exe = Join-Path $installDir "DBCrust.exe"
+          if (-not (Test-Path $exe)) { throw "Installed binary missing at $exe" }
+
+          # Check --version prints when stdout is redirected
+          Assert-Version $exe
+
+          # Start the real window for a few seconds and close cleanly
+          $cfgDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-cfg"
+          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+          Set-Content -Path (Join-Path $cfgDir "gui_state.toml") -Value "keep_running_in_tray = false`n"
+          $env:DBCRUST_CONFIG_DIR = $cfgDir
+          $proc = Start-Process -FilePath $exe -PassThru
+          $null = $proc.Handle  # keeps ExitCode readable after the exit
+          Start-Sleep -Seconds 4
+          if ($proc.HasExited) {
+            throw "DBCrust.exe exited prematurely with code $($proc.ExitCode)"
+          }
+          $null = $proc.CloseMainWindow()
+          if (-not $proc.WaitForExit(10000)) {
+            Stop-Process -Id $proc.Id -Force
+            throw "DBCrust.exe did not exit cleanly after CloseMainWindow"
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "DBCrust.exe exited with unexpected code $($proc.ExitCode)"
+          }
+
+          # Silent uninstall
+          $unins = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path $unins)) { throw "Uninstaller missing at $unins" }
+          $rem = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($rem.ExitCode -ne 0) { throw "Silent uninstall failed with $($rem.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path $exe) { throw "DBCrust.exe still present after uninstall" }
+          if ((Get-Content -Path $cli) -ne "the CLI") { throw "The installer touched the CLI's dbcrust.exe" }
+
+          # Also verify the portable ZIP
+          $zipDir = Join-Path $env:RUNNER_TEMP "dbcrust-smoke-zip"
+          Expand-Archive -Path "dist/DBCrust-windows-x86_64.zip" -DestinationPath $zipDir -Force
+          Assert-Version (Join-Path $zipDir "DBCrust.exe")
+          if (-not (Test-Path (Join-Path $zipDir "LICENSE.txt"))) {
+            throw "LICENSE.txt missing from portable ZIP"
+          }
+
+      - name: Check artifact sizes
+        shell: pwsh
+        run: python .github/scripts/check_artifact_sizes.py --title "Artifact sizes (Windows x86_64 desktop)" dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-windows-x86_64
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' || inputs.tag
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+
+      - name: Attach Linux and Windows packages to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            for f in ./*.sha256; do
+              sha256sum --check "$f"
+            done
+          )
+          # release.yml creates the release, normally long before this point
+          for _ in $(seq 30); do
+            gh release view "$TAG" > /dev/null 2>&1 && break
+            sleep 20
+          done
+          gh release upload "$TAG" dist/* --clobber

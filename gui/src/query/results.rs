@@ -818,7 +818,7 @@ fn copy_menu(s: &App, tab: TabId, rs: &Arc<ResultSet>, k: &Kit, layer: &mut Vec<
                 menus::item("Copy selection", move |s, tx| {
                     grid::copy_selection(s, Host::Query(tab), tx)
                 })
-                .shortcut(format!("{}C", widgets::mod_key()))
+                .shortcut(widgets::mod_chord("C"))
                 .into(),
                 Entry::Separator,
                 Entry::Label(format!("Copy {} as", scope_label(&rs, sorted))),

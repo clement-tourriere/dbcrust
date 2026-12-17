@@ -906,10 +906,22 @@ async fn metadata_reads_the_sqlite_catalog_in_few_round_trips() {
             )
         } else if sql.starts_with("SELECT name, \"unique\", origin") {
             executed(
-                &["name", "unique", "origin"],
+                &["name", "unique", "origin", "partial", "sql"],
                 vec![
-                    vec![text("orders_customer"), int(0), text("c")],
-                    vec![text("sqlite_autoindex_orders_1"), int(1), text("u")],
+                    vec![
+                        text("orders_customer"),
+                        int(0),
+                        text("c"),
+                        int(0),
+                        text("CREATE INDEX orders_customer ON orders (customer)"),
+                    ],
+                    vec![
+                        text("sqlite_autoindex_orders_1"),
+                        int(1),
+                        text("u"),
+                        int(0),
+                        null(),
+                    ],
                 ],
             )
         } else if sql.contains("pragma_index_info('orders_customer'") {
@@ -1100,6 +1112,10 @@ async fn server_info_and_the_token_scope_claim() {
 #[case("ROLLBACK TRANSACTION", false, true)]
 #[case("ROLLBACK TO SAVEPOINT s", false, false)]
 #[case("rollback to s", false, false)]
+// SQLite comments do not nest and `/*!` is a plain one
+#[case("/* see a/*.sql */ BEGIN", true, false)]
+#[case("/*! x */ BEGIN", true, false)]
+#[case("/* a/* */ COMMIT", false, true)]
 #[case("SELECT 'begin'", false, false)]
 #[case("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END", false, false)]
 #[case("SAVEPOINT s", false, false)]

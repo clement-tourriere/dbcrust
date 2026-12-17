@@ -66,6 +66,8 @@ pub struct Form {
     pub delimiter: TextEdit,
     pub header: bool,
     pub reveal: bool,
+    /// Store the entered password in the secret store on Save or Connect.
+    pub save_password: bool,
     pub container: TextEdit,
     pub docker_daemon: Option<DockerDaemon>,
     pub vault: Option<VaultSpec>,
@@ -110,6 +112,7 @@ impl Form {
             delimiter: TextEdit::new(""),
             header: true,
             reveal: false,
+            save_password: false,
             container: TextEdit::new(""),
             docker_daemon: None,
             vault: None,
@@ -589,6 +592,26 @@ pub fn connect(s: &mut App, _tx: &mut Tx) {
         meta.read_only = s.home.form.read_only;
         super::set_meta(s, meta);
     }
+    if s.home.form.save_password && !s.home.form.password.text.is_empty() {
+        if let Some(binding) = crate::secrets::binding_for_url(&sub.url) {
+            let password = dbcrust_gui_core::dbcrust_secrets::Zeroizing::new(
+                s.home.form.password.text.clone(),
+            );
+            crate::secrets::save_password_then(
+                s,
+                password,
+                binding,
+                crate::secrets::AfterPasswordSave::ConnectForm {
+                    key,
+                    subject: sub.subject,
+                    request: sub.request,
+                    identity: Box::new(sub.identity),
+                    env,
+                },
+            );
+            return;
+        }
+    }
     attempts::start(
         s,
         attempts::AttemptKind::Connect,
@@ -616,7 +639,8 @@ pub fn test(s: &mut App) {
     );
 }
 
-/// Save: write the session (no password) without connecting.
+/// Save: write the session (and optionally save the password to the secret store)
+/// without connecting.
 pub fn save(s: &mut App) {
     if matches!(s.home.form.kind, Kind::Vault) {
         s.notices.info(
@@ -632,15 +656,58 @@ pub fn save(s: &mut App) {
         Mode::Edit { session } if *session != sub.name => Some(session.clone()),
         _ => None,
     };
-    let store = s.store.clone();
-    let (name, url) = (sub.name.clone(), sub.url.clone());
     let generation = s.home.form.generation;
     let env = s.home.form.env.clone();
     let read_only = s.home.form.read_only;
-    let (labels, write_labels) = super::label_session(s, &sub.name, env, read_only);
+    if s.home.form.save_password && !s.home.form.password.text.is_empty() {
+        if let Some(binding) = crate::secrets::binding_for_url(&sub.url) {
+            let password = dbcrust_gui_core::dbcrust_secrets::Zeroizing::new(
+                s.home.form.password.text.clone(),
+            );
+            crate::secrets::save_password_then(
+                s,
+                password,
+                binding,
+                crate::secrets::AfterPasswordSave::SaveForm {
+                    generation,
+                    name: sub.name,
+                    url: sub.url,
+                    renamed_from,
+                    env,
+                    read_only,
+                },
+            );
+            return;
+        }
+    }
+    finish_save(
+        s,
+        generation,
+        sub.name,
+        sub.url,
+        renamed_from,
+        env,
+        read_only,
+        false,
+    );
+}
+
+pub(crate) fn finish_save(
+    s: &mut App,
+    generation: u64,
+    name: String,
+    url: String,
+    renamed_from: Option<String>,
+    env: Option<EnvTag>,
+    read_only: bool,
+    password_saved: bool,
+) {
+    let store = s.store.clone();
+    let (labels, write_labels) = super::label_session(s, &name, env, read_only);
     let labelled = s.home.labelled.clone();
     let pending = s.writes.pending();
     s.home.form.saving = true;
+    let saved_name = name.clone();
     s.tasks.blocking(
         move || {
             pending.run("Couldn't save the session", || {
@@ -655,7 +722,7 @@ pub fn save(s: &mut App) {
             super::finish_session_labels(s);
             match written {
                 Written::Done(renamed_from) => {
-                    let key = launcher::session_key(&sub.name);
+                    let key = launcher::session_key(&saved_name);
                     if let Some(old) = renamed_from {
                         s.home.launcher.forget(&launcher::session_key(&old));
                         let launcher = s.home.launcher.clone().sanitized();
@@ -668,7 +735,9 @@ pub fn save(s: &mut App) {
                         s.home.search.replace_text("");
                         super::select(s, key);
                     }
-                    s.notices.success(format!("Saved “{}”", sub.name), None);
+                    let detail =
+                        password_saved.then(|| "Password saved in the secret store.".to_string());
+                    s.notices.success(format!("Saved “{saved_name}”"), detail);
                 }
                 Written::Failed { number, error } => {
                     s.notices.error("Couldn't save", error);
@@ -1276,7 +1345,7 @@ pub fn view(s: &App, k: &Kit, _cx: &mut Cx<App>, layer: &mut Vec<El>) -> El {
             .control_size(ControlSize::Regular)
             .icon(&icons::PLUG)
             .disabled(busy)
-            .shortcut(format!("{}↵", widgets::mod_key()))
+            .shortcut(widgets::mod_chord("↵"))
             .on_press(|s: &mut App, tx: &mut Tx| connect(s, tx))
             .build(k),
         );
@@ -1353,7 +1422,7 @@ fn secret_field(k: &Kit, label: &str, f: &Form) -> El {
         .on_edit(|s: &mut App| &mut s.home.form.password)
         .on_change(|s: &mut App, _tx: &mut Tx| form_changed(s))
         .build(k);
-    col()
+    let mut box_col = col()
         .gap(6.0)
         .grow(1.0)
         .shrink()
@@ -1363,7 +1432,29 @@ fn secret_field(k: &Kit, label: &str, f: &Form) -> El {
                 .font(k.ty.text_small_medium)
                 .color(c.text_muted),
         )
-        .child(input)
+        .child(input);
+    if !matches!(f.kind, Kind::Docker) && !f.password.text.is_empty() {
+        box_col = box_col.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Switch::new(f.save_password)
+                        .label("Save in secret store")
+                        .hide_label()
+                        .on_toggle(|s: &mut App| {
+                            s.home.form.save_password = !s.home.form.save_password;
+                        })
+                        .build(k),
+                )
+                .child(
+                    text("Save in secret store")
+                        .font(k.ty.text_small)
+                        .color(c.text_muted),
+                ),
+        );
+    }
+    box_col
 }
 
 fn tls_card(

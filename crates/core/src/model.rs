@@ -23,6 +23,25 @@ pub fn unquote_metadata_identifier(identifier: &str) -> String {
     trimmed.to_string()
 }
 
+/// Schema and table of a name as `MetadataProvider::get_tables` lists it.
+///
+/// PostgreSQL, Redshift and SQL Server list other schemas too and pack them
+/// as `schema.table`, quoting a part that holds a dot. Every other engine
+/// lists one schema with its raw names: a dot there belongs to the name.
+pub fn listed_table_parts(
+    table_name: &str,
+    database_type: &DatabaseType,
+) -> (Option<String>, String) {
+    if matches!(
+        database_type,
+        DatabaseType::PostgreSQL | DatabaseType::Redshift | DatabaseType::SqlServer
+    ) {
+        metadata_table_parts(table_name, database_type)
+    } else {
+        (None, table_name.to_string())
+    }
+}
+
 pub fn metadata_table_parts(
     table_name: &str,
     database_type: &DatabaseType,
@@ -164,6 +183,66 @@ pub struct ReferencedByInfo {
     pub table: String,
     pub constraint_name: String,
     pub definition: String,
+}
+
+/// Kind of schema object (table, view, collection, index, …).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TableKind {
+    Table,
+    View,
+    MaterializedView,
+    ForeignTable,
+    Collection,
+    Index,
+    Other(String),
+}
+
+impl TableKind {
+    pub fn from_label(label: &str) -> Self {
+        let lower = label.trim().to_lowercase();
+        match lower.as_str() {
+            "table" | "base table" | "base_table" | "r" | "" => TableKind::Table,
+            "view" | "v" | "system view" => TableKind::View,
+            "materialized view" | "materialized_view" | "m" => TableKind::MaterializedView,
+            "foreign table" | "f" => TableKind::ForeignTable,
+            "collection" => TableKind::Collection,
+            "index" => TableKind::Index,
+            _ => TableKind::Other(label.trim().to_string()),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            TableKind::Table => "table",
+            TableKind::View => "view",
+            TableKind::MaterializedView => "materialized view",
+            TableKind::ForeignTable => "foreign table",
+            TableKind::Collection => "collection",
+            TableKind::Index => "index",
+            TableKind::Other(label) => label,
+        }
+    }
+}
+
+/// One schema object in a catalog listing (used by completion and the desktop
+/// explorer).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableEntry {
+    /// `None` for engines without schemas (SQLite, MongoDB, files, …).
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: TableKind,
+    pub owner: Option<String>,
+}
+
+impl TableEntry {
+    /// `schema.name`, or `name` when there is no schema.
+    pub fn qualified_name(&self) -> String {
+        match &self.schema {
+            Some(schema) => format!("{schema}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

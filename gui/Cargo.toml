@@ -32,7 +32,7 @@ toml = { version = "0.9.12", default-features = false }
 tempfile = { version = "3.27", default-features = false }
 futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
 strum = { version = "0.28", default-features = false }
-rstest = { version = "0.27", default-features = false }
+rstest = { version = "0.28", default-features = false }
 dbcrust-app = { path = "../crates/app", default-features = false }
 dbcrust-core = { path = "../crates/core", default-features = false }
 dbcrust-docker = { path = "../crates/docker" }
@@ -63,6 +63,9 @@ path = "src/main.rs"
 default = []
 # The opt-in DuckDB engine in the connection form (a C++ build, +20 MB)
 duckdb = ["dbcrust-gui-core/duckdb"]
+# Headless Rune tooling (`--snap`, `--tree`, `--script`) in release builds,
+# used by `mise run gui:screenshots`. Debug and test builds always include it.
+tooling = ["rune/tooling"]
 
 [dependencies]
 dbcrust-gui-core = { path = "core" }
@@ -71,24 +74,22 @@ dbcrust-gui-core = { path = "core" }
 # move it deliberately (see gui/ARCHITECTURE.md, "Rune").
 #
 # Features (upstream's defaults are off; what stays off: media/video, PDF,
-# web, GIF/WebP/JPEG decoders, spell checking):
+# web, GIF/WebP/JPEG decoders, spell checking, `embedded-fonts` since the app
+# bundles Inter and IBM Plex Mono via `rune-theme-opencode`, `svg` since all
+# icons use Rune's built-in monochrome rasterizer, and `tooling` which is
+# opt-in via the `tooling` feature above):
 # - `x11` / `wayland-csd-frame`: Linux windows on X11, and Adwaita frames on
 #   compositors that draw none (GNOME Wayland). Wayland itself is built in.
 # - `metal-backend`: macOS draws with Rune's Metal renderer.
 # - `dbus`, `native-file-dialog`: desktop light/dark, tray, and the native
 #   Open/Save dialogs (XDG portal on Linux) for `.sql` files and exports.
-# - `png`: compressed `--snap` output (off, screenshots are stored uncompressed).
-# - `tooling`: `--snap`/`--scene`/`--list-scenes` in release builds, which
-#   `mise run gui:screenshots` uses.
+# - `png`: tray icons, clipboard PNGs, and compressed `--snap` output.
 rune = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a", default-features = false, features = [
     "accessibility",
     "dbus",
-    "embedded-fonts",
     "metal-backend",
     "native-file-dialog",
     "png",
-    "svg",
-    "tooling",
     "wayland-csd-frame",
     "x11",
 ] }
@@ -98,9 +99,12 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "45d57f
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 serde_json = { workspace = true, features = ["std"] }
 strum = { workspace = true, features = ["derive", "std"] }
-tracing = { workspace = true, features = ["std", "attributes"] }
+tracing = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = ["std", "fmt", "env-filter"] }
 chrono = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [dev-dependencies]
 # Enables the secrets crate's `test-mode` switch for this crate's tests: the
@@ -134,7 +138,7 @@ should_implement_trait = "allow"
 # the root workspace's, so the app is built the way it was before the split.
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
@@ -145,12 +149,47 @@ opt-level = 0
 debug = true
 split-debuginfo = "unpacked"
 
-# Desktop app builds (`mise run gui:*`). Rune lays out and shapes text on the
-# CPU, and the editor highlights SQL whenever the view is built: size-optimised
-# (`release`) or unoptimised (`dev`) code makes typing and scrolling lag.
+# Desktop app builds (`mise run gui:*`): optimised for size like the CLI, except
+# the crates that lay out, shape and draw every frame. With all of it at level 3
+# the Linux binary is 139 MB (DataFusion and sqlparser mostly), this way 81 MB,
+# for 8% more instructions per frame; with nothing at level 2 a frame costs
+# twice as much. Measured with `perf` on `--scene query` while typing.
 [profile.gui-release]
 inherits = "release"
-opt-level = 3
+lto = "fat"
+
+[profile.gui-release.package.rune]
+opt-level = 2
+
+[profile.gui-release.package.rune-core]
+opt-level = 2
+
+[profile.gui-release.package.rune-motion]
+opt-level = 2
+
+[profile.gui-release.package.rune-paint]
+opt-level = 2
+
+[profile.gui-release.package.rune-text]
+opt-level = 2
+
+[profile.gui-release.package.rune-render]
+opt-level = 2
+
+[profile.gui-release.package.rune-taffy]
+opt-level = 2
+
+[profile.gui-release.package.parley]
+opt-level = 2
+
+[profile.gui-release.package.parley_engine]
+opt-level = 2
+
+[profile.gui-release.package.harfrust]
+opt-level = 2
+
+[profile.gui-release.package.skrifa]
+opt-level = 2
 
 # `mise run gui:dev`: dependencies (Rune, wgpu, parley, taffy…) optimised once
 # and cached; the app's own crates stay quick to rebuild and debuggable.

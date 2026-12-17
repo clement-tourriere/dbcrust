@@ -95,6 +95,11 @@ pub enum VaultError {
     NoRolesAvailable(String),
     #[error("Missing 'connection_url' in Vault database configuration for '{0}'")]
     MissingConnectionUrl(String),
+    #[error(
+        "Failed to parse Vault connection URL template: {}",
+        dbcrust_core::password_sanitizer::redact_text(.0)
+    )]
+    InvalidConnectionUrl(String),
     #[error("HTTP request error: {0}")]
     RequestError(#[from] reqwest::Error),
     #[error("JSON parsing error: {0}")]
@@ -124,6 +129,13 @@ impl std::fmt::Debug for VaultAuth {
 }
 
 impl VaultAuth {
+    pub fn new(addr: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            addr: addr.into(),
+            token: token.into(),
+        }
+    }
+
     pub fn addr(&self) -> &str {
         &self.addr
     }
@@ -418,6 +430,7 @@ async fn run_credential_process(command_str: &str) -> Result<(String, Option<Str
     let mut command = if cfg!(target_os = "windows") {
         let mut command = tokio::process::Command::new("cmd");
         command.args(["/C", command_str]);
+        crate::process::suppress_console_window_tokio(&mut command);
         command
     } else {
         let mut command = tokio::process::Command::new("sh");
@@ -1214,6 +1227,117 @@ pub async fn refresh_cached_role(
         chrono::Utc::now,
     )
     .await
+}
+
+/// A resolved Vault database login ready to connect with.
+#[derive(Clone)]
+pub struct ResolvedVaultLogin {
+    pub connection_url: String,
+    pub connection_info: dbcrust_core::database::ConnectionInfo,
+    pub lease: VaultLeaseInfo,
+}
+
+impl std::fmt::Debug for ResolvedVaultLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL carries the issued password
+        f.debug_struct("ResolvedVaultLogin")
+            .field(
+                "connection_url",
+                &dbcrust_core::password_sanitizer::redact_url(&self.connection_url),
+            )
+            .field("connection_info", &self.connection_info)
+            .field("lease", &self.lease)
+            .finish()
+    }
+}
+
+/// Resolve a Vault database login for `(mount_path, db_config_name, role_name)`.
+///
+/// Obtains dynamic credentials (using the credential cache when `config` is
+/// `Some`, or issuing an uncached lease without persisting when `config` is
+/// `None`), fetches the Vault database config's connection URL template, and
+/// returns both the concrete connection URL and a `ConnectionInfo` that keeps
+/// the template's host, port, TLS setting, and connection options (`sslmode`,
+/// …) alongside `vault_mount`, `vault_database`, and `vault_role`.
+pub async fn resolve_vault_login(
+    mount_path: &str,
+    db_config_name: &str,
+    role_name: &str,
+    auth: &VaultAuth,
+    config: Option<&mut crate::config::Config>,
+) -> Result<ResolvedVaultLogin, VaultError> {
+    let (credentials, lease) = match config {
+        Some(config) => {
+            get_dynamic_credentials_with_caching_with_auth(
+                mount_path,
+                db_config_name,
+                role_name,
+                config,
+                auth,
+            )
+            .await?
+        }
+        None => {
+            let dynamic = fetch_dynamic_lease(auth, mount_path, db_config_name, role_name).await?;
+            let lease = dynamic.info();
+            (dynamic.credentials, lease)
+        }
+    };
+
+    let db_config = get_vault_database_config_with_auth(mount_path, db_config_name, auth).await?;
+    let template = db_config
+        .connection_details
+        .connection_url
+        .as_deref()
+        .ok_or_else(|| VaultError::MissingConnectionUrl(db_config_name.to_string()))?;
+
+    build_vault_login(
+        mount_path,
+        db_config_name,
+        role_name,
+        template,
+        credentials,
+        lease,
+    )
+}
+
+fn build_vault_login(
+    mount_path: &str,
+    db_config_name: &str,
+    role_name: &str,
+    template: &str,
+    credentials: VaultDynamicCredentialsData,
+    lease: VaultLeaseInfo,
+) -> Result<ResolvedVaultLogin, VaultError> {
+    let connection_url =
+        construct_postgres_url(template, &credentials.username, &credentials.password)?;
+    let template_info = dbcrust_core::database::ConnectionInfo::parse_url(template)
+        .map_err(|e| VaultError::InvalidConnectionUrl(e.to_string()))?;
+
+    // Preserve the template's connection options (sslmode, …) so saved
+    // sessions and sibling connections do not drop TLS or driver settings.
+    let mut options = template_info.options.clone();
+    options.insert("vault_mount".to_string(), mount_path.to_string());
+    options.insert("vault_database".to_string(), db_config_name.to_string());
+    options.insert("vault_role".to_string(), role_name.to_string());
+
+    let connection_info = dbcrust_core::database::ConnectionInfo {
+        database_type: dbcrust_core::database::DatabaseType::PostgreSQL,
+        host: template_info.host.clone(),
+        port: template_info.port,
+        username: Some(credentials.username),
+        password: Some(credentials.password),
+        database: template_info.database.clone(),
+        options,
+        use_tls: template_info.use_tls,
+        ..Default::default()
+    };
+
+    Ok(ResolvedVaultLogin {
+        connection_url,
+        connection_info,
+        lease,
+    })
 }
 
 pub fn construct_postgres_url(
@@ -2745,5 +2869,157 @@ mod tests {
         assert!(waiting.contains("no Vault token"), "{waiting}");
         assert!(WrongToken.status_message().contains("vcc"));
         assert!(Malformed.status_message().contains("vcc"));
+    }
+
+    /// A two-route fake Vault serving `/v1/{mount}/creds/{role}` and
+    /// `/v1/{mount}/config/{db}` so `resolve_vault_login` can be tested end to end.
+    async fn fake_vault_login_server(creds_json: String, config_json: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let creds_json = creds_json.clone();
+                let config_json = config_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, body) = if path.contains("/creds/") {
+                        (200, creds_json)
+                    } else if path.contains("/config/") {
+                        (200, config_json)
+                    } else {
+                        (404, r#"{"errors":["not found"]}"#.to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[allow(clippy::await_holding_lock)] // serializes the one real cache file
+    #[tokio::test]
+    async fn test_resolve_vault_login_preserves_template_options_and_respects_no_persist() {
+        let _guard = crate::config::VAULT_CACHE_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut config = fresh_config();
+        config.clear_vault_credentials().unwrap();
+
+        let creds = creds_body(
+            r#","lease_id":"database/creds/ro/lease-1","lease_duration":3600,"renewable":true"#,
+        );
+        let db_cfg = r#"{"data":{"connection_details":{"connection_url":"postgresql://{{username}}:{{password}}@db.prod.internal:5433/orders?sslmode=verify-full&connect_timeout=10"}}}"#
+            .to_string();
+        let addr = fake_vault_login_server(creds, db_cfg).await;
+        let auth = loopback_auth(&addr);
+
+        // No-persist mode (GUI "test connection") must return full ConnectionInfo
+        // including template options, without writing the credential cache.
+        let test_login = resolve_vault_login("database", "orders", "ro", &auth, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            test_login.connection_url,
+            format!(
+                "postgresql://v-reader:{CANARY}@db.prod.internal:5433/orders?sslmode=verify-full&connect_timeout=10"
+            )
+        );
+        assert_eq!(
+            test_login.connection_info.host.as_deref(),
+            Some("db.prod.internal")
+        );
+        assert_eq!(test_login.connection_info.port, Some(5433));
+        assert_eq!(
+            test_login.connection_info.database.as_deref(),
+            Some("orders")
+        );
+        assert_eq!(
+            test_login.connection_info.username.as_deref(),
+            Some("v-reader")
+        );
+        assert_eq!(test_login.connection_info.password.as_deref(), Some(CANARY));
+        assert!(test_login.connection_info.use_tls);
+        assert_eq!(
+            test_login
+                .connection_info
+                .options
+                .get("sslmode")
+                .map(String::as_str),
+            Some("verify-full")
+        );
+        assert_eq!(
+            test_login
+                .connection_info
+                .options
+                .get("connect_timeout")
+                .map(String::as_str),
+            Some("10")
+        );
+        assert_eq!(
+            test_login
+                .connection_info
+                .options
+                .get("vault_mount")
+                .map(String::as_str),
+            Some("database")
+        );
+        assert_eq!(
+            test_login
+                .connection_info
+                .options
+                .get("vault_database")
+                .map(String::as_str),
+            Some("orders")
+        );
+        assert_eq!(
+            test_login
+                .connection_info
+                .options
+                .get("vault_role")
+                .map(String::as_str),
+            Some("ro")
+        );
+        let cache_path = crate::config::Config::get_vault_credentials_path().unwrap();
+        assert!(
+            !cache_path.exists(),
+            "no-persist mode must not create the Vault credential cache"
+        );
+
+        // Normal mode (with config) persists the credentials and keeps the same ConnectionInfo.
+        let open_login = resolve_vault_login("database", "orders", "ro", &auth, Some(&mut config))
+            .await
+            .unwrap();
+        assert_eq!(
+            open_login.connection_info.options.get("sslmode"),
+            Some(&"verify-full".to_string())
+        );
+        assert!(cache_path.exists(), "open mode caches the lease");
+        config.clear_vault_credentials().unwrap();
+    }
+
+    #[test]
+    fn a_resolved_login_never_prints_its_password() {
+        let url = "postgres://v-user:s3cret-pw@db.example/shop";
+        let login = ResolvedVaultLogin {
+            connection_url: url.into(),
+            connection_info: dbcrust_core::database::ConnectionInfo::parse_url(url).unwrap(),
+            lease: VaultLeaseInfo {
+                lease_id: String::new(),
+                lease_duration: 60,
+                renewable: false,
+            },
+        };
+        assert!(!format!("{login:?}").contains("s3cret-pw"));
     }
 }

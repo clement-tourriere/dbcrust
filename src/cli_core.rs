@@ -542,7 +542,7 @@ impl CliCore {
         // Handle shell completion generation if requested; the script calls
         // the binary it was generated for (`dbc` keeps its own name)
         if let Some(shell) = args.completions {
-            let binary_name = crate::shell_completion::binary_name_from_argv0(
+            let binary_name = crate::shell_completion::resolve_binary_name(
                 original_args
                     .as_ref()
                     .and_then(|args| args.first())
@@ -1115,29 +1115,8 @@ impl CliCore {
             | crate::database::DatabaseType::CloudWatchLogs => {}
         }
 
-        // The AWS connectors have no host unless a custom endpoint is given:
-        // the binding of their secret uses an empty host and port 0 then
-        let aws = database_type.is_aws();
-        let host = connection_info
-            .host
-            .as_deref()
-            .unwrap_or(if aws { "" } else { "localhost" });
-        let port = connection_info.port.unwrap_or(match database_type {
-            crate::database::DatabaseType::PostgreSQL => 5432,
-            crate::database::DatabaseType::MySQL => 3306,
-            crate::database::DatabaseType::MongoDB => 27017,
-            crate::database::DatabaseType::Elasticsearch => 9200,
-            crate::database::DatabaseType::Redis => 6379,
-            crate::database::DatabaseType::SqlServer => 1433,
-            crate::database::DatabaseType::Redshift => 5439,
-            crate::database::DatabaseType::LibSql => 443,
-            // v3's 8181 is made explicit when the URL is parsed
-            crate::database::DatabaseType::InfluxDB => 8086,
-            crate::database::DatabaseType::S3
-            | crate::database::DatabaseType::DynamoDB
-            | crate::database::DatabaseType::CloudWatchLogs => 0,
-            _ => 8123,
-        });
+        let (host, port) = crate::config::secret_address(&connection_info);
+        let host = host.as_str();
         let database_name = connection_info.database.as_deref().unwrap_or("");
         let username = connection_info.username.as_deref().unwrap_or("");
         let tls_mode = crate::config::tls_mode_from_options(&connection_info.options);
@@ -1331,6 +1310,11 @@ impl CliCore {
         password: &str,
     ) -> Result<String, url::ParseError> {
         let mut parsed_url = url::Url::parse(original_url)?;
+        if matches!(parsed_url.scheme(), "redis+unix" | "unix") {
+            // No authority to hold it: the socket URL takes it in the query
+            parsed_url.query_pairs_mut().append_pair("pass", password);
+            return Ok(parsed_url.to_string());
+        }
         parsed_url
             .set_password(Some(password))
             .map_err(|_| url::ParseError::EmptyHost)?;
@@ -1446,44 +1430,7 @@ impl CliCore {
     pub(crate) fn detect_file_database_type(
         path: &str,
     ) -> Option<(DatabaseType, Vec<(&'static str, &'static str)>)> {
-        let file_name = Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path)
-            .to_ascii_lowercase();
-
-        let mut logical_name = file_name.as_str();
-        for compression_suffix in [".gz", ".gzip", ".bz2", ".xz", ".zst"] {
-            if let Some(stripped) = logical_name.strip_suffix(compression_suffix) {
-                logical_name = stripped;
-                break;
-            }
-        }
-
-        if logical_name.ends_with(".parquet") || logical_name.ends_with(".parq") {
-            Some((DatabaseType::Parquet, vec![]))
-        } else if logical_name.ends_with(".csv") {
-            Some((DatabaseType::CSV, vec![]))
-        } else if logical_name.ends_with(".tsv") || logical_name.ends_with(".tab") {
-            Some((DatabaseType::CSV, vec![("delimiter", "%09")]))
-        } else if logical_name.ends_with(".json")
-            || logical_name.ends_with(".jsonl")
-            || logical_name.ends_with(".ndjson")
-        {
-            Some((DatabaseType::JSON, vec![]))
-        } else if logical_name.ends_with(".sqlite")
-            || logical_name.ends_with(".sqlite3")
-            || logical_name.ends_with(".db")
-            || logical_name.ends_with(".db3")
-        {
-            Some((DatabaseType::SQLite, vec![]))
-        } else if logical_name.ends_with(".duckdb") || logical_name.ends_with(".ddb") {
-            // Always inferred: a build without the connector then answers
-            // "DuckDB support is not compiled in" instead of guessing PostgreSQL
-            Some((DatabaseType::DuckDB, vec![]))
-        } else {
-            None
-        }
+        crate::database::detect_file_engine(path)
     }
 
     fn supported_file_extensions() -> &'static str {
@@ -1518,7 +1465,14 @@ impl CliCore {
 
         for (key, value) in default_params {
             if !Self::query_has_parameter(query, key) {
-                params.push(format!("{key}={value}"));
+                const QUERY_VALUE_ENCODE: &percent_encoding::AsciiSet =
+                    &percent_encoding::NON_ALPHANUMERIC
+                        .remove(b'-')
+                        .remove(b'_')
+                        .remove(b'.')
+                        .remove(b'~');
+                let encoded = percent_encoding::utf8_percent_encode(value, QUERY_VALUE_ENCODE);
+                params.push(format!("{key}={encoded}"));
             }
         }
 
@@ -1815,36 +1769,10 @@ impl CliCore {
             self.apply_run_overrides(&mut database);
 
             // Track vault connection in history with vault metadata
-            // Reconstruct the complete vault URL from metadata (like saved sessions do)
-            let complete_vault_url = if let Some(ref conn_info) = connection_info {
-                if let (Some(vault_mount), Some(vault_database), Some(vault_role)) = (
-                    conn_info.options.get("vault_mount"),
-                    conn_info.options.get("vault_database"),
-                    conn_info.options.get("vault_role"),
-                ) {
-                    if vault_role.is_empty() {
-                        format!("vault://{vault_mount}/{vault_database}")
-                    } else {
-                        format!("vault://{vault_role}@{vault_mount}/{vault_database}")
-                    }
-                } else {
-                    full_url_str.to_string()
-                }
-            } else {
-                full_url_str.to_string()
-            };
-
-            let options = if let Some(ref conn_info) = connection_info {
-                conn_info.options.clone()
-            } else {
-                std::collections::HashMap::new()
-            };
-
-            if let Err(e) = self.config.add_recent_connection_with_options(
-                complete_vault_url,
-                crate::database::DatabaseType::PostgreSQL, // Vault connections are typically PostgreSQL
-                true,
-                options,
+            if let Err(e) = self.config.record_connection(
+                &full_url_str,
+                database.get_database_type(),
+                connection_info.as_ref(),
             ) {
                 debug!("Failed to add vault connection to history: {}", e);
             }
@@ -1894,32 +1822,10 @@ impl CliCore {
         };
 
         // Track connection in history
-        let (database_type, connection_url_for_history) = if let Some(ref resolved_info) =
-            connection_info
-        {
-            let resolved_url = resolved_info.to_url();
-            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(&resolved_url);
-            (resolved_info.database_type.clone(), sanitized_url)
-        } else {
-            // Extract scheme from URL and use from_scheme method
-            let database_type = if let Some(scheme_end) = full_url_str.find("://") {
-                let scheme = &full_url_str[..scheme_end];
-                crate::database::DatabaseType::from_scheme(scheme)
-                    .unwrap_or(crate::database::DatabaseType::PostgreSQL)
-            } else {
-                crate::database::DatabaseType::PostgreSQL
-            };
-
-            let sanitized_url = crate::password_sanitizer::sanitize_connection_url(
-                &Self::resolved_sqlite_history_url(&full_url_str),
-            );
-            (database_type, sanitized_url)
-        };
-
-        if let Err(e) = self.config.add_recent_connection_auto_display(
-            connection_url_for_history,
-            database_type,
-            true,
+        if let Err(e) = self.config.record_connection(
+            &full_url_str,
+            database.get_database_type(),
+            connection_info.as_ref(),
         ) {
             debug!("Failed to add connection to history: {}", e);
         }
@@ -1934,13 +1840,9 @@ impl CliCore {
 
     /// `sqlite:///shop.db` may have opened `./shop.db`: the recent connection
     /// must name the file that was opened, not the typed text.
+    #[cfg(test)]
     fn resolved_sqlite_history_url(url: &str) -> String {
-        if crate::database::sqlite_three_slash_paths(url).is_none() {
-            return url.to_string();
-        }
-        ConnectionInfo::parse_url(url)
-            .map(|info| info.to_url())
-            .unwrap_or_else(|_| url.to_string())
+        crate::config::resolved_sqlite_history_url(url)
     }
 
     /// Apply the per-run settings (`--read-only`, `-o`, expanded display) to a
@@ -3406,37 +3308,22 @@ impl CliCore {
             .map_err(CliError::ConnectionError)
     }
 
-    /// Handle vault:// URLs
-    async fn handle_vault_connection(
+    /// Resolve a Vault database login (prompting for database/role when omitted
+    /// in the URL) via the shared `vault_client::resolve_vault_login`.
+    async fn resolve_vault_login_with_auth(
         &mut self,
-        url: &str,
-        ssh_tunnel_config: Option<&crate::config::SSHTunnelConfig>,
-    ) -> Result<(Database, Option<ConnectionInfo>), CliError> {
-        let (role, mount_path, database_name) = crate::vault_client::parse_vault_url(url)
-            .ok_or_else(|| {
-                CliError::ConnectionError(format!("Invalid vault URL format: {}", redact_url(url)))
-            })?;
-
-        eprintln!("🔐 Connecting to Vault...");
-
-        // Resolve authentication only after special URLs (including
-        // session://) have produced an effective vault:// target. A configured
-        // credential process is therefore never run for ordinary databases.
-        let credential_process = self.config.vault_credential_process.clone();
-        let vault_auth = crate::vault_client::resolve_vault_auth(
-            None,
-            (!credential_process.trim().is_empty()).then_some(credential_process.as_str()),
-        )
-        .await
-        .map_err(|e| CliError::ConnectionError(format!("Vault authentication failed: {e}")))?;
-
+        role: Option<String>,
+        mount_path: String,
+        database_name: Option<String>,
+        vault_auth: &crate::vault_client::VaultAuth,
+    ) -> Result<crate::vault_client::ResolvedVaultLogin, CliError> {
         // Handle optional parameters - if None, prompt user to select
         let db_name = match database_name {
-            Some(name) => name.clone(),
+            Some(name) => name,
             None => {
                 // List all available databases and filter to only show accessible ones
                 let all_databases =
-                    crate::vault_client::list_vault_databases_with_auth(&mount_path, &vault_auth)
+                    crate::vault_client::list_vault_databases_with_auth(&mount_path, vault_auth)
                         .await
                         .map_err(|e| {
                             CliError::ConnectionError(format!(
@@ -3448,7 +3335,7 @@ impl CliCore {
                     crate::vault_client::filter_databases_with_available_roles_with_auth(
                         &mount_path,
                         all_databases,
-                        &vault_auth,
+                        vault_auth,
                     )
                     .await
                     .map_err(|e| {
@@ -3478,13 +3365,13 @@ impl CliCore {
         };
 
         let role_name = match role {
-            Some(name) => name.clone(),
+            Some(name) => name,
             None => {
                 // List available roles for the selected database and prompt user to select
                 let roles = crate::vault_client::get_available_roles_for_user_with_auth(
                     &mount_path,
                     &db_name,
-                    &vault_auth,
+                    vault_auth,
                 )
                 .await
                 .map_err(|e| {
@@ -3511,97 +3398,65 @@ impl CliCore {
             }
         };
 
-        // Get dynamic credentials from Vault (with caching)
-        let (credentials, _lease_info) =
-            crate::vault_client::get_dynamic_credentials_with_caching_with_auth(
-                &mount_path,
-                &db_name,
-                &role_name,
-                &mut self.config,
-                &vault_auth,
-            )
-            .await
-            .map_err(|e| {
-                CliError::ConnectionError(format!("Failed to get Vault credentials: {e}"))
+        crate::vault_client::resolve_vault_login(
+            &mount_path,
+            &db_name,
+            &role_name,
+            vault_auth,
+            Some(&mut self.config),
+        )
+        .await
+        .map_err(|e| CliError::ConnectionError(format!("Vault connection failed: {e}")))
+    }
+
+    /// Handle vault:// URLs
+    async fn handle_vault_connection(
+        &mut self,
+        url: &str,
+        ssh_tunnel_config: Option<&crate::config::SSHTunnelConfig>,
+    ) -> Result<(Database, Option<ConnectionInfo>), CliError> {
+        let (role, mount_path, database_name) = crate::vault_client::parse_vault_url(url)
+            .ok_or_else(|| {
+                CliError::ConnectionError(format!("Invalid vault URL format: {}", redact_url(url)))
             })?;
+
+        eprintln!("🔐 Connecting to Vault...");
+
+        // Resolve authentication only after special URLs (including
+        // session://) have produced an effective vault:// target. A configured
+        // credential process is therefore never run for ordinary databases.
+        let credential_process = self.config.vault_credential_process.clone();
+        let vault_auth = crate::vault_client::resolve_vault_auth(
+            None,
+            (!credential_process.trim().is_empty()).then_some(credential_process.as_str()),
+        )
+        .await
+        .map_err(|e| CliError::ConnectionError(format!("Vault authentication failed: {e}")))?;
+
+        let login = self
+            .resolve_vault_login_with_auth(role, mount_path, database_name, &vault_auth)
+            .await?;
 
         eprintln!("✅ Successfully obtained dynamic credentials from Vault");
         eprintln!("🔗 Connecting to PostgreSQL with temporary credentials...");
 
-        // Get the database configuration from Vault to build the connection URL
-        let db_config = crate::vault_client::get_vault_database_config_with_auth(
-            &mount_path,
-            &db_name,
-            &vault_auth,
-        )
-        .await
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to get database config from Vault: {e}"))
-        })?;
-
-        // Extract the connection URL template from the config
-        let connection_url_template = db_config
-            .connection_details
-            .connection_url
-            .as_ref()
-            .ok_or_else(|| {
-                CliError::ConnectionError(
-                    "No connection URL found in Vault database config".to_string(),
-                )
-            })?;
-
-        // Construct the PostgreSQL URL using the dynamic credentials
-        let postgres_url = crate::vault_client::construct_postgres_url(
-            connection_url_template,
-            &credentials.username,
-            &credentials.password,
-        )
-        .map_err(|e| {
-            CliError::ConnectionError(format!("Failed to construct connection URL: {e}"))
-        })?;
-
         // Create database connection using the dynamic credentials
         let mut database = self
-            .database_from_url_with_explicit_tunnel(&postgres_url, ssh_tunnel_config)
+            .database_from_url_with_explicit_tunnel(&login.connection_url, ssh_tunnel_config)
             .await
             .map_err(|e| {
                 CliError::ConnectionError(format!("Failed to connect with Vault credentials: {e}"))
             })?;
 
-        // Create connection info for the Vault connection
-        // Parse the original connection URL template to get the real host/port (not tunneled)
-        let original_connection_info =
-            crate::database::ConnectionInfo::parse_url(connection_url_template).map_err(|e| {
-                CliError::ConnectionError(format!(
-                    "Failed to parse Vault connection URL template: {e}"
-                ))
-            })?;
-
-        // Create connection info with original host/port and Vault metadata
-        let mut options = std::collections::HashMap::new();
-        options.insert("vault_mount".to_string(), mount_path.clone());
-        options.insert("vault_database".to_string(), db_name.clone());
-        options.insert("vault_role".to_string(), role_name.clone());
-
-        let connection_info = crate::database::ConnectionInfo {
-            database_type: crate::database::DatabaseType::PostgreSQL,
-            host: original_connection_info.host.clone(), // Use original host, not tunnel host
-            port: original_connection_info.port,         // Use original port, not tunnel port
-            username: Some(credentials.username.clone()),
-            password: Some(credentials.password),
-            database: original_connection_info.database.clone(), // Use original database name
-            options,
-            use_tls: original_connection_info.use_tls,
-            ..Default::default()
-        };
-
         // Set the connection info in the database so it's accessible via get_connection_info()
-        database.set_connection_info_override(connection_info.clone());
+        database.set_connection_info_override(login.connection_info.clone());
 
         eprintln!("✅ Successfully connected to PostgreSQL via Vault");
-        eprintln!("👤 Connected as temporary user: {}", credentials.username);
+        if let Some(username) = login.connection_info.username.as_deref() {
+            eprintln!("👤 Connected as temporary user: {username}");
+        }
 
-        Ok((database, Some(connection_info)))
+        Ok((database, Some(login.connection_info)))
     }
 
     /// Get command completions for autocomplete
@@ -6124,6 +5979,126 @@ mod tests {
                 "SQL keyword '{keyword}' should be uppercase in the constant"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_cli_vault_login_preserves_template_connection_options() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = if path.contains("/creds/") {
+                        r#"{"data":{"username":"v-cli","password":"secret"},"lease_id":"database/creds/ro/1","lease_duration":3600,"renewable":true}"#
+                    } else {
+                        r#"{"data":{"connection_details":{"connection_url":"postgresql://{{username}}:{{password}}@db.prod.internal:5432/orders?sslmode=verify-full&application_name=vault-test"}}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut core = CliCore::new();
+        core.config.vault_credential_cache_enabled = false;
+        let auth = crate::vault_client::VaultAuth::new(format!("http://{addr}"), "hvs.cli-test");
+        let (role, mount, db) =
+            crate::vault_client::parse_vault_url("vault://ro@database/orders").unwrap();
+        let login = core
+            .resolve_vault_login_with_auth(role, mount, db, &auth)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            login
+                .connection_info
+                .options
+                .get("sslmode")
+                .map(String::as_str),
+            Some("verify-full"),
+            "CLI Vault path must keep template connection options"
+        );
+        assert_eq!(
+            login
+                .connection_info
+                .options
+                .get("application_name")
+                .map(String::as_str),
+            Some("vault-test")
+        );
+        assert_eq!(
+            login
+                .connection_info
+                .options
+                .get("vault_mount")
+                .map(String::as_str),
+            Some("database")
+        );
+        assert_eq!(
+            login
+                .connection_info
+                .options
+                .get("vault_database")
+                .map(String::as_str),
+            Some("orders")
+        );
+        assert_eq!(
+            login
+                .connection_info
+                .options
+                .get("vault_role")
+                .map(String::as_str),
+            Some("ro")
+        );
+        assert!(login.connection_info.use_tls);
+    }
+
+    #[cfg(feature = "files")]
+    #[tokio::test]
+    async fn test_cli_bare_tsv_file_opens_and_splits_on_tab_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("people.tsv");
+        std::fs::write(&tsv_path, "id\tname\n1\tAlice\n2\tBob\n").unwrap();
+
+        let bare = tsv_path.to_string_lossy().to_string();
+        let url = CliCore::build_file_url_from_path(&bare).expect("tsv URL");
+        assert!(
+            url.ends_with("?delimiter=%09"),
+            "CLI URL must percent-encode tab delimiter: {url}"
+        );
+
+        let mut core = CliCore::new();
+        core.handle_database_connection(&one_shot_args(&bare, vec![]))
+            .await
+            .unwrap();
+        let rows = core
+            .database
+            .as_mut()
+            .unwrap()
+            .execute_query("SELECT id, name FROM people ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["id".to_string(), "name".to_string()],
+                vec!["1".to_string(), "Alice".to_string()],
+                vec!["2".to_string(), "Bob".to_string()],
+            ]
+        );
     }
 }
 

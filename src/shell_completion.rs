@@ -148,7 +148,7 @@ fn path_candidates(url_prefix: &str, typed: &str) -> Vec<Candidate<'static>> {
             if path.is_dir() {
                 return Some(Candidate::new(format!("{url_prefix}{dir}{name}/")));
             }
-            let (database_type, _) = crate::cli_core::CliCore::detect_file_database_type(name)?;
+            let (database_type, _) = crate::database::detect_file_engine(name)?;
             if !crate::drivers::is_compiled(&database_type) {
                 return None;
             }
@@ -208,9 +208,30 @@ pub fn binary_name_from_argv0(argv0: Option<&OsStr>) -> String {
     argv0
         .and_then(|arg| Path::new(arg).file_name())
         .and_then(OsStr::to_str)
+        .map(|name| {
+            name.strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".EXE"))
+                .unwrap_or(name)
+        })
         .filter(|name| !name.is_empty())
         .unwrap_or("dbcrust")
         .to_string()
+}
+
+/// Resolve the binary name for completion generation: prefer an explicit
+/// `argv[0]` (e.g. from the Python entry point), otherwise inspect the
+/// process's own `argv[0]` (and on Windows, `DBCRUST_INVOKED_AS` set by the
+/// `dbc.exe` launcher).
+pub fn resolve_binary_name(explicit_argv0: Option<&OsStr>) -> String {
+    if let Some(arg0) = explicit_argv0 {
+        return binary_name_from_argv0(Some(arg0));
+    }
+    #[cfg(windows)]
+    if let Some(invoked) = std::env::var_os("DBCRUST_INVOKED_AS") {
+        return binary_name_from_argv0(Some(&invoked));
+    }
+    let env_argv0 = std::env::args_os().next();
+    binary_name_from_argv0(env_argv0.as_deref())
 }
 
 #[cfg(test)]
@@ -328,6 +349,11 @@ mod tests {
         assert_eq!(
             binary_name_from_argv0(Some(OsStr::new("/usr/bin/dbc"))),
             "dbc"
+        );
+        assert_eq!(binary_name_from_argv0(Some(OsStr::new("dbc.exe"))), "dbc");
+        assert_eq!(
+            binary_name_from_argv0(Some(OsStr::new("dbcrust.EXE"))),
+            "dbcrust"
         );
         assert_eq!(
             binary_name_from_argv0(Some(OsStr::new("dbcrust"))),

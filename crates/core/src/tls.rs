@@ -18,7 +18,9 @@ pub fn install_default_crypto_provider() {
         return;
     }
     // Lost the race against another installer: its provider stays, which is
-    // exactly the outcome we want
+    // exactly the outcome we want. rustls 0.23.48+ deprecated the ring provider
+    // for lacking post-quantum algorithms, while DBCrust stays ring-only.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

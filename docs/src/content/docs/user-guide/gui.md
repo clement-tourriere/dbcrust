@@ -7,14 +7,68 @@ The desktop app opens the same databases as the command line, and shares its sav
 
 ## Install on macOS
 
-1. [Download the app](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg). It needs macOS 13 or later and runs on Apple Silicon and Intel.
+1. Download the app for macOS 13 or later: [Apple Silicon](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-arm64.dmg) or [Intel](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-x86_64.dmg) (or the [universal download](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-macos-universal.dmg) for both).
 2. Open the file and drag DBCrust to Applications.
 
 It is signed and notarized by Apple. To update it, download the new version and replace the old one.
 
 The first time, macOS may ask for two permissions: the local network, to reach databases on it, and the `dbcrust.store` keychain item, if the command line saved the password.
 
-On Linux and Windows, [build it from source](#build-from-source).
+## Install on Linux (beta)
+
+Linux builds are **beta and unsigned**. Packages are built on Ubuntu 22.04 (glibc 2.35 or newer) for x86_64 (`amd64`) and aarch64 (`arm64`).
+
+**Debian / Ubuntu (`.deb`):**
+
+1. Download [DBCrust-linux-amd64.deb](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-amd64.deb) (or [DBCrust-linux-arm64.deb](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-arm64.deb) on ARM64) and its `.sha256` file.
+2. Verify the checksum and install:
+
+```sh
+sha256sum -c DBCrust-linux-amd64.deb.sha256
+sudo apt install ./DBCrust-linux-amd64.deb
+```
+
+To upgrade, install the newer `.deb` the same way. To uninstall, run `sudo apt remove dbcrust-gui`.
+
+**Other distributions (`.tar.gz`):**
+
+1. Download [DBCrust-linux-x86_64.tar.gz](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-x86_64.tar.gz) (or [DBCrust-linux-aarch64.tar.gz](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-aarch64.tar.gz)) and its `.sha256` file.
+2. Verify the checksum and extract directly into `~/.local`:
+
+```sh
+sha256sum -c DBCrust-linux-x86_64.tar.gz.sha256
+mkdir -p ~/.local
+tar -xzf DBCrust-linux-x86_64.tar.gz -C ~/.local
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+```
+
+Make sure `~/.local/bin` is on your `PATH`. To upgrade, extract the newer archive over `~/.local`. To uninstall, delete `~/.local/bin/dbcrust-gui`, `~/.local/share/applications/dev.dbcrust.DBCrust.desktop`, `~/.local/share/metainfo/dev.dbcrust.DBCrust.metainfo.xml`, `~/.local/share/icons/hicolor/*/apps/dev.dbcrust.DBCrust.*`, and `~/.local/share/doc/dbcrust-gui`.
+
+**Graphics drivers:** DBCrust renders on the GPU and needs a Vulkan driver (or Mesa's software renderer `lavapipe` from `mesa-vulkan-drivers`). On a machine or VM without a GPU driver, install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).
+
+**Tray icon on GNOME:** KDE Plasma shows tray icons out of the box. GNOME needs the AppIndicator extension; without it, closing the window quits the app instead of hiding to the tray.
+
+## Install on Windows (beta)
+
+Windows builds are **beta and unsigned** (x86_64, Windows 10 or later, static CRT so no Visual C++ runtime is required).
+
+- **Installer (recommended):** download [DBCrust-windows-x86_64-setup.exe](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64-setup.exe) and its [`.sha256` checksum](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64-setup.exe.sha256). It installs per user without administrator rights, adds a Start Menu entry and registers an uninstaller.
+- **Portable archive:** download [DBCrust-windows-x86_64.zip](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip) and its [`.sha256` checksum](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-windows-x86_64.zip.sha256), then extract `DBCrust.exe` into a folder of its own. Do not put it beside the command-line `dbcrust.exe`: Windows treats both as the same file name.
+
+Verify the download in PowerShell before running it:
+
+```powershell
+Get-FileHash .\DBCrust-windows-x86_64-setup.exe -Algorithm SHA256
+Get-Content .\DBCrust-windows-x86_64-setup.exe.sha256
+```
+
+**Windows Defender SmartScreen:** Because the binary is unsigned, SmartScreen may warn *Windows protected your PC*. Select **More info**, confirm the file matches the SHA-256 checksum from the GitHub release, then select **Run anyway**.
+
+**Smart App Control:** On Windows 11 systems where Smart App Control is enabled, Windows can block unsigned installers and executables without a bypass option. On those machines, use the command line or [build the app from source](#build-from-source).
+
+**Graphics drivers:** DBCrust requires a DirectX 12 or Vulkan graphics driver.
+
+**Upgrade and uninstall:** Run the newer installer to upgrade in place (or replace `DBCrust.exe` from the zip). To uninstall, open **Settings → Apps → Installed apps**, find **DBCrust**, and choose **Uninstall** (or delete the extracted zip folder). Your settings stay in `%USERPROFILE%\.config\dbcrust`.
 
 ## Open a connection
 
@@ -40,7 +94,7 @@ No server? Choose SQLite, CSV, Parquet or JSON in step 2, then pick a file on yo
 | Read-only | Refuses writes, and opens a PostgreSQL or SQLite connection in read-only mode. A lock shows it. |
 | Encryption | The TLS mode and its options |
 
-Passwords are never written with the connection. On macOS, DBCrust keeps them in your keychain. [Passwords and secret storage](/dbcrust/user-guide/secret-storage/) covers the other systems, and the password files of PostgreSQL and MySQL.
+Passwords are never written with the connection. On macOS and Windows, DBCrust keeps them in the system keychain or Credential Manager. On Linux, they live in an encrypted `secrets.enc` file; when saving a password or connecting to a saved entry while the store is locked, the app opens a passphrase dialog to unlock or create the store (canceling continues without saved passwords). You can also unlock, create a passphrase, or lock the store in **Settings → Connections**. See [Passwords and secret storage](/dbcrust/user-guide/secret-storage/) for details and for PostgreSQL and MySQL password files.
 
 Read-only checks the text of your statements, and uses the server's own read-only mode where there is one. The page of [each engine](/dbcrust/engines/) says what applies.
 
@@ -89,7 +143,7 @@ Next: [query and inspect results](/dbcrust/desktop/workspace/).
 
 ## Build from source
 
-This is for Linux, Windows and DuckDB. On macOS, the download above is enough.
+This is for DuckDB, custom features, or systems without a prebuilt download.
 
 You need Rust 1.91 or later and a copy of the repository. On macOS that is enough. On Debian or Ubuntu, install these first:
 
@@ -119,4 +173,4 @@ To add DuckDB:
 cargo install --path gui --bin dbcrust-gui --locked --features duckdb
 ```
 
-**The window does not open on a Linux machine without a graphics card.** The app needs a Vulkan driver. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
+**The window does not open on a Linux machine without a graphics card.** The app needs a Vulkan driver. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).

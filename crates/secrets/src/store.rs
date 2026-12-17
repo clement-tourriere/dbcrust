@@ -487,6 +487,12 @@ impl SecretStore {
         self.backend.unlock()
     }
 
+    /// Unlock an existing encrypted store with `passphrase`, or create one
+    /// protected by `passphrase` when the file does not exist yet.
+    pub fn unlock_with_passphrase(&self, passphrase: &str) -> Result<(), SecretError> {
+        self.backend.unlock_with_passphrase(passphrase)
+    }
+
     /// Forget any cached key.
     pub fn lock(&self) -> Result<(), SecretError> {
         self.backend.lock()

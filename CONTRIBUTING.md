@@ -86,7 +86,7 @@ mise run gui:screenshots    # render the images of the documentation again
 - On Linux, the build needs `libxkbcommon-dev` and `libwayland-dev`, and a window needs `libxkbcommon-x11-0` and a Vulkan driver. Without a graphics card, install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
 - When a dependency of the root workspace or of a crate in `crates/` changes, refresh the app's lockfile too: `mise exec -- cargo update --workspace --manifest-path gui/Cargo.toml`. CI builds with `--locked` and fails when it is stale.
 - `gui/Cargo.toml` repeats the package data, lints, profiles and dependencies it shares with the root. A test checks that they match.
-- The signed macOS release is described in [gui/bundle/macos/README.md](gui/bundle/macos/README.md).
+- Release packaging is described in [gui/bundle/macos/README.md](gui/bundle/macos/README.md) (signed macOS DMG), [gui/bundle/linux/README.md](gui/bundle/linux/README.md) (Linux `.tar.gz` and `.deb`), and [gui/bundle/windows/README.md](gui/bundle/windows/README.md) (Windows `.zip` and Inno Setup installer).
 
 ## Add a connector
 
@@ -94,11 +94,12 @@ mise run gui:screenshots    # render the images of the documentation again
 2. In `crates/drivers`, add an optional dependency, a feature of the same name and one row in the `connectors!` table. A missing row does not compile.
 3. In the root `Cargo.toml`, add `NAME = ["dbcrust-drivers/NAME"]`.
 4. Decide if it is in the default build. A light connector is added to `bundled`, with a note in the changelog, and to the engine list of `gui/core/Cargo.toml`. A heavy one stays out, and users turn it on with `--features NAME`.
-5. Add it to the `rust-features` matrix in `.github/workflows/ci.yml` and to `mise run check:features`. If its `cargo check` is slow, give it its own workflow, as `duckdb.yml` does.
+5. Add it to `.github/scripts/check_features.sh` (used by both CI and `mise run check:features`). If its `cargo check` is slow, give it its own workflow, as `duckdb.yml` does.
 6. Write its page in `docs/src/content/docs/user-guide/`, with the headings the other engines have, a row in `engines.md` and its schemes in `reference/url-schemes.md`. The docs check asks for all three.
 
 ## Dependency updates
 
+- Dependabot opens one monthly lockfile-only pull request covering both `Cargo.lock` and `gui/Cargo.lock` (so it never edits a manifest and leaves the other lockfile stale). Major bumps and exact pins (`=x.y.z`) are moved by hand.
 - Update one crate at a time, after you read its release notes, its advisories and the crates it brings in. No blanket `cargo update`. Keep a breaking upgrade in its own pull request.
 - A new release must be at least 24 hours old, a security fix included. CI checks every new entry of `Cargo.lock` and `gui/Cargo.lock`: its age, its checksum and that it was not withdrawn. Another source than crates.io is refused.
 - Use `--locked` to build and test, so Cargo does not pick a version nobody reviewed.
@@ -135,7 +136,7 @@ The app pins one commit of Rune's `dev` branch.
 
 ### Check the 32-bit build
 
-The release has a Python wheel for 32-bit Linux. A 64-bit build does not prove that it compiles. CI checks it in **Rust · 32-bit Python compatibility**. To do the same on Debian or Ubuntu:
+The release has a Python wheel for 32-bit Linux. A 64-bit build does not prove that it compiles. CI checks it in **Rust · slim, presets & 32-bit Python**. To do the same on Debian or Ubuntu:
 
 ```bash
 sudo apt-get install gcc-multilib g++-multilib
@@ -153,7 +154,7 @@ bash .claude/skills/dbcrust-release/scripts/release.sh                      # ne
 bash .claude/skills/dbcrust-release/scripts/release.sh --increment major
 ```
 
-The script runs the checks, updates the versions and `CHANGELOG.md`, signs the commit and the tag, pushes them and waits. The tag starts `release.yml` (programs, GitHub release, and PyPI for a stable tag) and the macOS app workflow. No workflow changes the version: a tag pushed by a workflow does not start other workflows.
+The script runs the checks, updates the versions and `CHANGELOG.md`, signs the commit and the tag, pushes them and waits. The tag starts `release.yml` (programs, GitHub release, and PyPI for a stable tag), `macos-app.yml`, and `desktop-app.yml` (Linux and Windows beta packages). No workflow changes the version: a tag pushed by a workflow does not start other workflows.
 
 If a release fails, run its failed jobs again. If you must start **Release** by hand, choose the tag as the ref and write the same tag in the `tag` field.
 

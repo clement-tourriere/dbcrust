@@ -8,7 +8,7 @@ use crate::ids::ConnectionId;
 use crate::store::ConfigStore;
 use crate::types::{ConnectRequest, ConnectTarget, ConnectionSummary};
 use crate::vault::format_vault_error;
-use dbcrust_app::config::Config;
+use dbcrust_app::config::{Config, complete_vault_url};
 use dbcrust_app::db::{Database, FrontendMode};
 use dbcrust_core::database::{ConnectionInfo, DatabaseType, DatabaseTypeExt};
 use dbcrust_core::password_sanitizer::sanitize_connection_url;
@@ -410,14 +410,7 @@ impl Drop for ReadOnlyRequest {
 /// A short label: the database (file name for files), plus the host when
 /// it is not local.
 pub(crate) fn default_label(db_type: &DatabaseType, database: &str, host: &str) -> String {
-    let database = if matches!(
-        db_type,
-        DatabaseType::SQLite
-            | DatabaseType::Parquet
-            | DatabaseType::CSV
-            | DatabaseType::JSON
-            | DatabaseType::DuckDB
-    ) {
+    let database = if db_type.is_file_based() {
         std::path::Path::new(database)
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -481,84 +474,17 @@ fn record_recent(
     connection_info: Option<&ConnectionInfo>,
 ) {
     let result = store.update_recents(|config: &mut Config| {
-        if url.starts_with("vault://") {
-            match connection_info {
-                Some(info) => config.add_recent_connection_with_options(
-                    complete_vault_url(info, url),
-                    DatabaseType::PostgreSQL,
-                    true,
-                    info.options.clone(),
-                ),
-                None => Ok(()),
-            }
-        } else if let Some(target) = connection_info.and_then(DockerTarget::from_connection_info) {
-            // The canonical container target (user, database, options): never
-            // the password, never the address a relay happened to use
-            let database_type = connection_info
-                .map(|info| info.database_type.clone())
-                .unwrap_or(DatabaseType::PostgreSQL);
-            config.add_recent_connection(
-                target.render(),
-                docker_display_name(&target),
-                database_type,
-                true,
-            )
-        } else if let Some(info) = connection_info {
-            config.add_recent_connection_auto_display(
-                sanitize_connection_url(&info.to_url()),
-                info.database_type.clone(),
-                true,
-            )
-        } else {
-            config.add_recent_connection_auto_display(
-                sanitize_connection_url(url),
-                database.get_database_type(),
-                true,
-            )
-        }
+        config.record_connection(url, database.get_database_type(), connection_info)
     });
     if let Err(e) = result {
         tracing::warn!("could not record recent connection: {e}");
     }
 }
 
-/// `user@container/database (Docker: container)`: the name a Docker recent
-/// is listed under.
-fn docker_display_name(target: &DockerTarget) -> String {
-    let mut name = String::new();
-    if let Some(user) = target.user.as_deref().filter(|u| !u.is_empty()) {
-        name.push_str(user);
-        name.push('@');
-    }
-    name.push_str(&target.container);
-    if let Some(database) = target.database.as_deref().filter(|d| !d.is_empty()) {
-        name.push('/');
-        name.push_str(database);
-    }
-    format!("{name} (Docker: {})", target.container)
-}
-
-fn complete_vault_url(info: &ConnectionInfo, fallback: &str) -> String {
-    match (
-        info.options.get("vault_mount"),
-        info.options.get("vault_database"),
-        info.options.get("vault_role"),
-    ) {
-        (Some(mount), Some(database), Some(role)) if role.is_empty() => {
-            format!("vault://{mount}/{database}")
-        }
-        (Some(mount), Some(database), Some(role)) => format!("vault://{role}@{mount}/{database}"),
-        _ => fallback.to_string(),
-    }
-}
-
-/// The settings Vault credential handling runs with: a test connection reads
-/// the credential cache but never writes to it.
-fn vault_config_for(mode: ConnectMode, mut config: Config) -> Config {
-    if mode == ConnectMode::Test {
-        config.vault_credential_cache_enabled = false;
-    }
-    config
+/// The cache config Vault credential handling runs with: a test connection
+/// runs in no-persist mode so it never writes credentials to disk.
+fn vault_cache_config_for(mode: ConnectMode, config: &mut Config) -> Option<&mut Config> {
+    (mode == ConnectMode::Open).then_some(config)
 }
 
 /// A Vault-issued PostgreSQL login, resolved before connecting.
@@ -601,67 +527,22 @@ async fn resolve_vault(
             ))
         })?;
 
-    // Credential caching mutates (and persists) the vault credential store:
-    // a test connection must not leave credentials behind
-    let mut config = vault_config_for(mode, store.snapshot());
-    let (credentials, _lease) = vault::get_dynamic_credentials_with_caching_with_auth(
+    // A test connection must not persist credentials to the cache.
+    let mut config = store.snapshot();
+    let login = vault::resolve_vault_login(
         &mount,
         &database,
         &role,
-        &mut config,
         &auth,
+        vault_cache_config_for(mode, &mut config),
     )
     .await
-    .map_err(|e| {
-        GuiError::Vault(format_vault_error(
-            "Vault connection failed",
-            format!("Failed to get Vault credentials: {e}"),
-        ))
-    })?;
+    .map_err(|e| GuiError::Vault(format_vault_error("Vault connection failed", e.to_string())))?;
 
-    let db_config = vault::get_vault_database_config_with_auth(&mount, &database, &auth)
-        .await
-        .map_err(|e| {
-            GuiError::Vault(format_vault_error(
-                "Vault connection failed",
-                format!("Failed to get database config from Vault: {e}"),
-            ))
-        })?;
-    let template = db_config
-        .connection_details
-        .connection_url
-        .as_ref()
-        .ok_or_else(|| GuiError::Vault("Vault's database config has no connection URL".into()))?;
-    let postgres_url =
-        vault::construct_postgres_url(template, &credentials.username, &credentials.password)
-            .map_err(|e| GuiError::Vault(format!("Could not build the connection URL: {e}")))?;
-
-    let template_info = ConnectionInfo::parse_url(template)
-        .map_err(|e| GuiError::Vault(format!("Could not parse Vault's connection URL: {e}")))?;
-    // Keep the template's connection options (sslmode, …): siblings opened
-    // from this connection must not lose TLS verification
-    let mut options = template_info.options.clone();
-    options.extend([
-        ("vault_mount".to_string(), mount),
-        ("vault_database".to_string(), database),
-        ("vault_role".to_string(), role),
-    ]);
-    let info = ConnectionInfo {
-        database_type: DatabaseType::PostgreSQL,
-        host: template_info.host.clone(),
-        port: template_info.port,
-        username: Some(credentials.username.clone()),
-        password: Some(credentials.password),
-        database: template_info.database.clone(),
-        options,
-        use_tls: template_info.use_tls,
-        ..Default::default()
-    };
-    let server = auth.addr().to_string();
     Ok(VaultLogin {
-        postgres_url,
-        info,
-        server,
+        postgres_url: login.connection_url,
+        info: login.connection_info,
+        server: auth.addr().to_string(),
     })
 }
 
@@ -853,8 +734,8 @@ mod tests {
     fn a_test_connection_never_writes_the_vault_credential_cache() {
         let mut config = Config::default();
         config.vault_credential_cache_enabled = true;
-        assert!(vault_config_for(ConnectMode::Open, config.clone()).vault_credential_cache_enabled);
-        assert!(!vault_config_for(ConnectMode::Test, config).vault_credential_cache_enabled);
+        assert!(vault_cache_config_for(ConnectMode::Open, &mut config).is_some());
+        assert!(vault_cache_config_for(ConnectMode::Test, &mut config).is_none());
     }
 
     #[tokio::test]
@@ -945,5 +826,39 @@ mod tests {
             assert_eq!(ConnectPhase::from(docker), connect);
             assert_eq!(connect.label(), label);
         }
+    }
+
+    #[tokio::test]
+    async fn bare_tsv_path_normalizes_and_queries_tab_separated_columns_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("events.tsv");
+        std::fs::write(&tsv_path, "id\tlabel\n1\talpha\n2\tbeta\n").unwrap();
+
+        let bare = tsv_path.to_string_lossy().to_string();
+        let url = crate::url_builder::normalize_target(&bare, None, None);
+        assert!(url.ends_with("?delimiter=%09"), "{url}");
+
+        let info = ConnectionInfo::parse_url(&url).unwrap();
+        assert_eq!(
+            info.options.get("delimiter").map(String::as_str),
+            Some("\t")
+        );
+
+        let config = Config::default();
+        let mut db = Database::from_url_with_config(&url, &config, None, None, FrontendMode::Gui)
+            .await
+            .unwrap();
+        let rows = db
+            .execute_query("SELECT id, label FROM events ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["id".to_string(), "label".to_string()],
+                vec!["1".to_string(), "alpha".to_string()],
+                vec!["2".to_string(), "beta".to_string()],
+            ]
+        );
     }
 }

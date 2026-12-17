@@ -25,6 +25,7 @@ pub mod features; // Add-ons a build may leave out + their "not compiled in" err
 pub mod metadata_timeout; // `metadata_timeout_seconds` applied per catalog request
 pub mod myconf; // MySQL option-file passwords
 pub mod pgpass;
+pub mod process; // Windows CREATE_NO_WINDOW helper for GUI-mode child processes
 pub mod ssh_tunnel;
 pub mod terminal_ui;
 #[cfg(test)]
