@@ -1,3 +1,32 @@
+## v1.1.0 (2026-12-17)
+
+The desktop app comes to Linux and Windows, and every download is much smaller. The CLI and the desktop app now share one core. All of it is #53.
+
+### Feat
+
+- **gui**: desktop app for Linux (`.deb` and `.tar.gz`, x86_64 and arm64) and Windows (installer and portable `.zip`, x86_64). Both are unsigned betas
+- **gui**: unlock or create the passphrase-protected secret store in the app, on systems without a keychain
+- **completion**: the CLI completes SQL with the same engine as the desktop app: better ranking, more contexts, keywords in the case you type
+
+### Fix
+
+- **vault**: the CLI keeps the connection options of a Vault template, such as `sslmode`
+- **explain**: full scans are found on SQLite and MySQL
+- **libsql**: `BEGIN` after a comment opens a transaction
+- `\ddl` keeps partial and expression indexes, and names are quoted the way each engine needs
+- a saved password is found the same way from the form, a session or a recent connection
+
+### Smaller downloads
+
+- The macOS DMG goes from 96 MB to 19 MB (Apple Silicon) or 22 MB (Intel). The universal one is 40 MB.
+- The Linux x86_64 CLI archive goes from 36 MB to 17 MB. `dbc` is now a small launcher that starts the `dbcrust` next to it.
+
+### What you may notice
+
+- Passwords saved for a Redis unix socket must be entered once more.
+- JSON and JSONL rename duplicate columns without collisions: `a, a, a_2` gives `a, a_3, a_2`.
+- Completion inserts `COUNT` without `(`.
+
 ## v1.0.0 (2026-12-16)
 
 The first stable release. What 1.x keeps is written down in [Stability](https://clement-tourriere.github.io/dbcrust/reference/stability/).
