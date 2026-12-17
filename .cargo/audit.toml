@@ -1,8 +1,9 @@
 [advisories]
 ignore = [
     # sqlx-mysql only uses RsaPublicKey to encrypt client credentials. The
-    # advisory affects private-key operations, and no patched rsa release exists.
-    # Reassess this exception whenever SQLx or the rsa dependency tree changes.
+    # advisory affects private-key operations. The fix is rsa 0.10.0, which
+    # needs sqlx 0.9 (Rust 1.94); sqlx 0.8.6 requires rsa ^0.9. Remove this entry
+    # with the sqlx 0.9 migration.
     "RUSTSEC-2023-0071",
     # libsqlite3-sys 0.30.1 bundles SQLite < 3.54.0 (CVE-2026-119375: opening a
     # crafted database together with a -wal file of a different page size can

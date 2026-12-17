@@ -2,6 +2,26 @@
 
 Dated notes from past dependency updates, newest first, and what each Cargo feature costs. They record why a version was chosen. They are not kept up to date. The rules to follow today are in [CONTRIBUTING.md](../CONTRIBUTING.md#dependency-updates).
 
+## 2026-12-17
+
+Clears the Dependabot security alerts on `main`.
+
+- **`serde_with` 3.14.1 → 3.21.0** (via `elasticsearch`) and **`rsa` 0.9.8 →
+  0.9.10** (via `sqlx-mysql`), in both lockfiles. `serde_with` stays at the
+  first fixed version: 3.25.0 would add two `jiff` versions and their helpers
+  to the CLI lockfile, 14 more entries. New crate: `bs58`.
+- **`rsa` < 0.10.0 (RUSTSEC-2023-0071) stays.** `rsa` 0.10.0 is out, but only
+  SQLx 0.9 accepts it, and SQLx 0.9 needs Rust 1.94 while the workspace is on
+  1.91. DBCrust only encrypts with a public key; the advisory is about private
+  keys. The same migration removes the SQLite exception in `.cargo/audit.toml`.
+- **Docs site**: Astro 5 → 7.5.2, Starlight 0.34 → 0.43.3, sharp 0.33 → 0.35.6.
+  It needs Node 22.23.4 or newer. The text, links and heading anchors of all
+  pages were compared with the previous build. `bun audit` still reports three
+  moderate `css-what` advisories (via `svgo`), which need an untrusted CSS
+  selector at build time.
+- **`uv.lock`** was still the lockfile of the old mkdocs site. Regenerated from
+  `pyproject.toml`, it drops mkdocs, GitPython, requests, urllib3 and the rest.
+
 ## 2026-12-14
 
 The desktop app's lockfile, on Rune `45d57f46` (`dev`, 2026-12-13):
