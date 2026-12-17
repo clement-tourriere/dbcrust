@@ -1,3 +1,13 @@
+## v1.1.1 (2026-12-17)
+
+Fixes for Windows. Nothing you need on macOS or Linux.
+
+### Fix
+
+- **windows**: SQLite, CSV, Parquet, JSON and other local files open by their full path (`C:\dir\x.db`), in the app and the CLI. Network paths (`\\server\share`) are not covered yet (#55)
+- **windows**: settings are kept. The config file was found corrupt and reset, because the paths in it were not escaped. Earlier settings may be in `config.toml.backup`, next to `config.toml` (#55)
+- **windows**: saving settings or passwords retries for about a second when another program has the file open (#55)
+
 ## v1.1.0 (2026-12-17)
 
 The desktop app comes to Linux and Windows, and every download is much smaller. The CLI and the desktop app now share one core. All of it is #53.
