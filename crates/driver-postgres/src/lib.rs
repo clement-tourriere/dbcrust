@@ -698,6 +698,24 @@ impl MetadataProvider for PostgreSQLMetadataProvider {
     }
 }
 
+/// A `json`/`jsonb` value as the server sent it.
+type RawJson = sqlx::types::Json<Box<serde_json::value::RawValue>>;
+
+/// A JSON text made compact, numbers kept as written: never through
+/// `serde_json::Value`, which turns `12345678901234567890123` into
+/// `1.2345678901234568e+22` and `1.10` into `1.1`.
+fn compact_json_text(text: &str) -> String {
+    dbcrust_core::json_text::JsonNode::parse(text)
+        .map(|json| json.to_string())
+        .unwrap_or_else(|_| text.to_string())
+}
+
+/// A `json`/`jsonb` cell as compact JSON, numbers kept as written.
+fn compact_json_cell(row: &PgRow, column_index: usize) -> Result<String, sqlx::Error> {
+    let json = row.try_get::<RawJson, _>(column_index)?;
+    Ok(compact_json_text(json.0.get()))
+}
+
 /// The undecorated text of a cell whose `display` text is a decoration of it,
 /// read from the value itself (never from the display text): `json`/`jsonb`
 /// as compact JSON, `vector`/`halfvec` as a JSON array of numbers, `sparsevec`
@@ -708,10 +726,7 @@ fn postgresql_machine_value(row: &PgRow, column_index: usize, display: &str) -> 
 
     let type_name = row.column(column_index).type_info().name().to_uppercase();
     let machine = match type_name.as_str() {
-        "JSON" | "JSONB" => row
-            .try_get::<serde_json::Value, _>(column_index)
-            .ok()?
-            .to_string(),
+        "JSON" | "JSONB" => compact_json_cell(row, column_index).ok()?,
         "VECTOR" => {
             let vector = row.try_get::<pgvector::Vector, _>(column_index).ok()?;
             serde_json::to_string(vector.as_slice()).ok()?
@@ -1356,9 +1371,7 @@ impl PostgreSQLClient {
 
         // For JSON types, return raw JSON without display formatting
         if matches!(type_name_upper.as_str(), "JSON" | "JSONB") {
-            return row
-                .try_get::<serde_json::Value, _>(column_index)
-                .map(|v| v.to_string()) // Raw JSON string
+            return compact_json_cell(row, column_index)
                 .map_err(|e| DatabaseError::QueryError(e.to_string()));
         }
 
@@ -2641,9 +2654,7 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
 
         // JSON types with complex display support
         "JSON" | "JSONB" => {
-            let raw_value = row
-                .try_get::<serde_json::Value, _>(column_index)
-                .map(|v| v.to_string())
+            let raw_value = compact_json_cell(row, column_index)
                 .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name))?;
 
             // Use JsonDisplayAdapter for enhanced formatting
@@ -2757,8 +2768,16 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                 }
                 // JSON array types - JSON values can't be null inside arrays (use jsonb null)
                 "JSON" | "JSONB" => {
-                    match row.try_get::<Option<Vec<Option<serde_json::Value>>>, _>(column_index) {
-                        Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
+                    match row.try_get::<Option<Vec<Option<RawJson>>>, _>(column_index) {
+                        Ok(Some(arr)) => {
+                            let cells: Vec<Option<String>> = arr
+                                .iter()
+                                .map(|json| {
+                                    json.as_ref().map(|json| compact_json_text(json.0.get()))
+                                })
+                                .collect();
+                            Ok(format_option_array_as_postgres(&cells))
+                        }
                         Ok(None) => Ok("".to_string()),
                         Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
                     }
@@ -4606,6 +4625,50 @@ mod tests {
         let error = client.execute_query(sql).await.unwrap_err().to_string();
         assert!(error.contains("aclitem"), "{error}");
         client.execute_query("ROLLBACK").await.unwrap();
+    }
+
+    /// Numbers inside JSON are shown as the server wrote them.
+    #[tokio::test]
+    async fn live_json_numbers_keep_their_digits() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        let rows = client
+            .execute_query(
+                r#"SELECT '{"big": 12345678901234567890123, "price": 1.10}'::jsonb AS b,
+                          '[1e2, 1.10, {"a": 1, "a": 2}]'::json AS j,
+                          ARRAY['{"n": 99999999999999999999.5}'::jsonb] AS arr"#,
+            )
+            .await
+            .unwrap();
+        assert!(
+            rows[1][0].contains("12345678901234567890123") && rows[1][0].contains("1.10"),
+            "{:?}",
+            rows[1]
+        );
+        assert!(
+            rows[1][1].contains("1e2") && rows[1][1].contains("1.10"),
+            "{:?}",
+            rows[1]
+        );
+        assert!(
+            rows[1][2].contains("99999999999999999999.5"),
+            "{:?}",
+            rows[1]
+        );
+        let raw = client
+            .execute_query_raw_json(
+                r#"SELECT '{"big": 12345678901234567890123}'::jsonb, '{"a": 1, "a": 2}'::json"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw[1][0], r#"{"big":12345678901234567890123}"#);
+        // `json` keeps a repeated key, and so do we
+        assert_eq!(raw[1][1], r#"{"a":1,"a":2}"#);
     }
 
     #[tokio::test]

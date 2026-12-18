@@ -20,6 +20,7 @@ pub mod format; // Query-result and metadata rendering
 pub mod geojson_display; // GeoJSON display implementation
 pub mod ident; // Engine-aware SQL identifier quoting, reserved words and default schemas
 pub mod json_display; // JSON display implementation
+pub mod json_text; // JSON parsed without changing its numbers (`JsonNode`)
 pub mod model; // Metadata DTOs (TableDetails, ColumnInfo, …)
 pub mod mongodb_command; // MongoDB shell input language: typed find/aggregate/stats commands (shared by the MongoDB driver, the guard and the \find/\aggregate commands)
 pub mod mongodb_sql; // MongoDB SQL SELECT subset: parsed with sqlparser, mapped to one find (shared by the MongoDB driver and the guard)

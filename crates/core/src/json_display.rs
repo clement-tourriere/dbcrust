@@ -3,44 +3,52 @@
 use crate::complex_display::{
     ComplexDataDisplay, ComplexDataMetadata, ComplexDataParser, ComplexDisplayConfig,
 };
-use serde_json::Value;
+use crate::json_text::{JsonNode, quoted};
 
 /// JSON display adapter for the unified display system
 pub struct JsonDisplayAdapter {
-    pub value: Value,
+    pub value: JsonNode,
     pub raw_json: String,
 }
 
 impl JsonDisplayAdapter {
+    /// Numbers are kept as written (see [`JsonNode`]).
     pub fn new(raw_json: String) -> Result<Self, serde_json::Error> {
-        let value: Value = serde_json::from_str(&raw_json)?;
+        let value = JsonNode::parse(&raw_json)?;
         Ok(Self { value, raw_json })
     }
 
     /// Count total number of elements/fields recursively
-    fn count_elements(&self, value: &Value) -> usize {
+    fn count_elements(&self, value: &JsonNode) -> usize {
         match value {
-            Value::Object(map) => 1 + map.values().map(|v| self.count_elements(v)).sum::<usize>(),
-            Value::Array(arr) => 1 + arr.iter().map(|v| self.count_elements(v)).sum::<usize>(),
+            JsonNode::Object(map) => {
+                1 + map
+                    .iter()
+                    .map(|(_, v)| v)
+                    .map(|v| self.count_elements(v))
+                    .sum::<usize>()
+            }
+            JsonNode::Array(arr) => 1 + arr.iter().map(|v| self.count_elements(v)).sum::<usize>(),
             _ => 1,
         }
     }
 
     /// Calculate maximum depth of nested structure
-    fn calculate_depth(&self, value: &Value) -> usize {
+    fn calculate_depth(&self, value: &JsonNode) -> usize {
         match value {
-            Value::Object(map) => {
+            JsonNode::Object(map) => {
                 if map.is_empty() {
                     1
                 } else {
                     1 + map
-                        .values()
+                        .iter()
+                        .map(|(_, v)| v)
                         .map(|v| self.calculate_depth(v))
                         .max()
                         .unwrap_or(0)
                 }
             }
-            Value::Array(arr) => {
+            JsonNode::Array(arr) => {
                 if arr.is_empty() {
                     1
                 } else {
@@ -56,14 +64,10 @@ impl JsonDisplayAdapter {
     }
 
     /// Check if structure has nested objects/arrays
-    fn has_nested_structures(&self, value: &Value) -> bool {
+    fn has_nested_structures(&self, value: &JsonNode) -> bool {
         match value {
-            Value::Object(map) => map
-                .values()
-                .any(|v| matches!(v, Value::Object(_) | Value::Array(_))),
-            Value::Array(arr) => arr
-                .iter()
-                .any(|v| matches!(v, Value::Object(_) | Value::Array(_))),
+            JsonNode::Object(map) => map.iter().map(|(_, v)| v).any(|v| v.is_container()),
+            JsonNode::Array(arr) => arr.iter().any(|v| v.is_container()),
             _ => false,
         }
     }
@@ -71,8 +75,8 @@ impl JsonDisplayAdapter {
     /// Get schema information about the JSON structure
     fn get_schema_info(&self) -> String {
         match &self.value {
-            Value::Object(map) => {
-                let fields: Vec<String> = map.keys().take(5).cloned().collect();
+            JsonNode::Object(map) => {
+                let fields: Vec<String> = map.iter().map(|(k, _)| k).take(5).cloned().collect();
                 let field_summary = if map.len() > 5 {
                     format!("{}, ... ({} total)", fields.join(", "), map.len())
                 } else {
@@ -80,43 +84,33 @@ impl JsonDisplayAdapter {
                 };
                 format!("Object {{ {field_summary} }}")
             }
-            Value::Array(arr) => {
+            JsonNode::Array(arr) => {
                 if arr.is_empty() {
                     "Array[]".to_string()
                 } else {
-                    let first_type = match &arr[0] {
-                        Value::Object(_) => "Object",
-                        Value::Array(_) => "Array",
-                        Value::String(_) => "String",
-                        Value::Number(_) => "Number",
-                        Value::Bool(_) => "Boolean",
-                        Value::Null => "Null",
-                    };
+                    let first_type = &arr[0].kind();
                     format!("Array[{}; {}]", first_type, arr.len())
                 }
             }
-            Value::String(_) => "String".to_string(),
-            Value::Number(_) => "Number".to_string(),
-            Value::Bool(_) => "Boolean".to_string(),
-            Value::Null => "Null".to_string(),
+            other => other.kind().to_string(),
         }
     }
 
     /// Format JSON with indentation
-    fn format_pretty_json(&self, value: &Value, indent: usize, max_width: usize) -> String {
+    fn format_pretty_json(&self, value: &JsonNode, indent: usize, max_width: usize) -> String {
         let indent_str = "  ".repeat(indent);
         let next_indent_str = "  ".repeat(indent + 1);
 
         match value {
-            Value::Object(map) => {
+            JsonNode::Object(map) => {
                 if map.is_empty() {
                     "{}".to_string()
                 } else if map.len() == 1 && !self.has_nested_structures(value) {
                     // Inline small objects
                     let (key, val) = map.iter().next().unwrap();
                     format!(
-                        "{{ \"{}\": {} }}",
-                        key,
+                        "{{ {}: {} }}",
+                        quoted(key),
                         self.format_pretty_json(val, 0, max_width)
                     )
                 } else {
@@ -124,9 +118,9 @@ impl JsonDisplayAdapter {
                     let items: Vec<_> = map.iter().collect();
                     for (i, (key, val)) in items.iter().enumerate() {
                         result.push_str(&format!(
-                            "{}\"{}\": {}",
+                            "{}{}: {}",
                             next_indent_str,
-                            key,
+                            quoted(key),
                             self.format_pretty_json(val, indent + 1, max_width)
                         ));
                         if i < items.len() - 1 {
@@ -138,7 +132,7 @@ impl JsonDisplayAdapter {
                     result
                 }
             }
-            Value::Array(arr) => {
+            JsonNode::Array(arr) => {
                 if arr.is_empty() {
                     "[]".to_string()
                 } else if arr.len() <= 3 && !self.has_nested_structures(value) {
@@ -165,10 +159,7 @@ impl JsonDisplayAdapter {
                     result
                 }
             }
-            Value::String(s) => format!("\"{s}\""),
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => "null".to_string(),
+            scalar => scalar.to_string(),
         }
     }
 }
@@ -200,8 +191,7 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
             result.push_str(&self.format_pretty_json(&self.value, 0, config.max_width));
         } else {
             // Use compact JSON formatting
-            result
-                .push_str(&serde_json::to_string(&self.value).unwrap_or_else(|_| "{}".to_string()));
+            result.push_str(&self.value.to_string());
         }
         result
     }
@@ -212,8 +202,12 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
         // For large structures, show abbreviated version
         if metadata.size > config.truncation_length {
             match &self.value {
-                Value::Object(map) => {
-                    let shown_keys: Vec<_> = map.keys().take(config.truncation_length).collect();
+                JsonNode::Object(map) => {
+                    let shown_keys: Vec<_> = map
+                        .iter()
+                        .map(|(k, _)| k)
+                        .take(config.truncation_length)
+                        .collect();
                     let remaining = map.len().saturating_sub(config.truncation_length);
 
                     let mut result = "{ ".to_string();
@@ -233,14 +227,14 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                     }
                     result
                 }
-                Value::Array(arr) => {
+                JsonNode::Array(arr) => {
                     let shown: Vec<String> = arr
                         .iter()
                         .take(config.truncation_length)
                         .map(|v| match v {
-                            Value::Object(_) => "{...}".to_string(),
-                            Value::Array(_) => "[...]".to_string(),
-                            _ => serde_json::to_string(v).unwrap_or("...".to_string()),
+                            JsonNode::Object(_) => "{...}".to_string(),
+                            JsonNode::Array(_) => "[...]".to_string(),
+                            _ => v.to_string(),
                         })
                         .collect();
 
@@ -259,8 +253,7 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                 }
                 _ => {
                     // For primitive values, just show them
-                    let formatted = serde_json::to_string(&self.value)
-                        .unwrap_or_else(|_| self.raw_json.clone());
+                    let formatted = self.value.to_string();
                     if formatted.len() > 50 {
                         format!(
                             "{}... (truncated)",
@@ -280,32 +273,19 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
         let metadata = self.metadata();
 
         let type_info = match &self.value {
-            Value::Object(map) => {
+            JsonNode::Object(map) => {
                 let _field_types = map
-                    .values()
-                    .map(|v| match v {
-                        Value::Object(_) => "Object",
-                        Value::Array(_) => "Array",
-                        Value::String(_) => "String",
-                        Value::Number(_) => "Number",
-                        Value::Bool(_) => "Boolean",
-                        Value::Null => "Null",
-                    })
+                    .iter()
+                    .map(|(_, v)| v)
+                    .map(|v| v.kind())
                     .collect::<std::collections::HashSet<_>>();
 
                 format!("Object with {} fields", map.len())
             }
-            Value::Array(arr) => {
+            JsonNode::Array(arr) => {
                 let element_types = arr
                     .iter()
-                    .map(|v| match v {
-                        Value::Object(_) => "Object",
-                        Value::Array(_) => "Array",
-                        Value::String(_) => "String",
-                        Value::Number(_) => "Number",
-                        Value::Bool(_) => "Boolean",
-                        Value::Null => "Null",
-                    })
+                    .map(|v| v.kind())
                     .collect::<std::collections::HashSet<_>>();
 
                 format!(
@@ -314,7 +294,7 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                     arr.len()
                 )
             }
-            _ => format!("{:?}", self.value),
+            _ => self.value.to_string(),
         };
 
         format!(
@@ -333,13 +313,13 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
 
         // Create a simple tree-like visualization
         match &self.value {
-            Value::Object(map) => {
+            JsonNode::Object(map) => {
                 let mut lines = vec!["JSON Object:".to_string()];
                 for (key, value) in map.iter().take(config.viz_width / 4) {
                     let value_desc = match value {
-                        Value::Object(inner) => format!("Object({} fields)", inner.len()),
-                        Value::Array(inner) => format!("Array[{}]", inner.len()),
-                        Value::String(s) => {
+                        JsonNode::Object(inner) => format!("Object({} fields)", inner.len()),
+                        JsonNode::Array(inner) => format!("Array[{}]", inner.len()),
+                        JsonNode::String(s) => {
                             format!(
                                 "\"{}\"",
                                 if s.len() > 20 {
@@ -349,9 +329,7 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                                 }
                             )
                         }
-                        Value::Number(n) => n.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Null => "null".to_string(),
+                        scalar => scalar.to_string(),
                     };
                     lines.push(format!("  {key}: {value_desc}"));
                 }
@@ -363,13 +341,13 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                 }
                 lines.join("\n")
             }
-            Value::Array(arr) => {
+            JsonNode::Array(arr) => {
                 let mut lines = vec![format!("JSON Array[{}]:", arr.len())];
                 for (i, value) in arr.iter().take(config.viz_width / 6).enumerate() {
                     let value_desc = match value {
-                        Value::Object(inner) => format!("Object({} fields)", inner.len()),
-                        Value::Array(inner) => format!("Array[{}]", inner.len()),
-                        Value::String(s) => {
+                        JsonNode::Object(inner) => format!("Object({} fields)", inner.len()),
+                        JsonNode::Array(inner) => format!("Array[{}]", inner.len()),
+                        JsonNode::String(s) => {
                             format!(
                                 "\"{}\"",
                                 if s.len() > 15 {
@@ -379,9 +357,7 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                                 }
                             )
                         }
-                        Value::Number(n) => n.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Null => "null".to_string(),
+                        scalar => scalar.to_string(),
                     };
                     lines.push(format!("  [{i}]: {value_desc}"));
                 }
@@ -393,10 +369,7 @@ impl ComplexDataDisplay for JsonDisplayAdapter {
                 }
                 lines.join("\n")
             }
-            _ => format!(
-                "JSON Value: {}",
-                serde_json::to_string(&self.value).unwrap_or_else(|_| "invalid".to_string())
-            ),
+            _ => format!("JSON Value: {}", self.value),
         }
     }
 }
@@ -409,11 +382,11 @@ impl ComplexDataParser<JsonDisplayAdapter> for JsonDisplayAdapter {
     }
 
     fn validate(raw_data: &str) -> bool {
-        serde_json::from_str::<Value>(raw_data).is_ok()
+        JsonNode::parse(raw_data).is_ok()
     }
 
     fn schema_info(raw_data: &str) -> Option<String> {
-        if let Ok(value) = serde_json::from_str::<Value>(raw_data) {
+        if let Ok(value) = JsonNode::parse(raw_data) {
             let adapter = JsonDisplayAdapter {
                 value,
                 raw_json: raw_data.to_string(),
@@ -496,5 +469,23 @@ mod tests {
         assert!(full.contains("elements"));
         assert!(full.contains("depth"));
         assert!(full.contains("Alice"));
+    }
+
+    #[rstest::rstest]
+    #[case::compact(false)]
+    #[case::pretty(true)]
+    fn numbers_and_strings_are_shown_as_written(#[case] json_pretty_print: bool) {
+        let json = r#"{"big": 12345678901234567890123, "price": 1.10, "q\"k": "say \"hi\""}"#;
+        let adapter = JsonDisplayAdapter::new(json.to_string()).unwrap();
+        let config = ComplexDisplayConfig {
+            json_pretty_print,
+            show_dimensions: false,
+            ..Default::default()
+        };
+        let shown = adapter.format_full(&config);
+        assert!(shown.contains("12345678901234567890123"), "{shown}");
+        assert!(shown.contains("1.10"), "{shown}");
+        assert!(shown.contains(r#""q\"k""#), "{shown}");
+        assert!(shown.contains(r#""say \"hi\"""#), "{shown}");
     }
 }

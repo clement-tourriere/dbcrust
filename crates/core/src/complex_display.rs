@@ -497,16 +497,19 @@ impl ArrayDisplayAdapter {
         self
     }
 
-    /// Try to parse from JSON array string
+    /// Try to parse from JSON array string. Numbers keep the text they were
+    /// written with (`1.10`, `12345678901234567890123`).
     pub fn from_json_string(json_str: &str) -> Result<Self, serde_json::Error> {
-        let array: Vec<serde_json::Value> = serde_json::from_str(json_str)?;
+        let array: Vec<&serde_json::value::RawValue> = serde_json::from_str(json_str)?;
         let elements: Vec<String> = array
             .into_iter()
-            .map(|v| match v {
-                serde_json::Value::String(s) => s,
-                other => other.to_string(),
+            .map(|raw| {
+                crate::json_text::JsonNode::from_raw(raw).map(|node| match node {
+                    crate::json_text::JsonNode::String(s) => s,
+                    other => other.to_string(),
+                })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         Ok(Self::new(elements))
     }
@@ -732,6 +735,24 @@ pub fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_array_keeps_its_numbers_as_written() {
+        let adapter = ArrayDisplayAdapter::from_json_string(
+            r#"[1.10, 2.00, 12345678901234567890123, "text", {"a": 1.50}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            adapter.elements,
+            [
+                "1.10",
+                "2.00",
+                "12345678901234567890123",
+                "text",
+                r#"{"a":1.50}"#
+            ]
+        );
+    }
 
     #[test]
     fn test_complex_display_mode_parsing() {

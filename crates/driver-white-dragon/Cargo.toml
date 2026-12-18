@@ -17,7 +17,7 @@ dbcrust-core = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
 

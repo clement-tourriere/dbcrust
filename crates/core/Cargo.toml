@@ -29,7 +29,7 @@ serde = { workspace = true, features = ["derive"] }
 # `preserve_order`: result rows keep their column order in JSON/JSONL output.
 # The root build gets it from another dependency; declared here so core does
 # not depend on that
-serde_json = { workspace = true, features = ["std", "preserve_order"] }
+serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
 # The same package and the same feature set datafusion-sql unifies today
 # (`visitor` for the statement visitors, `recursive-protection` for the
 # parser's stack guard). Exact pin: it must stay the version datafusion uses so
