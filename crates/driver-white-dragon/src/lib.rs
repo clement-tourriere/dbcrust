@@ -13,7 +13,7 @@ use dbcrust_core::database::{
 use dbcrust_core::model::{ColumnInfo, IndexInfo, TableDetails};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,8 +51,9 @@ struct SearchHit {
     doc_id: u32,
     id: String,
     score: u64,
+    /// Raw, so a `json` field's numbers are shown as the server wrote them
     #[serde(default)]
-    fields: BTreeMap<String, Value>,
+    fields: BTreeMap<String, Box<RawValue>>,
     snippet: String,
     index: String,
 }
@@ -955,7 +956,11 @@ fn response_to_result_with_group(
                 .map(|hit| {
                     hit_projection
                         .iter()
-                        .map(|field| hit.fields.get(field).and_then(json_value_to_cell))
+                        .map(|field| {
+                            hit.fields
+                                .get(field)
+                                .and_then(|value| json_value_to_cell(value))
+                        })
                         .collect()
                 })
                 .collect(),
@@ -984,11 +989,11 @@ fn response_to_result_with_group(
                     Some(hit.id),
                     Some(hit.score.to_string()),
                 ];
-                row.extend(
-                    field_columns
-                        .iter()
-                        .map(|(name, _)| hit.fields.get(name).and_then(json_value_to_cell)),
-                );
+                row.extend(field_columns.iter().map(|(name, _)| {
+                    hit.fields
+                        .get(name)
+                        .and_then(|value| json_value_to_cell(value))
+                }));
                 row.extend([Some(hit.snippet), Some(hit.index)]);
                 row
             })
@@ -1018,13 +1023,12 @@ fn result_field_columns(
         .collect()
 }
 
-fn json_value_to_cell(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::String(value) => Some(value.clone()),
-        Value::Bool(value) => Some(value.to_string()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Array(_) | Value::Object(_) => Some(value.to_string()),
+fn json_value_to_cell(value: &RawValue) -> Option<String> {
+    use dbcrust_core::json_text::JsonNode;
+    match JsonNode::from_raw(value).ok()? {
+        JsonNode::Null => None,
+        JsonNode::String(value) => Some(value),
+        other => Some(other.to_string()),
     }
 }
 
@@ -1187,6 +1191,25 @@ mod tests {
             host: Some("search.example".to_string()),
             ..Default::default()
         }
+    }
+
+    fn raw(value: Value) -> Box<RawValue> {
+        serde_json::value::to_raw_value(&value).unwrap()
+    }
+
+    #[test]
+    fn a_json_field_keeps_its_numbers_as_written() {
+        let response: SearchResponse = serde_json::from_str(
+            r#"{"hits": [{"split_id": "01", "doc_id": 1, "id": "a", "score": 1,
+                "fields": {"doc": {"price": 1.10, "big": 12345678901234567890123}},
+                "snippet": "", "index": "doc"}]}"#,
+        )
+        .unwrap();
+        let cell = json_value_to_cell(&response.hits[0].fields["doc"]);
+        assert_eq!(
+            cell.as_deref(),
+            Some(r#"{"price":1.10,"big":12345678901234567890123}"#)
+        );
     }
 
     fn search_hit() -> SearchHit {
@@ -1551,9 +1574,9 @@ mod tests {
                     id: "abc".to_string(),
                     score: 8,
                     fields: BTreeMap::from([
-                        ("attributes".to_string(), json!({"reviewed": true})),
-                        ("headline".to_string(), json!(["Rust search"])),
-                        ("priority".to_string(), json!(7)),
+                        ("attributes".to_string(), raw(json!({"reviewed": true}))),
+                        ("headline".to_string(), raw(json!(["Rust search"]))),
+                        ("priority".to_string(), raw(json!(7))),
                     ]),
                     snippet: "Rust search".to_string(),
                     index: "headline".to_string(),
@@ -1606,8 +1629,8 @@ mod tests {
     fn projected_hits_contain_only_selected_fields_in_select_order() {
         let mut first = search_hit();
         first.fields = BTreeMap::from([
-            ("patch".to_string(), json!(["+toto();"])),
-            ("repo".to_string(), json!(["example/repo"])),
+            ("patch".to_string(), raw(json!(["+toto();"]))),
+            ("repo".to_string(), raw(json!(["example/repo"]))),
         ]);
         let second = search_hit();
         let result = response_to_result(
@@ -1629,10 +1652,10 @@ mod tests {
     #[test]
     fn generic_fields_preserve_missing_values_as_null() {
         let mut first = search_hit();
-        first.fields = BTreeMap::from([("priority".to_string(), json!(8))]);
+        first.fields = BTreeMap::from([("priority".to_string(), raw(json!(8)))]);
         let mut second = search_hit();
         second.doc_id = 8;
-        second.fields = BTreeMap::from([("rating".to_string(), json!(4.8))]);
+        second.fields = BTreeMap::from([("rating".to_string(), raw(json!(4.8)))]);
 
         let result = response_to_result(
             "SELECT * FROM documents",
@@ -1655,8 +1678,8 @@ mod tests {
     fn mapped_field_names_colliding_with_hit_envelope_are_unambiguous() {
         let mut hit = search_hit();
         hit.fields = BTreeMap::from([
-            ("index".to_string(), json!(["mapped-index"])),
-            ("score".to_string(), json!(42)),
+            ("index".to_string(), raw(json!(["mapped-index"]))),
+            ("score".to_string(), raw(json!(42))),
         ]);
         let result = response_to_result(
             "SELECT * FROM documents",
@@ -1692,7 +1715,7 @@ mod tests {
         assert!(response.partial);
         assert_eq!(response.partial_splits, ["00000001"]);
         assert_eq!(response.hits[0].id, "abc");
-        assert_eq!(response.hits[0].fields["priority"], json!(8));
+        assert_eq!(response.hits[0].fields["priority"].get(), "8");
         assert_eq!(response.hits[0].index, "headline");
     }
 

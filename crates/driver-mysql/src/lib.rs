@@ -1342,7 +1342,9 @@ fn format_mysql_value_with_complex_display(
 /// `text` as compact JSON (keys in their order), or `text` itself when it does
 /// not parse.
 fn compact_json(text: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(text)
+    // `JsonNode`, not `serde_json::Value`: MySQL keeps a DECIMAL inside JSON
+    // exactly (`1.10`, `12345678901234567.89`), and so must we
+    dbcrust_core::json_text::JsonNode::parse(text)
         .map(|value| value.to_string())
         .unwrap_or_else(|_| text.to_string())
 }
@@ -1743,6 +1745,10 @@ mod tests {
         assert_eq!(compact_json(raw), r#"{"a":1,"b":[1,2,{"c":null}]}"#);
         // not JSON: untouched
         assert_eq!(compact_json("[not json"), "[not json");
+        assert_eq!(
+            compact_json(r#"{"amt": 1.10, "big": 12345678901234567.89}"#),
+            r#"{"amt":1.10,"big":12345678901234567.89}"#
+        );
     }
 
     #[rstest]
