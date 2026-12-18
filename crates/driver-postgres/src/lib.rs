@@ -21,6 +21,8 @@ use sqlx::types::ipnetwork::IpNetwork;
 use sqlx::{Column, Row, TypeInfo};
 use tracing::debug;
 
+mod text_form;
+
 /// An sqlx error as the user reads it. sqlx 0.9 ends a server error with
 /// `at line N`, where N is a line of PostgreSQL's own C source (the `L` field):
 /// next to a SQL script it reads as a line of the script, so it is left out.
@@ -812,62 +814,13 @@ fn parse_postgresql_vector(value: &str) -> Result<Vec<String>, DatabaseError> {
     }
 }
 
-/// Format a Rust Vec as a PostgreSQL array string representation
-/// e.g., vec!["a", "b", "c"] -> "{a,b,c}"
-fn format_array_as_postgres<T: std::fmt::Display>(arr: &[T]) -> String {
-    if arr.is_empty() {
-        return "{}".to_string();
-    }
-    let elements: Vec<String> = arr
-        .iter()
-        .map(|v| {
-            let s = v.to_string();
-            // Quote strings that contain special characters
-            if s.contains(',')
-                || s.contains('"')
-                || s.contains('{')
-                || s.contains('}')
-                || s.contains('\\')
-                || s.contains(' ')
-            {
-                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-            } else if s.is_empty() {
-                "\"\"".to_string()
-            } else {
-                s
-            }
-        })
-        .collect();
-    format!("{{{}}}", elements.join(","))
-}
-
-/// Format a Rust Vec<Option<T>> as a PostgreSQL array string representation
-/// Handles NULL elements within arrays
-/// e.g., vec![Some("a"), None, Some("c")] -> "{a,NULL,c}"
+/// Array elements in PostgreSQL's array text syntax, `None` being NULL:
+/// `{a,NULL,"b c"}`. See [`quote_array_element`].
 fn format_option_array_as_postgres<T: std::fmt::Display>(arr: &[Option<T>]) -> String {
-    if arr.is_empty() {
-        return "{}".to_string();
-    }
     let elements: Vec<String> = arr
         .iter()
-        .map(|v| match v {
-            Some(val) => {
-                let s = val.to_string();
-                // Quote strings that contain special characters
-                if s.contains(',')
-                    || s.contains('"')
-                    || s.contains('{')
-                    || s.contains('}')
-                    || s.contains('\\')
-                    || s.contains(' ')
-                {
-                    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-                } else if s.is_empty() {
-                    "\"\"".to_string()
-                } else {
-                    s
-                }
-            }
+        .map(|element| match element {
+            Some(value) => quote_array_element(&value.to_string(), ','),
             None => "NULL".to_string(),
         })
         .collect();
@@ -932,6 +885,20 @@ fn unnamed_query(
     sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false)
 }
 
+/// "no binary output function available for type …", told by the function that
+/// raised it (`array_send` for an array): the message follows the server's language.
+fn has_no_binary_form(error: &dyn sqlx::error::DatabaseError) -> bool {
+    error
+        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+        .is_some_and(|error| {
+            error.code() == "42883"
+                && matches!(
+                    error.routine(),
+                    Some("getTypeBinaryOutputInfo" | "array_send")
+                )
+        })
+}
+
 /// The rows of `sql`, in the text format when sqlx cannot describe their types.
 ///
 /// sqlx 0.9.1 looks a type it does not know up in `pg_type` and fails on a
@@ -950,6 +917,16 @@ async fn fetch_all_or_text(
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
                 .fetch_all(conn)
                 .await
+        }
+        // `aclitem` and a few others have no binary form, so `SELECT * FROM
+        // pg_class` failed. The server took the failed statement back, except
+        // in a transaction, which it aborted: then the first error is the one
+        // to report
+        Err(sqlx::Error::Database(error)) if has_no_binary_form(&*error) => {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .fetch_all(conn)
+                .await
+                .map_err(|_| sqlx::Error::Database(error))
         }
         result => result,
     }
@@ -1891,44 +1868,26 @@ fn handle_custom_postgresql_type(
                 });
             }
 
-            // Try to get the value as string from raw bytes
-            // PostgreSQL custom types are typically stored as text representations
-            match value_ref.as_str() {
-                Ok(text_value) => {
-                    debug!(
-                        "[PostgreSQL] Successfully converted custom type '{}' to string: '{}'",
-                        type_name, text_value
-                    );
-                    Ok(text_value.to_string())
-                }
-                Err(_) => {
-                    // If as_str() fails, try to decode as bytes and convert to UTF-8
-                    let bytes = value_ref.as_bytes().map_err(|e| {
-                        DatabaseError::QueryError(format!(
-                            "Failed to get raw bytes for custom type '{type_name}': {e}"
-                        ))
-                    })?;
-
-                    match std::str::from_utf8(bytes) {
-                        Ok(utf8_str) => {
-                            debug!(
-                                "[PostgreSQL] Successfully decoded custom type '{}' from UTF-8 bytes: '{}'",
-                                type_name, utf8_str
-                            );
-                            Ok(utf8_str.to_string())
-                        }
-                        Err(e) => {
-                            debug!(
-                                "[PostgreSQL] Failed to decode custom type '{}' as UTF-8: {}",
-                                type_name, e
-                            );
-                            // As a last resort, represent as hex bytes
-                            let hex_representation = hex::encode(bytes);
-                            Ok(format!("\\x{hex_representation}"))
-                        }
-                    }
-                }
+            if let Some(text) = decode_binary_cell(row, column_index) {
+                return Ok(text);
             }
+
+            // A type with no decoder here. Many extension types send their
+            // text; the rest are shown as hex, never as unreadable characters
+            let bytes = value_ref.as_bytes().map_err(|e| {
+                DatabaseError::QueryError(format!(
+                    "Failed to get raw bytes for custom type '{type_name}': {e}"
+                ))
+            })?;
+            let printable = |text: &&str| {
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && !text_form::is_space(c))
+            };
+            Ok(match std::str::from_utf8(bytes).ok().filter(printable) {
+                Some(text) => text.to_string(),
+                None => format!("\\x{}", hex::encode(bytes)),
+            })
         }
         Err(e) => Err(DatabaseError::QueryError(format!(
             "Failed to get raw value for custom type '{type_name}': {e}"
@@ -1949,6 +1908,12 @@ fn postgresql_value_is_null(row: &PgRow, column_index: usize) -> bool {
     row.try_get_raw(column_index)
         .map(|value_ref| value_ref.is_null())
         .unwrap_or(false)
+}
+
+/// Whether the cell came in the text format (see [`fetch_all_or_text`]).
+fn postgresql_value_is_text(row: &PgRow, column_index: usize) -> bool {
+    row.try_get_raw(column_index)
+        .is_ok_and(|value_ref| value_ref.format() == PgValueFormat::Text)
 }
 
 /// The message for a cell the driver cannot decode.
@@ -2069,11 +2034,13 @@ fn format_timetz_array_binary(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// One element of an array in PostgreSQL's array text syntax: quoted when it
-/// is empty, says `NULL`, or holds a comma, brace, quote, backslash or space.
-fn quote_array_element(text: &str) -> String {
+/// is empty, says `NULL`, or holds the delimiter, a brace, quote, backslash or
+/// whitespace.
+fn quote_array_element(text: &str, delimiter: char) -> String {
     if text.is_empty()
         || text.eq_ignore_ascii_case("null")
-        || text.contains([',', '"', '{', '}', '\\', ' '])
+        || text.contains([delimiter, '"', '{', '}', '\\'])
+        || text.contains(text_form::is_space)
     {
         format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -2137,6 +2104,17 @@ fn format_numeric_binary(bytes: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
+/// The array types of PostgreSQL's own types (`SELECT oid FROM pg_type WHERE
+/// typcategory = 'A'`). A field of an anonymous record names only its OID; the
+/// array in it names its element type.
+const BUILT_IN_ARRAYS: [u32; 69] = [
+    143, 199, 271, 629, 651, 719, 775, 791, 1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009,
+    1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1027, 1028, 1040,
+    1041, 1115, 1182, 1183, 1185, 1187, 1231, 1270, 1561, 1563, 2201, 2207, 2208, 2209, 2210, 2211,
+    2287, 2949, 2951, 3221, 3643, 3645, 3735, 3770, 3807, 3905, 3907, 3909, 3911, 3913, 3927, 4073,
+    4090, 4097, 4192, 5039,
+];
+
 /// One element of a binary array, by the element type's OID. `None` for a
 /// type that has no decoder here.
 fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String>> {
@@ -2165,8 +2143,9 @@ fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String
             .map(|b| f64::from_be_bytes(b).to_string())
             .map_err(|_| wrong("FLOAT8")),
         1700 => format_numeric_binary(bytes),
-        // TEXT, VARCHAR, BPCHAR, NAME, "char", JSON, XML, CITEXT-like text
-        18 | 19 | 25 | 114 | 142 | 1042 | 1043 => std::str::from_utf8(bytes)
+        // TEXT, VARCHAR, BPCHAR, NAME, "char", JSON, XML, and a literal whose
+        // type was never decided (`unknown`), REFCURSOR
+        18 | 19 | 25 | 114 | 142 | 705 | 1042 | 1043 | 1790 => std::str::from_utf8(bytes)
             .map(str::to_string)
             .map_err(|_| "text element is not valid UTF-8".to_string()),
         3802 => match bytes {
@@ -2193,50 +2172,21 @@ fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String
             }
         }
         1082 => <[u8; 4]>::try_from(bytes)
-            .map_err(|_| wrong("DATE"))
-            .and_then(|b| {
-                chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
-                    .and_then(|epoch| {
-                        epoch.checked_add_signed(chrono::Duration::days(i64::from(
-                            i32::from_be_bytes(b),
-                        )))
-                    })
-                    .map(|date| date.to_string())
-                    .ok_or_else(|| "DATE element is out of range".to_string())
-            }),
+            .map(|b| text_form::date(i32::from_be_bytes(b)))
+            .map_err(|_| wrong("DATE")),
         1083 => <[u8; 8]>::try_from(bytes)
             .map_err(|_| wrong("TIME"))
-            .and_then(|b| {
-                let micros = i64::from_be_bytes(b);
-                u32::try_from(micros / 1_000_000)
-                    .ok()
-                    .and_then(|secs| {
-                        chrono::NaiveTime::from_num_seconds_from_midnight_opt(
-                            secs,
-                            (micros % 1_000_000) as u32 * 1000,
-                        )
-                    })
-                    .map(|time| time.to_string())
-                    .ok_or_else(|| "TIME element is out of range".to_string())
-            }),
+            .and_then(|b| format_time(i64::from_be_bytes(b))),
         1114 | 1184 => <[u8; 8]>::try_from(bytes)
-            .map_err(|_| wrong("TIMESTAMP"))
-            .and_then(|b| {
+            .map(|b| {
                 let micros = i64::from_be_bytes(b);
-                chrono::DateTime::from_timestamp_micros(micros)
-                    .and_then(|since_unix| {
-                        // PostgreSQL's epoch is 2000-01-01
-                        since_unix.checked_add_signed(chrono::Duration::seconds(946_684_800))
-                    })
-                    .map(|moment| {
-                        if oid == 1184 {
-                            moment.to_string()
-                        } else {
-                            moment.naive_utc().to_string()
-                        }
-                    })
-                    .ok_or_else(|| "TIMESTAMP element is out of range".to_string())
-            }),
+                match common_era_moment(micros) {
+                    Some(moment) if oid == 1184 => moment.to_string(),
+                    Some(moment) => moment.naive_utc().to_string(),
+                    None => text_form::timestamp(micros, if oid == 1184 { "+00" } else { "" }),
+                }
+            })
+            .map_err(|_| wrong("TIMESTAMP")),
         1186 => match bytes {
             [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] => Ok(format_interval_components(
                 i64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
@@ -2272,8 +2222,66 @@ fn format_binary_element(oid: u32, bytes: &[u8]) -> Option<Result<String, String
             .collect::<Vec<_>>()
             .join(":")),
         829 | 774 => Err(wrong("MACADDR")),
-        _ => return None,
+        // INT2VECTOR / OIDVECTOR: one-dimensional arrays printed `1 2 3`
+        22 | 30 => format_binary_array_of(bytes, None)
+            .map(|text| text.trim_matches(['{', '}']).replace(',', " ")),
+        // An anonymous record: each field carries its type's OID
+        2249 => format_binary_record(bytes, &[]),
+        _ if BUILT_IN_ARRAYS.contains(&oid) => format_binary_array_of(bytes, None),
+        _ => {
+            if let Some((bound_oid, multi)) = text_form::range_bounds(oid) {
+                let bound = |bytes: &[u8]| format_range_bound(bound_oid, None, bytes);
+                return Some(if multi {
+                    text_form::multirange(bytes, &bound)
+                } else {
+                    text_form::range(bytes, &bound)
+                });
+            }
+            return text_form::by_oid(oid, bytes);
+        }
     })
+}
+
+/// The moment `micros` after 2000-01-01 UTC when its year has four digits,
+/// the range `chrono` prints the way every other date here is printed.
+/// Infinity, years BC and years from 10000 are left to [`text_form`].
+fn common_era_moment(micros: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::Datelike;
+    // PostgreSQL's epoch is 2000-01-01
+    let unix = micros.checked_add(946_684_800_000_000)?;
+    chrono::DateTime::from_timestamp_micros(unix)
+        .filter(|moment| (1..=9999).contains(&moment.year()))
+}
+
+/// TIME from microseconds since midnight. `chrono` has no 24:00:00, which
+/// PostgreSQL accepts and keeps apart from 00:00:00.
+fn format_time(micros: i64) -> Result<String, String> {
+    if micros == 86_400_000_000 {
+        return Ok("24:00:00".to_string());
+    }
+    u32::try_from(micros.div_euclid(1_000_000))
+        .ok()
+        .and_then(|seconds| {
+            let nanos = (micros.rem_euclid(1_000_000)) as u32 * 1000;
+            chrono::NaiveTime::from_num_seconds_from_midnight_opt(seconds, nanos)
+        })
+        .map(|time| time.to_string())
+        .ok_or_else(|| "TIME value is out of range".to_string())
+}
+
+/// One bound of a range. Timestamps and floats are printed as PostgreSQL
+/// prints them (`2026-01-01 00:00:00+00`, in UTC; `1e+20`).
+fn format_range_bound(
+    oid: u32,
+    info: Option<&sqlx::postgres::PgTypeInfo>,
+    bytes: &[u8],
+) -> Result<String, String> {
+    match (oid, <[u8; 8]>::try_from(bytes)) {
+        (1114, Ok(b)) => Ok(text_form::timestamp(i64::from_be_bytes(b), "")),
+        (1184, Ok(b)) => Ok(text_form::timestamp(i64::from_be_bytes(b), "+00")),
+        (701, Ok(b)) => Ok(text_form::float(f64::from_be_bytes(b))),
+        _ => format_typed_element(oid, info, bytes),
+    }
 }
 
 /// One element (or record field) by its OID and, when known, the type the
@@ -2294,7 +2302,7 @@ fn format_typed_element(
     let unknown = || {
         let name = info.map_or_else(|| format!("OID {oid}"), |i| i.name().to_string());
         format!(
-            "arrays of this element type ({name}) are not decoded by dbcrust; \
+            "values of this type ({name}) are not decoded by dbcrust; \
              cast the column to text (`col::text`) to see the value"
         )
     };
@@ -2311,10 +2319,11 @@ fn format_typed_element(
         }
         PgTypeKind::Composite(fields) => format_binary_record(bytes, fields),
         PgTypeKind::Array(inner) => format_binary_array_of(bytes, Some(inner)),
-        _ if info.name().eq_ignore_ascii_case("citext") => std::str::from_utf8(bytes)
-            .map(str::to_string)
-            .map_err(|_| "citext element is not valid UTF-8".to_string()),
-        _ => Err(unknown()),
+        PgTypeKind::Range(bound) => {
+            let oid = bound.oid().map_or(0, |oid| oid.0);
+            text_form::range(bytes, &|bytes| format_range_bound(oid, Some(bound), bytes))
+        }
+        _ => text_form::by_extension_name(info.name(), bytes).unwrap_or_else(|| Err(unknown())),
     }
 }
 
@@ -2349,23 +2358,7 @@ fn format_binary_record(
         let value = bytes.get(at..end).ok_or_else(short)?;
         at = end;
         let text = format_typed_element(oid, fields.get(index).map(|(_, info)| info), value)?;
-        // record_out: quote an empty value or one with a delimiter, quote,
-        // backslash, parenthesis or whitespace; a quote or backslash doubles
-        if text.is_empty()
-            || text.contains(['(', ')', ',', '"', '\\'])
-            || text.contains(char::is_whitespace)
-        {
-            out.push('"');
-            for c in text.chars() {
-                if c == '"' || c == '\\' {
-                    out.push(c);
-                }
-                out.push(c);
-            }
-            out.push('"');
-        } else {
-            out.push_str(&text);
-        }
+        out.push_str(&text_form::quote(&text, &['(', ')', ',', '"', '\\']));
     }
     out.push(')');
     Ok(out)
@@ -2408,10 +2401,12 @@ fn format_binary_array_of(
         element_type: Option<&sqlx::postgres::PgTypeInfo>,
         out: &mut String,
     ) -> Result<(), String> {
+        // BOX is the one type that separates its elements with a semicolon
+        let delimiter = if oid == 603 { ';' } else { ',' };
         out.push('{');
         for index in 0..dims[0] {
             if index > 0 {
-                out.push(',');
+                out.push(delimiter);
             }
             if dims.len() > 1 {
                 render(bytes, at, &dims[1..], oid, element_type, out)?;
@@ -2422,7 +2417,7 @@ fn format_binary_array_of(
                 length if length >= 0 => {
                     let value = take(bytes, at, length as usize)?;
                     let text = format_typed_element(oid, element_type, value)?;
-                    out.push_str(&quote_array_element(&text));
+                    out.push_str(&quote_array_element(&text, delimiter));
                 }
                 length => return Err(format!("array element length {length} is invalid")),
             }
@@ -2458,32 +2453,31 @@ fn format_binary_array_of(
     Ok(out)
 }
 
-/// `infinity` and `-infinity`, which a DATE or TIMESTAMP can hold and `chrono`
-/// cannot: PostgreSQL sends them as the largest and the smallest integer.
-fn format_infinity_cell(
-    row: &sqlx::postgres::PgRow,
-    column_index: usize,
-) -> Result<String, DatabaseError> {
-    let wrong = || DatabaseError::QueryError("not an infinite date".to_string());
-    let raw = row.try_get_raw(column_index).map_err(|_| wrong())?;
-    let bytes = raw.as_bytes().map_err(|_| wrong())?;
-    infinity_text(bytes).map(str::to_string).ok_or_else(wrong)
-}
+/// A cell that arrived in the binary format, decoded by its type: the server's
+/// OID for the built-in types, what the server says the type is for the rest.
+/// `None` for a NULL, for the text format (already the display form), and for a
+/// value nothing here decodes.
+fn decode_binary_cell(row: &PgRow, column_index: usize) -> Option<String> {
+    use sqlx::ValueRef;
 
-fn infinity_text(bytes: &[u8]) -> Option<&'static str> {
-    let (max, min) = if let Ok(b) = <[u8; 4]>::try_from(bytes) {
-        let days = i32::from_be_bytes(b);
-        (days == i32::MAX, days == i32::MIN)
-    } else if let Ok(b) = <[u8; 8]>::try_from(bytes) {
-        let micros = i64::from_be_bytes(b);
-        (micros == i64::MAX, micros == i64::MIN)
-    } else {
+    let raw = row.try_get_raw(column_index).ok()?;
+    if raw.is_null() || raw.format() != PgValueFormat::Binary {
         return None;
-    };
-    match (max, min) {
-        (true, _) => Some("infinity"),
-        (_, true) => Some("-infinity"),
-        _ => None,
+    }
+    let bytes = raw.as_bytes().ok()?;
+    let info = row.columns().get(column_index)?.type_info();
+    let oid = info.oid().map_or(0, |oid| oid.0);
+    if let (1184, Ok(b)) = (oid, <[u8; 8]>::try_from(bytes)) {
+        if let Some(moment) = common_era_moment(i64::from_be_bytes(b)) {
+            return Some(moment.to_rfc3339());
+        }
+    }
+    match format_typed_element(oid, Some(info), bytes) {
+        Ok(text) => Some(text),
+        Err(message) => {
+            debug!("[PostgreSQL] {}", message);
+            None
+        }
     }
 }
 
@@ -2616,15 +2610,8 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
             .try_get::<f64, _>(column_index)
             .map(|v| v.to_string())
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-        "NUMERIC" | "DECIMAL" => {
-            row.try_get::<sqlx::types::Decimal, _>(column_index)
-                .map(|v| v.to_string())
-                .or_else(|_| {
-                    // Fallback for numeric values that can't be represented as Decimal
-                    row.try_get::<String, _>(column_index)
-                })
-                .map_err(|e| DatabaseError::QueryError(e.to_string()))
-        }
+        // Any precision, NaN and infinity: more than `Decimal` can hold
+        "NUMERIC" | "DECIMAL" => handle_custom_postgresql_type(row, column_index, type_name),
 
         // Boolean type
         "BOOL" | "BOOLEAN" => row
@@ -2633,25 +2620,15 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
 
         // Date and time types
-        "TIMESTAMPTZ" => row
+        // Not through `chrono`: it has no infinity, no 24:00:00 and fewer years
+        // than PostgreSQL, and sqlx panics on a value it cannot hold
+        "TIMESTAMPTZ" if postgresql_value_is_text(row, column_index) => row
             .try_get::<chrono::DateTime<chrono::Utc>, _>(column_index)
-            .map(|v| v.to_rfc3339())
-            .or_else(|_| format_infinity_cell(row, column_index))
+            .map(|moment| moment.to_rfc3339())
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-        "TIMESTAMP" => row
-            .try_get::<chrono::NaiveDateTime, _>(column_index)
-            .map(|v| v.to_string())
-            .or_else(|_| format_infinity_cell(row, column_index))
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-        "DATE" => row
-            .try_get::<chrono::NaiveDate, _>(column_index)
-            .map(|v| v.to_string())
-            .or_else(|_| format_infinity_cell(row, column_index))
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-        "TIME" => row
-            .try_get::<chrono::NaiveTime, _>(column_index)
-            .map(|v| v.to_string())
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
+        "TIMESTAMPTZ" | "TIMESTAMP" | "DATE" | "TIME" => {
+            handle_custom_postgresql_type(row, column_index, type_name)
+        }
         // `chrono` has no time-with-offset type, and sqlx cannot read TIMETZ as
         // text or `NaiveTime` (both used to fail, so the cell was an error).
         "TIMETZ" => format_timetz_cell(row, column_index)
@@ -2695,11 +2672,6 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
             .try_get::<IpNetwork, _>(column_index)
             .map(|network| format_network(network, type_name == "CIDR"))
             .map_err(|e| DatabaseError::QueryError(e.to_string())),
-        "MACADDR" | "MACADDR8" => {
-            // Try MAC address type if available, otherwise fallback to string
-            row.try_get::<String, _>(column_index)
-                .map_err(|e| DatabaseError::QueryError(e.to_string()))
-        }
 
         // Array types - handle common array types
         // PostgreSQL arrays must be decoded using Vec<T> in SQLx, not String
@@ -2779,79 +2751,13 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
                     }
                 }
-                // Numeric/Decimal array types
-                "NUMERIC" | "DECIMAL" => {
-                    match row.try_get::<Option<Vec<Option<sqlx::types::Decimal>>>, _>(column_index)
-                    {
-                        Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                        Ok(None) => Ok("".to_string()),
-                        // For decimal arrays, try falling back to string array
-                        Err(_) => {
-                            match row.try_get::<Option<Vec<Option<String>>>, _>(column_index) {
-                                Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                                Ok(None) => Ok("".to_string()),
-                                Err(_) => {
-                                    handle_custom_postgresql_type(row, column_index, type_name)
-                                }
-                            }
-                        }
-                    }
+                // Decoded element by element, for the same reasons as the scalars
+                "NUMERIC" | "DECIMAL" | "TIMESTAMP" | "TIMESTAMPTZ" | "DATE" | "TIME" => {
+                    handle_custom_postgresql_type(row, column_index, type_name)
                 }
                 // JSON array types - JSON values can't be null inside arrays (use jsonb null)
                 "JSON" | "JSONB" => {
                     match row.try_get::<Option<Vec<Option<serde_json::Value>>>, _>(column_index) {
-                        Ok(Some(arr)) => {
-                            let formatted: Vec<String> = arr
-                                .iter()
-                                .map(|v| match v {
-                                    Some(val) => val.to_string(),
-                                    None => "NULL".to_string(),
-                                })
-                                .collect();
-                            Ok(format_array_as_postgres(&formatted))
-                        }
-                        Ok(None) => Ok("".to_string()),
-                        Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
-                    }
-                }
-                // Timestamp array types
-                "TIMESTAMP"
-                | "TIMESTAMPTZ"
-                | "TIMESTAMP WITH TIME ZONE"
-                | "TIMESTAMP WITHOUT TIME ZONE" => {
-                    match row.try_get::<Option<Vec<Option<chrono::DateTime<chrono::Utc>>>>, _>(
-                        column_index,
-                    ) {
-                        Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                        Ok(None) => Ok("".to_string()),
-                        Err(_) => {
-                            // Try NaiveDateTime for timestamp without timezone
-                            match row.try_get::<Option<Vec<Option<chrono::NaiveDateTime>>>, _>(
-                                column_index,
-                            ) {
-                                Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                                Ok(None) => Ok("".to_string()),
-                                Err(_) => {
-                                    // Fallback to string array
-                                    match row
-                                        .try_get::<Option<Vec<Option<String>>>, _>(column_index)
-                                    {
-                                        Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                                        Ok(None) => Ok("".to_string()),
-                                        Err(_) => handle_custom_postgresql_type(
-                                            row,
-                                            column_index,
-                                            type_name,
-                                        ),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // Date array types
-                "DATE" => {
-                    match row.try_get::<Option<Vec<Option<chrono::NaiveDate>>>, _>(column_index) {
                         Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
                         Ok(None) => Ok("".to_string()),
                         Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
@@ -2860,22 +2766,6 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                 // Read from the raw value: chrono cannot hold 24:00:00, which
                 // PostgreSQL accepts, and a failed decode must not turn into bytes
                 "TIMETZ" => format_timetz_array_cell(row, column_index),
-                // Time array types
-                "TIME" => {
-                    match row.try_get::<Option<Vec<Option<chrono::NaiveTime>>>, _>(column_index) {
-                        Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                        Ok(None) => Ok("".to_string()),
-                        Err(_) => {
-                            match row.try_get::<Option<Vec<Option<String>>>, _>(column_index) {
-                                Ok(Some(arr)) => Ok(format_option_array_as_postgres(&arr)),
-                                Ok(None) => Ok("".to_string()),
-                                Err(_) => {
-                                    handle_custom_postgresql_type(row, column_index, type_name)
-                                }
-                            }
-                        }
-                    }
-                }
                 // Network types array: INET prints a host address without its /32 (/128)
                 "INET" | "CIDR" => {
                     let is_cidr = base_type_upper == "CIDR";
@@ -2894,14 +2784,11 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                 // Bytea array
                 "BYTEA" => match row.try_get::<Option<Vec<Option<Vec<u8>>>>, _>(column_index) {
                     Ok(Some(arr)) => {
-                        let formatted: Vec<String> = arr
+                        let formatted: Vec<Option<String>> = arr
                             .iter()
-                            .map(|bytes| match bytes {
-                                Some(b) => format!("\\x{}", hex::encode(b)),
-                                None => "NULL".to_string(),
-                            })
+                            .map(|bytes| bytes.as_ref().map(|b| format!("\\x{}", hex::encode(b))))
                             .collect();
-                        Ok(format_array_as_postgres(&formatted))
+                        Ok(format_option_array_as_postgres(&formatted))
                     }
                     Ok(None) => Ok("".to_string()),
                     Err(_) => handle_custom_postgresql_type(row, column_index, type_name),
@@ -2927,31 +2814,6 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                 }
             }
         }
-
-        // Geometric types - these are complex, use raw value fallback for safety
-        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" => row
-            .try_get::<String, _>(column_index)
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-
-        // Range types - use raw value fallback for safety
-        "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "TSRANGE" | "TSTZRANGE" | "DATERANGE" => row
-            .try_get::<String, _>(column_index)
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-
-        // XML type - use raw value fallback for safety
-        "XML" => row
-            .try_get::<String, _>(column_index)
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-
-        // Bit string types - use raw value fallback for safety
-        "BIT" | "VARBIT" => row
-            .try_get::<String, _>(column_index)
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
-
-        // Money type - use raw value fallback for safety
-        "MONEY" => row
-            .try_get::<String, _>(column_index)
-            .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
 
         // Extension types - provide specific guidance for known extensions
         "VECTOR" | "HALFVEC" | "SPARSEVEC" => {
@@ -3084,16 +2946,6 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
                         format!("Cube: {s}")
                     }
                 })
-                .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name))
-        }
-
-        // Full-text search types - use raw value fallback for safety
-        "TSVECTOR" | "TSQUERY" => {
-            debug!(
-                "[PostgreSQL] Processing full-text search type '{}' (normalized: '{}')",
-                type_name, type_name_upper
-            );
-            row.try_get::<String, _>(column_index)
                 .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name))
         }
 
@@ -3609,35 +3461,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_format_array_edge_cases() {
-        let empty: Vec<String> = vec![];
-        assert_eq!(format_array_as_postgres(&empty), "{}");
-
-        let with_quotes: Vec<String> = vec!["has\"quote".to_string()];
-        assert_eq!(format_array_as_postgres(&with_quotes), "{\"has\\\"quote\"}");
-
-        let with_braces: Vec<String> = vec!["{nested}".to_string()];
-        assert_eq!(format_array_as_postgres(&with_braces), "{\"{nested}\"}");
-
-        // Single element, no special chars
-        let simple: Vec<String> = vec!["hello".to_string()];
-        assert_eq!(format_array_as_postgres(&simple), "{hello}");
-
-        // Multiple elements
-        let multi: Vec<String> = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(format_array_as_postgres(&multi), "{a,b,c}");
-
-        // Empty string element
-        let with_empty: Vec<String> = vec!["".to_string(), "a".to_string()];
-        assert_eq!(format_array_as_postgres(&with_empty), "{\"\",a}");
-
-        // Backslash in string
-        let with_backslash: Vec<String> = vec!["back\\slash".to_string()];
-        assert_eq!(
-            format_array_as_postgres(&with_backslash),
-            "{\"back\\\\slash\"}"
-        );
+    #[rstest::rstest]
+    #[case::quote("has\"quote", r#"{"has\"quote"}"#)]
+    #[case::braces("{nested}", r#"{"{nested}"}"#)]
+    #[case::plain("hello", "{hello}")]
+    #[case::empty("", r#"{""}"#)]
+    #[case::backslash("back\\slash", r#"{"back\\slash"}"#)]
+    #[case::newline("a\nb", "{\"a\nb\"}")]
+    #[case::the_word_null("NULL", r#"{"NULL"}"#)]
+    #[case::the_word_null_in_lower_case("null", r#"{"null"}"#)]
+    fn an_array_element_is_quoted_like_postgresql(#[case] element: &str, #[case] expected: &str) {
+        assert_eq!(format_option_array_as_postgres(&[Some(element)]), expected);
     }
 
     #[test]
@@ -3653,8 +3487,8 @@ mod tests {
             .find("// Array types - handle common array types")
             .expect("Should find array types section");
         let array_section_end = source[array_section_start..]
-            .find("// Geometric types")
-            .expect("Should find geometric types section");
+            .find("// Extension types")
+            .expect("Should find extension types section");
         let array_section = &source[array_section_start..array_section_start + array_section_end];
 
         // The pattern "Err(e) => Err(DatabaseError::QueryError(e.to_string()))" should
@@ -4519,6 +4353,167 @@ mod tests {
         }
     }
 
+    /// Every cell below must read as the server's own `::text` does. This is
+    /// what keeps a type from being shown as its raw bytes.
+    #[tokio::test]
+    async fn live_cells_read_like_the_servers_own_text() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+            .expect("DATABASE_URL is set but does not answer");
+        let mut conn = pool.acquire().await.unwrap();
+        for setup in [
+            "SET TimeZone = 'UTC'",
+            "CREATE TYPE pg_temp.floats AS RANGE (subtype = float8)",
+            "CREATE TYPE pg_temp.mood AS ENUM ('so so', 'ok')",
+            "CREATE TYPE pg_temp.pair AS (a int, b tstzrange)",
+            "CREATE DOMAIN pg_temp.small AS numeric CHECK (VALUE < 10)",
+        ] {
+            unnamed_query(setup).execute(&mut *conn).await.unwrap();
+        }
+        let expressions = r#"
+            'NaN'::numeric
+            '-Infinity'::numeric
+            0::numeric
+            -0.00::numeric
+            12.3400::numeric
+            10000::numeric
+            -100000001.00010::numeric
+            1e40::numeric
+            123456789012345678901234567890.123456789::numeric
+            0.000000000000000000000000000000001::numeric
+            ARRAY['NaN',1.50,NULL,1e40]::numeric[]
+            1.5::pg_temp.small
+            B'101'::bit(3)
+            B'10110011101'::varbit
+            B''::varbit
+            ARRAY[B'101'::bit(3)]
+            '[1,5)'::int4range
+            'empty'::int4range
+            '(,)'::int4range
+            '(,5)'::int8range
+            '(1.5,2.5]'::numrange
+            '[2026-01-01,2026-02-01)'::daterange
+            '[infinity,)'::daterange
+            '[2026-01-01 00:00:00.5,)'::tsrange
+            '[2026-01-01 00:00+00,infinity)'::tstzrange
+            ARRAY['[1,5)'::int4range, NULL]
+            '{[1,3),[5,8)}'::int4multirange
+            '{}'::datemultirange
+            '{[2026-01-01 00:00+00,)}'::tstzmultirange
+            '[1.5,1e20)'::pg_temp.floats
+            ARRAY['[1.5,)'::pg_temp.floats]
+            'so so'::pg_temp.mood
+            ARRAY['so so','ok']::pg_temp.mood[]
+            ROW(1,'[2026-01-01 00:00+00,)')::pg_temp.pair
+            ROW(1,'a b',NULL,'','q"\',2.50)
+            ROW(ROW(1,2),ARRAY['x,y'])
+            ARRAY[ROW(1,'a')]
+            ARRAY['NULL',NULL,'null','','a b','a"b','a\b','{x}','a,b',E'a\nb','é']::text[]
+            ARRAY['NULL',NULL]::varchar[]
+            ARRAY['null'::jsonb, NULL]
+            ARRAY['infinity','2026-01-01','0044-03-15 BC']::date[]
+            ARRAY['-infinity','2026-01-01 01:02:03']::timestamp[]
+            '0001-01-01'::date
+            '0001-12-31 BC'::date
+            '4713-01-01 BC'::date
+            '9999-12-31'::date
+            '10000-01-01'::date
+            '5874897-12-31'::date
+            '0044-03-15 12:00:00.25 BC'::timestamp
+            '294276-12-31 23:59:59.999999'::timestamp
+            '10000-01-01 00:00+00'::timestamptz
+            '-infinity'::timestamptz
+            '24:00:00'::time
+            '23:59:59.999999'::time
+            ARRAY['24:00:00','00:00:00']::time[]
+            '(1,2)'::point
+            '(1e-7,-1.5e300)'::point
+            '((0,0),(1,1))'::box
+            ARRAY['((0,0),(1,1))'::box, '((0,0),(2,2))'::box]
+            ROW(ARRAY['[1,2)'::int4range], ARRAY['1.5'::numeric], ARRAY[now()] = ARRAY[now()])
+            '<(0,0),2>'::circle
+            '[(0,0),(1,1)]'::lseg
+            '{1,2,3}'::line
+            '[(0,0),(1,1)]'::path
+            '((0,0),(1,1))'::path
+            '((0,0),(1,1),(2,0))'::polygon
+            '08:00:2b:01:02:03'::macaddr
+            '08:00:2b:01:02:03:04:05'::macaddr8
+            ARRAY['08:00:2b:01:02:03'::macaddr]
+            to_tsvector('english', 'The fat cats ate rats, rats')
+            setweight('a:1 b:2,3'::tsvector, 'A') || 'it''s:4B back\\slash'::tsvector
+            ''::tsvector
+            'a & b'::tsquery
+            'a & (b | !c) & !(d | e:*AB)'::tsquery
+            '(a | b) <-> c <3> d'::tsquery
+            'a <-> (b <-> c)'::tsquery
+            '!(a <-> b) | !!c'::tsquery
+            'a <-> (b & c) | d & (e & f)'::tsquery
+            '16/B374D848'::pg_lsn
+            '0/0'::pg_lsn
+            4294967295::oid
+            '5'::xid
+            '5'::xid8
+            '7'::cid
+            '(12,3)'::tid
+            '10:20:10,14'::txid_snapshot
+            '10:10:'::pg_snapshot
+            '1 2 3'::int2vector
+            '1 2'::oidvector
+            '$.a[*] ? (@.b > 1)'::jsonpath
+            '<a>b</a>'::xml
+            'x'::"char"
+            'abc'::name
+            '10.0.0.1/8'::inet
+            '\xdeadbeef'::bytea
+            ARRAY['\xde'::bytea, NULL]
+        "#;
+        let mut wrong = Vec::new();
+        for expression in expressions
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let sql = format!("SELECT {expression}, ({expression})::text");
+            let rows = fetch_all_or_text(&mut conn, &sql).await.unwrap();
+            let expected: String = rows[0].get(1);
+            let shown = format_postgresql_value(&rows[0], 0);
+            if shown.as_deref().ok() != Some(expected.as_str()) {
+                wrong.push(format!("{expression}: {shown:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // Not the server's text, on purpose: the amount without the locale's
+        // sign and separators, and the number behind a `reg*` name
+        let row = unnamed_query(
+            "SELECT (-1234567.89)::money, ARRAY[12.5::money], 'pg_class'::regclass, \
+             '2026-01-01 01:02:03+00'::timestamptz",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        let cells: Vec<String> = (0..4)
+            .map(|i| format_postgresql_value(&row, i).unwrap())
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "-1234567.89",
+                "{12.50}",
+                "1259",
+                "2026-01-01T01:02:03+00:00"
+            ]
+        );
+    }
+
     /// sqlx 0.8 panicked on these values
     #[tokio::test]
     async fn live_infinite_dates_print_the_way_psql_prints_them() {
@@ -4590,6 +4585,27 @@ mod tests {
             "{} prepared statements left on the session after 60 queries",
             after - before
         );
+    }
+
+    /// `aclitem` has no binary form: such a column failed the whole statement.
+    #[tokio::test]
+    async fn live_a_type_without_a_binary_form_is_read_as_text() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        let sql = "SELECT relname, relacl FROM pg_class WHERE relname = 'pg_class'";
+        let rows = client.execute_query(sql).await.unwrap();
+        assert_eq!(rows[1][0], "pg_class");
+        assert!(rows[1][1].starts_with('{'), "{:?}", rows[1]);
+        // A transaction is aborted by then: the error names the cause
+        client.execute_query("BEGIN").await.unwrap();
+        let error = client.execute_query(sql).await.unwrap_err().to_string();
+        assert!(error.contains("aclitem"), "{error}");
+        client.execute_query("ROLLBACK").await.unwrap();
     }
 
     #[tokio::test]
