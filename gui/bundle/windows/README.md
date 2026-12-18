@@ -12,7 +12,7 @@ packages plus `.sha256` checksums:
 
 ## Local build (Windows)
 
-Requires Rust 1.91+ (MSVC toolchain) and Inno Setup 6 (`ISCC.exe`):
+Requires Rust 1.94+ (MSVC toolchain) and Inno Setup 6 (`ISCC.exe`):
 
 ```powershell
 pwsh -File gui/bundle/windows/bundle.ps1

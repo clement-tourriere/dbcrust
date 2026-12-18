@@ -145,7 +145,7 @@ Next: [query and inspect results](/dbcrust/desktop/workspace/).
 
 This is for DuckDB, custom features, or systems without a prebuilt download.
 
-You need Rust 1.91 or later and a copy of the repository. On macOS that is enough. On Debian or Ubuntu, install these first:
+You need Rust 1.94 or later and a copy of the repository. On macOS that is enough. On Debian or Ubuntu, install these first:
 
 ```sh
 sudo apt install libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers

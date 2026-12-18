@@ -1,15 +1,3 @@
+# No exception today. Add one only with the reason and what would remove it.
 [advisories]
-ignore = [
-    # sqlx-mysql only uses RsaPublicKey to encrypt client credentials. The
-    # advisory affects private-key operations. The fix is rsa 0.10.0, which
-    # needs sqlx 0.9 (Rust 1.94); sqlx 0.8.6 requires rsa ^0.9. Remove this entry
-    # with the sqlx 0.9 migration.
-    "RUSTSEC-2023-0071",
-    # libsqlite3-sys 0.30.1 bundles SQLite < 3.54.0 (CVE-2026-119375: opening a
-    # crafted database together with a -wal file of a different page size can
-    # return uninitialized page-cache memory). DBCrust does open user-chosen SQLite
-    # files, so only open files you trust until this is removed. The fix
-    # (libsqlite3-sys >= 0.39) needs sqlx 0.9; sqlx 0.8.6 pins 0.30. Remove this
-    # entry with the sqlx 0.9 migration.
-    "RUSTSEC-2026-0459",
-]
+ignore = []

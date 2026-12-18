@@ -20,7 +20,7 @@ description = "DBCrust Amazon Redshift driver (sqlx PostgreSQL protocol, simple 
 dbcrust-core = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
-sqlx = { workspace = true, features = ["postgres", "runtime-tokio-rustls"] }
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing = { workspace = true, features = ["std"] }
 

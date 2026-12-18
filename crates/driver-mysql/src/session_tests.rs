@@ -69,7 +69,7 @@ async fn kill_connection(client: &MySqlClient) {
     let id = connection_id(client).await;
     side()
         .await
-        .execute(&*format!("KILL {id}"))
+        .execute(sqlx::AssertSqlSafe(format!("KILL {id}")))
         .await
         .expect("KILL");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -227,7 +227,7 @@ async fn live_a_connection_killed_at_every_step_never_commits_a_stray_write() {
         tokio::time::sleep(Duration::from_millis(700)).await;
         side()
             .await
-            .execute(&*format!("KILL {id}"))
+            .execute(sqlx::AssertSqlSafe(format!("KILL {id}")))
             .await
             .expect("KILL");
     });
@@ -406,7 +406,9 @@ async fn live_a_dropped_statement_is_killed_before_the_next_one_and_close_waits(
     );
     let mut cleanup = side().await;
     cleanup
-        .execute(&*format!("DROP TABLE `{database}`.v1b_s_d"))
+        .execute(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE `{database}`.v1b_s_d"
+        )))
         .await
         .unwrap();
 }

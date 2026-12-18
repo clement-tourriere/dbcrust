@@ -2,6 +2,33 @@
 
 Dated notes from past dependency updates, newest first, and what each Cargo feature costs. They record why a version was chosen. They are not kept up to date. The rules to follow today are in [CONTRIBUTING.md](../CONTRIBUTING.md#dependency-updates).
 
+## 2026-12-17, SQLx 0.9
+
+SQLx 0.8.6 → 0.9.1 in both lockfiles. It removes the two exceptions of
+`.cargo/audit.toml`: `rsa` is now 0.10.0 (RUSTSEC-2023-0071) and
+`libsqlite3-sys` 0.39.1 bundles SQLite 3.54.1 (RUSTSEC-2026-0459).
+
+- **Minimum Rust version: 1.91 → 1.94**, which SQLx 0.9 declares.
+- **`mysql-rsa` is now opt-in** and DBCrust turns it on. Without it, a
+  `caching_sha2_password` login without TLS fails at run time.
+- **`describe` is gone** from the public features; the drivers use `prepare`
+  and the statement's columns, with the same cleanup.
+- **SQL built at run time** is wrapped in `AssertSqlSafe`. It marks the text as
+  reviewed and changes nothing at run time.
+- PostgreSQL `options` values are now escaped by SQLx. DBCrust only passes `on`
+  and a number there.
+- SQLx 0.8 panicked on PostgreSQL's `infinity` dates. 0.9 returns an error and
+  the driver now prints `infinity` and `-infinity`.
+- SQLx 0.9.1 fails on PostgreSQL's multiranges (its `pg_type` lookup does not
+  know `typtype` `m`; 0.8 did). The driver reads such a result in the text
+  format instead (`fetch_all_or_text`). Drop that once SQLx is fixed. Until
+  then an *empty* result with a multirange column shows no column names.
+- SQLx 0.9 ends PostgreSQL errors with `at line N`, a line of the server's C
+  source. The PostgreSQL and Redshift drivers leave it out (`ReadableError`).
+- MySQL connections no longer force `utf8mb4_unicode_ci`: literals compare with
+  the server's default collation, as in the `mysql` client.
+- `aws-lc-rs` is still absent, and every new crate is more than 24 hours old.
+
 ## 2026-12-17
 
 Clears the Dependabot security alerts on `main`.

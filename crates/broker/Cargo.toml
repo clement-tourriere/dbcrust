@@ -33,7 +33,7 @@ zeroize = { workspace = true, features = ["alloc", "serde"] }
 # `testkit` seeds a SQLite database and a temp state dir; compiled for this
 # crate's own tests and, through `test-support`, for the root crate's
 # end-to-end tests
-sqlx = { workspace = true, features = ["sqlite", "runtime-tokio-rustls"], optional = true }
+sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "tls-rustls-ring-webpki"], optional = true }
 tempfile = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -57,7 +57,7 @@ dbcrust-drivers = { workspace = true, features = ["postgres", "mysql", "sqlite",
 # real config directory and keychain from unnamed threads (tokio workers).
 dbcrust-secrets = { workspace = true, features = ["test-mode"] }
 rstest = { workspace = true }
-sqlx = { workspace = true, features = ["sqlite", "runtime-tokio-rustls"] }
+sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "tls-rustls-ring-webpki"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

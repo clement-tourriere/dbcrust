@@ -64,7 +64,7 @@ fn message(kind: u8, body: &[u8]) -> Vec<u8> {
 
 fn error_message(code: &str, text: &str) -> Vec<u8> {
     let mut body = Vec::new();
-    for (field, value) in [(b'S', "ERROR"), (b'C', code), (b'M', text)] {
+    for (field, value) in [(b'S', "ERROR"), (b'C', code), (b'M', text), (b'L', "1622")] {
         body.push(field);
         body.extend_from_slice(value.as_bytes());
         body.push(0);
@@ -443,7 +443,10 @@ async fn server_errors_carry_the_server_message_and_keep_the_session() {
     let client = RedshiftClient::new(server.info()).await.unwrap();
     let error = client.execute_query("SELECT oops").await.unwrap_err();
     assert!(
-        error.to_string().contains("column \"oops\" does not exist"),
+        // Not the line of the server's C source it also sends
+        error
+            .to_string()
+            .ends_with("column \"oops\" does not exist"),
         "{error}"
     );
     assert_eq!(client.execute_query("SELECT 1").await.unwrap()[1][0], "1");

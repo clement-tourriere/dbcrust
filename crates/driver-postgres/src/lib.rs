@@ -21,9 +21,32 @@ use sqlx::types::ipnetwork::IpNetwork;
 use sqlx::{Column, Row, TypeInfo};
 use tracing::debug;
 
+/// An sqlx error as the user reads it. sqlx 0.9 ends a server error with
+/// `at line N`, where N is a line of PostgreSQL's own C source (the `L` field):
+/// next to a SQL script it reads as a line of the script, so it is left out.
+#[derive(Debug)]
+struct ReadableError(sqlx::Error);
+
+impl std::fmt::Display for ReadableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            sqlx::Error::Database(db) => {
+                write!(f, "error returned from database: {}", db.message())
+            }
+            other => other.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// PostgreSQL's sqlx errors as a [`DatabaseError`] (`SQLx error: …`, secrets redacted).
 fn db_err(error: sqlx::Error) -> DatabaseError {
-    DatabaseError::driver(DatabaseType::PostgreSQL, error)
+    DatabaseError::driver(DatabaseType::PostgreSQL, ReadableError(error))
 }
 
 /// Check if a type name is a built-in PostgreSQL type
@@ -898,17 +921,42 @@ enum CancelReason {
 
 /// `sqlx::query` that never leaves a prepared statement on the connection.
 ///
-/// With `statement_cache_capacity(0)` sqlx 0.8 still gives every persistent
+/// With `statement_cache_capacity(0)` sqlx still gives every persistent
 /// query a *named* server-side statement and never closes it (the cache that
 /// would evict it is off), so a long session grew `pg_prepared_statements`
 /// without bound. A non-persistent query uses the unnamed statement, which
 /// the next Parse replaces. Every query of this driver goes through here.
-fn unnamed_query(sql: &str) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    sqlx::query(sql).persistent(false)
+fn unnamed_query(
+    sql: &str,
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false)
+}
+
+/// The rows of `sql`, in the text format when sqlx cannot describe their types.
+///
+/// sqlx 0.9.1 looks a type it does not know up in `pg_type` and fails on a
+/// multirange (`typtype` = `m`, PostgreSQL 14+), so a table with such a column
+/// could not be read at all. `fetch_all` decodes no cell of ours, hence a
+/// column decode error can only be that lookup. It happens between preparing
+/// and executing: the statement has not run, and running it as a simple query
+/// (no type lookup, every cell already text) runs it once.
+async fn fetch_all_or_text(
+    conn: &mut sqlx::PgConnection,
+    sql: &str,
+) -> Result<Vec<PgRow>, sqlx::Error> {
+    match unnamed_query(sql).fetch_all(&mut *conn).await {
+        Err(sqlx::Error::ColumnDecode { index, source }) => {
+            debug!("[PostgreSQL] type lookup failed ({index}: {source}), using the text format");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .fetch_all(conn)
+                .await
+        }
+        result => result,
+    }
 }
 
 /// Close the named statements sqlx prepared on `conn` (`sqlx_s_<n>`, only
-/// `describe` makes them now). A user's own `PREPARE` is never touched.
+/// `prepare` makes them now). A user's own `PREPARE` is never touched.
 async fn close_sqlx_statements(conn: &mut sqlx::PgConnection) {
     let names: Vec<String> = match unnamed_query(
         "SELECT name FROM pg_prepared_statements WHERE name LIKE 'sqlx\\_s\\_%'",
@@ -1067,7 +1115,7 @@ impl PostgreSQLClient {
             .test_before_acquire(false) // Skip connection tests
             .connect_with(connect_options)
             .await
-            .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+            .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
 
         let metadata_provider = PostgreSQLMetadataProvider::new(pool.clone());
 
@@ -1112,12 +1160,12 @@ impl PostgreSQLClient {
                 .pool
                 .acquire()
                 .await
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+                .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .persistent(false)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|e| DatabaseError::ConnectionError(e.to_string()))?;
+                .map_err(|e| DatabaseError::ConnectionError(ReadableError(e).to_string()))?;
             debug!("[PostgreSQLClient] Pinned session connection (backend pid {pid})");
             session.conn = Some(conn);
             session.backend_pid = Some(pid);
@@ -1141,7 +1189,7 @@ impl PostgreSQLClient {
         let mut cancel_expired = false;
 
         let result = {
-            let query_fut = unnamed_query(sql).fetch_all(&mut *conn);
+            let query_fut = fetch_all_or_text(&mut conn, sql);
             tokio::pin!(query_fut);
 
             loop {
@@ -1238,7 +1286,7 @@ impl PostgreSQLClient {
                             t.as_secs()
                         )))
                     }
-                    _ => Err(DatabaseError::QueryError(e.to_string())),
+                    _ => Err(DatabaseError::QueryError(ReadableError(e).to_string())),
                 }
             }
         }
@@ -1388,7 +1436,7 @@ impl PostgreSQLClient {
     /// temp tables and search_path apply). Empty when it has none or the
     /// server cannot say.
     async fn described_columns(&self, sql: &str) -> Vec<String> {
-        use sqlx::Executor;
+        use sqlx::{Executor, Statement};
         // An error would abort an open transaction: only a statement that can
         // answer with rows is described (DDL and plain DML never are)
         if !dbcrust_core::sql_buffer::statement_may_return_rows(sql) {
@@ -1401,12 +1449,14 @@ impl PostgreSQLClient {
         let Some(conn) = session.conn.as_mut() else {
             return Vec::new();
         };
-        let described = (&mut **conn).describe(sql).await;
-        // `describe` prepares a named statement whatever the cache says
-        // (sqlx 0.8 has no non-persistent describe): close what it left
+        let described = (&mut **conn)
+            .prepare(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+            .await;
+        // `prepare` makes a named statement whatever the cache says
+        // (sqlx has no non-persistent prepare): close what it left
         close_sqlx_statements(conn).await;
         match described {
-            Ok(description) => description
+            Ok(statement) => statement
                 .columns()
                 .iter()
                 .map(|column| column.name().to_string())
@@ -1534,7 +1584,8 @@ impl DatabaseClient for PostgreSQLClient {
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(DatabaseError::QueryError(format!(
-                "Query validation failed: {e}"
+                "Query validation failed: {}",
+                ReadableError(e)
             ))),
             Err(_) => Err(DatabaseError::QueryError(
                 "Query validation timed out".to_string(),
@@ -1625,7 +1676,10 @@ impl DatabaseClient for PostgreSQLClient {
             .fetch_one(&self.pool)
             .await
             .map_err(|e| {
-                DatabaseError::QueryError(format!("Failed to get PostgreSQL version: {e}"))
+                DatabaseError::QueryError(format!(
+                    "Failed to get PostgreSQL version: {}",
+                    ReadableError(e)
+                ))
             })?;
 
         let version_string: String = version_row.get(0);
@@ -2404,6 +2458,35 @@ fn format_binary_array_of(
     Ok(out)
 }
 
+/// `infinity` and `-infinity`, which a DATE or TIMESTAMP can hold and `chrono`
+/// cannot: PostgreSQL sends them as the largest and the smallest integer.
+fn format_infinity_cell(
+    row: &sqlx::postgres::PgRow,
+    column_index: usize,
+) -> Result<String, DatabaseError> {
+    let wrong = || DatabaseError::QueryError("not an infinite date".to_string());
+    let raw = row.try_get_raw(column_index).map_err(|_| wrong())?;
+    let bytes = raw.as_bytes().map_err(|_| wrong())?;
+    infinity_text(bytes).map(str::to_string).ok_or_else(wrong)
+}
+
+fn infinity_text(bytes: &[u8]) -> Option<&'static str> {
+    let (max, min) = if let Ok(b) = <[u8; 4]>::try_from(bytes) {
+        let days = i32::from_be_bytes(b);
+        (days == i32::MAX, days == i32::MIN)
+    } else if let Ok(b) = <[u8; 8]>::try_from(bytes) {
+        let micros = i64::from_be_bytes(b);
+        (micros == i64::MAX, micros == i64::MIN)
+    } else {
+        return None;
+    };
+    match (max, min) {
+        (true, _) => Some("infinity"),
+        (_, true) => Some("-infinity"),
+        _ => None,
+    }
+}
+
 /// A `TIMETZ` cell, shown the way PostgreSQL prints it (`12:34:56.5+02`,
 /// `08:00:00-03:30`). NULL is the empty string like every other type.
 fn format_timetz_cell(row: &PgRow, column_index: usize) -> Result<String, DatabaseError> {
@@ -2553,14 +2636,17 @@ fn format_postgresql_value(row: &PgRow, column_index: usize) -> Result<String, D
         "TIMESTAMPTZ" => row
             .try_get::<chrono::DateTime<chrono::Utc>, _>(column_index)
             .map(|v| v.to_rfc3339())
+            .or_else(|_| format_infinity_cell(row, column_index))
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "TIMESTAMP" => row
             .try_get::<chrono::NaiveDateTime, _>(column_index)
             .map(|v| v.to_string())
+            .or_else(|_| format_infinity_cell(row, column_index))
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "DATE" => row
             .try_get::<chrono::NaiveDate, _>(column_index)
             .map(|v| v.to_string())
+            .or_else(|_| format_infinity_cell(row, column_index))
             .or_else(|_| handle_custom_postgresql_type(row, column_index, type_name)),
         "TIME" => row
             .try_get::<chrono::NaiveTime, _>(column_index)
@@ -4433,7 +4519,35 @@ mod tests {
         }
     }
 
-    /// With `statement_cache_capacity(0)` sqlx 0.8 still names a prepared
+    /// sqlx 0.8 panicked on these values
+    #[tokio::test]
+    async fn live_infinite_dates_print_the_way_psql_prints_them() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        let info = ConnectionInfo::parse_url(&database_url).unwrap();
+        let client = PostgreSQLClient::new(info).await.unwrap();
+        let rows = client
+            .execute_query(
+                "SELECT 'infinity'::timestamptz, '-infinity'::timestamp, \
+                 'infinity'::date, '-infinity'::date, '2026-01-02'::date",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[1],
+            [
+                "infinity",
+                "-infinity",
+                "infinity",
+                "-infinity",
+                "2026-01-02"
+            ]
+        );
+    }
+
+    /// With `statement_cache_capacity(0)` sqlx still names a prepared
     /// statement per query and never closes it: a long session grew
     /// `pg_prepared_statements` without bound. No query of the session
     /// connection (statements and the `describe` behind column names) may
@@ -4476,6 +4590,66 @@ mod tests {
             "{} prepared statements left on the session after 60 queries",
             after - before
         );
+    }
+
+    #[tokio::test]
+    async fn live_a_server_error_names_no_line_of_the_servers_source() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        let expected = "error returned from database: syntax error at or near \"x\"";
+        let error = client.execute_query("SELECT 1\nfrm x").await.unwrap_err();
+        assert!(error.to_string().ends_with(expected), "{error}");
+        let error = client.test_query("SELECT 1\nfrm x").await.unwrap_err();
+        assert!(error.to_string().ends_with(expected), "{error}");
+        let error = db_err(
+            unnamed_query("SELECT 1\nfrm x")
+                .execute(&client.pool)
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.to_string().ends_with(expected), "{error}");
+    }
+
+    /// sqlx 0.9.1 cannot describe a multirange. Such a statement still answers,
+    /// runs once, and leaves the session and its open transaction in place.
+    #[tokio::test]
+    async fn live_a_multirange_column_is_read_and_its_statement_runs_once() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping: DATABASE_URL not set");
+            return;
+        };
+        let client = PostgreSQLClient::new(ConnectionInfo::parse_url(&url).unwrap())
+            .await
+            .unwrap();
+        client.execute_query("BEGIN").await.unwrap();
+        client
+            .execute_query("CREATE TEMP TABLE spans (id serial, at int4multirange, note text)")
+            .await
+            .unwrap();
+        let rows = client
+            .execute_query(
+                "INSERT INTO spans (at) VALUES ('{[1,3),[5,8)}') \
+                 RETURNING *, true AS ok, ARRAY[1,NULL] AS list, 1.50 AS n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[0], ["id", "at", "note", "ok", "list", "n"]);
+        assert_eq!(
+            rows[1],
+            ["1", "{[1,3),[5,8)}", "", "true", "{1,NULL}", "1.50"]
+        );
+        // Same transaction (the table is still there), one row inserted
+        let rows = client
+            .execute_query("SELECT count(*) FROM spans")
+            .await
+            .unwrap();
+        assert_eq!(rows[1], ["1"]);
+        client.execute_query("ROLLBACK").await.unwrap();
     }
 
     /// Round 4, item 1: the same statement text must mean what it says NOW.

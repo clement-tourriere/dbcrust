@@ -74,7 +74,7 @@ jobs:
       - name: Audit Cargo.lock
         run: cargo audit
 
-      # The desktop app's own lockfile; same exceptions (.cargo/audit.toml)
+      # The desktop app's own lockfile (.cargo/audit.toml applies to both)
       - name: Audit gui/Cargo.lock
         run: cargo audit --file gui/Cargo.lock
 
@@ -305,7 +305,7 @@ jobs:
       - name: tests (dbcrust-gui)
         run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
 
-  # The AWS SDK crates declare Rust 1.94.1 (the workspace itself 1.91): this job
+  # The AWS SDK crates declare Rust 1.94.1 (the workspace itself 1.94): this job
   # pins that exact toolchain, so a dependency or a language feature that needs
   # a newer compiler fails here, not in a user's `cargo install --features aws`.
   aws:
