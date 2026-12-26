@@ -136,7 +136,7 @@ The app pins one commit of Rune's `dev` branch.
 
 ### Check the 32-bit build
 
-The release has a Python wheel for 32-bit Linux. A 64-bit build does not prove that it compiles. CI checks it in **Rust · slim, presets & 32-bit Python**. To do the same on Debian or Ubuntu:
+The release has a Python wheel for 32-bit Linux. A 64-bit build does not prove that it compiles. CI checks it in **Rust · 32-bit Python (i686)**. To do the same on Debian or Ubuntu:
 
 ```bash
 sudo apt-get install gcc-multilib g++-multilib
