@@ -1023,8 +1023,8 @@ fn named_store_id(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::testing::FaultyBackend;
     use crate::secrets::MemoryBackend;
+    use crate::secrets::testing::FaultyBackend;
     use std::cell::RefCell;
     use std::path::Path;
 
