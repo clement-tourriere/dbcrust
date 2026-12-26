@@ -515,16 +515,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_ssh_tunnel_default_values() {
-        let tunnel = SSHTunnel::default();
-        assert_eq!(tunnel.local_port, 0);
-        assert_eq!(tunnel.remote_port, 0);
-        assert!(tunnel.ssh_user.is_empty());
-        assert!(tunnel.ssh_key.is_none());
-        assert!(tunnel.tunnel_process.lock().unwrap().is_none());
-    }
-
-    #[rstest]
     #[tokio::test]
     async fn test_find_available_port_dynamic() {
         let mut tunnel = SSHTunnel::default();

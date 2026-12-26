@@ -120,7 +120,6 @@ pub fn load_script_from_file(filename: &str) -> Result<String, Box<dyn Error>> {
 mod tests {
     use super::*;
     use rstest::rstest;
-    use std::io::Write;
     use tempfile::NamedTempFile;
 
     #[rstest]
@@ -155,21 +154,5 @@ mod tests {
 
         // Verify
         assert!(result.is_err());
-    }
-
-    #[rstest]
-    fn test_edit_multiline_script_loads_content() {
-        // This test only verifies that the initial content is loaded
-        // We can't test the full edit functionality without mocking the editor
-
-        // Create a temporary file with test content
-        let mut temp_file = NamedTempFile::new().unwrap();
-        let _temp_path = temp_file.path().to_str().unwrap().to_string();
-        temp_file.write_all(b"SELECT * FROM test;").unwrap();
-        temp_file.flush().unwrap();
-
-        // In a real test we would mock the editor, but for now we'll just
-        // verify that the script module compiles and has reasonable behavior
-        // for testable components
     }
 }

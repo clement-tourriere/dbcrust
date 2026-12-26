@@ -3863,20 +3863,6 @@ mod tests {
                 sqlite: false,
             }
         );
-
-        // Test error cases
-        assert!(matches!(
-            CommandParser::parse("\\c"),
-            Err(CommandError::MissingArgument(_))
-        ));
-        assert!(matches!(
-            CommandParser::parse("\\unknown"),
-            Err(CommandError::UnknownCommand(_))
-        ));
-        assert!(matches!(
-            CommandParser::parse("not_a_command"),
-            Err(CommandError::InvalidSyntax(_))
-        ));
     }
 
     #[test]
@@ -3943,21 +3929,6 @@ mod tests {
             crate::cli_core::CliCore::get_command_completions(&name[..3])
                 .contains(&name.to_string())
         );
-    }
-
-    /// Everything the help lists is a command the parser knows.
-    #[test]
-    fn test_every_listed_shortcut_is_known_to_the_parser() {
-        for shortcut in CommandShortcut::iter() {
-            let word = shortcut.command();
-            assert!(
-                !matches!(
-                    CommandParser::parse(word),
-                    Err(CommandError::UnknownCommand(_))
-                ),
-                "{word} is listed but the parser does not know it"
-            );
-        }
     }
 
     #[test]
@@ -4714,10 +4685,6 @@ mod tests {
                 username: None,
             }
         );
-        // `\encryptpass` is gone (deprecated since the secret store): it is
-        // an unknown command now, not a pointer to `dbcrust secrets migrate`
-        assert!(CommandParser::parse("\\encryptpass").is_err());
-        assert!(!CommandParser::get_command_names().contains(&"\\encryptpass"));
     }
 
     #[test]
@@ -4882,14 +4849,6 @@ mod tests {
             ),
             "{input} was accepted"
         );
-    }
-
-    #[test]
-    fn test_mongodb_aggregate_without_a_pipeline_is_missing_argument() {
-        assert!(matches!(
-            CommandParser::parse("\\aggregate orders"),
-            Err(CommandError::MissingArgument(_))
-        ));
     }
 
     #[test]

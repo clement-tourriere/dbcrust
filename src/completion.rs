@@ -2244,34 +2244,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_forward_looking_completion_qualified_columns() {
-        let (db, config) = create_test_database_and_config().await;
-        let mut completer = SqlCompleter::new(db, config);
-
-        // Test case: typing table-qualified column reference
-        let suggestions = completer.complete("SELECT u. FROM users u", 9);
-
-        // Note: This specific case might not return suggestions in test environment
-        // due to table/column resolution limitations, so we test the structure
-        println!(
-            "Qualified completion suggestions count: {}",
-            suggestions.len()
-        );
-
-        println!("Forward-looking qualified column suggestions:");
-        for suggestion in &suggestions {
-            println!(
-                "  '{}' - {}",
-                suggestion.value,
-                suggestion
-                    .description
-                    .as_ref()
-                    .unwrap_or(&"No description".to_string())
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn test_forward_looking_completion_mixed_context() {
         let (db, config) = create_test_database_and_config().await;
         let mut completer = SqlCompleter::new(db, config);
@@ -3898,31 +3870,6 @@ mod tests {
             let suggestions = completer.complete("DROP TABLE ord", 14);
             let vals: Vec<&str> = suggestions.iter().map(|s| s.value.as_str()).collect();
             assert_eq!(vals, vec!["orders", "\"Orders\"", "order_items"]);
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn perf_500_line_buffer_baseline() {
-            let mut completer = completer_for(DatabaseType::PostgreSQL);
-            // Warm caches once (steady-state keystroke cost)
-            let _ = completer.complete("SELECT * FROM orders WHERE ", 27);
-            let mut buf = String::new();
-            for i in 0..495 {
-                buf.push_str(&format!("SELECT id, status FROM orders WHERE id = {i};\n"));
-            }
-            buf.push_str("SELECT o.id, c.name\nFROM orders o\nJOIN customers c ON o.customer_id = c.id\nWHERE o.st");
-            let caret = buf.len();
-            let iters = 20;
-            let start = Instant::now();
-            for _ in 0..iters {
-                let s = completer.complete(&buf, caret);
-                std::hint::black_box(s);
-            }
-            let per_call = start.elapsed() / iters;
-            println!(
-                "PERF_500_CLI: {:?} per keystroke ({} bytes)",
-                per_call,
-                buf.len()
-            );
         }
     }
 }

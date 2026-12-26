@@ -355,14 +355,4 @@ user = remoteuser
         assert_eq!(mysql_config.host.as_ref().unwrap(), "remote.example.com");
         assert_eq!(mysql_config.user.as_ref().unwrap(), "remoteuser");
     }
-
-    #[test]
-    fn test_lookup_mysql_password() {
-        // This test would need a mock configuration file
-        // In a real scenario, we'd set up a temporary .my.cnf file
-        // For now, we're just testing that the function doesn't panic
-        let result = lookup_mysql_password("localhost", 3306, "testdb", "testuser");
-        // Result could be None if no config file exists, which is fine for testing
-        assert!(result.is_none() || result.is_some());
-    }
 }

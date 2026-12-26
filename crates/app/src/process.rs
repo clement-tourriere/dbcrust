@@ -103,15 +103,4 @@ mod tests {
     ) {
         assert_eq!(should_suppress_console_window(mode), expected);
     }
-
-    #[test]
-    fn configure_helpers_leave_command_usable() {
-        let mut std_cmd = std::process::Command::new("echo");
-        configure_std_command(&mut std_cmd, FrontendMode::Gui);
-        configure_std_command(&mut std_cmd, FrontendMode::Cli);
-
-        let mut tokio_cmd = tokio::process::Command::new("echo");
-        configure_tokio_command(&mut tokio_cmd, FrontendMode::Gui);
-        configure_tokio_command(&mut tokio_cmd, FrontendMode::Cli);
-    }
 }

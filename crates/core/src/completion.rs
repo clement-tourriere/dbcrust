@@ -4898,44 +4898,6 @@ mod tests {
                 );
             }
         }
-
-        #[test]
-        fn perf_500_line_buffer_baseline() {
-            let tables = fixture_tables(&DatabaseType::PostgreSQL);
-            let columns = fixture_columns(&tables);
-            let names = CompletionNames::new(&tables);
-            let schema = SchemaView {
-                db_type: Some(&DatabaseType::PostgreSQL),
-                tables: &tables,
-                columns: &columns,
-            };
-            let mut buf = String::new();
-            for i in 0..495 {
-                buf.push_str(&format!("SELECT id, status FROM orders WHERE id = {i};\n"));
-            }
-            buf.push_str("SELECT o.id, c.name\nFROM orders o\nJOIN customers c ON o.customer_id = c.id\nWHERE o.st");
-            let caret = buf.len();
-            let iters = 20;
-            let start = std::time::Instant::now();
-            for _ in 0..iters {
-                let plan = analyze_with_mode(
-                    &buf,
-                    caret,
-                    Some(&DatabaseType::PostgreSQL),
-                    SplitMode::Semicolons,
-                    false,
-                )
-                .unwrap();
-                let s = suggest_prepared(&plan, &schema, Some(&names));
-                std::hint::black_box(s);
-            }
-            let per_call = start.elapsed() / iters;
-            println!(
-                "PERF_500_GUI: {:?} per keystroke ({} bytes)",
-                per_call,
-                buf.len()
-            );
-        }
     }
 
     #[test]

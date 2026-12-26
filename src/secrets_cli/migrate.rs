@@ -1024,7 +1024,7 @@ fn named_store_id(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::secrets::testing::FaultyBackend;
-    use crate::secrets::{BackendKind, MemoryBackend};
+    use crate::secrets::MemoryBackend;
     use std::cell::RefCell;
     use std::path::Path;
 
@@ -1421,7 +1421,6 @@ mod tests {
         let after = std::fs::read_to_string(fx.paths.dbcrust_pass.as_ref().unwrap()).unwrap();
         assert_eq!(before, after);
         assert!(fx.paths.ai_keys.as_ref().unwrap().exists());
-        let _ = BackendKind::Memory;
     }
 
     #[test]
