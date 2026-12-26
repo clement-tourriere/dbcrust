@@ -3189,7 +3189,6 @@ mod tests {
         assert!(is_builtin_postgresql_type("integer[]"));
     }
 
-
     #[test]
     fn test_interval_formatting() {
         // Test zero interval
