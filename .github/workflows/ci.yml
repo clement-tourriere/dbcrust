@@ -33,12 +33,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Always runs first (no compilation). The cooldown guard must pass before any
-  # downstream job compiles or executes crate code.
-  guard:
-    name: Guard · audit, trees, python, docs drift
+  # Always runs first, in seconds (no toolchain, no compilation). The cooldown
+  # guard must pass before any downstream job compiles or executes crate code,
+  # so every compiling job `needs: changes`. Everything else that used to sit
+  # in front of the compile jobs (audit, trees, Python, docs drift) is in
+  # `guard`, which runs next to them instead of ahead of them.
+  changes:
+    name: Changes · cooldown, changed paths
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     outputs:
       rust: ${{ steps.changes.outputs.rust }}
       compat: ${{ steps.changes.outputs.compat }}
@@ -53,9 +56,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Test CI and guard scripts (offline)
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
-
       - name: Enforce Cargo release cooldown
         # Includes manual updates, transitive crates, and security PRs (which
         # Dependabot itself exempts). No crate code runs in this check.
@@ -63,6 +63,33 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 .github/scripts/check_cargo_cooldown.py --base "$BASE_SHA"
+
+      - name: Detect changed paths
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FORCE_FULL: ${{ inputs.full || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          args=(--event "${{ github.event_name }}" --base "$BASE_SHA" --github-output "$GITHUB_OUTPUT")
+          if [ "$FORCE_FULL" = "true" ]; then
+            args+=(--full)
+          fi
+          python3 .github/scripts/detect_ci_changes.py "${args[@]}"
+
+  # No compilation and no crate code: `cargo audit` reads the lockfiles and
+  # `cargo tree` only resolves metadata. Runs in parallel with the compile jobs;
+  # a failure here still fails the run.
+  guard:
+    name: Guard · audit, trees, python, docs drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Test CI and guard scripts (offline)
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Install cargo-audit
         # Pin both the checksum-verifying installer and cargo-audit itself.
@@ -133,22 +160,15 @@ jobs:
           pytest python/dbcrust/django/tests -q
           pipx run ruff check python/dbcrust --select E9,F821,F811
 
-      - name: Detect changed paths
-        id: changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          FORCE_FULL: ${{ inputs.full || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-        run: |
-          args=(--event "${{ github.event_name }}" --base "$BASE_SHA" --github-output "$GITHUB_OUTPUT")
-          if [ "$FORCE_FULL" = "true" ]; then
-            args+=(--full)
-          fi
-          python3 .github/scripts/detect_ci_changes.py "${args[@]}"
-
-  rust:
-    name: Rust · fmt, clippy, test (ubuntu)
-    needs: guard
-    if: needs.guard.outputs.rust == 'true'
+  # Lint and tests in two jobs: clippy's check-mode artifacts and the test
+  # build share no compiled units, so one job ran them back to back for no
+  # reuse. The lint job caches only the Cargo registry (`cache-targets: false`):
+  # a cold clippy still finishes before the tests, and the repository's
+  # Actions cache stays under its 10 GB limit instead of evicting more.
+  rust-lint:
+    name: Rust · fmt, clippy (ubuntu)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -157,7 +177,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-rust
+          shared-key: ci-rust-lint
+          cache-targets: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: |
@@ -165,28 +186,36 @@ jobs:
           cargo fmt --manifest-path gui/Cargo.toml -p dbcrust-gui -p dbcrust-gui-core --check
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+
+  rust:
+    name: Rust · test (ubuntu)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-rust
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: tests
         run: cargo test --locked
 
   compat:
-    name: Rust · slim, presets & 32-bit Python
-    needs: guard
-    if: needs.guard.outputs.compat == 'true'
+    name: Rust · slim & presets
+    needs: changes
+    if: needs.changes.outputs.compat == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-compat
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-      - name: Install 32-bit C/C++ toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib
       - name: Slim preset clippy
         run: cargo clippy --locked -p dbcrust --no-default-features --features standard --all-targets -- -D warnings
       - name: Slim preset tests
@@ -198,6 +227,28 @@ jobs:
         run: |
           cargo check --locked -p dbcrust --no-default-features
           cargo check --locked -p dbcrust --no-default-features --features standard,python
+
+  # Split from `compat` so the two run side by side. Same trigger. Registry-only
+  # cache: the 32-bit check is shorter than the slim job even when cold.
+  compat-i686:
+    name: Rust · 32-bit Python (i686)
+    needs: changes
+    if: needs.changes.outputs.compat == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-compat-i686
+          cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      - name: Install 32-bit C/C++ toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib g++-multilib
       - name: Check 32-bit Python extension
         # Default features (`bundled`): the wheels ship every engine, so the
         # 32-bit check must compile all of them (ClickHouse pin included).
@@ -207,8 +258,8 @@ jobs:
 
   gui:
     name: GUI · clippy, tests (ubuntu)
-    needs: guard
-    if: needs.guard.outputs.gui == 'true'
+    needs: changes
+    if: needs.changes.outputs.gui == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -227,22 +278,20 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - name: rustfmt (gui)
         run: cargo fmt --manifest-path gui/Cargo.toml -p dbcrust-gui -p dbcrust-gui-core --check
-      - name: clippy (dbcrust-gui-core)
-        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
-      - name: tests (dbcrust-gui-core)
-        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core
-      - name: clippy (dbcrust-gui)
-        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --all-targets --no-deps -- -D warnings
-      # End-to-end tests in Rune's headless runtime: no GPU, no display
-      - name: tests (dbcrust-gui)
-        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
+      # One cargo invocation per tool for both crates: cargo schedules their
+      # units together instead of draining the build graph twice
+      - name: clippy (dbcrust-gui-core, dbcrust-gui)
+        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui --all-targets --no-deps -- -D warnings
+      # Includes the end-to-end tests in Rune's headless runtime: no GPU, no display
+      - name: tests (dbcrust-gui-core, dbcrust-gui)
+        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui
 
   # The tray, window and file code have Windows-only paths: compile on PRs, and
   # also run both GUI crates' test suites on main and nightly.
   gui-windows:
     name: GUI · desktop app (windows)
-    needs: guard
-    if: needs.guard.outputs.gui_windows == 'true'
+    needs: changes
+    if: needs.changes.outputs.gui_windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -262,10 +311,11 @@ jobs:
         if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
         run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
 
-  macos-cli:
-    name: Rust · clippy, test (macos)
-    needs: guard
-    if: needs.guard.outputs.macos == 'true'
+  # Same split as `rust-lint`/`rust`: the slowest job on main pushes.
+  macos-cli-lint:
+    name: Rust · clippy (macos)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -274,17 +324,31 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-macos-cli
+          shared-key: ci-macos-cli-lint
+          cache-targets: false
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+
+  macos-cli:
+    name: Rust · test (macos)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-macos-cli
+          save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: tests
         run: cargo test --locked
 
   macos-gui:
     name: GUI · clippy, tests (macos)
-    needs: guard
-    if: needs.guard.outputs.macos == 'true'
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -296,22 +360,18 @@ jobs:
           workspaces: gui
           shared-key: ci-macos-gui
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-      - name: clippy (dbcrust-gui-core)
-        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core --all-targets --no-deps -- -D warnings
-      - name: tests (dbcrust-gui-core)
-        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core
-      - name: clippy (dbcrust-gui)
-        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui --all-targets --no-deps -- -D warnings
-      - name: tests (dbcrust-gui)
-        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui
+      - name: clippy (dbcrust-gui-core, dbcrust-gui)
+        run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui --all-targets --no-deps -- -D warnings
+      - name: tests (dbcrust-gui-core, dbcrust-gui)
+        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui
 
   # The AWS SDK crates declare Rust 1.94.1 (the workspace itself 1.94): this job
   # pins that exact toolchain, so a dependency or a language feature that needs
   # a newer compiler fails here, not in a user's `cargo install --features aws`.
   aws:
     name: Rust · AWS connectors (Rust 1.94.1)
-    needs: guard
-    if: needs.guard.outputs.aws == 'true'
+    needs: changes
+    if: needs.changes.outputs.aws == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -336,8 +396,8 @@ jobs:
   # Shares the single list in .github/scripts/check_features.sh with mise.
   features:
     name: Rust · feature matrix (shard ${{ matrix.shard }}/3)
-    needs: guard
-    if: needs.guard.outputs.features == 'true'
+    needs: changes
+    if: needs.changes.outputs.features == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -355,8 +415,8 @@ jobs:
 
   docs:
     name: Docs · build
-    needs: guard
-    if: needs.guard.outputs.docs == 'true'
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
