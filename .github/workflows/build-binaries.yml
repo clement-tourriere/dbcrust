@@ -71,20 +71,25 @@ jobs:
           name: wheels_sdist
           path: dist
 
-  # Native binaries and Python wheels share 710/711 compiled dependency crates
-  # with identical feature unification (`--features python` adds only pyo3 on
-  # top of `bundled`), so each macOS target builds both in one target dir.
+  # Native binaries and Python wheels share their dependency crates, but with
+  # fat LTO and one codegen unit most of each build is the final LTO/codegen
+  # of its own artifact (15–25 min on macOS), which nothing shares. Building
+  # them in one job made the release wait for both in a row (41 min on
+  # aarch64); one job per artifact (`kind`) runs them side by side.
   macos:
+    name: macos (${{ matrix.target }}, ${{ matrix.kind }})
     strategy:
       fail-fast: false
       matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+        kind: [binary, wheel]
         include:
           - os: macos-15
-            target: x86_64-apple-darwin
+          - target: x86_64-apple-darwin
             wheel_artifact: macos-x86_64
             test_wheel: false
-          - os: macos-15 # Apple Silicon; macos-14 runners are no longer available ("The configuration 'macos-14-arm64-us-default' is not supported", November 2026)
-            target: aarch64-apple-darwin
+          # Apple Silicon; macos-14 runners are no longer available ("The configuration 'macos-14-arm64-us-default' is not supported", November 2026)
+          - target: aarch64-apple-darwin
             wheel_artifact: macos-aarch64
             test_wheel: true
     runs-on: ${{ matrix.os }}
@@ -102,6 +107,7 @@ jobs:
           python-version: "3.11"
 
       - name: "Build native binaries"
+        if: matrix.kind == 'binary'
         run: |
           cargo build --release --locked --target ${{ matrix.target }} --features bundled --bin dbcrust --bin dbc --bin dbcrust-agent
           mkdir -p dist-binaries
@@ -115,15 +121,18 @@ jobs:
           )
 
       - name: "Check binary artifact sizes"
+        if: matrix.kind == 'binary'
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} binary)" dist-binaries
 
       - name: "Upload binary artifacts"
+        if: matrix.kind == 'binary'
         uses: actions/upload-artifact@v7
         with:
           name: binaries_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist-binaries
 
       - name: "Build wheels"
+        if: matrix.kind == 'wheel'
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -134,15 +143,17 @@ jobs:
             --features python
 
       - name: "Test wheel"
-        if: matrix.test_wheel
+        if: matrix.kind == 'wheel' && matrix.test_wheel
         run: |
           pip install dist-wheels/"$PACKAGE_NAME"-*.whl --force-reinstall
           "$PACKAGE_NAME" --help
 
       - name: "Check wheel artifact sizes"
+        if: matrix.kind == 'wheel'
         run: python3 .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.wheel_artifact }} wheel)" dist-wheels
 
       - name: "Upload wheels"
+        if: matrix.kind == 'wheel'
         uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-${{ matrix.wheel_artifact }}
@@ -399,15 +410,17 @@ jobs:
           name: binaries_${{ env.PACKAGE_NAME }}-aarch64-unknown-linux-gnu
           path: dist
 
-  # Native binaries and Python wheels share 710/711 compiled dependency crates,
-  # so Windows builds both sequentially in one target directory.
+  # One job per artifact, like macOS: the native build (15 min) and the wheel
+  # (12 min) no longer wait for each other.
   windows:
+    name: windows (${{ matrix.target }}, ${{ matrix.kind }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         target:
           - x86_64-pc-windows-msvc
+        kind: [binary, wheel]
     steps:
       - uses: actions/checkout@v7
 
@@ -422,6 +435,7 @@ jobs:
           python-version: "3.11"
 
       - name: "Build native binaries"
+        if: matrix.kind == 'binary'
         run: |
           cargo build --release --locked --target ${{ matrix.target }} --features bundled --bin dbcrust --bin dbc --bin dbcrust-agent
           mkdir dist-binaries
@@ -432,6 +446,7 @@ jobs:
         shell: powershell
 
       - name: "Open local files by path"
+        if: matrix.kind == 'binary'
         run: |
           $ErrorActionPreference = "Stop"
           $exe = "$PWD\target\${{ matrix.target }}\release\dbcrust.exe"
@@ -447,16 +462,19 @@ jobs:
         shell: pwsh
 
       - name: "Check binary artifact sizes"
+        if: matrix.kind == 'binary'
         run: python .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} binary)" dist-binaries
         shell: powershell
 
       - name: "Upload binary artifacts"
+        if: matrix.kind == 'binary'
         uses: actions/upload-artifact@v7
         with:
           name: binaries_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
           path: dist-binaries
 
       - name: "Build wheels"
+        if: matrix.kind == 'wheel'
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -467,16 +485,19 @@ jobs:
             --features python
 
       - name: "Test wheel"
+        if: matrix.kind == 'wheel'
         run: |
           pip install (Get-ChildItem dist-wheels/$env:PACKAGE_NAME-*.whl | Select-Object -First 1).FullName --force-reinstall
           & $env:PACKAGE_NAME --help
         shell: powershell
 
       - name: "Check wheel artifact sizes"
+        if: matrix.kind == 'wheel'
         run: python .github/scripts/check_artifact_sizes.py --title "Artifact sizes (${{ matrix.target }} wheel)" dist-wheels
         shell: powershell
 
       - name: "Upload wheels"
+        if: matrix.kind == 'wheel'
         uses: actions/upload-artifact@v7
         with:
           name: wheels_${{ env.PACKAGE_NAME }}-${{ matrix.target }}
