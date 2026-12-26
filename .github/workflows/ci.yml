@@ -199,8 +199,17 @@ jobs:
         with:
           shared-key: ci-rust
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      # All test binaries at once (see .config/nextest.toml), then the doc
+      # tests, which nextest does not run
       - name: tests
-        run: cargo test --locked
+        run: cargo nextest run --locked --profile ci
+      - name: doc tests
+        run: cargo test --locked --doc
 
   compat:
     name: Rust · slim & presets
@@ -342,8 +351,15 @@ jobs:
         with:
           shared-key: ci-macos-cli
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
       - name: tests
-        run: cargo test --locked
+        run: cargo nextest run --locked --profile ci
+      - name: doc tests
+        run: cargo test --locked --doc
 
   macos-gui:
     name: GUI · clippy, tests (macos)
