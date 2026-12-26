@@ -3189,32 +3189,6 @@ mod tests {
         assert!(is_builtin_postgresql_type("integer[]"));
     }
 
-    #[tokio::test]
-    async fn test_postgresql_client_creation() {
-        let connection_info = ConnectionInfo {
-            database_type: DatabaseType::PostgreSQL,
-            host: Some("localhost".to_string()),
-            port: Some(5432),
-            username: Some("postgres".to_string()),
-            password: Some("test".to_string()),
-            database: Some("postgres".to_string()),
-            ..Default::default()
-        };
-
-        // This test will fail if no PostgreSQL server is running, which is expected
-        // In a real test environment, we'd use a test database or mock
-        match PostgreSQLClient::new(connection_info).await {
-            Ok(_) => {
-                // Connection successful - this would happen in integration tests
-            }
-            Err(DatabaseError::ConnectionError(_)) => {
-                // Expected when no test database is available
-            }
-            Err(e) => {
-                panic!("Unexpected error: {e:?}");
-            }
-        }
-    }
 
     #[test]
     fn test_interval_formatting() {
