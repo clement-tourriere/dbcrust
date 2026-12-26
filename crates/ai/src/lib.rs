@@ -1014,7 +1014,7 @@ mod tests {
     fn captured_agent_body(provider: &str, model: &str) -> serde_json::Value {
         use std::io::{Read, Write};
         use std::time::{Duration, Instant};
-        const LIMIT: Duration = Duration::from_secs(10);
+        const LIMIT: Duration = Duration::from_secs(60);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1141,7 +1141,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut conn = loop {
                 match listener.accept() {
                     Ok((conn, _)) => break conn,
@@ -1257,7 +1257,7 @@ mod tests {
                     build_client_with(&config, &ResolvedAuthMode::ApiKey, &inputs).unwrap();
                 let chat = rt.block_on(async {
                     tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
+                        std::time::Duration::from_secs(60),
                         prepared
                             .client
                             .exec_chat(prepared.model_iden(), agent_request(), None),
@@ -1397,7 +1397,7 @@ mod tests {
                         build_client_with(&config, &ResolvedAuthMode::ApiKey, inputs).unwrap();
                     let _ = rt.block_on(async {
                         tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
+                            std::time::Duration::from_secs(60),
                             prepared
                                 .client
                                 .exec_chat(prepared.model_iden(), agent_request(), None),
@@ -1828,7 +1828,10 @@ mod tests {
         let route = resolve(&config);
         let inputs = test_inputs();
         let messages = [(MessageRole::User, "hi".to_string())];
-        let limit = std::time::Duration::from_secs(10);
+        // A hang detector, not the behaviour under test: 10 s failed on a loaded
+        // machine (load 56: two cases in 1 of 10 runs). The fake servers stop on a flag, so a
+        // passing test never waits for it.
+        let limit = std::time::Duration::from_secs(60);
         with_keys(&[(route.adapter, "fixture-key")], || {
             runtime().block_on(async {
                 let mut events = Vec::new();

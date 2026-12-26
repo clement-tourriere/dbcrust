@@ -1732,7 +1732,6 @@ fn format_mysql_time(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbcrust_core::database::DatabaseType;
     use rstest::rstest;
     use sqlx::{MySql, Type};
 
@@ -1845,52 +1844,6 @@ mod tests {
             "SQLx error: error with configuration: bad url postgres://app:[REDACTED]@db.internal/prod"
         );
         assert!(std::error::Error::source(&error).is_some());
-    }
-
-    // Note: These tests require a running MySQL instance with test data
-    // They will be skipped if MySQL is not available
-
-    #[tokio::test]
-    async fn test_mysql_client_creation_mock() {
-        // Mock test without requiring actual MySQL connection
-        let connection_info = ConnectionInfo {
-            database_type: DatabaseType::MySQL,
-            host: Some("localhost".to_string()),
-            port: Some(3306),
-            username: Some("testuser".to_string()),
-            password: Some("testpass".to_string()),
-            database: Some("testdb".to_string()),
-            ..Default::default()
-        };
-
-        // This test validates the connection info parsing without actual connection
-        assert_eq!(connection_info.database_type, DatabaseType::MySQL);
-        assert_eq!(connection_info.host.as_deref(), Some("localhost"));
-        assert_eq!(connection_info.port, Some(3306));
-        assert_eq!(connection_info.username.as_deref(), Some("testuser"));
-        assert_eq!(connection_info.database.as_deref(), Some("testdb"));
-    }
-
-    #[tokio::test]
-    async fn test_mysql_metadata_provider_builtin_functions() {
-        // This test can run without MySQL connection as it tests the built-in functions list
-        let builtin_functions = vec![
-            "COUNT",
-            "SUM",
-            "AVG",
-            "MAX",
-            "MIN",
-            "CONCAT",
-            "NOW",
-            "DATE",
-            "JSON_EXTRACT",
-        ];
-
-        // Simulate what the provider would return for built-in functions
-        for func in builtin_functions {
-            assert!(!func.is_empty());
-            assert!(func.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        }
     }
 
     // ---- live server (MYSQL_URL) ------------------------------------------

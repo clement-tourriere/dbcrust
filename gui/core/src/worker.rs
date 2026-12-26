@@ -1180,7 +1180,9 @@ mod tests {
 
     #[test]
     fn connect_failure_is_reported() {
-        let request = ConnectRequest::url("postgres://nobody@127.0.0.1:1/nothing");
+        // A missing SQLite file fails at once; a refused PostgreSQL port waited
+        // out the pool's 15 s acquire timeout
+        let request = ConnectRequest::url("sqlite:///definitely/not/a/dir/x.db");
         let result = block_on(ConnectionHandle::connect(request, test_store()));
         assert!(matches!(result, Err(GuiError::Connection(_))));
     }

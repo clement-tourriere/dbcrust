@@ -395,46 +395,9 @@ mod tests {
         // Add entry directly to test file
         test_pgpass.add_entry(host, port, dbname, username, password);
 
-        // Add a brief pause to ensure the file is fully written to disk
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
-        // Ensure the file exists and is readable
-        if !test_pgpass.path.exists() {
-            // Create the file if it doesn't exist (defensive approach)
-            let dir = test_pgpass.path.parent().unwrap();
-            if !dir.exists() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let mut file =
-                File::create(&test_pgpass.path).expect("Failed to create test pgpass file");
-            let content = format!("{host}:{port}:{dbname}:{username}:{password}");
-            file.write_all(content.as_bytes())
-                .expect("Failed to write to test pgpass file");
-            file.flush().expect("Failed to flush test pgpass file");
-        }
-
-        // Verify file exists
-        assert!(
-            test_pgpass.path.exists(),
-            "Test pgpass file does not exist at {:?}",
-            test_pgpass.path
-        );
-
-        // Read file contents directly for debugging
-        let file_contents = std::fs::read_to_string(&test_pgpass.path)
-            .unwrap_or_else(|e| format!("Failed to read file: {e}"));
-        assert!(
-            !file_contents.is_empty(),
-            "Test pgpass file is empty: {file_contents}"
-        );
-
         // Look up the password
         let retrieved_pass = test_pgpass.lookup(host, port, dbname, username);
-        assert_eq!(
-            retrieved_pass,
-            Some(password.to_string()),
-            "Expected to find password '{password}' but got '{retrieved_pass:?}'. File contents: {file_contents}"
-        );
+        assert_eq!(retrieved_pass, Some(password.to_string()));
 
         // Look up with wrong host (should not find)
         let wrong_host = test_pgpass.lookup("wronghost", port, dbname, username);

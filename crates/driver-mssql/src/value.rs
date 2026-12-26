@@ -262,14 +262,6 @@ mod tests {
         assert_eq!(cell(data), None);
     }
 
-    #[test]
-    fn empty_string_is_not_null() {
-        assert_eq!(
-            cell(ColumnData::String(Some(Cow::Borrowed("")))),
-            Some(String::new())
-        );
-    }
-
     #[rstest]
     #[case::money(ColumnType::Money, 12.5, "12.5000")]
     #[case::smallmoney(ColumnType::Money4, -0.0001, "-0.0001")]

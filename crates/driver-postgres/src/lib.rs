@@ -3189,62 +3189,6 @@ mod tests {
         assert!(is_builtin_postgresql_type("integer[]"));
     }
 
-    #[tokio::test]
-    async fn test_format_explain_output() {
-        // Create a mock PostgreSQLClient for testing
-        // Note: This test doesn't require a real database connection
-        let raw_results = [
-            vec!["QUERY PLAN".to_string()],  // Header row
-            vec![r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "test_table", "Alias": "test_table", "Startup Cost": 0.00, "Total Cost": 10.00, "Plan Rows": 100, "Plan Width": 32}}]"#.to_string()],
-        ];
-
-        // We can't easily test the full format_explain_output without a real client,
-        // but we can test the JSON parsing logic
-        let json_str = &raw_results[1][0];
-        let json_result = serde_json::from_str::<serde_json::Value>(json_str);
-
-        assert!(
-            json_result.is_ok(),
-            "Should successfully parse EXPLAIN JSON output"
-        );
-
-        // Test that trying to parse the header row would fail
-        let header_str = &raw_results[0][0];
-        let header_result = serde_json::from_str::<serde_json::Value>(header_str);
-
-        assert!(
-            header_result.is_err(),
-            "Should fail to parse header row as JSON"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_postgresql_client_creation() {
-        let connection_info = ConnectionInfo {
-            database_type: DatabaseType::PostgreSQL,
-            host: Some("localhost".to_string()),
-            port: Some(5432),
-            username: Some("postgres".to_string()),
-            password: Some("test".to_string()),
-            database: Some("postgres".to_string()),
-            ..Default::default()
-        };
-
-        // This test will fail if no PostgreSQL server is running, which is expected
-        // In a real test environment, we'd use a test database or mock
-        match PostgreSQLClient::new(connection_info).await {
-            Ok(_) => {
-                // Connection successful - this would happen in integration tests
-            }
-            Err(DatabaseError::ConnectionError(_)) => {
-                // Expected when no test database is available
-            }
-            Err(e) => {
-                panic!("Unexpected error: {e:?}");
-            }
-        }
-    }
-
     #[test]
     fn test_interval_formatting() {
         // Test zero interval
