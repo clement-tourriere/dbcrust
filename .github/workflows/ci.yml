@@ -292,8 +292,15 @@ jobs:
       - name: clippy (dbcrust-gui-core, dbcrust-gui)
         run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui --all-targets --no-deps -- -D warnings
       # Includes the end-to-end tests in Rune's headless runtime: no GPU, no display
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      # nextest runs both crates' binaries at once (cargo test ran them one after
+      # the other); the GUI crates have no doc tests
       - name: tests (dbcrust-gui-core, dbcrust-gui)
-        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui
+        run: cargo nextest run --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui --config-file .config/nextest.toml --profile ci
 
   # The tray, window and file code have Windows-only paths: compile on PRs, and
   # also run both GUI crates' test suites on main and nightly.
@@ -378,8 +385,15 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       - name: clippy (dbcrust-gui-core, dbcrust-gui)
         run: cargo clippy --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui --all-targets --no-deps -- -D warnings
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      # nextest runs both crates' binaries at once (cargo test ran them one after
+      # the other); the GUI crates have no doc tests
       - name: tests (dbcrust-gui-core, dbcrust-gui)
-        run: cargo test --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui
+        run: cargo nextest run --locked --manifest-path gui/Cargo.toml -p dbcrust-gui-core -p dbcrust-gui --config-file .config/nextest.toml --profile ci
 
   # The AWS SDK crates declare Rust 1.94.1 (the workspace itself 1.94): this job
   # pins that exact toolchain, so a dependency or a language feature that needs
