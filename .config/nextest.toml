@@ -1,0 +1,14 @@
+# cargo-nextest runs every test in its own process, all binaries at once.
+# `cargo test` runs the test binaries one after another: in CI that was about
+# 80 s of a warm 2.5 min test job, with single binaries of 10-15 s in a row.
+#
+# Test isolation does not change: the `test-mode` feature of dbcrust-secrets
+# is compiled into every crate that can reach config or secrets, and each
+# process gets its own `/tmp/dbcrust_test_{pid}` (src/test_isolation.rs).
+# Doc tests are not run by nextest; CI runs them with `cargo test --doc`.
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+# Report a test as slow after 60 s; never kill it (the job timeout does)
+slow-timeout = { period = "60s" }
