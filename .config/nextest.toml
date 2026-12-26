@@ -12,3 +12,8 @@ fail-fast = false
 failure-output = "immediate-final"
 # Report a test as slow after 60 s; never kill it (the job timeout does)
 slow-timeout = { period = "60s" }
+# More tests than CPUs: the slowest tests mostly wait (connection and query
+# timeouts, pauses, fake servers) rather than compute, and with one slot per
+# CPU a 10 s wait blocks a quarter of a 4-vCPU runner. Summed test time is
+# ~215 s on CI, so the test step was slot-bound at ~58 s.
+test-threads = 8
