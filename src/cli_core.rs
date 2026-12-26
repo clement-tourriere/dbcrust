@@ -3544,6 +3544,86 @@ impl CliCore {
     }
 }
 
+/// Outcome of a single command in non-interactive (-c) mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandModeOutcome {
+    /// Command succeeded — keep processing remaining commands.
+    Success,
+    /// Command failed — the run stops at the first failure (exit 1).
+    Failed,
+    /// A statement the command ran went past `--timeout` (exit 124, stop).
+    Timeout,
+    /// `--read-only` refused a statement the command ran (exit 4, stop).
+    ReadOnlyViolation,
+    /// \q or equivalent — stop processing and exit cleanly.
+    Exit,
+    /// A failure after which later sources must not run (a failed `\s <name>`
+    /// switch: they would hit the wrong database) — stop, exit non-zero.
+    Stop,
+}
+
+/// What a [`CliCore::switch_session`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchOutcome {
+    /// The connection was replaced.
+    Switched,
+    /// The session is the DuckDB file already open: nothing changed.
+    AlreadyConnected,
+}
+
+fn already_connected_text(name: &str) -> String {
+    format!(
+        "Already connected to session '{name}': its DuckDB file is open for this connection, \
+         and one file cannot be opened twice. Nothing changed."
+    )
+}
+
+/// Would opening `candidate` open, a second time, the embedded DuckDB file that
+/// `current` holds open? Two engine instances on one file in one process is
+/// either refused by the engine or unsafe, unless both are read-only. Memory
+/// databases are never "the same".
+fn opens_the_same_duckdb_file(current: &ConnectionInfo, candidate: &ConnectionInfo) -> bool {
+    use crate::database::DatabaseType;
+    fn read_only(info: &ConnectionInfo) -> bool {
+        crate::database::connection_read_only(&info.options)
+            || ["read_only", "readonly"].iter().any(|key| {
+                info.options
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && !matches!(v.trim(), "0" | "false"))
+            })
+            || info.options.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("access_mode") && v.trim().eq_ignore_ascii_case("read_only")
+            })
+    }
+    fn file(info: &ConnectionInfo) -> Option<std::path::PathBuf> {
+        let path = info.file_path.as_deref()?.trim();
+        if path.is_empty() || path == ":memory:" || path.starts_with("md:") {
+            return None;
+        }
+        Some(std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path)))
+    }
+    if current.database_type != DatabaseType::DuckDB
+        || candidate.database_type != DatabaseType::DuckDB
+        || (read_only(current) && read_only(candidate))
+    {
+        return false;
+    }
+    match (file(current), file(candidate)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// What an interactive backslash command asks of the REPL loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveOutcome {
+    Continue,
+    Exit,
+    /// The connection was replaced: rebuild whatever is tied to it
+    /// (history file, completer).
+    Switched,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6100,84 +6180,4 @@ mod tests {
             ]
         );
     }
-}
-
-/// Outcome of a single command in non-interactive (-c) mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandModeOutcome {
-    /// Command succeeded — keep processing remaining commands.
-    Success,
-    /// Command failed — the run stops at the first failure (exit 1).
-    Failed,
-    /// A statement the command ran went past `--timeout` (exit 124, stop).
-    Timeout,
-    /// `--read-only` refused a statement the command ran (exit 4, stop).
-    ReadOnlyViolation,
-    /// \q or equivalent — stop processing and exit cleanly.
-    Exit,
-    /// A failure after which later sources must not run (a failed `\s <name>`
-    /// switch: they would hit the wrong database) — stop, exit non-zero.
-    Stop,
-}
-
-/// What a [`CliCore::switch_session`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SwitchOutcome {
-    /// The connection was replaced.
-    Switched,
-    /// The session is the DuckDB file already open: nothing changed.
-    AlreadyConnected,
-}
-
-fn already_connected_text(name: &str) -> String {
-    format!(
-        "Already connected to session '{name}': its DuckDB file is open for this connection, \
-         and one file cannot be opened twice. Nothing changed."
-    )
-}
-
-/// Would opening `candidate` open, a second time, the embedded DuckDB file that
-/// `current` holds open? Two engine instances on one file in one process is
-/// either refused by the engine or unsafe, unless both are read-only. Memory
-/// databases are never "the same".
-fn opens_the_same_duckdb_file(current: &ConnectionInfo, candidate: &ConnectionInfo) -> bool {
-    use crate::database::DatabaseType;
-    fn read_only(info: &ConnectionInfo) -> bool {
-        crate::database::connection_read_only(&info.options)
-            || ["read_only", "readonly"].iter().any(|key| {
-                info.options
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && !matches!(v.trim(), "0" | "false"))
-            })
-            || info.options.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case("access_mode") && v.trim().eq_ignore_ascii_case("read_only")
-            })
-    }
-    fn file(info: &ConnectionInfo) -> Option<std::path::PathBuf> {
-        let path = info.file_path.as_deref()?.trim();
-        if path.is_empty() || path == ":memory:" || path.starts_with("md:") {
-            return None;
-        }
-        Some(std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path)))
-    }
-    if current.database_type != DatabaseType::DuckDB
-        || candidate.database_type != DatabaseType::DuckDB
-        || (read_only(current) && read_only(candidate))
-    {
-        return false;
-    }
-    match (file(current), file(candidate)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// What an interactive backslash command asks of the REPL loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InteractiveOutcome {
-    Continue,
-    Exit,
-    /// The connection was replaced: rebuild whatever is tied to it
-    /// (history file, completer).
-    Switched,
 }
