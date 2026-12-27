@@ -83,9 +83,9 @@ pub fn lex(sql: &str) -> (Vec<Token<'_>>, Option<&'static str>) {
         }
         let next = bytes.get(i + 1).copied();
         let (kind, end) = if c == '-' && next == Some(b'-') {
-            // A lone `\r` ends the comment too: seeing more code than the
-            // server only makes the guard refuse more
-            let end = sql[i..].find(['\n', '\r']).map_or(sql.len(), |n| i + n);
+            // Only `\n` ends it, as on the server: ending at a lone `\r` would
+            // let a quote or `/*` after it hide the lines that follow
+            let end = sql[i..].find('\n').map_or(sql.len(), |n| i + n);
             (TokenKind::Comment, end)
         } else if c == '/' && next == Some(b'*') {
             match sql[i + 2..].find("*/") {
@@ -223,19 +223,50 @@ pub fn is_plsql(tokens: &[Token<'_>]) -> bool {
     if !first.is_word("create") {
         return false;
     }
+    let modifier = |token: &Token<'_>| {
+        [
+            "or",
+            "replace",
+            "editionable",
+            "noneditionable",
+            // `CREATE OR REPLACE AND COMPILE NOFORCE JAVA SOURCE …`
+            "and",
+            "resolve",
+            "compile",
+            "force",
+            "noforce",
+        ]
+        .iter()
+        .any(|word| token.is_word(word))
+    };
+    match words.find(|token| !modifier(token)) {
+        // Java and JavaScript (23ai) bodies are full of `;`
+        Some(token) if token.is_word("java") => true,
+        Some(token) if token.is_word("mle") => words.next().is_some_and(|t| t.is_word("module")),
+        Some(token) => unit(token),
+        None => false,
+    }
+}
+
+/// The `;` that ends a `WITH FUNCTION … SELECT …;` query: the unit is read to
+/// its `/` line like PL/SQL, but it is an SQL statement and the server refuses
+/// the `;`.
+fn query_terminator(tokens: &[Token<'_>]) -> Option<usize> {
+    let mut words = tokens.iter().filter(|t| t.kind != TokenKind::Comment);
+    if !words.next().is_some_and(|t| t.is_word("with")) || !is_plsql(tokens) {
+        return None;
+    }
     words
-        .find(|t| {
-            !["or", "replace", "editionable", "noneditionable"]
-                .iter()
-                .any(|word| t.is_word(word))
-        })
-        .is_some_and(unit)
+        .next_back()
+        .filter(|t| t.is_punct(';'))
+        .map(|t| t.start)
 }
 
 /// Whether the `/` at byte `at` is alone on its line.
 fn alone_on_its_line(sql: &str, at: usize) -> bool {
-    let before = sql[..at].rsplit(['\n', '\r']).next().unwrap_or_default();
-    let after = sql[at + 1..].split(['\n', '\r']).next().unwrap_or_default();
+    // a `\r\n` line keeps its `\r`, which `trim` removes
+    let before = sql[..at].rsplit('\n').next().unwrap_or_default();
+    let after = sql[at + 1..].split('\n').next().unwrap_or_default();
     before.trim().is_empty() && after.trim().is_empty()
 }
 
@@ -272,16 +303,13 @@ pub fn statements(sql: &str) -> Vec<Statement> {
         let slash = token.is_punct('/') && alone_on_its_line(sql, token.start);
         let semicolon = token.is_punct(';') && !is_plsql(&tokens[first..n]);
         if slash || semicolon {
-            push(
-                start,
-                token.start,
-                has_code(&tokens[first..n]),
-                Some(token.start),
-            );
+            let end = query_terminator(&tokens[first..n]).unwrap_or(token.start);
+            push(start, end, has_code(&tokens[first..n]), Some(token.start));
             (start, first) = (token.end(), n + 1);
         }
     }
-    push(start, sql.len(), has_code(&tokens[first..]), None);
+    let end = query_terminator(&tokens[first..]).unwrap_or(sql.len());
+    push(start, end, has_code(&tokens[first..]), None);
     found
 }
 
@@ -378,6 +406,42 @@ mod tests {
         // and ends at a `/` line
         let script = format!("{block}\n/\nSELECT 1 FROM dual;");
         assert_eq!(split_script(&script), [block, "SELECT 1 FROM dual"]);
+    }
+
+    #[test]
+    fn a_line_comment_ends_at_a_newline_only() {
+        let (tokens, open) = lex("SELECT 1 -- a\r/*\nFROM dual");
+        assert_eq!(open, None);
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| t.kind != TokenKind::Comment)
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(words, ["SELECT", "1", "FROM", "dual"]);
+        // nor does a lone `\r` put a `/` on a line of its own
+        assert_eq!(split_script("SELECT 4\r/\r2 FROM dual").len(), 1);
+        assert_eq!(split_script("SELECT 1\r\n/\r\nSELECT 2").len(), 2);
+    }
+
+    #[rstest]
+    #[case("CREATE JAVA SOURCE NAMED \"A\" AS public class A { int f() { return 1; } }")]
+    #[case("CREATE OR REPLACE AND COMPILE NOFORCE JAVA SOURCE NAMED \"A\" AS class A { int x; }")]
+    #[case("CREATE OR REPLACE MLE MODULE m LANGUAGE JAVASCRIPT AS let a = 1; export { a };")]
+    fn java_and_javascript_sources_hold_their_semicolons(#[case] unit: &str) {
+        let script = format!("{unit}\n/\nSELECT 1 FROM dual");
+        assert_eq!(split_script(&script), [unit, "SELECT 1 FROM dual"]);
+    }
+
+    #[test]
+    fn a_with_function_query_loses_its_final_semicolon() {
+        let query = "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual";
+        for script in [
+            format!("{query};"),
+            format!("{query};\n/\n"),
+            format!("{query}; -- done\n/"),
+        ] {
+            assert_eq!(split_script(&script), [query], "{script:?}");
+        }
     }
 
     #[rstest]

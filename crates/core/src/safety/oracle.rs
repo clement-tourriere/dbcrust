@@ -21,7 +21,7 @@ const REFUSED_WORDS: [&str; 11] = [
 /// web output).
 const REFUSED_PREFIXES: [&str; 5] = ["DBMS_", "UTL_", "OWA_", "APEX_", "CTX_"];
 /// Packages and types with those powers that no prefix covers.
-const REFUSED_NAMES: [&str; 7] = [
+const REFUSED_NAMES: [&str; 8] = [
     "OWA",
     "HTP",
     "HTF",
@@ -29,6 +29,8 @@ const REFUSED_NAMES: [&str; 7] = [
     "URIFACTORY",
     "DBURITYPE",
     "XDBURITYPE",
+    // a locator to a file on the server, which `TO_CLOB` then reads
+    "BFILENAME",
 ];
 /// The parts of an otherwise refused package that only read.
 const ALLOWED_MEMBERS: [(&str, &str); 4] = [
@@ -38,24 +40,58 @@ const ALLOWED_MEMBERS: [(&str, &str); 4] = [
     ("DBMS_METADATA", "GET_DDL"),
 ];
 
+/// Refuse text the server might read otherwise than the lexer does: all of
+/// it, comments and what the splitter drops included.
+fn check_characters(query: &str) -> Result<(), String> {
+    let (tokens, open) = lex(query);
+    if let Some(open) = open {
+        return Err(format!("unterminated {open}"));
+    }
+    if query.contains('\0') {
+        return Err("a NUL character is not allowed".to_string());
+    }
+    let literal = |at: usize| {
+        tokens.iter().any(|token| {
+            matches!(token.kind, TokenKind::Text | TokenKind::Quoted)
+                && (token.start..token.end()).contains(&at)
+        })
+    };
+    let lone_return = query
+        .match_indices('\r')
+        .any(|(at, _)| query.as_bytes().get(at + 1) != Some(&b'\n') && !literal(at));
+    if lone_return {
+        return Err("a carriage return without a line feed is not allowed".to_string());
+    }
+    // what is between two tokens was skipped as white space
+    let mut end = 0;
+    let gaps = tokens.iter().map(|token| (token.start, token.end()));
+    for (from, to) in gaps.chain([(query.len(), query.len())]) {
+        if !query[end..from]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return Err("only spaces, tabs and line breaks may separate words".to_string());
+        }
+        end = to;
+    }
+    Ok(())
+}
+
 pub(super) fn check_oracle(query: &str) -> Result<(), String> {
+    check_characters(query)?;
     let found = statements(query);
     let statement = match found.as_slice() {
         [statement] => &query[statement.range.clone()],
         [] => return Err("the statement is empty".to_string()),
         _ => return Err("only one statement at a time is allowed".to_string()),
     };
-    let (mut tokens, open) = lex(statement);
-    if let Some(open) = open {
-        return Err(format!("unterminated {open}"));
-    }
-    if statement.contains('\0') {
-        return Err("a NUL character is not allowed".to_string());
-    }
+    let (mut tokens, _) = lex(statement);
     tokens.retain(|token| token.kind != TokenKind::Comment);
 
     let first = tokens.iter().find(|token| !token.is_punct('('));
-    if !first.is_some_and(|token| token.is_word("select") || token.is_word("with")) {
+    if !first.is_some_and(|token| token.is_word("select") || token.is_word("with"))
+        || !tokens.iter().any(|token| token.is_word("select"))
+    {
         return Err("only SELECT and WITH queries are allowed".to_string());
     }
 
@@ -162,6 +198,8 @@ mod tests {
     #[case("SELECT DBMS_METADATA.GET_DDL('TABLE', 'EMP') FROM dual")]
     #[case("SELECT \"données\" FROM t WHERE x = 'é'")]
     #[case("SELECT 1.5e3, 2f, .5 FROM dual WHERE a = 1 AND b = 2")]
+    #[case("SELECT 1 -- a note\r\nFROM dual\r\n")]
+    #[case("SELECT 'a\rb', \"c\u{a0}d\" FROM t -- caf\u{e9}\n")]
     fn reads_are_allowed(#[case] query: &str) {
         check_oracle(query).unwrap_or_else(|reason| panic!("{query}: {reason}"));
     }
@@ -219,6 +257,29 @@ mod tests {
     #[case("SELECT /* open FROM dual")]
     #[case("SELECT \u{ff44}elete FROM dual")]
     #[case("SELECT 1\0 FROM dual")]
+    #[case("SELECT 1 FROM dual; \0")]
+    #[case("SELECT 1 FROM dual; /* open")]
+    // Oracle ends a `--` comment at `\n` only: what follows a lone `\r` is
+    // still the comment there, and must not hide the next lines here
+    #[case(
+        "WITH --\r'\n FUNCTION f RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN DELETE FROM t; COMMIT; RETURN 1; END; SELECT f FROM dual --'"
+    )]
+    #[case(
+        "WITH -- \r/*\nFUNCTION f RETURN NUMBER IS BEGIN DELETE FROM emp; RETURN 1; END;\nSELECT f FROM dual -- */"
+    )]
+    #[case("SELECT * FROM t --\r'\nFOR UPDATE --'")]
+    #[case("SELECT s --\r'\n.NEXTVAL FROM dual --'")]
+    #[case("SELECT * FROM t --\r\"\n@prod --\"")]
+    #[case(
+        "SELECT 1 FROM dual -- \r/*\nUNION ALL SELECT UTL_HTTP.REQUEST('http://x') FROM dual -- */"
+    )]
+    // other separators the server may not read as white space
+    #[case("SELECT 1\rFROM dual")]
+    #[case("SELECT 1\u{c}FROM dual")]
+    #[case("SELECT 1\u{a0}FROM dual")]
+    #[case("SELECT 1\u{2028}FROM dual")]
+    #[case("WITH")]
+    #[case("SELECT TO_CLOB(BFILENAME('D', 'f')) FROM dual")]
     fn everything_else_is_refused(#[case] query: &str) {
         assert!(check_oracle(query).is_err(), "{query} passed");
     }
