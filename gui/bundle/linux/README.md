@@ -8,7 +8,7 @@ packages (beta) plus `.sha256` checksums:
   hicolor icons, licence) that installs by extracting into `~/.local`.
 - `DBCrust-linux-<amd64|arm64>.deb` — a Debian/Ubuntu package built from the
   same tree with `dpkg-deb`, declaring both linked and dlopened runtime
-  dependencies (Wayland, X11/XCB, xkbcommon, fontconfig, D-Bus, Vulkan/EGL).
+  dependencies (Wayland, X11/XCB, xkbcommon, fontconfig, D-Bus, Vulkan).
 
 ## Local build
 

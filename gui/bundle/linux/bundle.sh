@@ -140,7 +140,7 @@ Architecture: ${deb_arch}
 Installed-Size: ${installed_kb}
 Maintainer: DBCrust Authors <https://github.com/clement-tourriere/dbcrust>
 Homepage: https://clement-tourriere.github.io/dbcrust/
-Depends: libc6 (>= 2.35), libgcc-s1, libdbus-1-3, libfontconfig1, libwayland-client0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libegl1
+Depends: libc6 (>= 2.35), libgcc-s1, libdbus-1-3, libfontconfig1, libwayland-client0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1
 Recommends: mesa-vulkan-drivers, xdg-desktop-portal
 Description: Native multi-engine database workbench
  DBCrust is a native, GPU-rendered database client for PostgreSQL,

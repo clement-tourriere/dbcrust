@@ -26,9 +26,9 @@ COOLDOWN = timedelta(days=1)
 # old, then replace the entry).
 REVIEWED_GIT_SOURCES = {
     # Rune, the desktop app's UI framework (gui/): pre-release, published only
-    # as a Git repository. dev @ 2026-12-13 (gui/ARCHITECTURE.md, "Rune").
-    "git+https://github.com/anomalyco/rune?rev=45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a"
-    "#45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a",
+    # as a Git repository. dev @ 2026-12-23 (gui/ARCHITECTURE.md, "Rune").
+    "git+https://github.com/anomalyco/rune?rev=fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
+    "#fe9b5cfd5409a32d66958d3ecad4645197ae2c75",
 }
 ROOT_LOCK = "Cargo.lock"
 # Each workspace's lockfile and the Git sources it may gain. The reviewed ones
