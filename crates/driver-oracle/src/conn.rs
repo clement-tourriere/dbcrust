@@ -481,6 +481,8 @@ impl Session {
         let answer = loop {
             let left = self.give_up().saturating_sub(since.elapsed());
             tokio::select! {
+                // an answer that is there counts, however late it is read
+                biased;
                 answer = &mut pending.answer => break answer.ok(),
                 () = tokio::time::sleep(left.min(POLL_INTERVAL)) => {
                     if let Some(stop) = watch.stop() {

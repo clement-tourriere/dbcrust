@@ -1158,6 +1158,36 @@ async fn a_dropped_statement_that_ran_is_reported(
 }
 
 #[tokio::test]
+async fn a_dropped_rollback_that_ran_needs_no_word() {
+    let fake = Fake::default();
+    let session = fake.session(false, false).await;
+    session.run("insert a", NO_LIMITS).await.expect("insert");
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(40),
+        session.run("rollback to busy", NO_LIMITS),
+    )
+    .await;
+    assert!(dropped.is_err());
+    session.run("select 1", NO_LIMITS).await.expect("runs");
+}
+
+/// The answer arrived long before anyone asked for it.
+#[tokio::test]
+async fn a_late_reader_still_gets_the_answer() {
+    let fake = Fake::default();
+    let session = fake.session(true, false).await;
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(40),
+        session.run("select busy", NO_LIMITS),
+    )
+    .await;
+    assert!(dropped.is_err());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    session.run("select 1", NO_LIMITS).await.expect("reused");
+    assert_eq!(fake.connections(), 1);
+}
+
+#[tokio::test]
 async fn an_attempt_given_up_after_the_login_is_not_left_waiting() {
     let fake = Fake {
         schema_hangs: true,

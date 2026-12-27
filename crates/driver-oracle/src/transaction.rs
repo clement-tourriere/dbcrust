@@ -212,8 +212,9 @@ impl Transactions {
 
         match &result {
             Ok(_) => {
+                // a rollback that ran late took nothing the user wanted kept
                 self.state.changed.store(
-                    !matches!(control, Control::Begin | Control::Harmless),
+                    matches!(control, Control::Commit | Control::Ddl | Control::Change),
                     Ordering::SeqCst,
                 );
                 match control {
