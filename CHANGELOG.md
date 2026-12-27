@@ -1,3 +1,24 @@
+## v1.2.0 (2026-12-27)
+
+Oracle Database for source builds, and a desktop app on a newer Rune.
+
+- **Oracle Database 19c+** (`oracle://`, `?sid=`, `oracle+tcps://`) is an opt-in `oracle` feature: build from a checkout with `cargo install --path . --locked --features oracle`. Release binaries, wheels and the desktop app do not include it. `--read-only` works; the agent broker refuses Oracle for now.
+- **Desktop app:** clears RUSTSEC-2026-0724. Building it from source now needs Rust 1.99. On Linux it draws through Vulkan (the `.deb` depends on `libvulkan1`) and on the CPU when no Vulkan driver is present; there is no OpenGL fallback any more.
+
+### Feat
+
+- **oracle**: opt-in Oracle Database connector (19c+) (#69)
+- **deps**: move to SQLx 0.9 and Rust 1.94 (#59)
+
+### Fix
+
+- **gui**: move the Rune pin to fe9b5cfd to drop zbus (RUSTSEC-2026-0724) (#70)
+- **clippy**: keep the test module last in cli_core (Rust 1.101) (#65)
+- **json**: show numbers inside JSON exactly as the database sent them (#61)
+- **postgres**: show every built-in type the way PostgreSQL does (#60)
+- **deps**: update Pygments to 2.21.0 in uv.lock (#58)
+- **deps**: clear the Dependabot security alerts (#57)
+
 ## v1.1.1 (2026-12-17)
 
 Fixes for Windows. Nothing you need on macOS or Linux.

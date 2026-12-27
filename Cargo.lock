@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -2534,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-agent"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "dbcrust-agent-protocol",
  "rstest",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-agent-protocol"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "rstest",
  "serde",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-ai"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-app"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-aws"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-broker"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "dbcrust-agent-protocol",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-docker"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "bollard",
  "dbcrust-core",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-clickhouse"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "clickhouse",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-cloudwatch"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "aws-sdk-cloudwatchlogs",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-duckdb"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-dynamodb"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "aws-sdk-dynamodb",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-elasticsearch"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "dbcrust-core",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-files"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-influxdb"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "csv-core",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-libsql"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-mongodb"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "bson",
@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-mssql"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2844,7 +2844,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-mysql"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-oracle"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "dbcrust-core",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-postgres"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-redis"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "dbcrust-core",
@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-redshift"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "dbcrust-core",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-s3"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-sqlite"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "dbcrust-core",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-driver-white-dragon"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "dbcrust-core",
@@ -2958,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-drivers"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "dbcrust-core",
  "dbcrust-driver-clickhouse",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "dbcrust-secrets"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
