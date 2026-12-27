@@ -14,8 +14,8 @@ description = "DBCrust Oracle Database driver (thin client, no Oracle Instant Cl
 # registry `dbcrust-drivers` is what links it into a build.
 #
 # `oracledb` is Oracle's own thin client, vendored in `third_party/oracledb`
-# with two changes (rustls on ring, a handle that interrupts a running call:
-# see its `DBCRUST_PATCH.md`). It only builds for 64-bit targets and is a
+# with three changes (rustls on ring, a handle that interrupts a running call,
+# no redirect out of TLS: see its `DBCRUST_PATCH.md`). It only builds for 64-bit targets and is a
 # pre-release, which is why the connector is opt-in.
 [dependencies]
 dbcrust-core = { workspace = true, features = ["tls"] }
@@ -30,6 +30,9 @@ tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 rstest = { workspace = true }
+tempfile = { workspace = true }
+# the server side of the scripted TLS peer
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

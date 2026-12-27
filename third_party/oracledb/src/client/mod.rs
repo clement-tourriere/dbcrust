@@ -843,7 +843,16 @@ impl Client {
                 if let Some((before, after)) =
                     redirect_data.split_once('\u{0}')
                 {
-                    address = parse_redirect_data(before)?;
+                    let next = parse_redirect_data(before)?;
+                    // never from TLS to plain text
+                    if address.protocol() == "tcps"
+                        && next.protocol() != "tcps"
+                    {
+                        return Err(Error::invalid_redirect(
+                            "a TCPS connection is redirected to plain TCP",
+                        ));
+                    }
+                    address = next;
                     connect_data = after.to_string();
                     let new_stream =
                         TcpStream::connect((address.host(), address.port()))?;

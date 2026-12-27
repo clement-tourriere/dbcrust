@@ -120,8 +120,14 @@ impl LowLevelTransport {
             )?;
         }
         let tls_config = resolver.get_tls_config()?;
+        // a redirect can name a host that no certificate can
         let tls_server_name: rustls::pki_types::ServerName =
-            server_name.to_string().try_into().unwrap();
+            server_name.to_string().try_into().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "the host is not a name a TLS certificate can carry",
+                )
+            })?;
         let conn = rustls::ClientConnection::new(
             Arc::new(tls_config),
             tls_server_name,

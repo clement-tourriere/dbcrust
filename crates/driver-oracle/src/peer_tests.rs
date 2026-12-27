@@ -8,20 +8,33 @@ use crate::target::Target;
 use crate::thin;
 use dbcrust_core::database::ConnectionInfo;
 use oracledb::{Config, Connection, ErrorKind};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const CONNECT: u8 = 1;
 const ACCEPT: u8 = 2;
+const REDIRECT: u8 = 5;
 const DATA: u8 = 6;
 const MARKER: u8 = 12;
 const RESET: u8 = 2;
 const INTERRUPT: u8 = 3;
 
+/// A test authority and a certificate for 127.0.0.1 that it signed, valid
+/// until 2126; they protect nothing.
+const CA: &str = include_str!("../testdata/ca.pem");
+const SERVER_CERTIFICATE: &str = include_str!("../testdata/server.pem");
+const SERVER_KEY: &str = include_str!("../testdata/server.key");
+
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
 struct Peer {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     /// Packet lengths are four bytes once the connection is accepted.
     accepted: bool,
 }
@@ -204,7 +217,7 @@ fn peer(script: impl FnOnce(&mut Peer) + Send + 'static) -> (u16, JoinHandle<()>
             .set_read_timeout(Some(Duration::from_secs(20)))
             .expect("timeout");
         let mut peer = Peer {
-            stream,
+            stream: Box::new(stream),
             accepted: false,
         };
         peer.log_on();
@@ -334,4 +347,92 @@ fn a_refused_connection_says_why() {
         "{}",
         failure.message
     );
+}
+
+/// A listener over TLS that answers the connect with a redirect to `to`.
+fn redirecting_peer(to: String) -> (u16, JoinHandle<()>) {
+    let provider = rustls::crypto::CryptoProvider::get_default().expect("installed");
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(SERVER_CERTIFICATE.as_bytes()).expect("cert")],
+            PrivateKeyDer::from_pem_slice(SERVER_KEY.as_bytes()).expect("key"),
+        )
+        .expect("config");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        let session = rustls::ServerConnection::new(Arc::new(config)).expect("tls");
+        let mut peer = Peer {
+            stream: Box::new(rustls::StreamOwned::new(session, stream)),
+            accepted: false,
+        };
+        let connect = peer.expect(CONNECT);
+        if !connect.windows(12).any(|w| w == b"(DESCRIPTION") {
+            peer.expect(DATA);
+        }
+        let redirect = format!("{to}\0(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=XE)))");
+        let length = u16::try_from(redirect.len()).expect("short");
+        peer.send(REDIRECT, &length.to_be_bytes());
+        peer.data(redirect.as_bytes());
+        // until the client hangs up
+        while peer.read().is_some() {}
+    });
+    (port, thread)
+}
+
+/// Connect over TLS to a listener that redirects to `address` (its port that
+/// of a second listener); the error, and whether the second one was called.
+fn follow_redirect(protocol: &str, host: &str) -> (String, bool) {
+    dbcrust_core::tls::install_default_crypto_provider();
+    let second = TcpListener::bind("127.0.0.1:0").expect("bind");
+    second.set_nonblocking(true).expect("nonblocking");
+    let target = second.local_addr().expect("address").port();
+    let (port, server) = redirecting_peer(format!(
+        "(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={target}))"
+    ));
+    let wallet = tempfile::tempdir().expect("wallet");
+    std::fs::write(wallet.path().join("ewallet.pem"), CA).expect("write");
+    let config = Config::default()
+        .set_credentials("scott", "tiger")
+        .set_connect_string(&format!(
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=127.0.0.1)(PORT={port}))\
+             (CONNECT_DATA=(SERVICE_NAME=XE)))"
+        ))
+        .expect("descriptor")
+        .set_wallet_location(wallet.path().to_str().expect("utf-8"));
+    let Err(error) = oracledb::connect(config) else {
+        panic!("the redirect leads nowhere");
+    };
+    server.join().expect("peer");
+    let called = second.accept().is_ok();
+    let mut message = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(next) = cause {
+        message = format!("{message}: {next}");
+        cause = next.source();
+    }
+    (message, called)
+}
+
+#[test]
+fn a_redirect_never_leaves_tls() {
+    let (message, called) = follow_redirect("TCP", "127.0.0.1");
+    assert!(message.contains("plain TCP"), "{message}");
+    assert!(!called, "nothing was sent in plain text");
+}
+
+/// Release builds abort on a panic: a redirected host that no certificate can
+/// name is an error.
+#[test]
+fn a_redirect_to_an_unusable_name_is_an_error() {
+    let (message, called) = follow_redirect("TCPS", "127.1");
+    assert!(message.contains("TLS certificate"), "{message}");
+    assert!(called, "the redirect was followed");
 }

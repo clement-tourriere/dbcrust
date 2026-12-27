@@ -928,7 +928,7 @@ struct BadText {
 impl std::io::Read for BadText {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.reads += 1;
-        if self.every || (buf.len() % (1024 * 48) == 0 && self.left > 0) {
+        if self.every || (buf.len().is_multiple_of(1024 * 48) && self.left > 0) {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
         }
         let read = self.left.min(3);

@@ -2869,6 +2869,7 @@ dependencies = [
  "rstest",
  "rustls",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

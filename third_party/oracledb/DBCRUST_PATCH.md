@@ -2,8 +2,9 @@
 
 This directory is a vendored copy of [`oracledb`](https://github.com/oracle/rust-oracledb)
 (Oracle Database thin client, UPL-1.0 OR Apache-2.0, by Oracle and/or its
-affiliates) with **two changes: rustls uses `ring` instead of `aws-lc-rs`, and
-a running call can be interrupted from another thread**. It is a path
+affiliates) with **three changes: rustls uses `ring` instead of `aws-lc-rs`,
+a running call can be interrupted from another thread, and a listener redirect
+cannot leave TLS**. It is a path
 dependency of `crates/driver-oracle` (feature `oracle`, opt-in); it is excluded
 from the workspace (`exclude` in the root `Cargo.toml`) and from the
 formatting/lint hooks (`hk.pkl` skips `third_party/`).
@@ -50,6 +51,14 @@ The offline tests of this patch are in `crates/driver-oracle/src/peer_tests.rs`
 (a scripted TNS peer): interrupt and reuse, a server that ignores the
 interrupt, a call timeout with a break handle, and a packet that arrives in two
 parts.
+
+**P3, redirects.** A listener can redirect the client to another address.
+Upstream takes that address as it comes: one without `PROTOCOL=TCPS` turned a
+TCPS connection into a plain TCP one, and a host that no certificate can name
+panicked (`try_into().unwrap()`; release builds abort). Both are errors now.
+Offline tests: `a_redirect_never_leaves_tls` and
+`a_redirect_to_an_unusable_name_is_an_error` in `peer_tests.rs`, against a TLS
+peer with the throwaway certificate in `crates/driver-oracle/testdata`.
 
 ## What was removed from the published crate
 
@@ -514,14 +523,58 @@ Changes to upstream files (formatted with upstream's `rustfmt.toml`:
              .key_provider
 ```
 
+P3, on top of P1 and P2:
+
+```diff
+--- a/third_party/oracledb/src/client/mod.rs
++++ b/third_party/oracledb/src/client/mod.rs
+@@ -843,7 +843,16 @@ impl Client {
+                 if let Some((before, after)) =
+                     redirect_data.split_once('\u{0}')
+                 {
+-                    address = parse_redirect_data(before)?;
++                    let next = parse_redirect_data(before)?;
++                    // never from TLS to plain text
++                    if address.protocol() == "tcps"
++                        && next.protocol() != "tcps"
++                    {
++                        return Err(Error::invalid_redirect(
++                            "a TCPS connection is redirected to plain TCP",
++                        ));
++                    }
++                    address = next;
+                     connect_data = after.to_string();
+                     let new_stream =
+                         TcpStream::connect((address.host(), address.port()))?;
+--- a/third_party/oracledb/src/transport.rs
++++ b/third_party/oracledb/src/transport.rs
+@@ -120,8 +120,14 @@ impl LowLevelTransport {
+             )?;
+         }
+         let tls_config = resolver.get_tls_config()?;
++        // a redirect can name a host that no certificate can
+         let tls_server_name: rustls::pki_types::ServerName =
+-            server_name.to_string().try_into().unwrap();
++            server_name.to_string().try_into().map_err(|_| {
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidInput,
++                    "the host is not a name a TLS certificate can carry",
++                )
++            })?;
+         let conn = rustls::ClientConnection::new(
+             Arc::new(tls_config),
+             tls_server_name,
+```
+
 ## Re-vendoring
 
 1. Download the new `.crate`, check its sha256 against the crates.io index, and
    extract it into an empty directory.
 2. Replace `src/`, `doc/*.md`, `Cargo.toml`, `LICENSE.txt`, `NOTICE.txt` and
    `README.md`, applying the removals above.
-3. Apply the two changes again (drop P2 if the release has its own break
-   handle, and use it in `crates/driver-oracle/src/conn.rs`).
+3. Apply the three changes again (drop P2 if the release has its own break
+   handle, and use it in `crates/driver-oracle/src/conn.rs`; drop P3 if the
+   release refuses both cases itself: the tests say).
 4. Update this file, then run the dependency cooldown script, `cargo audit`
    (both lockfiles), `cargo tree --locked --workspace --target all -i aws-lc-rs`
    (must be empty) and `cargo test -p dbcrust-driver-oracle`.
@@ -538,9 +591,8 @@ second is what issue #24 asks for.
 The driver works around them where it can (`crates/driver-oracle`); they are
 listed so a re-vendoring can check them again:
 
-- The crate can panic on malformed input, and release builds abort on panic: an
-  unresolvable TLS server name (`try_into().unwrap()`), some malformed
-  authentication data, `todo!()` for batch errors.
+- The crate can panic on malformed input, and release builds abort on panic:
+  some malformed authentication data, `todo!()` for batch errors.
 - Easy Connect strings are truncated at `-` (issue #115) and non-ASCII input
   panics (#116): DBCrust only passes full `(DESCRIPTION=…)` descriptors.
 - `connect()` has no overall time limit (#107): the driver bounds it from
