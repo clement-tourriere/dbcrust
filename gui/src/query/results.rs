@@ -632,7 +632,14 @@ fn results_body(
     );
     if let Some(Outcome::Rows(rs)) = current {
         if let Some(limit) = rs.auto_limit {
-            let (label, help) = if rs.is_truncated() {
+            let (label, help) = if rs.cut_while_reading {
+                (
+                    format!("First {limit} rows"),
+                    format!(
+                        "DBCrust stopped reading after {limit} rows: there are more. Narrow the query, or change the default row limit in Settings → Queries."
+                    ),
+                )
+            } else if rs.is_truncated() {
                 (
                     format!("First {limit} rows — LIMIT {limit} added"),
                     format!(

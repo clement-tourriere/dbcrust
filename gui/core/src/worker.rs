@@ -805,7 +805,8 @@ impl Worker {
                 columns: result.columns,
                 rows: result.rows,
                 elapsed,
-                auto_limit,
+                auto_limit: auto_limit.or(self.database.structured_cut()),
+                cut_while_reading: self.database.structured_cut().is_some(),
                 sql,
             }),
         }

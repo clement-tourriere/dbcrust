@@ -188,6 +188,9 @@ pub struct ResultSet {
     /// `Some(n)` when DBCrust appended `LIMIT n` to the statement
     /// (`default_limit`), i.e. more rows may exist.
     pub auto_limit: Option<usize>,
+    /// `auto_limit` rows were kept while reading: no `LIMIT` was added to the
+    /// text (Oracle), and there are more.
+    pub cut_while_reading: bool,
     /// The statement as submitted (before any automatic LIMIT).
     pub sql: String,
 }
@@ -300,6 +303,7 @@ mod tests {
             rows: vec![vec![Some("1".into())]; 3],
             elapsed: Duration::ZERO,
             auto_limit: Some(3),
+            cut_while_reading: false,
             sql: "select a from t".into(),
         };
         assert!(result.is_truncated());

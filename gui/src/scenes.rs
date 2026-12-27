@@ -430,6 +430,7 @@ fn customers() -> ResultSet {
             .collect(),
         elapsed: Duration::from_millis(38),
         auto_limit: None,
+        cut_while_reading: false,
         sql: SHOWCASE.into(),
     }
 }
@@ -627,6 +628,7 @@ fn saved_call(s: &mut App) {
             rows: vec![vec![Some("2026-03-18 09:41:07+00".into())]],
             elapsed: Duration::from_millis(3),
             auto_limit: None,
+            cut_while_reading: false,
             sql: "select applied from django_migrations where app = 'accounts_core' and name like '001%'".into(),
         });
         q.grid.reset(&rs);
