@@ -1,6 +1,6 @@
 # The desktop app is its own Cargo workspace (with its own Cargo.lock), so that
 # Rune's Git repository is only fetched by builds of the app: Cargo resolves every
-# `[patch]` source of a workspace, and the CLI's installs, sdist and lockfile must
+# Git source of a workspace, and the CLI's installs, sdist and lockfile must
 # not depend on it. The shared crates in ../crates are path dependencies that
 # still inherit from the root workspace; only this workspace's own members
 # (`dbcrust-gui`, `dbcrust-gui-core`) inherit from the tables below.
@@ -65,7 +65,8 @@ default = []
 duckdb = ["dbcrust-gui-core/duckdb"]
 oracle = ["dbcrust-gui-core/oracle"]
 # Headless Rune tooling (`--snap`, `--tree`, `--script`) in release builds,
-# used by `mise run gui:screenshots`. Debug and test builds always include it.
+# used by `mise run gui:screenshots`. Every build needs it for those flags,
+# debug builds included (`--list-scenes` works without it).
 tooling = ["rune/tooling"]
 
 [dependencies]
@@ -74,28 +75,52 @@ dbcrust-gui-core = { path = "core" }
 # its fast-forward-only `dev` branch (never rewritten), at least a day old, and
 # move it deliberately (see gui/ARCHITECTURE.md, "Rune").
 #
-# Features (upstream's defaults are off; what stays off: media/video, PDF,
-# web, GIF/WebP/JPEG decoders, spell checking, `embedded-fonts` since the app
-# bundles Inter and IBM Plex Mono via `rune-theme-opencode`, `svg` since all
-# icons use Rune's built-in monochrome rasterizer, and `tooling` which is
-# opt-in via the `tooling` feature above):
-# - `x11` / `wayland-csd-frame`: Linux windows on X11, and Adwaita frames on
-#   compositors that draw none (GNOME Wayland). Wayland itself is built in.
+# Features: upstream's defaults are off, and much of what used to be built in is
+# now a feature that compiles to a silent no-op when left out (virtual lists, text
+# selection, layer effects), so the list names everything the app draws with.
+# What stays off: media/video/audio, PDF, web, every image decoder but PNG, spell
+# checking, `embedded-fonts` since the app bundles Inter and IBM Plex Mono via
+# `rune-theme-opencode`, `svg` since all icons use Rune's built-in monochrome
+# rasterizer (`icons`), and `tooling` which is opt-in via the `tooling` feature
+# above. Also off: `retained-paint` (reuse of unchanged paint between frames),
+# whose fast path at this revision overwrites a virtual list's paint key, which
+# panics debug builds on the results grid (gui/ARCHITECTURE.md, "The pin"):
+# - `text-full`, `text-edit`, `text-selection`, `virtual-list`, `icons`,
+#   `layer-effects`: the editor, the grids and tree, copying text, icons, blurs.
+# - `aat`, `autohint`, `tt-hinting`: font shaping and hinting.
+# - `partial-damage`: present only the parts of the window that changed.
+# - `cpu-boot`: the first frame and machines without a usable GPU draw on the CPU.
+# - `wgsl-compiler`, `metal-wgsl-compiler`: shaders Rune has no prebuilt archive for.
+# - `x11`: Linux windows on X11. Wayland itself is built in.
 # - `metal-backend`: macOS draws with Rune's Metal renderer.
 # - `dbus`, `native-file-dialog`: desktop light/dark, tray, and the native
 #   Open/Save dialogs (XDG portal on Linux) for `.sql` files and exports.
+# - `macos-standard-menus`: registers the native macOS menu hook from the start.
 # - `png`: tray icons, clipboard PNGs, and compressed `--snap` output.
-rune = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a", default-features = false, features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
+    "aat",
     "accessibility",
+    "autohint",
+    "cpu-boot",
     "dbus",
+    "icons",
+    "layer-effects",
+    "macos-standard-menus",
     "metal-backend",
+    "metal-wgsl-compiler",
     "native-file-dialog",
+    "partial-damage",
     "png",
-    "wayland-csd-frame",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "virtual-list",
+    "wgsl-compiler",
     "x11",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 # Drives the backend's `Send` futures (connections, discovery) off the UI thread
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 serde_json = { workspace = true, features = ["std"] }
@@ -135,7 +160,7 @@ enum_variant_names = "allow"
 too_many_arguments = "allow"
 should_implement_trait = "allow"
 
-# Profiles and `[patch]` only apply at a workspace root. `release` and `dev` are
+# Profiles only apply at a workspace root. `release` and `dev` are
 # the root workspace's, so the app is built the way it was before the split.
 [profile.release]
 opt-level = "z"
@@ -165,34 +190,53 @@ opt-level = 2
 [profile.gui-release.package.rune-core]
 opt-level = 2
 
+[profile.gui-release.package.rune-el]
+opt-level = 2
+
+[profile.gui-release.package.rune-runtime]
+opt-level = 2
+
+[profile.gui-release.package.rune-runtime-paint]
+opt-level = 2
+
+[profile.gui-release.package.rune-layout]
+opt-level = 2
+
 [profile.gui-release.package.rune-motion]
 opt-level = 2
 
 [profile.gui-release.package.rune-paint]
 opt-level = 2
 
+[profile.gui-release.package.rune-shape]
+opt-level = 2
+
+[profile.gui-release.package.rune-font]
+opt-level = 2
+
+[profile.gui-release.package.rune-unicode]
+opt-level = 2
+
 [profile.gui-release.package.rune-text]
 opt-level = 2
 
-[profile.gui-release.package.rune-render]
+[profile.gui-release.package.rune-text-fonts]
 opt-level = 2
 
-[profile.gui-release.package.rune-taffy]
+[profile.gui-release.package.rune-text-raster]
 opt-level = 2
 
-[profile.gui-release.package.parley]
+[profile.gui-release.package.rune-render-core]
 opt-level = 2
 
-[profile.gui-release.package.parley_engine]
+[profile.gui-release.package.rune-render-fx]
 opt-level = 2
 
-[profile.gui-release.package.harfrust]
+# The CPU renderer: draws every frame on machines without Vulkan (and on lavapipe)
+[profile.gui-release.package.rune-cpu-boot]
 opt-level = 2
 
-[profile.gui-release.package.skrifa]
-opt-level = 2
-
-# `mise run gui:dev`: dependencies (Rune, wgpu, parley, taffy…) optimised once
+# `mise run gui:dev`: dependencies (Rune, DataFusion…) optimised once
 # and cached; the app's own crates stay quick to rebuild and debuggable.
 [profile.gui-dev]
 inherits = "dev"
@@ -201,13 +245,3 @@ opt-level = 1
 [profile.gui-dev.package."*"]
 opt-level = 3
 debug = false
-
-# Rune needs these five forks of crates.io crates, and Cargo does not inherit
-# `[patch]` from a dependency. Same URL and revision as `rune` above: move them
-# together.
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "45d57f46a7095271bfb5fe8b92c1dde7f4ed1c6a" }

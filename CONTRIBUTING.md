@@ -6,7 +6,7 @@ Found a security problem? Do not open an issue. Follow [SECURITY.md](SECURITY.md
 
 ## Set up
 
-You need [mise](https://mise.jdx.dev/) 2026.8.16 or later. It installs the pinned Rust toolchain (1.94 or later) and the other tools. Without mise, `./bin/mise` works the same way.
+You need [mise](https://mise.jdx.dev/) 2026.8.16 or later. It installs the other tools; install Rust yourself (1.94 or later; the desktop app needs 1.99). Without mise, `./bin/mise` works the same way.
 
 ```bash
 git clone https://github.com/clement-tourriere/dbcrust.git
@@ -130,7 +130,7 @@ Notes from past updates are in [docs/dependency-reviews.md](docs/dependency-revi
 The app pins one commit of Rune's `dev` branch.
 
 1. Choose a commit at least a day old and read what changed.
-2. Change the three `rev`s and the five patched forks in `gui/Cargo.toml`, and the entry in `REVIEWED_GIT_SOURCES` in `.github/scripts/check_cargo_cooldown.py`, together.
+2. Change the three `rev`s (and any `[patch.crates-io]` fork Rune needs at that revision) in `gui/Cargo.toml`, and the entry in `REVIEWED_GIT_SOURCES` in `.github/scripts/check_cargo_cooldown.py`, together.
 3. Run the cooldown check, `cargo audit --file gui/Cargo.lock` and `cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all -i aws-lc-rs`, which must find nothing.
 4. Run `mise run gui:test` and `mise run gui:screenshots`.
 

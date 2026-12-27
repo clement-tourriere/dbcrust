@@ -44,7 +44,7 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 
 Make sure `~/.local/bin` is on your `PATH`. To upgrade, extract the newer archive over `~/.local`. To uninstall, delete `~/.local/bin/dbcrust-gui`, `~/.local/share/applications/dev.dbcrust.DBCrust.desktop`, `~/.local/share/metainfo/dev.dbcrust.DBCrust.metainfo.xml`, `~/.local/share/icons/hicolor/*/apps/dev.dbcrust.DBCrust.*`, and `~/.local/share/doc/dbcrust-gui`.
 
-**Graphics drivers:** DBCrust renders on the GPU and needs a Vulkan driver (or Mesa's software renderer `lavapipe` from `mesa-vulkan-drivers`). On a machine or VM without a GPU driver, install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).
+**Graphics drivers:** DBCrust renders on the GPU through Vulkan. Without a Vulkan driver it draws on the CPU, which is slower. On a machine or VM without a GPU driver you can also install `mesa-vulkan-drivers` and set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).
 
 **Tray icon on GNOME:** KDE Plasma shows tray icons out of the box. GNOME needs the AppIndicator extension; without it, closing the window quits the app instead of hiding to the tray.
 
@@ -145,7 +145,7 @@ Next: [query and inspect results](/dbcrust/desktop/workspace/).
 
 This is for DuckDB, custom features, or systems without a prebuilt download.
 
-You need Rust 1.94 or later and a copy of the repository. On macOS that is enough. On Debian or Ubuntu, install these first:
+You need Rust 1.99 or later and a copy of the repository. On macOS that is enough. On Debian or Ubuntu, install these first:
 
 ```sh
 sudo apt install libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers
@@ -173,4 +173,4 @@ To add DuckDB:
 cargo install --path gui --bin dbcrust-gui --locked --features duckdb
 ```
 
-**The window does not open on a Linux machine without a graphics card.** The app needs a Vulkan driver. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).
+**The app is slow on a Linux machine without a graphics card.** Without a Vulkan driver the app draws on the CPU. With `mesa-vulkan-drivers` installed, set `VK_ICD_FILENAMES` to its file in `/usr/share/vulkan/icd.d` (`lvp_icd.x86_64.json` or `lvp_icd.aarch64.json`; some distributions call it `lvp_icd.json`).

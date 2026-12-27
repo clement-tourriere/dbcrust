@@ -72,7 +72,7 @@ On macOS and Linux, `XDG_BIN_HOME` is used when it is set. `curl` and `tar` are 
     - **Debian / Ubuntu:** download [DBCrust-linux-amd64.deb](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-amd64.deb) (or [arm64](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-arm64.deb)), verify its `.sha256` file with `sha256sum -c`, and run `sudo apt install ./DBCrust-linux-amd64.deb`.
     - **Other distributions:** download [DBCrust-linux-x86_64.tar.gz](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-x86_64.tar.gz) (or [aarch64](https://github.com/clement-tourriere/dbcrust/releases/latest/download/DBCrust-linux-aarch64.tar.gz)), verify its `.sha256` file, and extract it into `~/.local` with `tar -xzf DBCrust-linux-x86_64.tar.gz -C ~/.local`.
 
-    Requires a Vulkan driver (`mesa-vulkan-drivers` works via `lavapipe` without a GPU). Tray icons on GNOME require the AppIndicator extension.
+    Uses a Vulkan driver when there is one (`mesa-vulkan-drivers` works via `lavapipe` without a GPU) and draws on the CPU otherwise. Tray icons on GNOME require the AppIndicator extension.
   </TabItem>
   <TabItem label="Windows (beta)">
     Windows builds are **beta and unsigned** (x86_64, Windows 10+):

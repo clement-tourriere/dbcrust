@@ -33,15 +33,33 @@ and `--script` render the same view with Rune's own renderer, no window.
 
 Rune is pre-release and published only as a Git repository. `gui/Cargo.toml` pins one
 revision of its fast-forward-only `dev` branch for `rune`, `rune-kit` and
-`rune-theme-opencode`. Rune also needs five forks of crates.io crates (`winit`,
-`sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`), and Cargo does not inherit `[patch]`
-from a dependency, so `gui/Cargo.toml` lists them under `[patch.crates-io]` at the same
-revision. Moving the pin is a reviewed change: pick a `dev` commit at least a day old, update
-the revisions and patches in `gui/Cargo.toml` and the exact source string in
+`rune-theme-opencode`. At this revision Rune needs no `[patch.crates-io]` entries (its
+windowing, GPU, text, D-Bus and accessibility code is all in its own crates); if a later
+revision brings forks back, Cargo does not inherit them from a dependency, so they go in
+`gui/Cargo.toml` at the same revision.
+
+Moving the pin is a reviewed change: pick a `dev` commit at least a day old, update the
+revisions (and any patches) in `gui/Cargo.toml` and the exact source string in
 `.github/scripts/check_cargo_cooldown.py` (`REVIEWED_GIT_SOURCES`) together, run the cooldown
 check, `cargo audit --file gui/Cargo.lock` and
 `cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all -i aws-lc-rs`
 (must stay empty), and re-render the scenes.
+
+Rune can also need a newer Cargo than the workspace's `rust-version`, which covers the
+command line only: at this revision Cargo 1.97 cannot read its manifests, so the desktop app
+needs Rust 1.99 or later. Check this on every move and keep the user docs in step.
+
+Also read Rune's feature list on every move. Parts that used to be built in become features,
+and a feature left out usually compiles to a silent no-op: the app builds and its virtual
+lists, text selection or blurs are simply gone. `gui/Cargo.toml` says what each enabled
+feature is for, and `gui/Cargo.toml`'s `gui-release` profile names Rune's per-frame crates, so
+rename those when Cargo warns that a spec matched no package.
+
+`retained-paint` (reusing unchanged paint between frames) is off: its fast path at this
+revision gives a virtual list the paint key of a plain element when the list sits in an
+unchanged span (`finish_clean_span_fast` in `rune-runtime-paint`), which fails a debug
+assertion on the results grid and could leave stale pixels in a release build. Without it
+every frame is painted in full. Turn it back on once `mise run gui:test` passes with it.
 
 ## Backend (`gui/core`)
 
@@ -171,8 +189,8 @@ Inter for the interface and IBM Plex Mono for SQL, identifiers and values.
 `dbcrust-gui --list-scenes` lists them (available in all builds, alongside `--version` and the
 headless `--self-check` smoke test used by packaging scripts). Rendering flags (`--snap out.png
 --scene query --size 1440x900 --theme dark`, `--tree`, `--script s.json`: `tap`, `secondary-click`,
-`type`, `key` by element key) are always enabled in debug and test builds, and opt-in for release
-builds via `--features tooling` (`mise run gui:screenshots` passes it automatically). Rendering
-needs a Vulkan driver; on a machine without a GPU use Mesa's lavapipe (`mesa-vulkan-drivers`,
+`type`, `key` by element key) need `--features tooling` in every build,
+debug builds included (`mise run gui:screenshots` passes it automatically). Rendering
+uses Vulkan when it finds a driver and otherwise draws on the CPU; on a machine without a GPU use Mesa's lavapipe (`mesa-vulkan-drivers`,
 `VK_ICD_FILENAMES=…/lvp_icd.json`). `mise run gui:screenshots` regenerates the documentation's
 images.

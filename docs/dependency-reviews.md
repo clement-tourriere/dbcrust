@@ -2,6 +2,23 @@
 
 Dated notes from past dependency updates, newest first, and what each Cargo feature costs. They record why a version was chosen. They are not kept up to date. The rules to follow today are in [CONTRIBUTING.md](../CONTRIBUTING.md#dependency-updates).
 
+## 2026-12-27, Rune fe9b5cfd
+
+The desktop app's Rune pin 45d57f46 (2026-12-13) → fe9b5cfd (2026-12-23), to
+clear RUSTSEC-2026-0724 (zbus 5.19.0): Rune now has its own D-Bus and AT-SPI2
+bridge, so zbus is gone from `gui/Cargo.lock` (886 → 692 packages, no new
+crates.io release).
+
+- **The desktop app needs Rust 1.99**: Cargo 1.98 cannot read Rune's manifests.
+  The CLI's minimum is unchanged.
+- **No `[patch.crates-io]` forks** any more; Rune's former default features are
+  listed explicitly in `gui/Cargo.toml`.
+- **`retained-paint` is off**: with it, app tests hit a debug assertion inside
+  Rune. Every frame is painted in full.
+- **No OpenGL backend**: Linux draws through Vulkan (`libvulkan1` in the `.deb`)
+  or on the CPU (`rune-cpu-boot`, kept at opt-level 2 in `gui-release`).
+- `aws-lc-rs` is still absent, and every new crate is more than 24 hours old.
+
 ## 2026-12-17, SQLx 0.9
 
 SQLx 0.8.6 → 0.9.1 in both lockfiles. It removes the two exceptions of

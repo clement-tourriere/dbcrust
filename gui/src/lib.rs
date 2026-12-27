@@ -164,7 +164,7 @@ fn self_check() {
 }
 
 /// Evaluate lightweight CLI flags (`--version`/`-V`, `--self-check`, and
-/// `--list-scenes` in release builds without `tooling`). Returns `Some(stdout)`
+/// `--list-scenes` in builds without `tooling`). Returns `Some(stdout)`
 /// when the flag handled the invocation and `main` should exit immediately.
 pub fn cli_flag_output(args: &[String]) -> Option<String> {
     if is_version_flag(args) {
@@ -175,7 +175,7 @@ pub fn cli_flag_output(args: &[String]) -> Option<String> {
         self_check();
         return Some("ok".to_string());
     }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    #[cfg(not(feature = "tooling"))]
     if rest.iter().any(|a| a == "--list-scenes") {
         if rest.iter().any(|a| a == "--json") {
             return Some(serde_json::json!(scenes::SCENE_NAMES).to_string());
