@@ -1742,9 +1742,11 @@ impl DatabaseClient for DataFusionClient {
         // one statement's request: the next starts from the engine's limits
         let rows = self.request_rows.swap(usize::MAX, Relaxed);
         let machine = self.request_machine.swap(false, Relaxed);
-        let plan = self
-            .safety_limits
-            .plan(Some(ResultRequest { rows, machine }));
+        let plan = self.safety_limits.plan(Some(ResultRequest {
+            rows,
+            machine,
+            keep: None,
+        }));
         let mut streamed = self.stream_datafusion_query(sql, plan).await?;
         let reason = streamed.cut_reason.take();
         let mut display = StructuredQueryResult {
@@ -2071,6 +2073,7 @@ mod tests {
         client.prepare_result(ResultRequest {
             rows: 0,
             machine: true,
+            keep: None,
         });
         let all = client.execute_query_display(&sql).await.unwrap();
         assert!(!all.cut);
@@ -2088,6 +2091,7 @@ mod tests {
         client.prepare_result(ResultRequest {
             rows: 100,
             machine: false,
+            keep: None,
         });
         let more = client.execute_query_display(&sql).await.unwrap();
         assert!(!more.cut);
@@ -2111,6 +2115,7 @@ mod tests {
         client.prepare_result(ResultRequest {
             rows: 0,
             machine: true,
+            keep: None,
         });
         let cut = client.execute_query_display(&sql).await.unwrap();
         assert!(cut.cut);

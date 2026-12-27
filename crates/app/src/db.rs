@@ -908,6 +908,13 @@ impl Database {
                         )
                         .await
                         .map_err(|e| format!("Error listing PostgreSQL users: {e}").into()),
+                    dbcrust_core::database::DatabaseType::Oracle => self
+                        .catalogue_rows(
+                            "SELECT username, TO_CHAR(created, 'YYYY-MM-DD') AS created, \
+                             oracle_maintained FROM all_users ORDER BY username",
+                        )
+                        .await
+                        .map_err(|e| format!("Error listing Oracle users: {e}").into()),
                     dbcrust_core::database::DatabaseType::SqlServer => self
                         .execute_query(
                             "SELECT name, type_desc AS type, is_disabled \
@@ -993,6 +1000,16 @@ impl Database {
                             vec!["Use PostgreSQL's \\di command or".to_string()],
                             vec!["Query pg_indexes system view".to_string()],
                         ]);
+                    }
+                    dbcrust_core::database::DatabaseType::Oracle => {
+                        return self
+                            .catalogue_rows(
+                                "SELECT table_name, index_name, uniqueness FROM all_indexes \
+                                 WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') \
+                                 AND index_type <> 'LOB' ORDER BY table_name, index_name",
+                            )
+                            .await
+                            .map_err(|e| format!("Error listing Oracle indexes: {e}").into());
                     }
                     dbcrust_core::database::DatabaseType::SqlServer => {
                         return self
@@ -1573,6 +1590,7 @@ impl Database {
                     dbcrust_core::database::DatabaseType::PostgreSQL
                         | dbcrust_core::database::DatabaseType::SqlServer
                         | dbcrust_core::database::DatabaseType::Redshift
+                        | dbcrust_core::database::DatabaseType::Oracle
                 ) {
                     metadata_table_parts(&table_reference, &conn_info.database_type)
                 } else if matches!(
@@ -1837,6 +1855,7 @@ impl Database {
                             | dbcrust_core::output_format::OutputFormat::Jsonl
                             | dbcrust_core::output_format::OutputFormat::Csv
                     ),
+                keep: client_cut,
             });
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
@@ -3109,6 +3128,10 @@ fn add_engine_default_limit(
         // Logs Insights queries are not SQL: they carry their own `limit` command
         // and the driver passes `max_rows` as the query's result limit
         dbcrust_core::database::DatabaseType::CloudWatchLogs => query.to_string(),
+        // Oracle text is never rewritten: `FETCH FIRST` needs 12c, `ROWNUM`
+        // limits before `ORDER BY`, and a wrapping subquery fails on two
+        // columns of one name. The rows are cut as they are read
+        dbcrust_core::database::DatabaseType::Oracle => query.to_string(),
         // Shell text takes `.limit(n)`; SQL goes through the SELECT path
         dbcrust_core::database::DatabaseType::MongoDB => {
             add_default_limit_mongodb(query, default_limit)
@@ -3127,9 +3150,23 @@ fn has_own_limit(query: &str) -> bool {
         .any(|t| t == "limit")
 }
 
+/// An Oracle query that says how many rows it wants: a top-level `FETCH FIRST`,
+/// or `ROWNUM` in its `WHERE`.
+fn bounds_its_own_rows_oracle(query: &str) -> bool {
+    let words = dbcrust_core::sql_buffer::top_level_words(query);
+    let mut after_where = false;
+    words.iter().any(|word| {
+        after_where |= word == "where";
+        word == "fetch" || (after_where && word == "rownum")
+    })
+}
+
 /// Statements whose automatic limit is applied to the rows the engine sends
 /// back instead of to the text.
 fn cut_on_the_rows(db_type: &dbcrust_core::database::DatabaseType, query: &str) -> bool {
+    if *db_type == dbcrust_core::database::DatabaseType::Oracle {
+        return !bounds_its_own_rows_oracle(query);
+    }
     limit_blocked_by_trailing_clause(db_type, query)
         || (*db_type == dbcrust_core::database::DatabaseType::MongoDB
             && bare_mongodb_collection(query))

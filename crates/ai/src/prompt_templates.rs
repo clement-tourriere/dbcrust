@@ -185,6 +185,18 @@ fn get_dialect_notes(db_type: &DatabaseType) -> String {
 - Plans: EXPLAIN gives a text plan (no JSON, no ANALYZE)"#
             .to_string(),
 
+        DatabaseType::Oracle => r#"ORACLE DIALECT NOTES:
+- There is no LIMIT: use ORDER BY ... FETCH FIRST n ROWS ONLY
+- A SELECT without a table reads FROM dual
+- The empty string is NULL; concatenate with ||; use NVL() or COALESCE() for NULLs
+- Unquoted names fold to UPPER case; "double quotes" make a name case-sensitive, so quote only names that are not plain upper case
+- Set difference is MINUS; hierarchical queries use CONNECT BY / START WITH
+- Dates: SYSDATE, SYSTIMESTAMP, TRUNC(d, 'MM'), ADD_MONTHS(), MONTHS_BETWEEN(), TO_DATE('2026-01-31', 'YYYY-MM-DD'), TO_CHAR()
+- Aggregate strings with LISTAGG(col, ',') WITHIN GROUP (ORDER BY col)
+- Send exactly one SELECT or WITH statement, no trailing ';'; never PL/SQL, FOR UPDATE, sequence NEXTVAL, database links or DBMS_/UTL_ packages: they are refused
+- Catalog: ALL_TABLES, ALL_TAB_COLUMNS, ALL_VIEWS, ALL_CONSTRAINTS (owner in upper case); there is no information_schema"#
+            .to_string(),
+
         DatabaseType::SqlServer => r#"T-SQL (SQL SERVER) DIALECT NOTES:
 - There is no LIMIT: use SELECT TOP (n) ... or ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY (needs ORDER BY)
 - Quote identifiers with [brackets] (or "double quotes"); schema-qualify as [dbo].[Orders]

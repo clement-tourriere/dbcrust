@@ -112,6 +112,7 @@ pub fn engine_mark(db: &DatabaseType) -> (&'static str, Option<f32>) {
         D::CSV => ("CSV", Some(140.0)),
         D::JSON => ("JS", Some(80.0)),
         D::DuckDB => ("Dk", Some(90.0)),
+        D::Oracle => ("Or", Some(30.0)),
         #[allow(unreachable_patterns)]
         _ => ("DB", None),
     }

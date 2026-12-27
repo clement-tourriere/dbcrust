@@ -563,6 +563,7 @@ impl DbToolExecutor {
         let capped_sql = if matches!(
             db_type,
             DatabaseType::SqlServer
+                | DatabaseType::Oracle
                 | DatabaseType::InfluxDB
                 | DatabaseType::S3
                 | DatabaseType::DynamoDB
@@ -571,6 +572,7 @@ impl DbToolExecutor {
             // T-SQL: the shared textual guard cannot see `SELECT 1 EXEC …` (no
             // `;` needed), so SQL Server gets its lexer-based check, and no
             // `LIMIT` wrapper (T-SQL has none; the driver caps the rows it reads).
+            // Oracle has no `LIMIT` either, and its own lexer-based check.
             // InfluxDB speaks InfluxQL, Flux or v3 SQL: its own lexer-based
             // check, and no wrapper either (a Flux program cannot be wrapped).
             // S3, DynamoDB and CloudWatch Logs input is read-only by construction

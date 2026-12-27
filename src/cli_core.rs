@@ -1090,6 +1090,7 @@ impl CliCore {
             | crate::database::DatabaseType::ClickHouse
             | crate::database::DatabaseType::Redis
             | crate::database::DatabaseType::SqlServer
+            | crate::database::DatabaseType::Oracle
             | crate::database::DatabaseType::Redshift
             | crate::database::DatabaseType::LibSql
             | crate::database::DatabaseType::InfluxDB => {}
@@ -1999,10 +2000,7 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements_for(
-                sql,
-                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
-            )
+            crate::sql_buffer::split_script_for(sql, database_type.as_ref())
         } else {
             vec![sql.to_string()]
         };
@@ -2461,6 +2459,22 @@ impl CliCore {
         line_editor
             .with_history(self.build_history(db_arc))
             .with_completer(self.build_completer(db_arc, config_arc, full_line_buffer))
+            .with_validator(Self::build_validator(db_arc))
+    }
+
+    /// When Enter submits: it depends on how the connected engine ends a
+    /// statement.
+    fn build_validator(db_arc: &Arc<Mutex<Database>>) -> Box<dyn reedline::Validator> {
+        let oracle = db_arc
+            .lock()
+            .unwrap()
+            .get_connection_info()
+            .is_some_and(|info| info.database_type == crate::database::DatabaseType::Oracle);
+        if oracle {
+            Box::new(crate::sql_validator::OracleValidator)
+        } else {
+            Box::new(crate::sql_buffer::SqlValidator)
+        }
     }
 
     /// The SQL completer over the database `db_arc` currently holds (a fresh
@@ -2602,7 +2616,7 @@ impl CliCore {
             .with_highlighter(Box::new(highlighter))
             // Enter inserts a newline instead of submitting while a string,
             // dollar-quote, or block comment is still open
-            .with_validator(Box::new(crate::sql_buffer::SqlValidator))
+            .with_validator(Self::build_validator(&db_arc))
             .with_history(history);
 
         println!("Connected! Type \\h for help or \\q to quit.");
@@ -3003,10 +3017,7 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements_for(
-                sql,
-                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
-            )
+            crate::sql_buffer::split_script_for(sql, database_type.as_ref())
         } else {
             vec![sql.to_string()]
         };

@@ -17,6 +17,7 @@ const ROOT_EXAMPLES: &str = "Examples:
   dbcrust white-dragon://localhost:7700
   dbcrust redis://localhost:6379/0  # commands as you type them in redis-cli
   dbcrust mssql://sa:pass@localhost:1433/master   # SQL Server / Azure SQL (TLS on by default)
+  dbcrust oracle://scott:pass@localhost:1521/FREEPDB1   # Oracle Database (opt-in build: --features oracle); oracle+tcps:// for TLS
   dbcrust redshift://awsuser:pass@cluster.abc.eu-west-1.redshift.amazonaws.com:5439/dev   # Amazon Redshift (TLS required)
   dbcrust 'libsql://my-db-org.turso.io?authToken=...'   # Turso / libSQL over HTTPS (libsql+http://localhost:8080 for a local sqld)
   dbcrust 's3://my-bucket/logs/?region=eu-west-1'   # Amazon S3 (opt-in build: --features s3); r2:// R2, minio:// MinIO
@@ -76,6 +77,7 @@ pub struct Args {
     ///   White Dragon: white-dragon://localhost:7700
     ///   Redis:      redis://localhost:6379/0 | rediss://user:pass@host/0 (TLS)
     ///   SQL Server: mssql://user:pass@localhost:1433/mydb | mssql://user:pass@host%5CINSTANCE/mydb
+    ///   Oracle:     oracle://user:pass@localhost:1521/SERVICE | oracle://user@host/?sid=ORCL | oracle+tcps://user@host/SERVICE (opt-in build)
     ///   Redshift:   redshift://user:pass@cluster.example.redshift.amazonaws.com:5439/dev
     ///   libSQL:     libsql://my-db-org.turso.io?authToken=TOKEN | libsql+http://localhost:8080
     ///   S3:         s3://bucket/prefix?region=eu-west-1 | s3://KEY:SECRET@bucket?endpoint=https://host:9000 | r2://account/bucket | minio://host:9000/bucket (opt-in build)

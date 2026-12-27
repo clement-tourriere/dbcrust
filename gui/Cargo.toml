@@ -63,6 +63,7 @@ path = "src/main.rs"
 default = []
 # The opt-in DuckDB engine in the connection form (a C++ build, +20 MB)
 duckdb = ["dbcrust-gui-core/duckdb"]
+oracle = ["dbcrust-gui-core/oracle"]
 # Headless Rune tooling (`--snap`, `--tree`, `--script`) in release builds,
 # used by `mise run gui:screenshots`. Debug and test builds always include it.
 tooling = ["rune/tooling"]

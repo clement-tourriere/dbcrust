@@ -1627,6 +1627,7 @@ impl SqlCompleter {
                                     crate::database::DatabaseType::S3 => "[s3]",
                                     crate::database::DatabaseType::DynamoDB => "[dynamodb]",
                                     crate::database::DatabaseType::CloudWatchLogs => "[cloudwatch]",
+                                    crate::database::DatabaseType::Oracle => "[oracle]",
                                 }
                             }
                             crate::config::NamedQueryScope::Session(_) => "[session]",
@@ -1709,6 +1710,7 @@ impl SqlCompleter {
                                     crate::database::DatabaseType::S3 => "[s3]",
                                     crate::database::DatabaseType::DynamoDB => "[dynamodb]",
                                     crate::database::DatabaseType::CloudWatchLogs => "[cloudwatch]",
+                                    crate::database::DatabaseType::Oracle => "[oracle]",
                                 }
                             }
                             crate::config::NamedQueryScope::Session(_) => "[session]",

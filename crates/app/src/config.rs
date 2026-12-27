@@ -190,6 +190,48 @@ fn aws_url_with_credentials(
     Ok(url.to_string())
 }
 
+/// The URL of a stored Oracle target with its secrets put back: the password
+/// and the secret options (`wallet_password`, `password_command`).
+fn oracle_url_with_credentials(
+    host: &str,
+    port: u16,
+    user: &str,
+    dbname: &str,
+    options: &HashMap<String, String>,
+    password: Option<&str>,
+) -> Result<String, String> {
+    let info = dbcrust_core::database::ConnectionInfo {
+        database_type: DatabaseType::Oracle,
+        host: Some(host.to_string()),
+        port: Some(port),
+        username: (!user.is_empty()).then(|| user.to_string()),
+        database: (!dbname.is_empty()).then(|| dbname.to_string()),
+        use_tls: options.get("tls").is_some_and(|tls| tls == "tcps"),
+        options: options.clone(),
+        ..Default::default()
+    };
+    // `to_url` leaves every secret out: they are added back here
+    let mut url = Url::parse(&info.to_url())
+        .map_err(|e| format!("Failed to build the Oracle connection URL: {e}"))?;
+    if let Some(password) = password {
+        url.set_password(Some(password))
+            .map_err(|_| "Failed to set session password".to_string())?;
+    }
+    let mut hidden: Vec<(&String, &String)> = options
+        .iter()
+        .filter(|(key, value)| {
+            !value.is_empty()
+                && (dbcrust_core::password_sanitizer::is_secret_option_key(key)
+                    || dbcrust_core::options::is_dbcrust_internal_connection_option(key))
+        })
+        .collect();
+    hidden.sort();
+    if !hidden.is_empty() {
+        url.query_pairs_mut().extend_pairs(hidden);
+    }
+    Ok(url.to_string())
+}
+
 /// Option key under which a saved session's SSH password is kept in the
 /// store record (`secret_options`).
 pub const SSH_PASSWORD_SECRET_OPTION: &str = "ssh_password";
@@ -219,6 +261,7 @@ fn legacy_database_type(
         | DatabaseType::Redshift
         | DatabaseType::LibSql
         | DatabaseType::InfluxDB
+        | DatabaseType::Oracle
         | DatabaseType::S3
         | DatabaseType::DynamoDB
         | DatabaseType::CloudWatchLogs => None,
@@ -235,6 +278,7 @@ fn binding_engine(database_type: &DatabaseType) -> Option<&'static str> {
         DatabaseType::Redshift => Some("redshift"),
         DatabaseType::LibSql => Some("libsql"),
         DatabaseType::InfluxDB => Some("influxdb"),
+        DatabaseType::Oracle => Some("oracle"),
         DatabaseType::S3 => Some("s3"),
         DatabaseType::DynamoDB => Some("dynamodb"),
         DatabaseType::CloudWatchLogs => Some("cloudwatch"),
@@ -341,6 +385,15 @@ pub fn tls_mode_from_options(options: &HashMap<String, String>) -> Option<String
             mode.push_str(&format!("@{instance}"));
         }
         return Some(mode);
+    }
+    // Oracle (`tls` is `tcp` or `tcps` once a URL is parsed): a service and a
+    // SID of one name are two databases, so a password saved for one is never
+    // sent to the other, nor over plain TCP when it was saved for TCPS
+    if let Some(transport) = find("tls").filter(|tls| matches!(tls.as_str(), "tcp" | "tcps")) {
+        return Some(match find("sid").as_deref() {
+            Some("true") => format!("{transport}@sid"),
+            _ => transport,
+        });
     }
     // InfluxDB (`version` is always present once a URL is parsed): the API
     // generation, the transport, the certificate opt-out and the organization
@@ -1205,6 +1258,37 @@ impl SavedSession {
                 }
                 return Ok(url.to_string());
             }
+        }
+
+        // Oracle: the scheme carries TCPS and `?sid=` says the name is a SID,
+        // so the URL is rebuilt from the typed connection
+        if self.database_type == DatabaseType::Oracle {
+            let credentials = lookup_connection_credentials(
+                &self.database_type,
+                &self.host,
+                self.port,
+                &self.dbname,
+                &self.user,
+                tls_mode_from_options(&self.options).as_deref(),
+            );
+            let password = match password_command_from_options(&self.options) {
+                Some(command) => Some(resolve_password_command(command)?),
+                None => credentials.password,
+            };
+            let mut options = self.options.clone();
+            for (key, value) in credentials.secret_options {
+                if key != SSH_PASSWORD_SECRET_OPTION {
+                    options.entry(key).or_insert(value);
+                }
+            }
+            return oracle_url_with_credentials(
+                &self.host,
+                self.port,
+                &self.user,
+                &self.dbname,
+                &options,
+                password.as_deref(),
+            );
         }
 
         // S3, DynamoDB: the bucket or region is where a host usually is, the

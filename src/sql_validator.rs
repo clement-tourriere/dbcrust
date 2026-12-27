@@ -21,6 +21,20 @@ impl Validator for SqlValidator {
     }
 }
 
+/// [`SqlValidator`] for Oracle: `q'…'` strings, comments that do not nest,
+/// and PL/SQL that stays open until its `/` line.
+pub struct OracleValidator;
+
+impl Validator for OracleValidator {
+    fn validate(&self, line: &str) -> ValidationResult {
+        if crate::oracle_script::is_buffer_complete(line) {
+            ValidationResult::Complete
+        } else {
+            ValidationResult::Incomplete
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

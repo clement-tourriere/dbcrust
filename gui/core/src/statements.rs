@@ -72,6 +72,8 @@ impl SplitConfig {
         unsplit: bool,
     ) -> Self {
         let mode = match separators {
+            // Oracle ends a statement its own way (PL/SQL holds `;`)
+            _ if db_type == Some(&DatabaseType::Oracle) => SplitMode::Smart(SqlDialect::Oracle),
             StatementSeparators::SemicolonsOnly => SplitMode::Semicolons,
             StatementSeparators::SemicolonsAndBlankLines => SplitMode::Smart(dialect_of(db_type)),
         };

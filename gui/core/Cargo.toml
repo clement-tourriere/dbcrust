@@ -17,7 +17,7 @@ dbcrust-app = { workspace = true, features = ["docker"] }
 dbcrust-core = { workspace = true, features = ["tls"] }
 dbcrust-docker = { workspace = true }
 dbcrust-secrets = { workspace = true }
-# Every engine of the CLI's `bundled` preset (DuckDB and AWS stay opt-in)
+# Every engine of the CLI's `bundled` preset (DuckDB, Oracle and AWS stay opt-in)
 dbcrust-drivers = { workspace = true, features = [
     "postgres",
     "mysql",
@@ -46,6 +46,8 @@ chrono = { workspace = true }
 default = []
 # The opt-in DuckDB engine (a C++ build, +20 MB): `cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --features duckdb`
 duckdb = ["dbcrust-drivers/duckdb"]
+# The opt-in Oracle connector (64-bit only): `cargo build --manifest-path gui/Cargo.toml -p dbcrust-gui --features oracle`
+oracle = ["dbcrust-drivers/oracle"]
 
 [dev-dependencies]
 # Enables the secrets crate's `test-mode` switch for this crate's tests: the
