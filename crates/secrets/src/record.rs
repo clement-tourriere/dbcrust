@@ -109,7 +109,10 @@ impl TargetBinding {
             .tls_mode
             .as_deref()
             .map(|mode| mode.trim().to_lowercase())
-            .filter(|mode| !mode.is_empty());
+            .filter(|mode| !mode.is_empty())
+            // Oracle's mode is part of the record id: unnamed means plain TCP
+            // to a service name
+            .or_else(|| (engine == "oracle").then(|| "tcp".to_string()));
         Self {
             engine,
             host,
@@ -156,14 +159,23 @@ impl TargetBinding {
     /// The store id of the connection record for this target.
     pub fn record_id(&self) -> String {
         let normalized = self.normalized();
-        format!(
+        let mut id = format!(
             "conn:{}:{}@{}:{}/{}",
             encode_component(&normalized.engine),
             encode_component(&normalized.user),
             encode_component(&normalized.host),
             normalized.port.unwrap_or(0),
             encode_component(&normalized.database)
-        )
+        );
+        // One Oracle address and name are several targets: TCP and TCPS, a
+        // service and a SID. Each keeps a record of its own, so saving one
+        // never re-points the secrets of another
+        if normalized.engine == "oracle" {
+            let mode = normalized.tls_mode.as_deref().unwrap_or("tcp");
+            id.push('#');
+            id.push_str(&encode_component(mode));
+        }
+        id
     }
 }
 
@@ -414,6 +426,26 @@ mod tests {
 
     fn binding(engine: &str, host: &str, port: Option<u16>) -> TargetBinding {
         TargetBinding::new(engine, host, port, "app", "alice", None)
+    }
+
+    #[test]
+    fn every_oracle_target_has_a_record_of_its_own() {
+        let id = |mode| {
+            TargetBinding::new("oracle", "db", Some(1521), "ORCL", "scott", mode).record_id()
+        };
+        let ids = [
+            id(Some("tcp")),
+            id(Some("tcps")),
+            id(Some("tcp@sid")),
+            id(Some("tcps@sid")),
+        ];
+        for (index, one) in ids.iter().enumerate() {
+            assert!(!ids[..index].contains(one), "{one}");
+        }
+        assert_eq!(id(None), id(Some("tcp")));
+        // other engines keep the ids their records already have
+        let postgres = TargetBinding::new("postgres", "db", None, "app", "alice", Some("require"));
+        assert_eq!(postgres.record_id(), "conn:postgresql:alice@db:5432/app");
     }
 
     #[rstest]

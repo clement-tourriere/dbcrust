@@ -1349,9 +1349,8 @@ pub fn construct_postgres_url(
     parsed_url
         .set_username(dynamic_user)
         .map_err(|_| VaultError::UrlParseError(url::ParseError::InvalidDomainCharacter))?;
-    parsed_url
-        .set_password(Some(dynamic_pass))
-        .map_err(|_| VaultError::UrlParseError(url::ParseError::InvalidDomainCharacter))?;
+    dbcrust_core::password_sanitizer::set_url_password(&mut parsed_url, dynamic_pass)
+        .map_err(VaultError::UrlParseError)?;
     Ok(parsed_url.to_string())
 }
 

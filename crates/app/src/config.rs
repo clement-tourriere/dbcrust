@@ -176,7 +176,7 @@ fn aws_url_with_credentials(
     let mut url = Url::parse(&info.to_url())
         .map_err(|e| format!("Failed to build the {database_type} connection URL: {e}"))?;
     if let Some(secret) = secret {
-        url.set_password(Some(secret))
+        dbcrust_core::password_sanitizer::set_url_password(&mut url, secret)
             .map_err(|_| "Failed to set the secret access key".to_string())?;
     }
     {
@@ -214,7 +214,7 @@ fn oracle_url_with_credentials(
     let mut url = Url::parse(&info.to_url())
         .map_err(|e| format!("Failed to build the Oracle connection URL: {e}"))?;
     if let Some(password) = password {
-        url.set_password(Some(password))
+        dbcrust_core::password_sanitizer::set_url_password(&mut url, password)
             .map_err(|_| "Failed to set session password".to_string())?;
     }
     let mut hidden: Vec<(&String, &String)> = options
@@ -230,6 +230,70 @@ fn oracle_url_with_credentials(
         url.query_pairs_mut().extend_pairs(hidden);
     }
     Ok(url.to_string())
+}
+
+/// The URL of a saved or recent Oracle target with everything stored for it:
+/// the password and the secret options the URL was saved without.
+fn oracle_url_from_store(
+    host: &str,
+    port: u16,
+    user: &str,
+    dbname: &str,
+    options: &HashMap<String, String>,
+) -> Result<String, String> {
+    let credentials = lookup_connection_credentials(
+        &DatabaseType::Oracle,
+        host,
+        port,
+        dbname,
+        user,
+        tls_mode_from_options(options).as_deref(),
+    );
+    let password = match password_command_from_options(options) {
+        Some(command) => Some(resolve_password_command(command)?),
+        None => credentials.password,
+    };
+    let mut options = options.clone();
+    for (key, value) in credentials.secret_options {
+        if key != SSH_PASSWORD_SECRET_OPTION {
+            options.entry(key).or_insert(value);
+        }
+    }
+    oracle_url_with_credentials(host, port, user, dbname, &options, password.as_deref())
+}
+
+/// `url` with the stored secret options of its target that it does not name,
+/// for a connection typed without them (Oracle's `wallet_password`).
+pub fn add_stored_secret_options(
+    url: &str,
+    info: &dbcrust_core::database::ConnectionInfo,
+) -> String {
+    let unchanged = || url.to_string();
+    if info.database_type != DatabaseType::Oracle {
+        return unchanged();
+    }
+    let (host, port) = secret_address(info);
+    let credentials = lookup_connection_credentials(
+        &info.database_type,
+        &host,
+        port,
+        info.database.as_deref().unwrap_or(""),
+        info.username.as_deref().unwrap_or(""),
+        tls_mode_from_options(&info.options).as_deref(),
+    );
+    let missing: Vec<(String, String)> = credentials
+        .secret_options
+        .into_iter()
+        .filter(|(key, _)| key != SSH_PASSWORD_SECRET_OPTION && !info.options.contains_key(key))
+        .collect();
+    let Ok(mut parsed) = Url::parse(url) else {
+        return unchanged();
+    };
+    if missing.is_empty() {
+        return unchanged();
+    }
+    parsed.query_pairs_mut().extend_pairs(missing);
+    parsed.to_string()
 }
 
 /// Option key under which a saved session's SSH password is kept in the
@@ -707,6 +771,18 @@ impl RecentConnection {
             );
         }
 
+        if self.database_type == DatabaseType::Oracle {
+            let info = self.target_info()?;
+            let (host, port) = secret_address(&info);
+            return oracle_url_from_store(
+                &host,
+                port,
+                info.username.as_deref().unwrap_or(""),
+                info.database.as_deref().unwrap_or(""),
+                &info.options,
+            );
+        }
+
         let mut parsed_url = Url::parse(original_url).map_err(|e| {
             format!(
                 "Failed to parse recent connection URL '{}': {e}",
@@ -749,12 +825,13 @@ impl RecentConnection {
             if socket {
                 parsed_url.query_pairs_mut().append_pair("pass", &password);
             } else {
-                parsed_url.set_password(Some(&password)).map_err(|_| {
-                    format!(
-                        "Failed to reconstruct credentials for '{}'",
-                        dbcrust_core::password_sanitizer::redact_url(original_url)
-                    )
-                })?;
+                dbcrust_core::password_sanitizer::set_url_password(&mut parsed_url, &password)
+                    .map_err(|_| {
+                        format!(
+                            "Failed to reconstruct credentials for '{}'",
+                            dbcrust_core::password_sanitizer::redact_url(original_url)
+                        )
+                    })?;
             }
         } else if parsed_url.password().is_some() {
             parsed_url.set_password(None).map_err(|_| {
@@ -1263,31 +1340,12 @@ impl SavedSession {
         // Oracle: the scheme carries TCPS and `?sid=` says the name is a SID,
         // so the URL is rebuilt from the typed connection
         if self.database_type == DatabaseType::Oracle {
-            let credentials = lookup_connection_credentials(
-                &self.database_type,
-                &self.host,
-                self.port,
-                &self.dbname,
-                &self.user,
-                tls_mode_from_options(&self.options).as_deref(),
-            );
-            let password = match password_command_from_options(&self.options) {
-                Some(command) => Some(resolve_password_command(command)?),
-                None => credentials.password,
-            };
-            let mut options = self.options.clone();
-            for (key, value) in credentials.secret_options {
-                if key != SSH_PASSWORD_SECRET_OPTION {
-                    options.entry(key).or_insert(value);
-                }
-            }
-            return oracle_url_with_credentials(
+            return oracle_url_from_store(
                 &self.host,
                 self.port,
                 &self.user,
                 &self.dbname,
-                &options,
-                password.as_deref(),
+                &self.options,
             );
         }
 
@@ -1359,8 +1417,7 @@ impl SavedSession {
                 .map_err(|_| "Failed to set session username".to_string())?;
         }
         if let Some(password) = password {
-            parsed_url
-                .set_password(Some(&password))
+            dbcrust_core::password_sanitizer::set_url_password(&mut parsed_url, &password)
                 .map_err(|_| "Failed to set session password".to_string())?;
         }
         if !self.dbname.is_empty() {
@@ -5679,7 +5736,70 @@ mod tests {
                 wallet_password
             );
             assert_eq!(again.options.get("sid"), info.options.get("sid"));
+
+            // the recent entry of the same target finds the same secrets
+            config
+                .add_recent_connection_auto_display(info.to_url(), DatabaseType::Oracle, true)
+                .unwrap();
+            let recent = &config.get_recent_connections()[0];
+            assert!(!format!("{recent:?}").contains("canary"), "{recent:?}");
+            let url = recent.reconstruct_connection_url().unwrap();
+            let again = ConnectionInfo::parse_url(&url).unwrap();
+            assert_eq!(again.password.as_deref(), Some("PASS-canary-1"), "{url}");
+            assert_eq!(again.use_tls, info.use_tls);
+            assert_eq!(
+                again.options.get("wallet_password").map(String::as_str),
+                wallet_password
+            );
+
+            // and a URL typed without them gets the stored secret options
+            let mut typed = info.clone();
+            typed.password = None;
+            typed.options.remove("wallet_password");
+            let url = add_stored_secret_options(&typed.to_url(), &typed);
+            let again = ConnectionInfo::parse_url(&url).unwrap();
+            assert_eq!(
+                again.options.get("wallet_password").map(String::as_str),
+                wallet_password
+            );
         });
+    }
+
+    #[test]
+    fn oracle_targets_of_one_name_keep_their_own_secrets() {
+        let store = dbcrust_secrets::SecretStore::in_memory();
+        let binding = |mode| {
+            connection_binding(&DatabaseType::Oracle, "db", 1521, "X", "scott", Some(mode)).unwrap()
+        };
+        let wallet = |value: &str| {
+            std::collections::BTreeMap::from([(
+                "wallet_password".to_string(),
+                zeroize::Zeroizing::new(value.to_string()),
+            )])
+        };
+        let (service, sid) = (binding("tcps"), binding("tcps@sid"));
+        store
+            .put_connection_secret(&service, "service-pass", Default::default())
+            .unwrap();
+        // secret options alone, then a password alone: neither takes over
+        // what belongs to the other target
+        store
+            .merge_connection_options(&sid, wallet("sid-wallet"))
+            .unwrap();
+        let found = store.get_connection_secret(&sid).unwrap().unwrap();
+        assert_eq!(found.secret.as_str(), "");
+        store
+            .put_connection_secret(&sid, "sid-pass", Default::default())
+            .unwrap();
+        let found = store.get_connection_secret(&service).unwrap().unwrap();
+        assert_eq!(found.secret.as_str(), "service-pass");
+        assert!(found.secret_options.is_empty());
+        let plain = binding("tcp");
+        store
+            .put_connection_secret(&plain, "tcp-pass", Default::default())
+            .unwrap();
+        let found = store.get_connection_secret(&plain).unwrap().unwrap();
+        assert!(found.secret_options.is_empty());
     }
 
     #[rstest]

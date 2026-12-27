@@ -1143,6 +1143,10 @@ impl CliCore {
                     let url_with_password =
                         crate::config::strip_password_command_options_from_url(&url_with_password)
                             .map_err(CliError::ConnectionError)?;
+                    let url_with_password = crate::config::add_stored_secret_options(
+                        &url_with_password,
+                        &connection_info,
+                    );
 
                     // Try connection with looked-up password
                     match self
@@ -1189,6 +1193,8 @@ impl CliCore {
         let url_with_password =
             crate::config::strip_password_command_options_from_url(&url_with_password)
                 .map_err(CliError::ConnectionError)?;
+        let url_with_password =
+            crate::config::add_stored_secret_options(&url_with_password, &connection_info);
 
         match self
             .database_from_url_with_explicit_tunnel(&url_with_password, ssh_tunnel_config)
@@ -1323,9 +1329,7 @@ impl CliCore {
             parsed_url.query_pairs_mut().append_pair("pass", password);
             return Ok(parsed_url.to_string());
         }
-        parsed_url
-            .set_password(Some(password))
-            .map_err(|_| url::ParseError::EmptyHost)?;
+        dbcrust_core::password_sanitizer::set_url_password(&mut parsed_url, password)?;
         Ok(parsed_url.to_string())
     }
 

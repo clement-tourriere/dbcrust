@@ -414,6 +414,16 @@ pub fn sanitize_text_for_logging(text: &str) -> String {
     sanitized
 }
 
+/// Put a raw password into the user info of `url`.
+///
+/// [`url::Url::set_password`] leaves `%` as it is, so a password such as
+/// `a%40b` would be read back as `a@b` by every parser that decodes the URL:
+/// the percent sign is encoded here first.
+pub fn set_url_password(url: &mut url::Url, password: &str) -> Result<(), url::ParseError> {
+    url.set_password(Some(&password.replace('%', "%25")))
+        .map_err(|()| url::ParseError::EmptyHost)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +849,15 @@ mod tests {
         let shown = format!("{:?}", redact_options(&options));
         assert!(!shown.contains(CANARY), "{shown}");
         assert!(shown.contains("require"));
+    }
+
+    #[test]
+    fn a_password_with_percent_signs_survives_its_url() {
+        for password in ["a%40b", "p@ss", "100%", "%%41"] {
+            let mut url = url::Url::parse("oracle://scott@db/ORCL").unwrap();
+            set_url_password(&mut url, password).unwrap();
+            let info = crate::database::ConnectionInfo::parse_url(url.as_str()).unwrap();
+            assert_eq!(info.password.as_deref(), Some(password), "{url}");
+        }
     }
 }
