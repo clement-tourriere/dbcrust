@@ -268,9 +268,24 @@ pub(crate) fn failure(error: oracledb::Error) -> Failure {
             ),
         ),
         // an unknown state: the session is not used again
-        _ => (FailureKind::Lost, error.to_string()),
+        _ => (FailureKind::Lost, with_causes(&error)),
     };
     Failure { message, kind }
+}
+
+/// The client names only the step that failed (`stream operation failed`); the
+/// cause says why (connection refused, certificate not trusted).
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        let text = next.to_string();
+        if !message.contains(&text) {
+            message = format!("{message}: {text}");
+        }
+        cause = next.source();
+    }
+    message
 }
 
 /// Oracle reports where in the statement an error is; say it when it is not

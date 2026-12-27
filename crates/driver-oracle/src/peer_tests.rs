@@ -313,3 +313,25 @@ fn a_response_in_two_parts_is_read_whole() {
     drop(connection);
     server.join().expect("peer");
 }
+
+#[test]
+fn a_refused_connection_says_why() {
+    // a port nothing listens on: bound, then closed
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("address")
+        .port();
+    let info =
+        ConnectionInfo::parse_url(&format!("oracle://scott:pw@127.0.0.1:{port}/XE")).expect("url");
+    let target = Target::from_info(&info).expect("target");
+    let Err(failure) = thin::connect(&target) else {
+        panic!("nothing listens");
+    };
+    assert_eq!(failure.kind, FailureKind::Lost);
+    assert!(
+        failure.message.to_ascii_lowercase().contains("refused"),
+        "{}",
+        failure.message
+    );
+}
