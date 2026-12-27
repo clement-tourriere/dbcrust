@@ -235,7 +235,7 @@ resolver = "3"
 members = ["crates/*"]
 # Vendored upstream crates are path dependencies, not workspace members: they
 # keep their own manifest and are exempt from the workspace lints
-exclude = ["third_party/tiberius", "gui"]
+exclude = ["third_party/tiberius", "third_party/oracledb", "gui"]
 # `dbcrust-agent` is the credential-free thin client shipped next to the CLI;
 # the library crates are listed so `cargo test`/`clippy` at the root cover them
 default-members = [
