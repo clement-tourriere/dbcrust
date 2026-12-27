@@ -9,7 +9,7 @@
 //! that hangs is left behind on its thread.
 
 use crate::backend::{Cells, Connector, Failure, FailureKind, Interrupt, Limits, Opened, Outcome};
-use crate::transaction::Transactions;
+use crate::transaction::{COMMIT_UNKNOWN, TransactionState, Transactions};
 use dbcrust_core::database::{DatabaseError, interrupt_flag, query_timeout};
 use dbcrust_core::password_sanitizer::redact_text;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -32,8 +32,15 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What is added to the error when the session did not survive it.
-const SESSION_LOST: &str = "the session was closed (uncommitted changes are rolled back); \
+const SESSION_LOST: &str = "the session was closed (what was not committed is rolled back); \
                             the next statement reconnects";
+/// What the next statement gets when a transaction was lost without the user
+/// having seen it.
+const LOST_TRANSACTION: &str = "the previous Oracle session was lost with a transaction open: its \
+                                uncommitted changes were rolled back. Nothing was run: run the \
+                                statement again to go on in a new session";
+/// Run on every new session, before anything else.
+const CURRENT_SCHEMA: &str = "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
@@ -71,12 +78,25 @@ enum Message {
     Close(oneshot::Sender<()>),
 }
 
+type Answer = oneshot::Receiver<Result<Reply, Failure>>;
+
 struct Worker {
     jobs: Sender<Message>,
     interrupt: Arc<dyn Interrupt>,
+    /// The answer of the running request. It stays here until it is read, so
+    /// the next request waits for one whose future was dropped.
+    pending: Option<Answer>,
+    transaction: Arc<TransactionState>,
 }
 
-type Ready = oneshot::Sender<Result<(Arc<dyn Interrupt>, String), Failure>>;
+/// What a new session reports.
+struct Hello {
+    interrupt: Arc<dyn Interrupt>,
+    server_version: String,
+    current_schema: String,
+}
+
+type Ready = oneshot::Sender<Result<Hello, Failure>>;
 
 pub(crate) struct Session {
     connector: Connector,
@@ -85,6 +105,8 @@ pub(crate) struct Session {
     /// interrupt always belongs to the request that sends it.
     worker: tokio::sync::Mutex<Option<Worker>>,
     closed: AtomicBool,
+    /// A transaction was lost and nobody was told yet.
+    lost_transaction: AtomicBool,
     server_version: StdMutex<String>,
     current_schema: StdMutex<String>,
 }
@@ -100,7 +122,8 @@ struct Abandon {
 impl Drop for Abandon {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::Relaxed);
+            // before the interrupt: the worker reads it after forgetting one
+            self.cancel.store(true, Ordering::SeqCst);
             self.interrupt.interrupt(self.grace);
         }
     }
@@ -114,11 +137,13 @@ enum Stop {
 }
 
 impl Stop {
-    fn error(self, lost: bool) -> DatabaseError {
-        let suffix = if lost {
-            format!("; {SESSION_LOST}")
-        } else {
-            String::new()
+    /// `lost`: the session did not survive; `committing`: and a commit was on
+    /// its way.
+    fn error(self, lost: bool, committing: bool) -> DatabaseError {
+        let suffix = match (lost, committing) {
+            (false, _) => String::new(),
+            (true, false) => format!("; {SESSION_LOST}"),
+            (true, true) => format!("; {COMMIT_UNKNOWN}; {SESSION_LOST}"),
         };
         match self {
             Self::Interrupted => DatabaseError::QueryError(format!("query interrupted{suffix}")),
@@ -154,6 +179,7 @@ impl Session {
             settings,
             worker: tokio::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
+            lost_transaction: AtomicBool::new(false),
             server_version: StdMutex::new(String::new()),
             current_schema: StdMutex::new(String::new()),
         };
@@ -183,17 +209,15 @@ impl Session {
         let (jobs, inbox) = channel();
         let (ready, mut opened) = oneshot::channel();
         let connector = self.connector.clone();
-        let (autocommit, read_only) = (self.settings.autocommit, self.settings.read_only);
+        let transaction = Arc::new(TransactionState::default());
+        let transactions = Transactions::new(
+            self.settings.autocommit,
+            self.settings.read_only,
+            transaction.clone(),
+        );
         std::thread::Builder::new()
             .name("dbcrust-oracle".to_string())
-            .spawn(move || {
-                worker(
-                    connector,
-                    Transactions::new(autocommit, read_only),
-                    inbox,
-                    ready,
-                )
-            })
+            .spawn(move || worker(connector, transactions, inbox, ready))
             .map_err(|error| {
                 DatabaseError::ConnectionError(format!(
                     "could not start the Oracle thread: {error}"
@@ -225,9 +249,15 @@ impl Session {
             }
         };
         match outcome {
-            Ok(Ok((interrupt, version))) => {
-                *lock(&self.server_version) = version;
-                Ok(Worker { jobs, interrupt })
+            Ok(Ok(hello)) => {
+                *lock(&self.server_version) = hello.server_version;
+                *lock(&self.current_schema) = hello.current_schema;
+                Ok(Worker {
+                    jobs,
+                    interrupt: hello.interrupt,
+                    pending: None,
+                    transaction,
+                })
             }
             Ok(Err(failure)) => Err(DatabaseError::ConnectionError(redact_text(
                 &failure.message,
@@ -283,6 +313,39 @@ impl Session {
             .map(|_| ())
     }
 
+    /// How long an interrupted request has to report back.
+    fn give_up(&self) -> Duration {
+        let grace = self.settings.interrupt_grace;
+        grace + grace.min(GIVE_UP_MARGIN)
+    }
+
+    /// Forget a session that cannot be used any more. `told`: the caller gets
+    /// an error that says so.
+    fn discard(&self, slot: &mut Option<Worker>, told: bool) {
+        if let Some(worker) = slot.take()
+            && !told
+            && worker.transaction.open.load(Ordering::SeqCst)
+        {
+            self.lost_transaction.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Wait for a request whose caller went away: it was told to stop, and the
+    /// session is used again only if it did.
+    async fn settle(&self, slot: &mut Option<Worker>) {
+        let Some(answer) = slot.as_mut().and_then(|worker| worker.pending.as_mut()) else {
+            return;
+        };
+        let survived = matches!(
+            tokio::time::timeout(self.give_up(), answer).await,
+            Ok(Ok(result)) if !matches!(&result, Err(failure) if failure.kind == FailureKind::Lost)
+        );
+        match slot.as_mut() {
+            Some(worker) if survived => worker.pending = None,
+            _ => self.discard(slot, false),
+        }
+    }
+
     async fn dispatch(
         &self,
         work: Work,
@@ -295,24 +358,30 @@ impl Session {
                 "the Oracle session is closed".to_string(),
             ));
         }
+        self.settle(&mut slot).await;
+        // a catalog query leaves the news for the user's own statement
+        let users = matches!(work, Work::Statement { .. });
+        if users && self.lost_transaction.swap(false, Ordering::SeqCst) {
+            return Err(DatabaseError::ConnectionError(LOST_TRANSACTION.to_string()));
+        }
         if slot.is_none() {
             let worker = self.spawn().await?;
             warn!("[Oracle] reconnected; settings made with ALTER SESSION are gone");
             *slot = Some(worker);
         }
-        let Some(worker) = slot.as_ref() else {
+        let Some(worker) = slot.as_mut() else {
             return Err(gone());
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let (reply, mut answer) = oneshot::channel();
+        let (reply, answer) = oneshot::channel();
         let job = Job {
             work,
             cancel: cancel.clone(),
             reply,
         };
         if worker.jobs.send(Message::Run(job)).is_err() {
-            *slot = None;
+            self.discard(&mut slot, users);
             return Err(gone());
         }
         let mut abandon = Abandon {
@@ -321,11 +390,13 @@ impl Session {
             grace: self.settings.interrupt_grace,
             armed: true,
         };
+        let transaction = worker.transaction.clone();
+        let answer = worker.pending.insert(answer);
         let interrupt = interrupt_flag();
         let started = tokio::time::Instant::now();
         let finished = loop {
             tokio::select! {
-                done = &mut answer => break Ok(done),
+                done = &mut *answer => break Ok(done),
                 () = tokio::time::sleep(POLL_INTERVAL) => {
                     if interruptible && interrupt.load(Ordering::Relaxed) {
                         break Err(Stop::Interrupted);
@@ -338,38 +409,47 @@ impl Session {
                 }
             }
         };
-        abandon.armed = false;
 
-        match finished {
-            Ok(Ok(Ok(reply))) => Ok(reply),
+        let (result, lost) = match finished {
+            Ok(Ok(Ok(reply))) => (Ok(reply), false),
             Ok(Ok(Err(failure))) => {
-                if failure.kind == FailureKind::Lost {
-                    *slot = None;
-                }
-                Err(database_error(failure))
+                let lost = failure.kind == FailureKind::Lost;
+                (Err(database_error(failure)), lost)
             }
-            Ok(Err(_)) => {
-                *slot = None;
-                Err(gone())
-            }
+            Ok(Err(_)) => (Err(gone()), true),
             Err(stop) => {
-                abandon.cancel.store(true, Ordering::Relaxed);
-                let grace = self.settings.interrupt_grace;
-                abandon.interrupt.interrupt(grace);
-                let give_up = grace + grace.min(GIVE_UP_MARGIN);
-                match tokio::time::timeout(give_up, &mut answer).await {
+                abandon.cancel.store(true, Ordering::SeqCst);
+                abandon.interrupt.interrupt(self.settings.interrupt_grace);
+                match tokio::time::timeout(self.give_up(), answer).await {
                     // it finished all the same: say what happened
-                    Ok(Ok(Ok(reply))) => Ok(reply),
+                    Ok(Ok(Ok(reply))) => (Ok(reply), false),
                     Ok(Ok(Err(failure))) if failure.kind != FailureKind::Lost => {
-                        Err(stop.error(false))
+                        (Err(stop.error(false, false)), false)
                     }
+                    Ok(Ok(Err(failure))) => (
+                        // the worker knows why, a commit in doubt included
+                        Err(DatabaseError::ConnectionError(format!(
+                            "{}; {}",
+                            stop.error(false, false),
+                            database_error(failure)
+                        ))),
+                        true,
+                    ),
                     _ => {
-                        *slot = None;
-                        Err(stop.error(true))
+                        let committing = transaction.committing.load(Ordering::SeqCst);
+                        (Err(stop.error(true, committing)), true)
                     }
                 }
             }
+        };
+        abandon.armed = false;
+        if let Some(worker) = slot.as_mut() {
+            worker.pending = None;
         }
+        if lost {
+            self.discard(&mut slot, users);
+        }
+        result
     }
 
     /// Roll back what is not committed and log off.
@@ -403,14 +483,33 @@ fn worker(
     inbox: Receiver<Message>,
     ready: Ready,
 ) {
-    let mut backend = match connector() {
-        Ok(Opened {
-            mut backend,
-            interrupt,
-            server_version,
-        }) => {
+    let opened = connector().and_then(|mut opened| {
+        // part of connecting, so within `connect_timeout`
+        let rows = opened
+            .backend
+            .query(CURRENT_SCHEMA, &[], &AtomicBool::new(false))?;
+        let schema = rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next());
+        Ok((opened, schema.flatten().unwrap_or_default()))
+    });
+    let mut backend = match opened {
+        Ok((
+            Opened {
+                mut backend,
+                interrupt,
+                server_version,
+            },
+            current_schema,
+        )) => {
+            let hello = Hello {
+                interrupt,
+                server_version,
+                current_schema,
+            };
             // Nobody waits any more when the attempt took too long
-            if ready.send(Ok((interrupt, server_version))).is_err() {
+            if ready.send(Ok(hello)).is_err() {
                 backend.close();
                 return;
             }
@@ -434,6 +533,8 @@ fn worker(
         backend.reset_interrupt();
         let cancel = job.cancel;
         let result = catch_unwind(AssertUnwindSafe(|| match job.work {
+            // a request given up while it waited for the worker never runs
+            _ if cancel.load(Ordering::SeqCst) => Err(Failure::interrupted()),
             Work::Statement { sql, limits } => transactions
                 .run(&mut *backend, &sql, limits, &cancel)
                 .map(Reply::Statement),

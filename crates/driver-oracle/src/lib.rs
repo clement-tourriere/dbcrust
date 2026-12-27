@@ -84,12 +84,10 @@ async fn open_session(
         },
     )
     .await?;
-    let session = Arc::new(session);
-    refresh_schema(&session).await?;
-    Ok(session)
+    Ok(Arc::new(session))
 }
 
-/// Pick up the current schema, at the start and after `ALTER SESSION`.
+/// Pick up the current schema again, after `ALTER SESSION`.
 async fn refresh_schema(session: &Session) -> Result<(), DatabaseError> {
     let rows = session
         .query(
@@ -110,12 +108,14 @@ async fn refresh_schema(session: &Session) -> Result<(), DatabaseError> {
 /// The row and cell limits of one statement, from what the caller said it does
 /// with the result and the `max_rows` option (0 = none).
 pub(crate) fn limits(request: ResultRequest, max_rows: usize) -> Limits {
-    // `usize::MAX`: nothing said; 0: every row was asked for
+    // `max_rows` gives way to `--max-rows` (0 = every row), never to the
+    // default limit
     let ceiling = match request.rows {
-        usize::MAX => max_rows,
-        0 => 0,
-        _ if max_rows == 0 => 0,
-        asked => max_rows.max(asked.saturating_add(1)),
+        0 if request.explicit => 0,
+        asked if request.explicit && max_rows > 0 && asked != usize::MAX => {
+            max_rows.max(asked.saturating_add(1))
+        }
+        _ => max_rows,
     };
     // one row more than the caller keeps, so it sees there were more
     let keep = request.keep.map(|keep| keep.saturating_add(1));
@@ -159,6 +159,31 @@ pub(crate) fn sqlplus_hint(statement: &str) -> Option<&'static str> {
     }
 }
 
+fn alters_the_session(statement: &str) -> bool {
+    let (tokens, _) = lex(statement);
+    let mut words = tokens.iter().filter(|t| t.kind != TokenKind::Comment);
+    words.next().is_some_and(|t| t.is_word("alter"))
+        && words.next().is_some_and(|t| t.is_word("session"))
+}
+
+/// What [`DatabaseClient::test_query`] says about a statement it cannot check.
+pub(crate) const NOT_CHECKABLE: &str = "Oracle cannot check this statement without running it \
+                                        (only SELECT, WITH, INSERT, UPDATE, DELETE and MERGE are \
+                                        checked)";
+
+/// Whether the server can parse `statement` without running it.
+fn can_be_checked(statement: &str) -> bool {
+    let (tokens, _) = lex(statement);
+    let first = tokens
+        .iter()
+        .find(|t| t.kind != TokenKind::Comment && !t.is_punct('('));
+    first.is_some_and(|first| {
+        ["select", "with", "insert", "update", "delete", "merge"]
+            .iter()
+            .any(|word| first.is_word(word))
+    }) && !is_plsql(&tokens)
+}
+
 /// The name of the PL/SQL unit a `CREATE` statement defines, as the catalog
 /// spells it: `(owner, name)`.
 pub(crate) fn created_unit(statement: &str) -> Option<(Option<String>, String)> {
@@ -178,6 +203,11 @@ pub(crate) fn created_unit(statement: &str) -> Option<(Option<String>, String)> 
     let mut rest = tokens[unit + 1..].iter().peekable();
     if rest.peek().is_some_and(|token| token.is_word("body")) {
         rest.next();
+    }
+    // `IF NOT EXISTS` (23ai)
+    if rest.next_if(|token| token.is_word("if")).is_some() {
+        rest.next_if(|token| token.is_word("not"));
+        rest.next_if(|token| token.is_word("exists"));
     }
     let fold = |token: &dbcrust_core::oracle_script::Token<'_>| {
         let name = token.name()?;
@@ -285,9 +315,7 @@ impl OracleClient {
                 limits.rows
             );
         }
-        let (tokens, _) = lex(statement);
-        let word = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(word));
-        if word(0, "alter") && word(1, "session") {
+        if alters_the_session(statement) {
             refresh_schema(&self.session).await?;
         }
         if let Some((owner, name)) = created_unit(statement) {
@@ -359,6 +387,13 @@ impl DatabaseClient for OracleClient {
         Ok(self.execute(sql).await?.0)
     }
 
+    async fn execute_query_structured_cut(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, bool), DatabaseError> {
+        self.execute(sql).await
+    }
+
     async fn test_query(&self, sql: &str) -> Result<(), DatabaseError> {
         let parts = statements(sql);
         let [one] = parts.as_slice() else {
@@ -366,7 +401,15 @@ impl DatabaseClient for OracleClient {
                 "send one statement at a time".to_string(),
             ));
         };
-        self.session.parse(&sql[one.range.clone()]).await
+        let statement = &sql[one.range.clone()];
+        if !can_be_checked(statement) {
+            return Err(DatabaseError::QueryError(NOT_CHECKABLE.to_string()));
+        }
+        if self.session.settings().read_only {
+            dbcrust_core::safety::check_read_only(statement, &DatabaseType::Oracle)
+                .map_err(|violation| DatabaseError::QueryError(violation.to_string()))?;
+        }
+        self.session.parse(statement).await
     }
 
     async fn explain_query(&self, _sql: &str) -> Result<Vec<Vec<String>>, DatabaseError> {

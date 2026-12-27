@@ -96,6 +96,9 @@ impl Backend for Thin {
                 "bind variables are not supported (:{name}): write the value in the statement"
             )));
         }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Failure::interrupted());
+        }
         if !statement.is_query() {
             let dml = statement.is_dml();
             let result = statement.execute(&[]).map_err(failure)?;
@@ -121,7 +124,7 @@ impl Backend for Thin {
                 }
                 break;
             }
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::SeqCst) {
                 return Err(Failure::interrupted());
             }
             let Some(row) = cursor.next() else {
@@ -152,7 +155,7 @@ impl Backend for Thin {
         let metadata = cursor.columns().to_vec();
         let mut rows = Vec::new();
         for row in cursor {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::SeqCst) {
                 return Err(Failure::interrupted());
             }
             let mut row = row.map_err(failure)?;
@@ -177,17 +180,16 @@ impl Backend for Thin {
             .exclude_from_cache()
             .build()
             .map_err(failure)?;
-        // the client runs DDL when asked to parse it
-        if statement.is_ddl() || statement.is_plsql() {
-            return Err(Failure::statement(
-                "Oracle cannot check DDL or PL/SQL without running it",
-            ));
+        // Parsing DDL or PL/SQL runs it, and the client does not know every
+        // such statement (RENAME, PURGE, FLASHBACK…): allow what it knows to
+        // be a query or DML
+        if !(statement.is_query() || statement.is_dml()) {
+            return Err(Failure::statement(crate::NOT_CHECKABLE));
         }
         statement.ensure_fully_parsed().map_err(failure)
     }
 
     fn execute(&mut self, sql: &str) -> Result<(), Failure> {
-        self.handle.clear();
         self.connection
             .execute(sql, &[])
             .map(|_| ())
@@ -195,12 +197,10 @@ impl Backend for Thin {
     }
 
     fn commit(&mut self) -> Result<(), Failure> {
-        self.handle.clear();
         self.connection.commit().map_err(failure)
     }
 
     fn rollback(&mut self) -> Result<(), Failure> {
-        self.handle.clear();
         self.connection.rollback().map_err(failure)
     }
 
@@ -244,13 +244,8 @@ pub(crate) fn failure(error: oracledb::Error) -> Failure {
             "server older than Oracle 12.1; DBCrust's Oracle connector supports 19c and later"
                 .to_string(),
         ),
-        ErrorKind::NotImplemented(what) => (
-            FailureKind::Lost,
-            format!(
-                "not supported by the Oracle thin client: {what} (a server that requires Native \
-                 Network Encryption needs oracle+tcps:// instead)"
-            ),
-        ),
+        // the client gave up in the middle of an answer: the session with it
+        ErrorKind::NotImplemented(what) => (FailureKind::Lost, not_implemented(what)),
         // refused before anything was sent
         ErrorKind::EmptyStatement
         | ErrorKind::MissingBindValue(_)
@@ -271,6 +266,18 @@ pub(crate) fn failure(error: oracledb::Error) -> Failure {
         _ => (FailureKind::Lost, with_causes(&error)),
     };
     Failure { message, kind }
+}
+
+/// What the client cannot do, and what to do about it where that is known.
+fn not_implemented(what: &str) -> String {
+    let advice = if what.contains("Network Encryption") {
+        " (a server that requires it needs oracle+tcps:// instead)"
+    } else if what.contains("time zone") {
+        " (CAST a TIMESTAMP WITH LOCAL TIME ZONE column to TIMESTAMP WITH TIME ZONE)"
+    } else {
+        ""
+    };
+    format!("not supported by the Oracle thin client: {what}{advice}")
 }
 
 /// The client names only the step that failed (`stream operation failed`); the

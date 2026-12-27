@@ -1746,6 +1746,7 @@ impl DatabaseClient for DataFusionClient {
             rows,
             machine,
             keep: None,
+            explicit: false,
         }));
         let mut streamed = self.stream_datafusion_query(sql, plan).await?;
         let reason = streamed.cut_reason.take();
@@ -2074,6 +2075,7 @@ mod tests {
             rows: 0,
             machine: true,
             keep: None,
+            explicit: false,
         });
         let all = client.execute_query_display(&sql).await.unwrap();
         assert!(!all.cut);
@@ -2092,6 +2094,7 @@ mod tests {
             rows: 100,
             machine: false,
             keep: None,
+            explicit: false,
         });
         let more = client.execute_query_display(&sql).await.unwrap();
         assert!(!more.cut);
@@ -2116,6 +2119,7 @@ mod tests {
             rows: 0,
             machine: true,
             keep: None,
+            explicit: false,
         });
         let cut = client.execute_query_display(&sql).await.unwrap();
         assert!(cut.cut);

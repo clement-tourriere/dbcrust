@@ -4000,6 +4000,10 @@ pub struct ResultRequest {
     /// may stop reading there. `None`: the statement says it itself, or no
     /// limit applies.
     pub keep: Option<usize>,
+    /// `rows` was asked for by the user (`--max-rows`), not taken from the
+    /// default limit: an engine whose ceiling is part of the connection
+    /// (Oracle's `max_rows`) gives way only then.
+    pub explicit: bool,
 }
 
 impl Default for ResultRequest {
@@ -4009,6 +4013,7 @@ impl Default for ResultRequest {
             rows: usize::MAX,
             machine: false,
             keep: None,
+            explicit: false,
         }
     }
 }
@@ -4252,6 +4257,16 @@ pub trait DatabaseClient: Send + Sync {
         Ok(StructuredQueryResult::from_display_rows(
             self.execute_query(sql).await?,
         ))
+    }
+
+    /// [`execute_query_structured`](Self::execute_query_structured), and
+    /// whether the engine's own ceiling stopped the result before the query's
+    /// end.
+    async fn execute_query_structured_cut(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, bool), DatabaseError> {
+        Ok((self.execute_query_structured(sql).await?, false))
     }
 
     /// Test query execution without side effects (for validation)

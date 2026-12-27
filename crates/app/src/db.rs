@@ -168,6 +168,8 @@ pub struct Database {
     /// printed result (cut on the rows where the SQL is not rewritten), not
     /// just the automatic LIMIT
     explicit_row_limit: bool,
+    /// Rows kept of the last structured result, when it was cut while read
+    structured_cut: Option<usize>,
     autocomplete_enabled: bool,
     explain_mode: bool,
     explain_tui_mode: bool, // TUI-based explain visualizer mode
@@ -782,6 +784,7 @@ impl Database {
             read_only: dbcrust_core::database::read_only_requested(),
             default_limit: default_limit.unwrap_or(100),
             explicit_row_limit: false,
+            structured_cut: None,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: config.explain_mode_default,
             explain_tui_mode: false,
@@ -1679,14 +1682,46 @@ impl Database {
             return Ok(dbcrust_core::database::StructuredQueryResult::from_display_rows(results));
         }
 
+        self.structured_cut = None;
         if let Some(ref database_client) = self.database_client {
             let query_with_limit = self.maybe_add_limit(query);
-            Ok(database_client
-                .execute_query_structured(&query_with_limit)
-                .await?)
+            // Oracle text is never rewritten: the engine is told what to keep,
+            // and the probe row is cut here
+            let mut keep = None;
+            if self.get_database_type() == dbcrust_core::database::DatabaseType::Oracle {
+                keep = (self.default_limit > 0
+                    && self.default_limit < PROBE_LIMIT_CEILING
+                    && cut_on_the_rows(&self.get_database_type(), query))
+                .then_some(self.default_limit);
+                database_client.prepare_result(dbcrust_core::database::ResultRequest {
+                    rows: self.default_limit,
+                    machine: false,
+                    keep,
+                    explicit: self.explicit_row_limit,
+                });
+            }
+            let (mut result, engine_cut) = database_client
+                .execute_query_structured_cut(&query_with_limit)
+                .await?;
+            match keep {
+                Some(keep) if result.rows.len() > keep => {
+                    result.rows.truncate(keep);
+                    self.structured_cut = Some(keep);
+                }
+                _ if engine_cut => self.structured_cut = Some(result.rows.len()),
+                _ => {}
+            }
+            Ok(result)
         } else {
             Err("No database client available".into())
         }
+    }
+
+    /// The rows kept of the last [`Self::execute_query_structured`] result,
+    /// when there were more: Oracle cuts while reading instead of adding a
+    /// `LIMIT` to the text.
+    pub fn structured_cut(&self) -> Option<usize> {
+        self.structured_cut
     }
 
     /// Test query execution without side effects (for validating named queries before saving)
@@ -1856,6 +1891,7 @@ impl Database {
                             | dbcrust_core::output_format::OutputFormat::Csv
                     ),
                 keep: client_cut,
+                explicit: self.explicit_row_limit,
             });
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
@@ -2506,6 +2542,7 @@ impl Database {
             read_only: false,
             default_limit: 100,
             explicit_row_limit: false,
+            structured_cut: None,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: false,
             explain_tui_mode: false,
@@ -3150,15 +3187,41 @@ fn has_own_limit(query: &str) -> bool {
         .any(|t| t == "limit")
 }
 
-/// An Oracle query that says how many rows it wants: a top-level `FETCH FIRST`,
-/// or `ROWNUM` in its `WHERE`.
+/// An Oracle query that says how many rows it wants: a `FETCH FIRST|NEXT` of
+/// its own, or `ROWNUM` in its `WHERE`. Parentheses group conditions unless
+/// they hold a subquery, whose bounds are not the query's.
 fn bounds_its_own_rows_oracle(query: &str) -> bool {
-    let words = dbcrust_core::sql_buffer::top_level_words(query);
+    use dbcrust_core::oracle_script::{TokenKind, lex};
+    let (mut tokens, _) = lex(query);
+    tokens.retain(|token| token.kind != TokenKind::Comment);
+    // one entry per open parenthesis: whether it is inside a subquery
+    let mut subquery: Vec<bool> = Vec::new();
+    let mut started = false;
     let mut after_where = false;
-    words.iter().any(|word| {
-        after_where |= word == "where";
-        word == "fetch" || (after_where && word == "rownum")
-    })
+    for (at, token) in tokens.iter().enumerate() {
+        let next_is = |word: &str| tokens.get(at + 1).is_some_and(|next| next.is_word(word));
+        let nested = subquery.last().copied().unwrap_or(false);
+        if token.is_punct('(') {
+            // `(SELECT …) UNION ALL (SELECT …)` starts with one of its own
+            subquery.push(nested || (started && (next_is("select") || next_is("with"))));
+            continue;
+        }
+        if token.is_punct(')') {
+            subquery.pop();
+            continue;
+        }
+        started = true;
+        if nested {
+            continue;
+        }
+        after_where |= token.is_word("where");
+        if (after_where && token.is_word("rownum"))
+            || (token.is_word("fetch") && (next_is("first") || next_is("next")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Statements whose automatic limit is applied to the rows the engine sends
@@ -3523,6 +3586,37 @@ mod limit_and_timeout_tests {
             "{query}"
         );
         assert!(!cut_on_the_rows(&DatabaseType::PostgreSQL, query));
+    }
+
+    #[rstest]
+    #[case::plain("SELECT * FROM big", true)]
+    #[case::fetch_first("SELECT * FROM big FETCH FIRST 500 ROWS ONLY", false)]
+    #[case::fetch_next(
+        "SELECT * FROM big OFFSET 1 ROWS FETCH /* c */ NEXT 500 ROWS ONLY",
+        false
+    )]
+    #[case::rownum("SELECT * FROM big WHERE ROWNUM <= 200", false)]
+    #[case::grouped_rownum("SELECT * FROM big WHERE (ROWNUM <= 200)", false)]
+    #[case::grouped_twice("SELECT * FROM big WHERE ((a = 1) AND (ROWNUM <= 200))", false)]
+    #[case::whole_query_in_parentheses("(SELECT * FROM big FETCH FIRST 5 ROWS ONLY)", false)]
+    #[case::subquery_fetch(
+        "SELECT * FROM big WHERE id IN (SELECT id FROM t FETCH FIRST 5 ROWS ONLY)",
+        true
+    )]
+    #[case::subquery_rownum(
+        "SELECT * FROM big WHERE EXISTS (SELECT 1 FROM t WHERE ROWNUM = 1)",
+        true
+    )]
+    #[case::rownum_column("SELECT ROWNUM, a FROM big", true)]
+    #[case::in_a_q_string("SELECT q'[it's fetch first]' FROM big", true)]
+    #[case::in_a_q_string_rownum("SELECT q'{it's where rownum}' FROM big", true)]
+    #[case::in_a_comment("SELECT * FROM big -- WHERE ROWNUM < 2", true)]
+    fn an_oracle_query_that_bounds_itself_is_not_cut(#[case] query: &str, #[case] cut: bool) {
+        assert_eq!(
+            cut_on_the_rows(&DatabaseType::Oracle, query),
+            cut,
+            "{query}"
+        );
     }
 
     /// `--max-rows` past the largest bigint is "no limit" on every engine: the
