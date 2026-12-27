@@ -728,6 +728,13 @@ impl Database {
         let (final_connection_info, ssh_tunnel) = if let Some(ref tunnel_config) = ssh_tunnel_config
         {
             if tunnel_config.enabled {
+                // The tunnel's address would take the database's place in the
+                // certificate check, and the Oracle client has no way to name
+                // the server it expects
+                if connection_info.database_type == DatabaseType::Oracle && connection_info.use_tls
+                {
+                    return Err("Oracle over TLS (oracle+tcps://) cannot go through an SSH tunnel yet: the server certificate would be checked against 127.0.0.1. Connect directly, or use oracle:// through the tunnel.".into());
+                }
                 // Establish SSH tunnel
                 let mut ssh_tunnel =
                     crate::ssh_tunnel::SSHTunnel::new().ok_or("Failed to create SSH tunnel")?;
@@ -3929,6 +3936,28 @@ mod tests {
 
     /// A library (the Python API) never prompts and never writes to stdout by
     /// itself; the CLI does both.
+    #[tokio::test]
+    async fn oracle_over_tls_is_not_tunnelled() {
+        let info = ConnectionInfo::parse_url("oracle+tcps://scott:pw@db.internal/ORCL").unwrap();
+        let tunnel = SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "bastion.invalid".to_string(),
+            ..Default::default()
+        };
+        let error = Database::from_connection_info_with_config(
+            info,
+            None,
+            None,
+            Some(tunnel),
+            FrontendMode::Gui,
+            &crate::config::Config::default(),
+        )
+        .await
+        .err()
+        .expect("refused before anything connects");
+        assert!(error.to_string().contains("SSH tunnel"), "{error}");
+    }
+
     #[test]
     fn library_mode_has_no_prompts_and_no_stdout_status() {
         assert!(!FrontendMode::Library.allows_stdout_status());

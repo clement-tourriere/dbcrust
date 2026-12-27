@@ -3024,14 +3024,23 @@ impl ConnectionInfo {
             ) {
                 format!("vault:{vault_mount}:{vault_database}:{vault_role}")
             } else {
-                format!(
+                let mut identifier = format!(
                     "{}:{}:{}:{}:{}",
                     self.database_type.display_name(),
                     host,
                     port,
                     username,
                     database
-                )
+                );
+                // On Oracle a SID and a service of one name are two databases,
+                // and so may be what answers TCP and TCPS
+                if self.database_type == DatabaseType::Oracle {
+                    identifier.push_str(if self.use_tls { ":tcps" } else { ":tcp" });
+                    if self.options.get("sid").is_some_and(|sid| sid == "true") {
+                        identifier.push_str(":sid");
+                    }
+                }
+                identifier
             }
         }
     }
@@ -4438,6 +4447,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(memory.session_identifier(), "sqlite:memory");
+        let oracle = |url| {
+            ConnectionInfo::parse_url(url)
+                .expect("oracle URL")
+                .session_identifier()
+        };
+        assert_eq!(oracle("oracle://ann@db/X"), "Oracle:db:1521:ann:X:tcp");
+        assert_eq!(
+            oracle("oracle://ann@db?sid=X"),
+            "Oracle:db:1521:ann:X:tcp:sid"
+        );
+        assert_eq!(
+            oracle("oracle+tcps://ann@db:1521/X"),
+            "Oracle:db:1521:ann:X:tcps"
+        );
     }
 
     #[test]
