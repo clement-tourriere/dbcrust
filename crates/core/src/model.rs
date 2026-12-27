@@ -25,7 +25,7 @@ pub fn unquote_metadata_identifier(identifier: &str) -> String {
 
 /// Schema and table of a name as `MetadataProvider::get_tables` lists it.
 ///
-/// PostgreSQL, Redshift and SQL Server list other schemas too and pack them
+/// PostgreSQL, Redshift, SQL Server and Oracle list other schemas too and pack them
 /// as `schema.table`, quoting a part that holds a dot. Every other engine
 /// lists one schema with its raw names: a dot there belongs to the name.
 pub fn listed_table_parts(
@@ -34,7 +34,10 @@ pub fn listed_table_parts(
 ) -> (Option<String>, String) {
     if matches!(
         database_type,
-        DatabaseType::PostgreSQL | DatabaseType::Redshift | DatabaseType::SqlServer
+        DatabaseType::PostgreSQL
+            | DatabaseType::Redshift
+            | DatabaseType::SqlServer
+            | DatabaseType::Oracle
     ) {
         metadata_table_parts(table_name, database_type)
     } else {
@@ -56,6 +59,7 @@ pub fn metadata_table_parts(
             | DatabaseType::Redshift
             | DatabaseType::LibSql
             | DatabaseType::DuckDB
+            | DatabaseType::Oracle
     );
     if !supports_schemas {
         return (None, unquote_metadata_identifier(table_name));

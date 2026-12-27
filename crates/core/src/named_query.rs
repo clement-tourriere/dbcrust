@@ -659,10 +659,11 @@ pub fn glued_call(
         hash: matches!(db_type, Db::MySQL | Db::ClickHouse),
         dash_needs_blank: matches!(db_type, Db::MySQL),
     };
-    let stripped = if sql_family {
-        without_comments(text, style)
-    } else {
-        Some(text.to_string())
+    let stripped = match db_type {
+        // `q'…'` strings and comments that do not nest
+        Db::Oracle => crate::oracle_script::without_comments(text),
+        _ if sql_family => without_comments(text, style),
+        _ => Some(text.to_string()),
     };
     // `certain`: the comments are gone and a call is a paragraph that is one.
     let certain = stripped.is_some();
@@ -1237,6 +1238,7 @@ mod tests {
             Db::Redshift,
             Db::LibSql,
             Db::DuckDB,
+            Db::Oracle,
         ]
     }
 

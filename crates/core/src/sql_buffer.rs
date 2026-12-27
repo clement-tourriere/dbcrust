@@ -20,7 +20,8 @@
 
 use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    ClickHouseDialect, Dialect, GenericDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
+    SQLiteDialect,
 };
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
@@ -403,6 +404,18 @@ pub fn runs_executable_comments(database_type: Option<&crate::database::Database
     )
 }
 
+/// The statements of a script for a SQL engine: Oracle has its own ends
+/// ([`crate::oracle_script`]), every other one splits on top-level `;`.
+pub fn split_script_for(
+    buffer: &str,
+    database_type: Option<&crate::database::DatabaseType>,
+) -> Vec<String> {
+    if database_type == Some(&crate::database::DatabaseType::Oracle) {
+        return crate::oracle_script::split_script(buffer);
+    }
+    split_statements_for(buffer, runs_executable_comments(database_type))
+}
+
 /// Byte ranges of the statements [`split_statements`] would return, in
 /// order. Each range is trimmed of surrounding whitespace and excludes the
 /// terminating `;`, so `&buffer[range]` equals the matching
@@ -455,6 +468,8 @@ pub enum SqlDialect {
     MySql,
     Sqlite,
     ClickHouse,
+    /// PL/SQL blocks and `q'…'` strings: split by [`crate::oracle_script`].
+    Oracle,
 }
 
 impl SqlDialect {
@@ -470,6 +485,7 @@ impl SqlDialect {
             Some(DatabaseType::MySQL) => SqlDialect::MySql,
             Some(DatabaseType::SQLite | DatabaseType::LibSql) => SqlDialect::Sqlite,
             Some(DatabaseType::ClickHouse) => SqlDialect::ClickHouse,
+            Some(DatabaseType::Oracle) => SqlDialect::Oracle,
             _ => SqlDialect::Generic,
         }
     }
@@ -544,6 +560,17 @@ pub fn split_statement_spans_calls(
     mode: SplitMode,
     is_call: &dyn Fn(&str) -> bool,
 ) -> Vec<StatementSpan> {
+    // Oracle statements have their own ends; no blank-line inference there
+    if mode == SplitMode::Smart(SqlDialect::Oracle) {
+        return crate::oracle_script::statements(buffer)
+            .into_iter()
+            .map(|statement| StatementSpan {
+                range: statement.range,
+                after: statement.terminator.map(|_| Boundary::Explicit),
+                terminator: statement.terminator,
+            })
+            .collect();
+    }
     // Regions between top-level `;`
     let mut regions: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut start = 0usize;
@@ -888,6 +915,7 @@ fn dialect_of(dialect: SqlDialect) -> Box<dyn Dialect> {
         SqlDialect::MySql => Box::new(MySqlDialect {}),
         SqlDialect::Sqlite => Box::new(SQLiteDialect {}),
         SqlDialect::ClickHouse => Box::new(ClickHouseDialect {}),
+        SqlDialect::Oracle => Box::new(OracleDialect {}),
     }
 }
 

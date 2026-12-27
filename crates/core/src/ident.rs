@@ -151,7 +151,9 @@ pub fn is_identifier_char(ch: char, db_type: &DatabaseType) -> bool {
         }
         DatabaseType::Redis => ch.is_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-'),
         DatabaseType::SqlServer => ch.is_alphanumeric() || matches!(ch, '_' | '@' | '#' | '$'),
-        DatabaseType::Redshift => ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#'),
+        DatabaseType::Redshift | DatabaseType::Oracle => {
+            ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#')
+        }
         DatabaseType::S3 => ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/'),
         DatabaseType::DynamoDB => ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'),
         DatabaseType::CloudWatchLogs => {
@@ -181,7 +183,8 @@ pub fn quote_delimiters(db_type: &DatabaseType) -> (char, char) {
         | DatabaseType::Parquet
         | DatabaseType::CSV
         | DatabaseType::JSON
-        | DatabaseType::DuckDB => ('"', '"'),
+        | DatabaseType::DuckDB
+        | DatabaseType::Oracle => ('"', '"'),
     }
 }
 
@@ -214,6 +217,65 @@ fn folds_to_lower_case(db_type: &DatabaseType) -> bool {
     )
 }
 
+/// Words Oracle reserves beyond the common list above.
+const ORACLE_RESERVED_WORDS: &[&str] = &[
+    "access",
+    "add",
+    "audit",
+    "char",
+    "cluster",
+    "comment",
+    "compress",
+    "connect",
+    "date",
+    "decimal",
+    "exclusive",
+    "file",
+    "float",
+    "identified",
+    "immediate",
+    "increment",
+    "initial",
+    "integer",
+    "level",
+    "lock",
+    "long",
+    "maxextents",
+    "minus",
+    "mlslabel",
+    "mode",
+    "modify",
+    "noaudit",
+    "nocompress",
+    "nowait",
+    "number",
+    "of",
+    "offline",
+    "online",
+    "option",
+    "pctfree",
+    "prior",
+    "public",
+    "raw",
+    "rename",
+    "resource",
+    "revoke",
+    "rowid",
+    "rownum",
+    "share",
+    "size",
+    "smallint",
+    "start",
+    "successful",
+    "synonym",
+    "sysdate",
+    "uid",
+    "validate",
+    "varchar",
+    "varchar2",
+    "whenever",
+];
+
 /// Whether `identifier` must be quoted for `db_type`.
 pub fn needs_quoting(identifier: &str, db_type: &DatabaseType) -> bool {
     let mut chars = identifier.chars();
@@ -227,6 +289,16 @@ pub fn needs_quoting(identifier: &str, db_type: &DatabaseType) -> bool {
         return true;
     }
     if folds_to_lower_case(db_type) && identifier.bytes().any(|b| b.is_ascii_uppercase()) {
+        return true;
+    }
+    // Oracle folds the other way, and a name cannot start with `_`
+    if *db_type == DatabaseType::Oracle
+        && (first == '_'
+            || identifier.bytes().any(|b| b.is_ascii_lowercase())
+            || ORACLE_RESERVED_WORDS
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(identifier)))
+    {
         return true;
     }
     is_reserved_word(identifier)
@@ -269,6 +341,27 @@ pub fn table_reference(db_type: &DatabaseType, entry: &crate::model::TableEntry)
     }
 }
 
+/// Schemas Oracle maintains itself (lower case).
+const ORACLE_SYSTEM_SCHEMAS: [&str; 17] = [
+    "sys",
+    "system",
+    "xdb",
+    "mdsys",
+    "ctxsys",
+    "outln",
+    "dbsnmp",
+    "wmsys",
+    "ordsys",
+    "orddata",
+    "lbacsys",
+    "dvsys",
+    "olapsys",
+    "gsmadmin_internal",
+    "audsys",
+    "appqossys",
+    "ojvmsys",
+];
+
 /// Engine catalog/system objects, listed after user objects.
 pub fn is_system_object(db_type: &DatabaseType, entry: &crate::model::TableEntry) -> bool {
     let name = entry.name.to_lowercase();
@@ -299,6 +392,14 @@ pub fn is_system_object(db_type: &DatabaseType, entry: &crate::model::TableEntry
         DatabaseType::MongoDB => name.starts_with("system."),
         DatabaseType::Elasticsearch => name.starts_with('.'),
         DatabaseType::DuckDB => name.starts_with("duckdb_") || name.starts_with("sqlite_"),
+        // The driver filters with ORACLE_MAINTAINED; this is for listings that
+        // did not come with that answer
+        DatabaseType::Oracle => {
+            ORACLE_SYSTEM_SCHEMAS.contains(&schema.as_str())
+                || schema.starts_with("apex_")
+                || schema.starts_with("flows_")
+                || name.starts_with("bin$")
+        }
         _ => false,
     }
 }
@@ -565,6 +666,7 @@ mod tests {
             DatabaseType::CSV,
             DatabaseType::JSON,
             DatabaseType::DuckDB,
+            DatabaseType::Oracle,
         ];
         for engine in &all_engines {
             // Exhaustive match ensures a newly added DatabaseType fails to compile here
@@ -586,11 +688,17 @@ mod tests {
                 | DatabaseType::Parquet
                 | DatabaseType::CSV
                 | DatabaseType::JSON
-                | DatabaseType::DuckDB => ('"', '"'),
+                | DatabaseType::DuckDB
+                | DatabaseType::Oracle => ('"', '"'),
             };
             assert_eq!(quote_delimiters(engine), expected_delimiters);
             assert!(needs_quoting("select", engine));
-            assert!(!needs_quoting("plain_name", engine));
+            // Oracle folds unquoted names to upper case
+            let plain = match engine {
+                DatabaseType::Oracle => "PLAIN_NAME",
+                _ => "plain_name",
+            };
+            assert!(!needs_quoting(plain, engine));
         }
 
         assert!(is_default_schema(&DatabaseType::PostgreSQL, "public"));
@@ -605,6 +713,21 @@ mod tests {
         assert!(is_default_schema(&DatabaseType::Elasticsearch, "any"));
         assert!(is_default_schema(&DatabaseType::InfluxDB, "any"));
         assert!(!is_default_schema(&DatabaseType::MySQL, "public"));
+    }
+
+    /// Catalogue names are upper case; anything else only resolves quoted.
+    #[rstest]
+    #[case("ORDERS", "ORDERS")]
+    #[case("ORDER_ITEMS$1#", "ORDER_ITEMS$1#")]
+    #[case("orders", "\"orders\"")]
+    #[case("OrderItems", "\"OrderItems\"")]
+    #[case("_HIDDEN", "\"_HIDDEN\"")]
+    #[case("$X", "\"$X\"")]
+    #[case("LEVEL", "\"LEVEL\"")]
+    #[case("SIZE", "\"SIZE\"")]
+    #[case("A\"B", "\"A\"\"B\"")]
+    fn oracle_folds_to_upper_case(#[case] name: &str, #[case] expected: &str) {
+        assert_eq!(quote_identifier(&DatabaseType::Oracle, name), expected);
     }
 
     #[test]
