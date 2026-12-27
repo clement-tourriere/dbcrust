@@ -48,6 +48,10 @@ Any other option is an error.
 
 `oracle+tcps://` checks the server certificate against the built-in certificate authorities, or against the wallet. Only PEM wallets (`ewallet.pem`) are read, not `cwallet.sso` or `ewallet.p12`.
 
+A listener can redirect a connection. With `oracle+tcps://`, a redirect to an address without TLS is refused. An SSH tunnel does not work with `oracle+tcps://`, because the certificate would be checked against `127.0.0.1`.
+
+A saved password belongs to one host, port, user, name, transport and kind of name: the password of a service is not sent to a SID of the same name, or over another transport.
+
 These do not work: names from `tnsnames.ora`, a `(DESCRIPTION=…)` text, the `user/password@host` and `host:port:SID` forms, `SYS` or `SYSDBA` sign-in, and Oracle's native network encryption. If the server requires native network encryption, connect with `oracle+tcps://`.
 
 ## Run queries
@@ -71,10 +75,14 @@ END;
 
 **Commits.** Each statement is committed when it succeeds, as with DBCrust's other engines. `SET TRANSACTION …` or `SAVEPOINT` keeps the transaction open until `COMMIT`, `ROLLBACK` or a statement that changes a table's definition, which Oracle commits by itself. With `autocommit=false` nothing is committed until you say so, and DBCrust rolls back what is left when the session ends.
 
+- If a statement that changes a definition fails, DBCrust keeps the transaction open. If Oracle got as far as running it, the earlier changes are already committed.
+- If the connection is lost with a transaction open, its changes are rolled back. The next statement is not run: DBCrust says so once, and then you can run it again.
+- If the connection is lost, or you stop the statement, while Oracle is committing, DBCrust cannot know whether the change was kept. It says so: check before you run it again.
+
 **Limits.** DBCrust never adds a limit to your SQL; it stops reading rows instead.
 
 - A `SELECT` without `FETCH FIRST` or `ROWNUM` shows at most 100 rows at the prompt. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
-- One result holds at most `max_rows` rows, and DBCrust says when it cuts one.
+- One result holds at most `max_rows` rows, and DBCrust says when it cuts one. A row count you ask for with `--max-rows` takes its place.
 - A long `CLOB` or `BLOB` is shown in part: 64 KiB on screen, 16 MiB in JSON and CSV. The value ends with a note that gives its full length.
 
 **Stopping.** Ctrl-C and `--timeout` interrupt the statement, and the session continues. If the server does not answer within a few seconds, DBCrust drops the connection, with its open transaction.
@@ -104,7 +112,7 @@ There is no plan viewer: `EXPLAIN` and `\e` are not supported. `EXPLAIN PLAN FOR
 |---|---|
 | `NUMBER` | Every digit, as stored |
 | `DATE` | Date and time: `2026-12-27 00:00:00` |
-| `TIMESTAMP` | Nine decimal places |
+| `TIMESTAMP` | As many decimal places as the column keeps |
 | `TIMESTAMP WITH TIME ZONE` | The instant in UTC, ending in `+00:00` |
 | `INTERVAL` | `+00 01:30:00.000000000` |
 | `RAW`, `BLOB` | Hexadecimal |
@@ -123,6 +131,8 @@ dbc oracle://reporting@db.example.com/ORCLPDB1 --read-only
 
 1. DBCrust accepts one `SELECT` or `WITH … SELECT` at a time. It refuses the rest with exit code 4, including PL/SQL, `SELECT … FOR UPDATE`, `sequence.NEXTVAL`, database links and built-in packages that reach files, the network or the job queue (`DBMS_…`, `UTL_…`).
 2. Each statement runs inside `SET TRANSACTION READ ONLY` … `ROLLBACK`. DBCrust also asks the server for a read-only session, which only newer releases have.
+
+DBCrust also refuses text it cannot be sure to read as Oracle does: a string or comment that is not closed, a NUL character, a carriage return without a line feed outside a string, and spacing other than spaces, tabs and line breaks.
 
 A function you own still looks like a column, and one that runs in its own transaction can write. The hard limit is a user that can only read:
 
