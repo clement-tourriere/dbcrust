@@ -5624,6 +5624,65 @@ mod tests {
     }
 
     #[rstest]
+    #[case::sid_over_tls(
+        "oracle+tcps://scott:PASS-canary-1@db.internal:2485/?sid=ORCL&wallet=%2Fwallets%2Fprod&wallet_password=WALLET-canary-2",
+        "tcps@sid",
+        Some("WALLET-canary-2")
+    )]
+    #[case::service(
+        "oracle://scott:PASS-canary-1@db.internal/sales-prod.example.com",
+        "tcp",
+        None
+    )]
+    fn an_oracle_session_comes_back_with_its_secrets_from_the_store(
+        #[case] url: &str,
+        #[case] binding: &str,
+        #[case] wallet_password: Option<&str>,
+    ) {
+        let _env_lock = env_lock().lock().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _dbcrust_pass =
+            ScopedEnvVar::set_path("DBCRUST_PASSFILE", &temp_dir.path().join("none"));
+        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
+        dbcrust_secrets::with_store_override(store, || {
+            let mut config = get_test_config();
+            let info = ConnectionInfo::parse_url(url).unwrap();
+            config
+                .save_session_from_connection_info("ora", &info)
+                .unwrap();
+
+            let session = config.get_session("ora").unwrap();
+            let shown = format!("{session:?}");
+            assert!(!shown.contains("canary"), "{shown}");
+            let tls = tls_mode_from_options(&session.options);
+            assert_eq!(tls.as_deref(), Some(binding));
+            save_connection_password(
+                &DatabaseType::Oracle,
+                &session.host,
+                session.port,
+                &session.dbname,
+                &session.user,
+                tls.as_deref(),
+                "PASS-canary-1",
+            )
+            .unwrap();
+
+            let url = session.reconstruct_connection_url().unwrap();
+            let again = ConnectionInfo::parse_url(&url).unwrap();
+            assert_eq!(again.password.as_deref(), Some("PASS-canary-1"), "{url}");
+            assert_eq!(again.host, info.host);
+            assert_eq!(again.port, info.port);
+            assert_eq!(again.database, info.database);
+            assert_eq!(again.use_tls, info.use_tls);
+            assert_eq!(
+                again.options.get("wallet_password").map(String::as_str),
+                wallet_password
+            );
+            assert_eq!(again.options.get("sid"), info.options.get("sid"));
+        });
+    }
+
+    #[rstest]
     fn s3_on_aws_has_no_host_or_port_in_its_session() {
         let _env_lock = env_lock().lock().unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
