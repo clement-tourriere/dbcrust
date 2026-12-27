@@ -383,6 +383,8 @@ pub mod testing {
     pub struct FakeClient {
         pub meta: FakeMeta,
         info: ConnectionInfo,
+        /// Rows every query answers with
+        rows: usize,
     }
 
     impl FakeClient {
@@ -393,7 +395,16 @@ pub mod testing {
                     database_type: DatabaseType::PostgreSQL,
                     ..ConnectionInfo::default()
                 },
+                rows: 1,
             }
+        }
+
+        /// An Oracle client whose queries answer with `rows` rows.
+        pub fn oracle(meta: FakeMeta, rows: usize) -> Self {
+            let mut client = Self::new(meta);
+            client.info.database_type = DatabaseType::Oracle;
+            client.rows = rows;
+            client
         }
     }
 
@@ -403,10 +414,9 @@ pub mod testing {
             &self,
             _sql: &str,
         ) -> Result<StructuredQueryResult, DatabaseError> {
-            Ok(StructuredQueryResult::from_display_rows(vec![
-                vec!["one".into()],
-                vec!["1".into()],
-            ]))
+            let mut table = vec![vec!["one".into()]];
+            table.extend((0..self.rows).map(|_| vec!["1".into()]));
+            Ok(StructuredQueryResult::from_display_rows(table))
         }
         async fn test_query(&self, _sql: &str) -> Result<(), DatabaseError> {
             Ok(())

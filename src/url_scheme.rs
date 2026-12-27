@@ -62,6 +62,7 @@ impl ParsedUrl {
                 | UrlScheme::S3
                 | UrlScheme::DynamoDb
                 | UrlScheme::CloudWatch
+                | UrlScheme::Oracle
         )
     }
 
@@ -106,6 +107,8 @@ pub enum UrlScheme {
     DynamoDb,
     #[strum(serialize = "cloudwatch")]
     CloudWatch,
+    #[strum(serialize = "oracle")]
+    Oracle,
     #[strum(serialize = "parquet")]
     Parquet,
     #[strum(serialize = "csv")]
@@ -146,6 +149,7 @@ impl UrlScheme {
             Self::S3 => DatabaseType::S3,
             Self::DynamoDb => DatabaseType::DynamoDB,
             Self::CloudWatch => DatabaseType::CloudWatchLogs,
+            Self::Oracle => DatabaseType::Oracle,
             Self::Parquet => DatabaseType::Parquet,
             Self::Csv => DatabaseType::CSV,
             Self::Json => DatabaseType::JSON,
@@ -207,6 +211,9 @@ impl UrlScheme {
             }
             Self::CloudWatch => {
                 "Amazon CloudWatch Logs (Logs Insights over a time window; opt-in `cloudwatch` build)"
+            }
+            Self::Oracle => {
+                "Oracle Database (service name, or ?sid=; oracle+tcps:// for TLS; opt-in `oracle` build)"
             }
             Self::Parquet => "Parquet file or glob (DataFusion)",
             Self::Csv => "CSV/TSV file or glob (DataFusion)",
@@ -277,6 +284,12 @@ impl UrlScheme {
         // `dynamodb://KEY:SECRET@?region=…`: credentials with no host
         let normalized_url =
             crate::database::escape_aws_empty_authority(&normalized_url).into_owned();
+        // The engine's parser explains a JDBC-style `host:port:SID` better
+        // than "invalid port number"
+        if matches!(scheme, Self::Oracle) {
+            let parsed_url = Url::parse(&normalized_url).ok();
+            return Ok(ParsedUrl::new(scheme, normalized_url, parsed_url));
+        }
         let parsed_url = Url::parse(&normalized_url)?;
         Ok(ParsedUrl::new(scheme, normalized_url, Some(parsed_url)))
     }
@@ -299,6 +312,7 @@ impl UrlScheme {
             scheme if crate::database::S3_SCHEMES.contains(&scheme) => Ok(Self::S3),
             scheme if crate::database::DYNAMODB_SCHEMES.contains(&scheme) => Ok(Self::DynamoDb),
             scheme if crate::database::CLOUDWATCH_SCHEMES.contains(&scheme) => Ok(Self::CloudWatch),
+            scheme if crate::database::ORACLE_SCHEMES.contains(&scheme) => Ok(Self::Oracle),
             "parquet" => Ok(Self::Parquet),
             "csv" => Ok(Self::Csv),
             "json" | "ndjson" => Ok(Self::Json),
@@ -335,6 +349,7 @@ impl UrlScheme {
             Self::S3 => Some("Amazon S3"),
             Self::DynamoDb => Some("Amazon DynamoDB"),
             Self::CloudWatch => Some("Amazon CloudWatch Logs"),
+            Self::Oracle => Some("Oracle"),
             Self::Parquet => Some("Parquet"),
             Self::Csv => Some("CSV"),
             Self::Json => Some("JSON"),
@@ -362,6 +377,7 @@ impl UrlScheme {
             "s3" | "amazon s3" | "r2" | "minio" => vec![Self::S3],
             "dynamodb" | "ddb" | "amazon dynamodb" => vec![Self::DynamoDb],
             "cloudwatch" | "cwlogs" | "cloudwatch logs" | "logs" => vec![Self::CloudWatch],
+            "oracle" | "oracle database" => vec![Self::Oracle],
             _ => UrlScheme::iter().collect(),
         }
     }
@@ -601,7 +617,7 @@ mod tests {
     #[test]
     fn test_url_scheme_iteration() {
         let schemes: Vec<_> = UrlScheme::iter().collect();
-        assert_eq!(schemes.len(), 24); // All schemes
+        assert_eq!(schemes.len(), 25); // All schemes
 
         // Verify all schemes have proper string representation
         for scheme in schemes {
@@ -826,6 +842,19 @@ mod tests {
         assert_eq!(UrlScheme::S3.url_prefix(), "s3://");
         assert_eq!(UrlScheme::S3.to_database_type(), Some("Amazon S3"));
         assert_eq!(UrlScheme::for_database_type("minio"), vec![UrlScheme::S3]);
+        // Oracle: service name or SID, TCP or TCPS; a JDBC-style SID is left
+        // to the engine's parser to explain
+        for url in [
+            "oracle://scott@db:1521/FREEPDB1",
+            "oracle+tcps://scott@db/?sid=ORCL",
+            "oracle://scott@db:1521:ORCL",
+        ] {
+            let parsed = UrlScheme::parse_url(url).unwrap();
+            assert_eq!(parsed.scheme, UrlScheme::Oracle, "{url}");
+            assert!(parsed.is_database_scheme());
+        }
+        assert_eq!(UrlScheme::Oracle.url_prefix(), "oracle://");
+        assert_eq!(UrlScheme::Oracle.to_database_type(), Some("Oracle"));
         // DynamoDB: a region, an endpoint, plain HTTP, credentials with no host
         for url in [
             "dynamodb://eu-west-1/Orders",

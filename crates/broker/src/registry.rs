@@ -468,10 +468,14 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn unsupported_engine_is_denied() {
+    /// A record that names an engine the broker cannot enforce anything for
+    /// (written by hand: enrollment refuses it) is never served.
+    #[rstest::rstest]
+    #[case("mongodb")]
+    #[case("oracle")]
+    fn unsupported_engine_is_denied(#[case] engine: &str) {
         let f = fixture();
-        enroll(&f, "docs", "mongodb", Some(AgentAccess::ReadOnly));
+        enroll(&f, "docs", engine, Some(AgentAccess::ReadOnly));
         assert!(matches!(
             f.registry.resolve("docs"),
             Err(ResolveError::Denied(_))

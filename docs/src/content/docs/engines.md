@@ -21,6 +21,7 @@ DBCrust connects to all of these with the same commands. Open a page for its URL
 | [InfluxDB](/dbcrust/user-guide/influxdb/) | Yes | Text check | No | `influxdb://` |
 | [White Dragon](/dbcrust/user-guide/white-dragon/) | Yes | No write exists | No | `white-dragon://` |
 | [DuckDB and DuckLake](/dbcrust/user-guide/duckdb/) | Source build | Engine | Local files | `duckdb://` |
+| [Oracle Database](/dbcrust/user-guide/oracle/) | Source build | Text check | No | `oracle://` |
 | [Amazon S3, R2 and MinIO](/dbcrust/user-guide/s3/) | Source build | No write exists | No | `s3://` |
 | [Amazon DynamoDB](/dbcrust/user-guide/dynamodb/) | Source build | No write exists | No | `dynamodb://` |
 | [Amazon CloudWatch Logs](/dbcrust/user-guide/cloudwatch-logs/) | Source build | No write exists | No | `cloudwatch://` |

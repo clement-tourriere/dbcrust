@@ -2,11 +2,12 @@
 # Single source of truth for DBCrust's Cargo feature check matrix.
 # Used both locally (`mise run check:features`) and in CI (3 sequential shards).
 # DuckDB is intentionally excluded here: its C++ amalgamation has its own
-# workflow (`.github/workflows/duckdb.yml`).
+# workflow (`.github/workflows/duckdb.yml`). Oracle is included; its live tests
+# run in `.github/workflows/oracle.yml`.
 #
 # Usage:
-#   check_features.sh                 run all 24 feature sets
-#   check_features.sh --shard 1|2|3   run one shard (8 sets sharing one target dir)
+#   check_features.sh                 run all 25 feature sets
+#   check_features.sh --shard 1|2|3   run one shard (8 or 9 sets sharing one target dir)
 #   check_features.sh --list [--shard N]
 set -euo pipefail
 
@@ -21,6 +22,7 @@ SHARD_1=(
   "sqlite"
   "redshift"
   "mssql"
+  "oracle"
 )
 
 SHARD_2=(

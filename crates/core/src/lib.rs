@@ -26,6 +26,7 @@ pub mod mongodb_command; // MongoDB shell input language: typed find/aggregate/s
 pub mod mongodb_sql; // MongoDB SQL SELECT subset: parsed with sqlparser, mapped to one find (shared by the MongoDB driver and the guard)
 pub mod named_query; // Saved queries: call parsing (`name arg "arg 2"`) and `$1`/`$*`/`$@` substitution (shared by the CLI and the desktop app)
 pub mod options; // Connection-option keys DBCrust interprets (vault, password command, hardening)
+pub mod oracle_script; // Oracle lexer + statement splitter (`q'…'`, PL/SQL ended by `/`), shared with the guard
 pub mod output_format; // `-o/--format` output format enum
 pub mod password_sanitizer; // Secret redaction for URLs, options and error text
 pub mod performance_analyzer; // Performance analysis for EXPLAIN queries

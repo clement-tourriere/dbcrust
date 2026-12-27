@@ -2211,6 +2211,13 @@ impl CommandExecutor for Command {
                                     {
                                         eprintln!("{}", crate::format::CSV_CUT_WARNING);
                                     }
+                                    if let Some(warning) = crate::format::table_cut_warning(
+                                        &db.get_database_type(),
+                                        db.output_format(),
+                                        rendered.cut,
+                                    ) {
+                                        eprintln!("{warning}");
+                                    }
                                     Ok(CommandResult::Output(rendered.text))
                                 }
                             }
@@ -2782,7 +2789,7 @@ impl CommandExecutor for Command {
                 use inquire::{Password, Select, Text};
 
                 // Interactive prompts for all parameters
-                let database_types = vec![
+                let mut database_types = vec![
                     "postgresql",
                     "mysql",
                     "mongodb",
@@ -2793,6 +2800,9 @@ impl CommandExecutor for Command {
                     "redshift",
                     "libsql",
                 ];
+                if crate::drivers::is_compiled(&DatabaseType::Oracle) {
+                    database_types.push("oracle");
+                }
                 let db_type_str = Select::new("Database type:", database_types)
                     .prompt()
                     .map_err(|e| CommandError::InvalidSyntax(format!("Input error: {e}")))?;
@@ -2806,6 +2816,7 @@ impl CommandExecutor for Command {
                     "sqlserver" => (DatabaseType::SqlServer, "1433"),
                     "redshift" => (DatabaseType::Redshift, "5439"),
                     "libsql" => (DatabaseType::LibSql, "443"),
+                    "oracle" => (DatabaseType::Oracle, oracle_default_port(false)),
                     _ => (DatabaseType::PostgreSQL, "5432"),
                 };
 
@@ -2813,6 +2824,25 @@ impl CommandExecutor for Command {
                     .with_default("localhost")
                     .prompt()
                     .map_err(|e| CommandError::InvalidSyntax(format!("Input error: {e}")))?;
+
+                // An Oracle password belongs to one kind of name and one
+                // transport: ask for both, the transport decides the port
+                let (target_mode, default_port) = if db_type == DatabaseType::Oracle {
+                    let ask = |question, choices: [&'static str; 2]| {
+                        Select::new(question, choices.to_vec())
+                            .prompt()
+                            .map_err(|e| CommandError::InvalidSyntax(format!("Input error: {e}")))
+                    };
+                    let kind = ask("The name is a:", ["service name", "SID"])?;
+                    let transport = ask("Transport:", ["TCP (oracle://)", "TLS (oracle+tcps://)"])?;
+                    let tls = transport.starts_with("TLS");
+                    (
+                        crate::config::oracle_secret_mode(tls, kind == "SID"),
+                        oracle_default_port(tls),
+                    )
+                } else {
+                    (None, default_port)
+                };
 
                 let port_str = Text::new("Port:")
                     .with_default(default_port)
@@ -2823,7 +2853,11 @@ impl CommandExecutor for Command {
                     .parse()
                     .map_err(|_| CommandError::InvalidSyntax("Invalid port number".to_string()))?;
 
-                let database = Text::new("Database name:")
+                let database_prompt = match db_type {
+                    DatabaseType::Oracle => "Service name or SID:",
+                    _ => "Database name:",
+                };
+                let database = Text::new(database_prompt)
                     .prompt()
                     .map_err(|e| CommandError::InvalidSyntax(format!("Input error: {e}")))?;
 
@@ -2839,7 +2873,13 @@ impl CommandExecutor for Command {
                     })?;
 
                 match crate::config::save_connection_password(
-                    &db_type, &host, port, &database, &username, None, &password,
+                    &db_type,
+                    &host,
+                    port,
+                    &database,
+                    &username,
+                    target_mode.as_deref(),
+                    &password,
                 ) {
                     Ok(()) => Ok(CommandResult::Output(format!(
                         "Password saved for {db_type_str}:{username}@{host}:{port}/{database} (secure store)"
@@ -3801,6 +3841,12 @@ fn saved_password_entries() -> Vec<SavedPasswordEntry> {
         }
     }
     entries
+}
+
+/// The port `\savepass` offers for an Oracle listener: the one a URL without a
+/// port means, so the saved password is found by it.
+fn oracle_default_port(tls: bool) -> &'static str {
+    if tls { "2484" } else { "1521" }
 }
 
 #[cfg(test)]
@@ -5330,6 +5376,20 @@ mod tests {
                 assert!(ddl.contains("\"unit price\" REAL NOT NULL"), "{ddl}");
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn savepass_offers_the_port_a_url_without_one_means() {
+        for (url, tls) in [
+            ("oracle://scott@db/X", false),
+            ("oracle+tcps://scott@db/X", true),
+        ] {
+            let info = crate::database::ConnectionInfo::parse_url(url).expect("url");
+            assert_eq!(
+                info.port.map(|port| port.to_string()).as_deref(),
+                Some(super::oracle_default_port(tls))
+            );
         }
     }
 }

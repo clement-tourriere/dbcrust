@@ -10,6 +10,7 @@
 use crate::database::{DatabaseType, InfluxLanguage};
 
 mod influxdb;
+mod oracle;
 
 /// Marker carried by every [`ReadOnlyViolation`] message. One-shot exit-code
 /// mapping string-matches on it because violations cross `Box<dyn Error>`
@@ -44,6 +45,7 @@ pub fn check_read_only(query: &str, db_type: &DatabaseType) -> Result<(), ReadOn
         DatabaseType::S3 => check_s3(query),
         DatabaseType::DynamoDB => check_dynamodb(query),
         DatabaseType::CloudWatchLogs => check_cloudwatch(query),
+        DatabaseType::Oracle => oracle::check_oracle(query),
         _ => check_sql(query),
     };
     verdict.map_err(|reason| ReadOnlyViolation { reason })

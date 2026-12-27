@@ -1,0 +1,39 @@
+[package]
+name = "dbcrust-driver-oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+description = "DBCrust Oracle Database driver (thin client, no Oracle Instant Client)"
+
+# Layer 1 of the crate split: depends on `dbcrust-core` and this engine's SDK
+# only (never the root crate, secrets, Docker, AI or another driver); the
+# registry `dbcrust-drivers` is what links it into a build.
+#
+# `oracledb` is Oracle's own thin client, vendored in `third_party/oracledb`
+# with three changes (rustls on ring, a handle that interrupts a running call,
+# no redirect out of TLS: see its `DBCRUST_PATCH.md`). It only builds for 64-bit targets and is a
+# pre-release, which is why the connector is opt-in.
+[dependencies]
+dbcrust-core = { workspace = true, features = ["tls"] }
+async-trait = { workspace = true }
+oracledb = { workspace = true }
+# Only to check a TCPS host name before the client does (it panics on one that
+# rustls cannot use)
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+tracing = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }
+# the server side of the scripted TLS peer
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

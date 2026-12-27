@@ -102,8 +102,8 @@ fn scrub_pair_value(value: &str, mode: Mode) -> String {
         .replace(' ', "%20")
 }
 
-/// Scrub a `k=v&k=v` (or `;`-separated) query string / fragment.
-fn scrub_pairs(pairs: &str, mode: Mode) -> String {
+/// Scrub a `k=v&k=v` query string / fragment split at `separators`.
+fn scrub_pairs(pairs: &str, mode: Mode, separators: &[char]) -> String {
     if !pairs.contains('=') {
         return pairs.to_string();
     }
@@ -115,7 +115,7 @@ fn scrub_pairs(pairs: &str, mode: Mode) -> String {
     let mut kept_separator = "";
     let mut rest = pairs;
     loop {
-        let end = rest.find(['&', ';']).unwrap_or(rest.len());
+        let end = rest.find(separators).unwrap_or(rest.len());
         let pair = &rest[..end];
         let next_separator = rest.get(end..end + 1).unwrap_or("");
         match pair.split_once('=') {
@@ -219,23 +219,34 @@ fn scrub_url(url: &str, mode: Mode) -> String {
         _ => out.push_str(head),
     }
 
+    // Pairs may be separated by `;` too, except where the engine's parser reads
+    // one as part of the value: an Oracle `wallet_password=a;b` is one secret,
+    // and whatever follows a `#` there is what is left of one
+    let oracle = prefix.to_ascii_lowercase().starts_with("oracle");
+    let separators: &[char] = if oracle { &['&'] } else { &['&', ';'] };
+    let scrub_fragment = |fragment: &str| match mode {
+        _ if !oracle => Some(scrub_pairs(fragment, mode, separators)),
+        Mode::Mask => Some(REDACTED.to_string()),
+        Mode::Strip => None,
+    };
+
     if let Some(query) = tail.strip_prefix('?') {
         let (query, fragment) = match query.split_once('#') {
             Some((query, fragment)) => (query, Some(fragment)),
             None => (query, None),
         };
-        let query = scrub_pairs(query, mode);
+        let query = scrub_pairs(query, mode, separators);
         if !query.is_empty() {
             out.push('?');
             out.push_str(&query);
         }
-        if let Some(fragment) = fragment {
+        if let Some(fragment) = fragment.and_then(scrub_fragment) {
             out.push('#');
-            out.push_str(&scrub_pairs(fragment, mode));
+            out.push_str(&fragment);
         }
-    } else if let Some(fragment) = tail.strip_prefix('#') {
+    } else if let Some(fragment) = tail.strip_prefix('#').and_then(scrub_fragment) {
         out.push('#');
-        out.push_str(&scrub_pairs(fragment, mode));
+        out.push_str(&fragment);
     }
 
     if has_scheme {
@@ -412,6 +423,16 @@ pub fn sanitize_text_for_logging(text: &str) -> String {
         .to_string();
 
     sanitized
+}
+
+/// Put a raw password into the user info of `url`.
+///
+/// [`url::Url::set_password`] leaves `%` as it is, so a password such as
+/// `a%40b` would be read back as `a@b` by every parser that decodes the URL:
+/// the percent sign is encoded here first.
+pub fn set_url_password(url: &mut url::Url, password: &str) -> Result<(), url::ParseError> {
+    url.set_password(Some(&password.replace('%', "%25")))
+        .map_err(|()| url::ParseError::EmptyHost)
 }
 
 #[cfg(test)]
@@ -839,5 +860,31 @@ mod tests {
         let shown = format!("{:?}", redact_options(&options));
         assert!(!shown.contains(CANARY), "{shown}");
         assert!(shown.contains("require"));
+    }
+
+    #[test]
+    fn a_password_with_percent_signs_survives_its_url() {
+        for password in ["a%40b", "p@ss", "100%", "%%41"] {
+            let mut url = url::Url::parse("oracle://scott@db/ORCL").unwrap();
+            set_url_password(&mut url, password).unwrap();
+            let info = crate::database::ConnectionInfo::parse_url(url.as_str()).unwrap();
+            assert_eq!(info.password.as_deref(), Some(password), "{url}");
+        }
+    }
+
+    #[rstest]
+    #[case::semicolon("oracle://scott@db/ORCL?wallet=/w&wallet_password=alpha;Cnry-7f3a9")]
+    #[case::semicolon_and_equals(
+        "oracle+tcps://scott@db/ORCL?wallet_password=alpha;x=Cnry-7f3a9&wallet=/w"
+    )]
+    #[case::encoded("oracle://scott@db/ORCL?wallet_password=alpha%3BCnry-7f3a9")]
+    #[case::hash("oracle://scott@db/ORCL?wallet_password=alpha#Cnry-7f3a9")]
+    #[case::inside_another_value("oracle://scott@db/ORCL?wallet=/w;wallet_password=Cnry-7f3a9")]
+    fn an_oracle_secret_is_hidden_as_the_parser_reads_it(#[case] url: &str) {
+        for hidden in [redact_url(url), strip_url_secrets(url)] {
+            assert!(!hidden.contains("Cnry"), "{hidden}");
+        }
+        let logged = redact_text(&format!("connecting to {url} now"));
+        assert!(!logged.contains("Cnry"), "{logged}");
     }
 }

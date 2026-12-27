@@ -274,6 +274,7 @@ mod tests {
             ],
             elapsed: Default::default(),
             auto_limit: None,
+            cut_while_reading: false,
             sql: String::new(),
         });
         let cache = RefCell::new(None);

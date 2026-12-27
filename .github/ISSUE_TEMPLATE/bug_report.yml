@@ -43,7 +43,7 @@ body:
         - libSQL / Turso
         - InfluxDB
         - White Dragon
-        - Build-only engines (DuckDB, S3, DynamoDB, CloudWatch Logs)
+        - Build-only engines (DuckDB, Oracle, S3, DynamoDB, CloudWatch Logs)
         - SQL over files (Parquet/CSV/JSON)
         - AI assistant
         - Agent broker / MCP

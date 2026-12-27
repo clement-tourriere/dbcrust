@@ -46,6 +46,7 @@ pub enum Dialect {
     PostgreSql,
     MySql,
     Sqlite,
+    Oracle,
     Generic,
 }
 
@@ -57,6 +58,7 @@ impl Dialect {
             }
             Some(DatabaseType::MySQL) => Dialect::MySql,
             Some(DatabaseType::SQLite | DatabaseType::LibSql) => Dialect::Sqlite,
+            Some(DatabaseType::Oracle) => Dialect::Oracle,
             _ => Dialect::Generic,
         }
     }
@@ -112,10 +114,16 @@ fn is_word_char(c: char) -> bool {
 /// Scan `src` into tokens. Whitespace is skipped; unterminated strings,
 /// comments and quoted identifiers run to the end of the text.
 pub fn tokenize(src: &str, backslash_escapes: bool) -> Vec<Token> {
-    tokenize_with_options(src, backslash_escapes, false)
+    tokenize_with_options(src, backslash_escapes, false, false)
 }
 
-fn tokenize_with_options(src: &str, backslash_escapes: bool, bracket_quotes: bool) -> Vec<Token> {
+/// `hash_words`: `#` may continue a word (Oracle names such as `EMP#`).
+fn tokenize_with_options(
+    src: &str,
+    backslash_escapes: bool,
+    bracket_quotes: bool,
+    hash_words: bool,
+) -> Vec<Token> {
     let bytes = src.as_bytes();
     let len = src.len();
     let mut tokens = Vec::new();
@@ -170,7 +178,7 @@ fn tokenize_with_options(src: &str, backslash_escapes: bool, bracket_quotes: boo
             c if is_word_start(c) => {
                 let mut end = i + width;
                 while let Some(next) = src[end..].chars().next() {
-                    if !is_word_char(next) {
+                    if !(is_word_char(next) || (hash_words && next == '#')) {
                         break;
                     }
                     end += next.len_utf8();
@@ -492,7 +500,12 @@ pub fn analyze_spans(
     let src = &text[scope.clone()];
     let rel = caret.saturating_sub(scope.start).min(src.len());
     let bracket_quotes = matches!(db_type, Some(DatabaseType::SqlServer));
-    let tokens = tokenize_with_options(src, dialect == Dialect::MySql, bracket_quotes);
+    let tokens = tokenize_with_options(
+        src,
+        dialect == Dialect::MySql,
+        bracket_quotes,
+        dialect == Dialect::Oracle,
+    );
 
     // The token under the caret decides the word being completed
     let mut word: Option<Token> = None;
@@ -2007,6 +2020,32 @@ fn statement_start_keywords(dialect: Dialect) -> &'static [&'static str] {
             "REINDEX",
             "ANALYZE",
         ],
+        Dialect::Oracle => &[
+            "SELECT",
+            "WITH",
+            "INSERT INTO",
+            "UPDATE",
+            "DELETE FROM",
+            "MERGE INTO",
+            "CREATE TABLE",
+            "CREATE VIEW",
+            "CREATE INDEX",
+            "CREATE OR REPLACE",
+            "ALTER TABLE",
+            "ALTER SESSION",
+            "DROP TABLE",
+            "DROP VIEW",
+            "DROP INDEX",
+            "TRUNCATE TABLE",
+            "BEGIN",
+            "DECLARE",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "SET TRANSACTION",
+            "GRANT",
+            "REVOKE",
+        ],
         Dialect::Generic => &[
             "SELECT",
             "WITH",
@@ -2119,6 +2158,35 @@ fn clause_keywords(dialect: Dialect) -> &'static [&'static str] {
             "INDEXED BY",
             "NOT INDEXED",
             "ON CONFLICT",
+        ],
+        Dialect::Oracle => &[
+            "JOIN",
+            "INNER JOIN",
+            "LEFT JOIN",
+            "LEFT OUTER JOIN",
+            "RIGHT JOIN",
+            "FULL JOIN",
+            "CROSS JOIN",
+            "NATURAL JOIN",
+            "ON",
+            "USING",
+            "WHERE",
+            "START WITH",
+            "CONNECT BY",
+            "GROUP BY",
+            "HAVING",
+            "ORDER BY",
+            "OFFSET",
+            "FETCH FIRST",
+            "UNION",
+            "UNION ALL",
+            "INTERSECT",
+            "MINUS",
+            "AS",
+            "SET",
+            "VALUES",
+            "SELECT",
+            "FOR UPDATE",
         ],
         Dialect::Generic => &[
             "JOIN",
@@ -2341,6 +2409,68 @@ fn general_keywords(dialect: Dialect) -> &'static [&'static str] {
             "AUTOINCREMENT",
             "WITHOUT ROWID",
         ],
+        Dialect::Oracle => &[
+            "SELECT",
+            "FROM",
+            "WHERE",
+            "GROUP BY",
+            "HAVING",
+            "ORDER BY",
+            "OFFSET",
+            "FETCH FIRST",
+            "ROWS ONLY",
+            "DISTINCT",
+            "AS",
+            "AND",
+            "OR",
+            "NOT",
+            "IN",
+            "IS",
+            "NULL",
+            "IS NULL",
+            "IS NOT NULL",
+            "LIKE",
+            "BETWEEN",
+            "EXISTS",
+            "CASE",
+            "WHEN",
+            "THEN",
+            "ELSE",
+            "END",
+            "JOIN",
+            "LEFT JOIN",
+            "RIGHT JOIN",
+            "INNER JOIN",
+            "FULL JOIN",
+            "CROSS JOIN",
+            "ON",
+            "USING",
+            "UNION",
+            "UNION ALL",
+            "INTERSECT",
+            "MINUS",
+            "ALL",
+            "ANY",
+            "ASC",
+            "DESC",
+            "NULLS FIRST",
+            "NULLS LAST",
+            "WITH",
+            "OVER",
+            "PARTITION BY",
+            "CAST",
+            "VALUES",
+            "SET",
+            "CONNECT BY",
+            "START WITH",
+            "PRIOR",
+            "LEVEL",
+            "ROWNUM",
+            "ROWID",
+            "SYSDATE",
+            "SYSTIMESTAMP",
+            "DUAL",
+        ],
         Dialect::Generic => &[
             "SELECT",
             "FROM",
@@ -2499,6 +2629,34 @@ const SQLITE_FUNCTIONS: &[(&str, &str)] = &[
     ("LAST_INSERT_ROWID", "session"),
 ];
 
+const ORACLE_FUNCTIONS: &[(&str, &str)] = &[
+    ("NVL", "first non-null"),
+    ("NVL2", "conditional"),
+    ("DECODE", "conditional"),
+    ("TO_CHAR", "format"),
+    ("TO_DATE", "parse"),
+    ("TO_TIMESTAMP", "parse"),
+    ("TO_NUMBER", "parse"),
+    ("TRUNC", "date/number"),
+    ("ADD_MONTHS", "date/time"),
+    ("MONTHS_BETWEEN", "date/time"),
+    ("LAST_DAY", "date/time"),
+    ("LISTAGG", "aggregate"),
+    ("MEDIAN", "aggregate"),
+    ("SUBSTR", "string"),
+    ("INSTR", "string"),
+    ("REGEXP_LIKE", "string"),
+    ("REGEXP_REPLACE", "string"),
+    ("REGEXP_SUBSTR", "string"),
+    ("RAWTOHEX", "binary"),
+    ("SYS_CONTEXT", "session"),
+    ("JSON_VALUE", "json"),
+    ("JSON_QUERY", "json"),
+    ("JSON_OBJECT", "json"),
+    ("GREATEST", "number"),
+    ("LEAST", "number"),
+];
+
 const WHITE_DRAGON_OPERATORS: &[&str] = &["MATCH", "REGEXP", "ILIKE"];
 
 const WHITE_DRAGON_FUNCTIONS: &[(&str, &str)] = &[
@@ -2512,6 +2670,7 @@ fn functions(dialect: Dialect) -> impl Iterator<Item = &'static (&'static str, &
         Dialect::PostgreSql => POSTGRES_FUNCTIONS,
         Dialect::MySql => MYSQL_FUNCTIONS,
         Dialect::Sqlite => SQLITE_FUNCTIONS,
+        Dialect::Oracle => ORACLE_FUNCTIONS,
         Dialect::Generic => &[],
     };
     COMMON_FUNCTIONS.iter().chain(extra.iter())
@@ -3401,6 +3560,30 @@ mod tests {
         );
         assert_eq!(found[0].insert, "\"order_items\"");
         assert_eq!(&text[plan.replace.clone()], "\"ord");
+    }
+
+    /// Oracle catalogue names are upper case: a lower-case prefix finds them
+    /// and they go in unquoted; other names are quoted.
+    #[test]
+    fn oracle_names_are_matched_in_any_case() {
+        let tables = vec![
+            entry(None, "EMPLOYEES", TableKind::Table),
+            entry(None, "emp_Mixed", TableKind::Table),
+        ];
+        let (text, caret) = at_caret("SELECT * FROM emp|");
+        let plan = analyze(&text, caret, Some(&DatabaseType::Oracle)).unwrap();
+        let columns = HashMap::new();
+        let found = suggest(
+            &plan,
+            &SchemaView {
+                db_type: Some(&DatabaseType::Oracle),
+                tables: &tables,
+                columns: &columns,
+            },
+        );
+        let inserts: Vec<_> = found.iter().map(|c| c.insert.as_str()).collect();
+        assert!(inserts.contains(&"EMPLOYEES"), "{inserts:?}");
+        assert!(inserts.contains(&"\"emp_Mixed\""), "{inserts:?}");
     }
 
     #[test]

@@ -255,6 +255,9 @@ pub enum DatabaseType {
     /// DuckDB database files and `:memory:` (the embedded DuckDB engine, cargo
     /// feature `duckdb`; opt-in, it compiles a C++ engine).
     DuckDB,
+    /// Oracle Database 19c and later (Oracle's pure-Rust thin client, cargo
+    /// feature `oracle`; opt-in).
+    Oracle,
 }
 
 impl fmt::Display for DatabaseType {
@@ -288,6 +291,7 @@ impl DatabaseType {
             Self::CSV => "csv",
             Self::JSON => "json",
             Self::DuckDB => "duckdb",
+            Self::Oracle => "oracle",
         }
     }
 
@@ -369,6 +373,7 @@ impl DatabaseTypeExt for DatabaseType {
             DatabaseType::LibSql => Some(443),         // Hrana over HTTPS (plain: 8080)
             DatabaseType::InfluxDB => Some(8086),      // HTTP API (v3 Core: 8181)
             DatabaseType::S3 | DatabaseType::DynamoDB | DatabaseType::CloudWatchLogs => None, // AWS endpoint, or the one named by ?endpoint=
+            DatabaseType::Oracle => Some(ORACLE_TCP_PORT), // TNS listener (TCPS: 2484)
             DatabaseType::Parquet
             | DatabaseType::CSV
             | DatabaseType::JSON
@@ -397,6 +402,7 @@ impl DatabaseTypeExt for DatabaseType {
             DatabaseType::CSV => "CSV",
             DatabaseType::JSON => "JSON",
             DatabaseType::DuckDB => "DuckDB",
+            DatabaseType::Oracle => "Oracle",
         }
     }
 
@@ -411,6 +417,7 @@ impl DatabaseTypeExt for DatabaseType {
             | DatabaseType::Redis
             | DatabaseType::SqlServer
             | DatabaseType::Redshift
+            | DatabaseType::Oracle
             | DatabaseType::InfluxDB => true,
             DatabaseType::SQLite
             | DatabaseType::Parquet
@@ -443,6 +450,7 @@ impl DatabaseTypeExt for DatabaseType {
             DatabaseType::CSV => &["csv"],
             DatabaseType::JSON => &["json", "ndjson"],
             DatabaseType::DuckDB => &["duckdb"],
+            DatabaseType::Oracle => &ORACLE_SCHEMES,
         }
     }
 
@@ -466,6 +474,7 @@ impl DatabaseTypeExt for DatabaseType {
             | DatabaseType::S3
             | DatabaseType::DynamoDB
             | DatabaseType::CloudWatchLogs
+            | DatabaseType::Oracle
             | DatabaseType::InfluxDB => false,
         }
     }
@@ -487,6 +496,7 @@ impl DatabaseTypeExt for DatabaseType {
             | DatabaseType::SqlServer // SHOWPLAN_XML only
             | DatabaseType::Redshift // text plan only
             | DatabaseType::LibSql // EXPLAIN QUERY PLAN rows
+            | DatabaseType::Oracle // EXPLAIN PLAN writes PLAN_TABLE
             | DatabaseType::S3 // no query planner
             | DatabaseType::DynamoDB // PartiQL has no EXPLAIN
             | DatabaseType::CloudWatchLogs // Logs Insights has no query plan
@@ -503,6 +513,7 @@ impl DatabaseTypeExt for DatabaseType {
             | DatabaseType::Elasticsearch
             | DatabaseType::SqlServer // SQL authentication
             | DatabaseType::Redshift // database user and password
+            | DatabaseType::Oracle // database user and password
             | DatabaseType::LibSql => true, // the auth token (the password slot)
             DatabaseType::SQLite
             | DatabaseType::Parquet
@@ -539,6 +550,7 @@ impl DatabaseTypeExt for DatabaseType {
             DatabaseType::CSV => "csv",
             DatabaseType::JSON => "json",
             DatabaseType::DuckDB => "duckdb",
+            DatabaseType::Oracle => "oracle",
         }
     }
 
@@ -878,6 +890,7 @@ impl DatabaseTypeExt for DatabaseType {
                 "LEAD",
             ],
             DatabaseType::DuckDB => DUCKDB_FUNCTIONS,
+            DatabaseType::Oracle => ORACLE_FUNCTIONS,
             // DataFusion SQL functions (for file formats)
             DatabaseType::Parquet | DatabaseType::CSV | DatabaseType::JSON => &[
                 // Aggregate functions
@@ -993,6 +1006,7 @@ impl DatabaseTypeExt for DatabaseType {
             | DatabaseType::CSV
             | DatabaseType::JSON => true, // DataFusion supports timestamp functions
             DatabaseType::DuckDB => false, // epoch_ms()/to_timestamp() instead
+            DatabaseType::Oracle => false, // date arithmetic or TO_TIMESTAMP
             DatabaseType::PostgreSQL
             | DatabaseType::SQLite
             | DatabaseType::WhiteDragon
@@ -1025,7 +1039,7 @@ impl DatabaseTypeExt for DatabaseType {
             DatabaseType::LibSql => &[],    // no user: the credential is a token
             DatabaseType::InfluxDB => &["INFLUXDB_ADMIN_USER", "DOCKER_INFLUXDB_INIT_USERNAME"],
             DatabaseType::S3 => &["MINIO_ROOT_USER", "MINIO_ACCESS_KEY"],
-            DatabaseType::DynamoDB | DatabaseType::CloudWatchLogs => &[],
+            DatabaseType::DynamoDB | DatabaseType::CloudWatchLogs | DatabaseType::Oracle => &[],
         }
     }
 
@@ -1052,7 +1066,7 @@ impl DatabaseTypeExt for DatabaseType {
             ],
             DatabaseType::WhiteDragon | DatabaseType::Redshift | DatabaseType::LibSql => &[],
             DatabaseType::S3 => &["MINIO_ROOT_PASSWORD", "MINIO_SECRET_KEY"],
-            DatabaseType::DynamoDB | DatabaseType::CloudWatchLogs => &[],
+            DatabaseType::DynamoDB | DatabaseType::CloudWatchLogs | DatabaseType::Oracle => &[],
         }
     }
 
@@ -1075,7 +1089,8 @@ impl DatabaseTypeExt for DatabaseType {
             | DatabaseType::LibSql
             | DatabaseType::S3
             | DatabaseType::DynamoDB
-            | DatabaseType::CloudWatchLogs => &[],
+            | DatabaseType::CloudWatchLogs
+            | DatabaseType::Oracle => &[],
             DatabaseType::InfluxDB => &["INFLUXDB_DB", "DOCKER_INFLUXDB_INIT_BUCKET"],
         }
     }
@@ -1098,7 +1113,8 @@ impl DatabaseTypeExt for DatabaseType {
             DatabaseType::LibSql
             | DatabaseType::S3
             | DatabaseType::DynamoDB
-            | DatabaseType::CloudWatchLogs => "",
+            | DatabaseType::CloudWatchLogs
+            | DatabaseType::Oracle => "", // never SYS or SYSTEM by default
         }
     }
 }
@@ -1132,6 +1148,7 @@ impl DatabaseType {
             "csv" => Ok(DatabaseType::CSV),
             "json" | "ndjson" => Ok(DatabaseType::JSON),
             "duckdb" => Ok(DatabaseType::DuckDB),
+            scheme if ORACLE_SCHEMES.contains(&scheme) => Ok(DatabaseType::Oracle),
             "docker" => Ok(DatabaseType::PostgreSQL), // Default to PostgreSQL for docker:// URLs
             _ => Err(DatabaseError::UnsupportedScheme(typed.to_string())),
         }
@@ -1505,6 +1522,91 @@ pub fn escape_duckdb_memory_authority(url: &str) -> std::borrow::Cow<'_, str> {
     }
     std::borrow::Cow::Borrowed(url)
 }
+
+/// Oracle SQL functions offered by completion.
+const ORACLE_FUNCTIONS: &[&str] = &[
+    "ADD_MONTHS",
+    "APPROX_COUNT_DISTINCT",
+    "AVG",
+    "CAST",
+    "CEIL",
+    "COALESCE",
+    "CONCAT",
+    "CONVERT",
+    "COUNT",
+    "CUME_DIST",
+    "CURRENT_DATE",
+    "CURRENT_TIMESTAMP",
+    "DECODE",
+    "DENSE_RANK",
+    "EXTRACT",
+    "FIRST_VALUE",
+    "FLOOR",
+    "GREATEST",
+    "INITCAP",
+    "INSTR",
+    "JSON_ARRAY",
+    "JSON_OBJECT",
+    "JSON_QUERY",
+    "JSON_TABLE",
+    "JSON_VALUE",
+    "LAG",
+    "LAST_DAY",
+    "LAST_VALUE",
+    "LEAD",
+    "LEAST",
+    "LENGTH",
+    "LISTAGG",
+    "LOWER",
+    "LPAD",
+    "LTRIM",
+    "MAX",
+    "MEDIAN",
+    "MIN",
+    "MOD",
+    "MONTHS_BETWEEN",
+    "NEXT_DAY",
+    "NTILE",
+    "NULLIF",
+    "NUMTODSINTERVAL",
+    "NUMTOYMINTERVAL",
+    "NVL",
+    "NVL2",
+    "RANK",
+    "RATIO_TO_REPORT",
+    "RAWTOHEX",
+    "REGEXP_COUNT",
+    "REGEXP_INSTR",
+    "REGEXP_LIKE",
+    "REGEXP_REPLACE",
+    "REGEXP_SUBSTR",
+    "REPLACE",
+    "ROUND",
+    "ROW_NUMBER",
+    "RPAD",
+    "RTRIM",
+    "STDDEV",
+    "SUBSTR",
+    "SUM",
+    "SYSDATE",
+    "SYSTIMESTAMP",
+    "SYS_CONTEXT",
+    "SYS_GUID",
+    "TO_BINARY_DOUBLE",
+    "TO_CHAR",
+    "TO_CLOB",
+    "TO_DATE",
+    "TO_NUMBER",
+    "TO_TIMESTAMP",
+    "TO_TIMESTAMP_TZ",
+    "TRANSLATE",
+    "TRIM",
+    "TRUNC",
+    "UPPER",
+    "USERENV",
+    "VARIANCE",
+    "XMLSERIALIZE",
+];
 
 /// DuckDB functions offered for completion before the catalog is read (the
 /// driver completes from `duckdb_functions()` once connected).
@@ -2226,11 +2328,255 @@ fn driver_error_text(engine: &DatabaseType, source: &(dyn std::error::Error + 's
             "DuckDB error: {}",
             crate::password_sanitizer::redact_text(&source.to_string())
         ),
+        DatabaseType::Oracle => format!(
+            "Oracle error: {}",
+            crate::password_sanitizer::redact_text(&source.to_string())
+        ),
         _ => format!(
             "SQLx error: {}",
             crate::password_sanitizer::redact_text(&source.to_string())
         ),
     }
+}
+
+/// The URL schemes of Oracle Database: plain TCP and TCPS.
+pub const ORACLE_SCHEMES: [&str; 2] = ["oracle", "oracle+tcps"];
+/// Default port of an Oracle listener.
+pub const ORACLE_TCP_PORT: u16 = 1521;
+/// Default port of an Oracle TCPS listener.
+pub const ORACLE_TCPS_PORT: u16 = 2484;
+/// The option that says `database` is a SID rather than a service name.
+pub const ORACLE_SID_OPTION: &str = "sid";
+/// The options an Oracle URL accepts (besides `?sid=NAME` and the ones DBCrust
+/// itself interprets).
+const ORACLE_URL_OPTIONS: [&str; 5] = [
+    "autocommit",
+    "connect_timeout",
+    "max_rows",
+    "wallet",
+    "wallet_password",
+];
+/// What stays literal in the user name, service and SID of a rendered URL.
+const ORACLE_URL_NAME: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'_')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'$');
+
+/// `oracle://host:1521:ORCL` is the JDBC thin spelling of a SID; say how it is
+/// written here instead of "invalid port number".
+fn reject_oracle_jdbc_form(url: &str) -> Result<(), DatabaseError> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Ok(());
+    };
+    if !ORACLE_SCHEMES
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return Ok(());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    // Outside an IPv6 literal, `host:port` has one colon
+    let after_brackets = host.rsplit(']').next().unwrap_or_default();
+    if after_brackets.matches(':').count() < 2 {
+        return Ok(());
+    }
+    Err(DatabaseError::InvalidUrl(
+        "too many ':' in the Oracle address; a SID is written oracle://user@host:1521/?sid=ORCL"
+            .to_string(),
+    ))
+}
+
+/// The host of an Oracle URL: a DNS name, an IPv4 or an IPv6 address, ASCII
+/// only. It is copied into a connect descriptor, so nothing that has a meaning
+/// there (parentheses, `=`, quotes, spaces) may pass.
+pub fn validate_oracle_host(host: &str) -> Result<String, DatabaseError> {
+    if let Some(literal) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return literal
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| literal.to_string())
+            .map_err(|_| DatabaseError::InvalidUrl("invalid IPv6 address".to_string()));
+    }
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').enumerate().all(|(index, label)| {
+            // A single trailing dot ends a fully qualified name
+            (label.is_empty() && index > 0 && host.ends_with('.'))
+                || (!label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        })
+        && !host.contains("..");
+    if valid {
+        Ok(host.to_string())
+    } else {
+        Err(DatabaseError::InvalidUrl(
+            "an Oracle host is a DNS name or an IP address (ASCII; write international names in punycode)"
+                .to_string(),
+        ))
+    }
+}
+
+/// A service name or SID: letters, digits and `_ $ # . -`.
+pub fn validate_oracle_name(name: &str, what: &str) -> Result<String, DatabaseError> {
+    if !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#' | b'.' | b'-'))
+    {
+        Ok(name.to_string())
+    } else {
+        Err(DatabaseError::InvalidUrl(format!(
+            "an Oracle {what} may only contain letters, digits and _ $ # . -"
+        )))
+    }
+}
+
+/// `oracle://user[:password]@host[:port]/SERVICE` (or `/?sid=SID`), and
+/// `oracle+tcps://` for TLS. Nothing is passed on as typed: no TNS alias, no
+/// connect descriptor, no Easy Connect text.
+fn parse_oracle_url(url: &Url, mut info: ConnectionInfo) -> Result<ConnectionInfo, DatabaseError> {
+    let invalid = |message: &str| DatabaseError::InvalidUrl(message.to_string());
+    let decode = |text: &str, what: &str| {
+        percent_encoding::percent_decode_str(text)
+            .decode_utf8()
+            .map(|decoded| decoded.into_owned())
+            .map_err(|_| DatabaseError::InvalidUrl(format!("the {what} is not valid UTF-8")))
+    };
+    let tcps = url.scheme() == "oracle+tcps";
+
+    if url.fragment().is_some() {
+        return Err(invalid(
+            "unexpected '#' in an Oracle URL (write %23 in a name or password)",
+        ));
+    }
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| invalid("an Oracle URL needs a host (oracle://user@host:1521/SERVICE)"))?;
+    info.host = Some(validate_oracle_host(host)?);
+    if url.port() == Some(0) {
+        return Err(invalid("port 0 is not a listener port"));
+    }
+    info.port = Some(url.port().unwrap_or(if tcps {
+        ORACLE_TCPS_PORT
+    } else {
+        ORACLE_TCP_PORT
+    }));
+    if !url.username().is_empty() {
+        info.username = Some(decode(url.username(), "user name")?);
+    }
+    if info
+        .username
+        .as_deref()
+        .is_some_and(|user| user.trim_matches('"').eq_ignore_ascii_case("sys"))
+    {
+        return Err(invalid(
+            "connecting as SYS (SYSDBA) is not supported: use an ordinary database user",
+        ));
+    }
+    if let Some(password) = url.password() {
+        info.password = Some(decode(password, "password")?);
+    }
+
+    let path = url.path().strip_prefix('/').unwrap_or(url.path());
+    let service = decode(path.strip_suffix('/').unwrap_or(path), "service name")?;
+
+    let mut sid = None;
+    let mut sid_flag = false;
+    for (key, value) in url.query_pairs() {
+        let lower = key.to_ascii_lowercase();
+        let value = value.into_owned();
+        if crate::options::is_dbcrust_internal_connection_option(&key) {
+            info.options.insert(key.into_owned(), value);
+            continue;
+        }
+        match lower.as_str() {
+            // `sid=true` is how a saved connection says that its path is a SID
+            "sid" if value == "true" && !service.is_empty() => sid_flag = true,
+            "sid" => {
+                if sid.replace(validate_oracle_name(&value, "SID")?).is_some() {
+                    return Err(invalid("the SID is given twice"));
+                }
+            }
+            // Recorded by DBCrust itself; it must agree with the scheme
+            "tls" if value == if tcps { "tcps" } else { "tcp" } => {}
+            option if ORACLE_URL_OPTIONS.contains(&option) => {
+                match option {
+                    "max_rows" if value.parse::<usize>().is_err() => {
+                        return Err(invalid("max_rows is a number of rows (0 = no limit)"));
+                    }
+                    "connect_timeout"
+                        if !value
+                            .parse::<u64>()
+                            .is_ok_and(|secs| (1..=600).contains(&secs)) =>
+                    {
+                        return Err(invalid("connect_timeout is 1 to 600 seconds"));
+                    }
+                    "autocommit" if !matches!(value.as_str(), "true" | "false") => {
+                        return Err(invalid("autocommit is true or false"));
+                    }
+                    "wallet" if value.is_empty() || !tcps => {
+                        return Err(invalid(
+                            "wallet is the folder of an ewallet.pem, for oracle+tcps:// only",
+                        ));
+                    }
+                    "wallet_password" if !tcps => {
+                        return Err(invalid("wallet_password is for oracle+tcps:// only"));
+                    }
+                    _ => {}
+                }
+                if info.options.insert(lower.clone(), value).is_some() {
+                    return Err(DatabaseError::InvalidUrl(format!(
+                        "the option '{lower}' is given twice"
+                    )));
+                }
+            }
+            _ => {
+                return Err(DatabaseError::InvalidUrl(format!(
+                    "unknown Oracle option '{key}' (use sid, {})",
+                    ORACLE_URL_OPTIONS.join(", ")
+                )));
+            }
+        }
+    }
+
+    match (service.is_empty(), sid) {
+        (false, None) => {
+            info.database = Some(validate_oracle_name(
+                &service,
+                if sid_flag { "SID" } else { "service name" },
+            )?);
+        }
+        (true, Some(sid)) => {
+            info.database = Some(sid);
+            sid_flag = true;
+        }
+        (false, Some(_)) => {
+            return Err(invalid("give a service name or a SID, not both"));
+        }
+        (true, None) => {
+            return Err(invalid(
+                "an Oracle URL names a service (oracle://user@host/SERVICE) or a SID (oracle://user@host/?sid=ORCL)",
+            ));
+        }
+    }
+    if sid_flag {
+        info.options
+            .insert(ORACLE_SID_OPTION.to_string(), "true".to_string());
+    }
+    info.use_tls = tcps;
+    info.options.insert(
+        "tls".to_string(),
+        if tcps { "tcps" } else { "tcp" }.to_string(),
+    );
+    Ok(info)
 }
 
 /// `redshift+tls://`: Redshift with the TLS requirement spelled in the scheme
@@ -2678,14 +3024,23 @@ impl ConnectionInfo {
             ) {
                 format!("vault:{vault_mount}:{vault_database}:{vault_role}")
             } else {
-                format!(
+                let mut identifier = format!(
                     "{}:{}:{}:{}:{}",
                     self.database_type.display_name(),
                     host,
                     port,
                     username,
                     database
-                )
+                );
+                // On Oracle a SID and a service of one name are two databases,
+                // and so may be what answers TCP and TCPS
+                if self.database_type == DatabaseType::Oracle {
+                    identifier.push_str(if self.use_tls { ":tcps" } else { ":tcp" });
+                    if self.options.get("sid").is_some_and(|sid| sid == "true") {
+                        identifier.push_str(":sid");
+                    }
+                }
+                identifier
             }
         }
     }
@@ -2706,6 +3061,7 @@ impl ConnectionInfo {
             .then(|| windows_drive_url(url_str.as_ref()))
             .flatten();
         let url_str = drive_url.as_deref().unwrap_or(url_str.as_ref());
+        reject_oracle_jdbc_form(url_str)?;
         let url = Url::parse(url_str)
             .map_err(|e| DatabaseError::InvalidUrl(format!("Failed to parse URL: {e}")))?;
 
@@ -2731,6 +3087,11 @@ impl ConnectionInfo {
                 ));
             }
             return Ok(connection_info);
+        }
+
+        // Oracle: strict on every component, unknown options are errors
+        if database_type == DatabaseType::Oracle {
+            return parse_oracle_url(&url, connection_info);
         }
 
         // S3: the bucket is the URL's host, the key prefix its path
@@ -3058,6 +3419,68 @@ impl ConnectionInfo {
         url
     }
 
+    /// `to_url` for Oracle: the scheme carries TCPS, a SID is written back as
+    /// `?sid=`, and the non-secret options stay. Never a password.
+    fn oracle_url(&self) -> String {
+        let mut url = String::from(if self.use_tls {
+            "oracle+tcps://"
+        } else {
+            "oracle://"
+        });
+        if let Some(username) = &self.username {
+            url.push_str(
+                &percent_encoding::utf8_percent_encode(username, ORACLE_URL_NAME).to_string(),
+            );
+            url.push('@');
+        }
+        if let Some(host) = &self.host {
+            if host.contains(':') && !host.starts_with('[') {
+                url.push_str(&format!("[{host}]"));
+            } else {
+                url.push_str(host);
+            }
+            if let Some(port) = self.port {
+                url.push_str(&format!(":{port}"));
+            }
+        }
+        let mut query: Vec<String> = Vec::new();
+        if let Some(database) = &self.database {
+            let encoded =
+                percent_encoding::utf8_percent_encode(database, ORACLE_URL_NAME).to_string();
+            if self.options.get(ORACLE_SID_OPTION).map(String::as_str) == Some("true") {
+                url.push('/');
+                query.push(format!("sid={encoded}"));
+            } else {
+                url.push('/');
+                url.push_str(&encoded);
+            }
+        }
+        let mut options: Vec<(&String, &String)> = self
+            .options
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(key.as_str(), ORACLE_SID_OPTION | "tls")
+                    && !crate::password_sanitizer::is_secret_key(key)
+                    && !crate::options::is_dbcrust_internal_connection_option(key)
+            })
+            .collect();
+        options.sort();
+        for (key, value) in options {
+            query.push(format!(
+                "{key}={}",
+                percent_encoding::utf8_percent_encode(value, S3_QUERY_VALUE)
+            ));
+        }
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query.join("&"));
+        }
+        if let Some(container) = &self.docker_container {
+            url.push_str(&format!(" # Docker: {container}"));
+        }
+        url
+    }
+
     /// `to_url` for libSQL: the transport (`libsql+http` for plain) and the
     /// namespace stay visible, the auth token never does.
     fn libsql_url(&self) -> String {
@@ -3347,6 +3770,7 @@ impl ConnectionInfo {
                 && self.username == other.username
                 && self.database == other.database
                 && self.use_tls == other.use_tls
+                && self.options.get(ORACLE_SID_OPTION) == other.options.get(ORACLE_SID_OPTION)
         }
     }
 
@@ -3361,6 +3785,9 @@ impl ConnectionInfo {
         }
         if self.database_type == DatabaseType::Redshift {
             return self.redshift_url();
+        }
+        if self.database_type == DatabaseType::Oracle {
+            return self.oracle_url();
         }
         if self.database_type == DatabaseType::LibSql {
             return self.libsql_url();
@@ -3577,6 +4004,15 @@ pub struct ResultRequest {
     /// The result goes to a program (`-o json|jsonl|csv`, the Python API):
     /// cells are complete, not shortened for a screen.
     pub machine: bool,
+    /// The caller shows at most this many rows and reads one more to know
+    /// there are more: an engine that cannot be told in the statement's text
+    /// may stop reading there. `None`: the statement says it itself, or no
+    /// limit applies.
+    pub keep: Option<usize>,
+    /// `rows` was asked for by the user (`--max-rows`), not taken from the
+    /// default limit: an engine whose ceiling is part of the connection
+    /// (Oracle's `max_rows`) gives way only then.
+    pub explicit: bool,
 }
 
 impl Default for ResultRequest {
@@ -3585,6 +4021,8 @@ impl Default for ResultRequest {
         Self {
             rows: usize::MAX,
             machine: false,
+            keep: None,
+            explicit: false,
         }
     }
 }
@@ -3830,6 +4268,16 @@ pub trait DatabaseClient: Send + Sync {
         ))
     }
 
+    /// [`execute_query_structured`](Self::execute_query_structured), and
+    /// whether the engine's own ceiling stopped the result before the query's
+    /// end.
+    async fn execute_query_structured_cut(
+        &self,
+        sql: &str,
+    ) -> Result<(StructuredQueryResult, bool), DatabaseError> {
+        Ok((self.execute_query_structured(sql).await?, false))
+    }
+
     /// Test query execution without side effects (for validation)
     async fn test_query(&self, sql: &str) -> Result<(), DatabaseError>;
 
@@ -3931,6 +4379,7 @@ mod family_name_tests {
             "csv",
             "json",
             "duckdb",
+            "oracle",
         ];
         let actual: Vec<&str> = DatabaseType::iter().map(|t| t.family_name()).collect();
         assert_eq!(actual, expected);
@@ -3998,6 +4447,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(memory.session_identifier(), "sqlite:memory");
+        let oracle = |url| {
+            ConnectionInfo::parse_url(url)
+                .expect("oracle URL")
+                .session_identifier()
+        };
+        assert_eq!(oracle("oracle://ann@db/X"), "Oracle:db:1521:ann:X:tcp");
+        assert_eq!(
+            oracle("oracle://ann@db?sid=X"),
+            "Oracle:db:1521:ann:X:tcp:sid"
+        );
+        assert_eq!(
+            oracle("oracle+tcps://ann@db:1521/X"),
+            "Oracle:db:1521:ann:X:tcps"
+        );
     }
 
     #[test]
@@ -4196,7 +4659,7 @@ mod tests {
 
     #[test]
     fn test_unsupported_scheme() {
-        let result = ConnectionInfo::parse_url("oracle://localhost/db");
+        let result = ConnectionInfo::parse_url("db2://localhost/db");
         assert!(matches!(result, Err(DatabaseError::UnsupportedScheme(_))));
     }
 
@@ -6016,5 +6479,174 @@ mod tests {
         #[case] expected: Option<(DatabaseType, Vec<(&'static str, &'static str)>)>,
     ) {
         assert_eq!(detect_file_engine(path), expected);
+    }
+}
+
+#[cfg(test)]
+mod oracle_url_tests {
+    use super::*;
+    use rstest::rstest;
+
+    fn parse(url: &str) -> ConnectionInfo {
+        ConnectionInfo::parse_url(url).unwrap_or_else(|e| panic!("{url}: {e}"))
+    }
+
+    #[rstest]
+    #[case(
+        "oracle://scott@db.example.com/ORCLPDB1",
+        "db.example.com",
+        1521,
+        "ORCLPDB1",
+        false
+    )]
+    #[case(
+        "oracle://scott@db:1600/sales-prod.example.com",
+        "db",
+        1600,
+        "sales-prod.example.com",
+        false
+    )]
+    #[case("ORACLE://scott@10.0.0.5/XE/", "10.0.0.5", 1521, "XE", false)]
+    #[case(
+        "oracle+tcps://scott@adb.example.com/high",
+        "adb.example.com",
+        2484,
+        "high",
+        true
+    )]
+    #[case("oracle+tcps://scott@[::1]:2485/svc", "::1", 2485, "svc", true)]
+    #[case(
+        "oracle://scott@oracle_db_1/svc%23a",
+        "oracle_db_1",
+        1521,
+        "svc#a",
+        false
+    )]
+    fn a_service_url_is_read(
+        #[case] url: &str,
+        #[case] host: &str,
+        #[case] port: u16,
+        #[case] service: &str,
+        #[case] tls: bool,
+    ) {
+        let info = parse(url);
+        assert_eq!(info.database_type, DatabaseType::Oracle);
+        assert_eq!(info.host.as_deref(), Some(host));
+        assert_eq!(info.port, Some(port));
+        assert_eq!(info.database.as_deref(), Some(service));
+        assert_eq!(info.username.as_deref(), Some("scott"));
+        assert_eq!(info.use_tls, tls);
+        assert_eq!(info.options["tls"], if tls { "tcps" } else { "tcp" });
+        assert!(!info.options.contains_key("sid"));
+    }
+
+    #[test]
+    fn a_sid_is_marked_and_written_back_as_one() {
+        let info = parse("oracle://scott:p%40ss@db/?sid=ORCL");
+        assert_eq!(info.database.as_deref(), Some("ORCL"));
+        assert_eq!(info.password.as_deref(), Some("p@ss"));
+        assert_eq!(info.options["sid"], "true");
+        assert_eq!(info.to_url(), "oracle://scott@db:1521/?sid=ORCL");
+        // and it is another target than the service of the same name
+        let service = parse("oracle://scott@db/ORCL");
+        assert!(!info.is_same_connection(&service));
+        // the spelling a saved connection may use reads back the same
+        let again = parse("oracle://scott@db:1521/ORCL?sid=true&tls=tcp");
+        assert_eq!(again.options["sid"], "true");
+        assert_eq!(again.to_url(), info.to_url());
+    }
+
+    #[rstest]
+    #[case("oracle://scott@db:1521/FREEPDB1")]
+    #[case("oracle://scott@db:1521/?sid=ORCL")]
+    #[case("oracle+tcps://ann%23x@db.example.com:2484/svc.example.com?wallet=/etc/wallet")]
+    #[case("oracle://scott@[2001:db8::1]:1521/svc?autocommit=false&connect_timeout=5&max_rows=0")]
+    #[case("oracle://c%23%23admin$@db:1521/svc%23a")]
+    fn urls_round_trip(#[case] url: &str) {
+        let info = parse(url);
+        let rendered = info.to_url();
+        assert_eq!(rendered, url);
+        let again = parse(&rendered);
+        assert_eq!(again.options, info.options);
+        assert_eq!(again.database, info.database);
+        assert_eq!(again.username, info.username);
+    }
+
+    #[test]
+    fn a_rendered_url_never_holds_a_secret() {
+        let info = parse(
+            "oracle+tcps://scott:hunter2@db/svc?wallet=%2Fw&wallet_password=walletpw&password_command=pass%20x",
+        );
+        assert_eq!(info.options["wallet_password"], "walletpw");
+        let url = info.to_url();
+        for secret in ["hunter2", "walletpw", "password"] {
+            assert!(!url.contains(secret), "{url}");
+        }
+    }
+
+    /// Everything here would reach the connect descriptor, or be silently
+    /// ignored: it is refused before any I/O.
+    #[rstest]
+    // no service, both, or a descriptor / TNS alias in disguise
+    #[case("oracle://scott@db")]
+    #[case("oracle://scott@db/")]
+    #[case("oracle://scott@db/svc?sid=ORCL")]
+    #[case("oracle://scott@/svc")]
+    #[case("oracle:///svc")]
+    #[case("oracle://scott@db/a/b")]
+    #[case("oracle://scott@db/(DESCRIPTION=x)")]
+    #[case("oracle://scott@db/svc)(ADDRESS=(HOST=evil")]
+    #[case("oracle://scott@db/svc%29%28x")]
+    #[case("oracle://scott@db/svc%20x")]
+    #[case("oracle://scott@db/s%C3%A9rvice")]
+    #[case("oracle://scott@db/?sid=")]
+    #[case("oracle://scott@db/?sid=a%3Db")]
+    #[case("oracle://scott@db/?sid=A&sid=B")]
+    // hosts
+    #[case("oracle://scott@d%C3%A9/svc")]
+    #[case("oracle://scott@dé.example/svc")]
+    #[case("oracle://scott@db%29%28/svc")]
+    #[case("oracle://scott@-db/svc")]
+    #[case("oracle://scott@db..example/svc")]
+    #[case("oracle://scott@[zz]/svc")]
+    #[case("oracle://scott@db:0/svc")]
+    #[case("oracle://scott@db:99999/svc")]
+    // SYSDBA and unknown or contradictory options
+    #[case("oracle://sys@db/svc")]
+    #[case("oracle://SYS:pw@db/svc")]
+    #[case("oracle://scott@db/svc?role=sysdba")]
+    #[case("oracle://scott@db/svc?ssl=true")]
+    #[case("oracle://scott@db/svc?tls=tcps")]
+    #[case("oracle+tcps://scott@db/svc?ssl_server_dn_match=false")]
+    #[case("oracle://scott@db/svc?wallet=/w")]
+    #[case("oracle+tcps://scott@db/svc?wallet=")]
+    #[case("oracle://scott@db/svc?max_rows=-1")]
+    #[case("oracle://scott@db/svc?connect_timeout=0")]
+    #[case("oracle://scott@db/svc?autocommit=no")]
+    #[case("oracle://scott@db/svc?max_rows=1&MAX_ROWS=2")]
+    #[case("oracle://scott@db/svc#frag")]
+    fn a_bad_url_is_refused(#[case] url: &str) {
+        let error = ConnectionInfo::parse_url(url).expect_err(url);
+        assert!(!error.to_string().contains("pw@"), "{error}");
+    }
+
+    #[rstest]
+    #[case("oracle://scott@db:1521:ORCL")]
+    #[case("oracle://scott:pw@[::1]:1521:ORCL/")]
+    fn the_jdbc_spelling_gets_a_hint(#[case] url: &str) {
+        let error = ConnectionInfo::parse_url(url).expect_err(url).to_string();
+        assert!(error.contains("?sid=ORCL"), "{error}");
+        assert!(!error.contains("pw@"), "{error}");
+    }
+
+    #[test]
+    fn defaults_and_engine_facts() {
+        let engine = DatabaseType::Oracle;
+        assert_eq!(engine.default_port(), Some(1521));
+        assert_eq!(engine.default_username(), "");
+        assert!(engine.supports_ssh_tunnel() && !engine.is_file_based());
+        for scheme in engine.url_schemes() {
+            assert_eq!(DatabaseType::from_scheme(scheme).unwrap(), engine);
+        }
     }
 }

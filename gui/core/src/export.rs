@@ -331,6 +331,7 @@ mod tests {
                 .collect(),
             elapsed: Duration::ZERO,
             auto_limit: None,
+            cut_while_reading: false,
             sql: String::new(),
         }
     }

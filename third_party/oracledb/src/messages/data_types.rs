@@ -1,0 +1,912 @@
+//-----------------------------------------------------------------------------
+// Copyright (c) 2026, Oracle and/or its affiliates.
+//
+// This software is dual-licensed to you under the Universal Permissive License
+// (UPL) 1.0 as shown at https://oss.oracle.com/licenses/upl and Apache License
+// 2.0 as shown at http://www.apache.org/licenses/LICENSE-2.0. You may choose
+// either license.
+//
+// If you elect to accept the software under the Apache License, Version 2.0,
+// the following applies:
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//-----------------------------------------------------------------------------
+
+//-----------------------------------------------------------------------------
+// data_types.rs
+//
+// Defines the structure used for sending and receiving the data types message.
+// This is the third message sent to the database while establishing a
+// connection and can be combined with the protocol and auth messages when
+// fast authentication is available.
+// -----------------------------------------------------------------------------
+
+use crate::client::Client;
+use crate::constants;
+use crate::error::Error;
+use crate::messages::Message;
+use crate::ora_type::OracleIntervalDS;
+use crate::read_buffer::FromBuf;
+use crate::read_buffer::ReadBuffer;
+use crate::response::Response;
+use crate::row_sink::RowSink;
+use crate::write_buffer::ToBuf;
+use crate::write_buffer::WriteBuffer;
+
+// simple tuple structure defining a data type and its representation
+struct DataType(u16, u16, u16);
+
+// data types that are not used anywhere else
+const DATA_TYPE_FLOAT: u16 = 4;
+const DATA_TYPE_STR: u16 = 5;
+const DATA_TYPE_VNU: u16 = 6;
+const DATA_TYPE_PDN: u16 = 7;
+const DATA_TYPE_VCS: u16 = 9;
+const DATA_TYPE_TIDDEF: u16 = 10;
+const DATA_TYPE_VBI: u16 = 15;
+const DATA_TYPE_UB2: u16 = 25;
+const DATA_TYPE_UB4: u16 = 26;
+const DATA_TYPE_SB1: u16 = 27;
+const DATA_TYPE_SB2: u16 = 28;
+const DATA_TYPE_SB4: u16 = 29;
+const DATA_TYPE_SWORD: u16 = 30;
+const DATA_TYPE_UWORD: u16 = 31;
+const DATA_TYPE_PTRB: u16 = 32;
+const DATA_TYPE_PTRW: u16 = 33;
+const DATA_TYPE_OER8: u16 = 34 + 256;
+const DATA_TYPE_FUN: u16 = 35 + 256;
+const DATA_TYPE_AUA: u16 = 36 + 256;
+const DATA_TYPE_RXH7: u16 = 37 + 256;
+const DATA_TYPE_NA6: u16 = 38 + 256;
+const DATA_TYPE_OAC9: u16 = 39;
+const DATA_TYPE_AMS: u16 = 40;
+const DATA_TYPE_BRN: u16 = 41;
+const DATA_TYPE_BRP: u16 = 42 + 256;
+const DATA_TYPE_BRV: u16 = 43 + 256;
+const DATA_TYPE_KVA: u16 = 44 + 256;
+const DATA_TYPE_CLS: u16 = 45 + 256;
+const DATA_TYPE_CUI: u16 = 46 + 256;
+const DATA_TYPE_DFN: u16 = 47 + 256;
+const DATA_TYPE_DQR: u16 = 48 + 256;
+const DATA_TYPE_DSC: u16 = 49 + 256;
+const DATA_TYPE_EXE: u16 = 50 + 256;
+const DATA_TYPE_FCH: u16 = 51 + 256;
+const DATA_TYPE_GBV: u16 = 52 + 256;
+const DATA_TYPE_GEM: u16 = 53 + 256;
+const DATA_TYPE_GIV: u16 = 54 + 256;
+const DATA_TYPE_OKG: u16 = 55 + 256;
+const DATA_TYPE_HMI: u16 = 56 + 256;
+const DATA_TYPE_INO: u16 = 57 + 256;
+const DATA_TYPE_LNF: u16 = 59 + 256;
+const DATA_TYPE_ONT: u16 = 60 + 256;
+const DATA_TYPE_OPE: u16 = 61 + 256;
+const DATA_TYPE_OSQ: u16 = 62 + 256;
+const DATA_TYPE_SFE: u16 = 63 + 256;
+const DATA_TYPE_SPF: u16 = 64 + 256;
+const DATA_TYPE_VSN: u16 = 65 + 256;
+const DATA_TYPE_UD7: u16 = 66 + 256;
+const DATA_TYPE_DSA: u16 = 67 + 256;
+const DATA_TYPE_UIN: u16 = 68;
+const DATA_TYPE_PIN: u16 = 71 + 256;
+const DATA_TYPE_PFN: u16 = 72 + 256;
+const DATA_TYPE_PPT: u16 = 73 + 256;
+const DATA_TYPE_STO: u16 = 75 + 256;
+const DATA_TYPE_ARC: u16 = 77 + 256;
+const DATA_TYPE_MRS: u16 = 78 + 256;
+const DATA_TYPE_MRT: u16 = 79 + 256;
+const DATA_TYPE_MRG: u16 = 80 + 256;
+const DATA_TYPE_MRR: u16 = 81 + 256;
+const DATA_TYPE_MRC: u16 = 82 + 256;
+const DATA_TYPE_VER: u16 = 83 + 256;
+const DATA_TYPE_LON2: u16 = 84 + 256;
+const DATA_TYPE_INO2: u16 = 85 + 256;
+const DATA_TYPE_ALL: u16 = 86 + 256;
+const DATA_TYPE_UDB: u16 = 87 + 256;
+const DATA_TYPE_AQI: u16 = 88 + 256;
+const DATA_TYPE_ULB: u16 = 89 + 256;
+const DATA_TYPE_ULD: u16 = 90 + 256;
+const DATA_TYPE_SLS: u16 = 91;
+const DATA_TYPE_SID: u16 = 92 + 256;
+const DATA_TYPE_NA7: u16 = 93 + 256;
+const DATA_TYPE_LVC: u16 = 94;
+const DATA_TYPE_LVB: u16 = 95;
+const DATA_TYPE_AVC: u16 = 97;
+const DATA_TYPE_AL7: u16 = 98 + 256;
+const DATA_TYPE_K2RPC: u16 = 99 + 256;
+const DATA_TYPE_RDD: u16 = 104;
+const DATA_TYPE_XDP: u16 = 103 + 256;
+const DATA_TYPE_OSL: u16 = 106;
+const DATA_TYPE_OKO8: u16 = 107 + 256;
+const DATA_TYPE_EXT_NAMED: u16 = 108;
+const DATA_TYPE_EXT_REF: u16 = 110;
+const DATA_TYPE_INT_REF: u16 = 111;
+const DATA_TYPE_CFILE: u16 = 115;
+const DATA_TYPE_RSET: u16 = 116;
+const DATA_TYPE_CWD: u16 = 117;
+const DATA_TYPE_OAC122: u16 = 120;
+const DATA_TYPE_UD12: u16 = 124 + 256;
+const DATA_TYPE_AL8: u16 = 125 + 256;
+const DATA_TYPE_LFOP: u16 = 126 + 256;
+const DATA_TYPE_FCRT: u16 = 127 + 256;
+const DATA_TYPE_DNY: u16 = 128 + 256;
+const DATA_TYPE_OPR: u16 = 129 + 256;
+const DATA_TYPE_PLS: u16 = 130 + 256;
+const DATA_TYPE_XID: u16 = 131 + 256;
+const DATA_TYPE_TXN: u16 = 132 + 256;
+const DATA_TYPE_DCB: u16 = 133 + 256;
+const DATA_TYPE_CCA: u16 = 134 + 256;
+const DATA_TYPE_WRN: u16 = 135 + 256;
+const DATA_TYPE_TLH: u16 = 137 + 256;
+const DATA_TYPE_TOH: u16 = 138 + 256;
+const DATA_TYPE_FOI: u16 = 139 + 256;
+const DATA_TYPE_SID2: u16 = 140 + 256;
+const DATA_TYPE_TCH: u16 = 141 + 256;
+const DATA_TYPE_PII: u16 = 142 + 256;
+const DATA_TYPE_PFI: u16 = 143 + 256;
+const DATA_TYPE_PPU: u16 = 144 + 256;
+const DATA_TYPE_PTE: u16 = 145 + 256;
+const DATA_TYPE_CLV: u16 = 146;
+const DATA_TYPE_RXH8: u16 = 148 + 256;
+const DATA_TYPE_N12: u16 = 149 + 256;
+const DATA_TYPE_AUTH: u16 = 150 + 256;
+const DATA_TYPE_KVAL: u16 = 151 + 256;
+const DATA_TYPE_DTR: u16 = 152;
+const DATA_TYPE_DUN: u16 = 153;
+const DATA_TYPE_DOP: u16 = 154;
+const DATA_TYPE_VST: u16 = 155;
+const DATA_TYPE_ODT: u16 = 156;
+const DATA_TYPE_FGI: u16 = 157 + 256;
+const DATA_TYPE_DSY: u16 = 158 + 256;
+const DATA_TYPE_DSYR8: u16 = 159 + 256;
+const DATA_TYPE_DSYH8: u16 = 160 + 256;
+const DATA_TYPE_DSYL: u16 = 161 + 256;
+const DATA_TYPE_DSYT8: u16 = 162 + 256;
+const DATA_TYPE_DSYV8: u16 = 163 + 256;
+const DATA_TYPE_DSYP: u16 = 164 + 256;
+const DATA_TYPE_DSYF: u16 = 165 + 256;
+const DATA_TYPE_DSYK: u16 = 166 + 256;
+const DATA_TYPE_DSYY: u16 = 167 + 256;
+const DATA_TYPE_DSYQ: u16 = 168 + 256;
+const DATA_TYPE_DSYC: u16 = 169 + 256;
+const DATA_TYPE_DSYA: u16 = 170 + 256;
+const DATA_TYPE_OT8: u16 = 171 + 256;
+const DATA_TYPE_DOL: u16 = 172;
+const DATA_TYPE_DSYTY: u16 = 173 + 256;
+const DATA_TYPE_AQE: u16 = 174 + 256;
+const DATA_TYPE_KV: u16 = 175 + 256;
+const DATA_TYPE_AQD: u16 = 176 + 256;
+const DATA_TYPE_AQ8: u16 = 177 + 256;
+const DATA_TYPE_TIME: u16 = 178;
+const DATA_TYPE_TIME_TZ: u16 = 179;
+const DATA_TYPE_EDATE: u16 = 184;
+const DATA_TYPE_ETIME: u16 = 185;
+const DATA_TYPE_ETTZ: u16 = 186;
+const DATA_TYPE_ESTAMP: u16 = 187;
+const DATA_TYPE_ESTZ: u16 = 188;
+const DATA_TYPE_EIYM: u16 = 189;
+const DATA_TYPE_EIDS: u16 = 190;
+const DATA_TYPE_RFS: u16 = 193 + 256;
+const DATA_TYPE_RXH10: u16 = 194 + 256;
+const DATA_TYPE_DCLOB: u16 = 195;
+const DATA_TYPE_DBLOB: u16 = 196;
+const DATA_TYPE_DBFILE: u16 = 197;
+const DATA_TYPE_DJSON: u16 = 198;
+const DATA_TYPE_KPN: u16 = 198 + 256;
+const DATA_TYPE_KPDNR: u16 = 199 + 256;
+const DATA_TYPE_DSYD: u16 = 200 + 256;
+const DATA_TYPE_DSYS: u16 = 201 + 256;
+const DATA_TYPE_DSYR: u16 = 202 + 256;
+const DATA_TYPE_DSYH: u16 = 203 + 256;
+const DATA_TYPE_DSYT: u16 = 204 + 256;
+const DATA_TYPE_DSYV: u16 = 205 + 256;
+const DATA_TYPE_AQM: u16 = 206 + 256;
+const DATA_TYPE_OER11: u16 = 207 + 256;
+const DATA_TYPE_AQL: u16 = 210 + 256;
+const DATA_TYPE_OTC: u16 = 211 + 256;
+const DATA_TYPE_KFNO: u16 = 212 + 256;
+const DATA_TYPE_KFNP: u16 = 213 + 256;
+const DATA_TYPE_KGT8: u16 = 214 + 256;
+const DATA_TYPE_RASB4: u16 = 215 + 256;
+const DATA_TYPE_RAUB2: u16 = 216 + 256;
+const DATA_TYPE_RAUB1: u16 = 217 + 256;
+const DATA_TYPE_RATXT: u16 = 218 + 256;
+const DATA_TYPE_RSSB4: u16 = 219 + 256;
+const DATA_TYPE_RSUB2: u16 = 220 + 256;
+const DATA_TYPE_RSUB1: u16 = 221 + 256;
+const DATA_TYPE_RSTXT: u16 = 222 + 256;
+const DATA_TYPE_RIDL: u16 = 223 + 256;
+const DATA_TYPE_GLRDD: u16 = 224 + 256;
+const DATA_TYPE_GLRDG: u16 = 225 + 256;
+const DATA_TYPE_GLRDC: u16 = 226 + 256;
+const DATA_TYPE_OKO: u16 = 227 + 256;
+const DATA_TYPE_DPP: u16 = 228 + 256;
+const DATA_TYPE_DPLS: u16 = 229 + 256;
+const DATA_TYPE_DPMOP: u16 = 230 + 256;
+const DATA_TYPE_ESITZ: u16 = 232;
+const DATA_TYPE_UB8: u16 = 233;
+const DATA_TYPE_STAT: u16 = 234 + 256;
+const DATA_TYPE_RFX: u16 = 235 + 256;
+const DATA_TYPE_FAL: u16 = 236 + 256;
+const DATA_TYPE_CKV: u16 = 237 + 256;
+const DATA_TYPE_DRCX: u16 = 238 + 256;
+const DATA_TYPE_KGH: u16 = 239 + 256;
+const DATA_TYPE_AQO: u16 = 240 + 256;
+const DATA_TYPE_PNTY: u16 = 241;
+const DATA_TYPE_OKGT: u16 = 242 + 256;
+const DATA_TYPE_KPFC: u16 = 243 + 256;
+const DATA_TYPE_FE2: u16 = 244 + 256;
+const DATA_TYPE_SPFP: u16 = 245 + 256;
+const DATA_TYPE_DPULS: u16 = 246 + 256;
+const DATA_TYPE_AQA: u16 = 253 + 256;
+const DATA_TYPE_KPBF: u16 = 254 + 256;
+const DATA_TYPE_TSM: u16 = 513;
+const DATA_TYPE_MSS: u16 = 514;
+const DATA_TYPE_KPC: u16 = 516;
+const DATA_TYPE_CRS: u16 = 517;
+const DATA_TYPE_KKS: u16 = 518;
+const DATA_TYPE_KSP: u16 = 519;
+const DATA_TYPE_KSPTOP: u16 = 520;
+const DATA_TYPE_KSPVAL: u16 = 521;
+const DATA_TYPE_PSS: u16 = 522;
+const DATA_TYPE_NLS: u16 = 523;
+const DATA_TYPE_ALS: u16 = 524;
+const DATA_TYPE_KSDEVTVAL: u16 = 525;
+const DATA_TYPE_KSDEVTTOP: u16 = 526;
+const DATA_TYPE_KPSPP: u16 = 527;
+const DATA_TYPE_KOL: u16 = 528;
+const DATA_TYPE_LST: u16 = 529;
+const DATA_TYPE_ACX: u16 = 530;
+const DATA_TYPE_SCS: u16 = 531;
+const DATA_TYPE_RXH: u16 = 532;
+const DATA_TYPE_KPDNS: u16 = 533;
+const DATA_TYPE_KPDCN: u16 = 534;
+const DATA_TYPE_KPNNS: u16 = 535;
+const DATA_TYPE_KPNCN: u16 = 536;
+const DATA_TYPE_KPS: u16 = 537;
+const DATA_TYPE_APINF: u16 = 538;
+const DATA_TYPE_TEN: u16 = 539;
+const DATA_TYPE_XSSCS: u16 = 540;
+const DATA_TYPE_XSSSO: u16 = 541;
+const DATA_TYPE_XSSAO: u16 = 542;
+const DATA_TYPE_KSRPC: u16 = 543;
+const DATA_TYPE_KVL: u16 = 560;
+const DATA_TYPE_SESSGET: u16 = 563;
+const DATA_TYPE_SESSREL: u16 = 564;
+const DATA_TYPE_XSSDEF: u16 = 565;
+const DATA_TYPE_PDQCINV: u16 = 572;
+const DATA_TYPE_PDQIDC: u16 = 573;
+const DATA_TYPE_KPDQCSTA: u16 = 574;
+const DATA_TYPE_KPRS: u16 = 575;
+const DATA_TYPE_KPDQIDC: u16 = 576;
+const DATA_TYPE_RTSTRM: u16 = 578;
+const DATA_TYPE_SESSRET: u16 = 579;
+const DATA_TYPE_SCN6: u16 = 580;
+const DATA_TYPE_KECPA: u16 = 581;
+const DATA_TYPE_KECPP: u16 = 582;
+const DATA_TYPE_SXA: u16 = 583;
+const DATA_TYPE_KVARR: u16 = 584;
+const DATA_TYPE_KPNGN: u16 = 585;
+const DATA_TYPE_XSNSOP: u16 = 590;
+const DATA_TYPE_XSATTR: u16 = 591;
+const DATA_TYPE_XSNS: u16 = 592;
+const DATA_TYPE_TXT: u16 = 593;
+const DATA_TYPE_XSSESSNS: u16 = 594;
+const DATA_TYPE_XSATTOP: u16 = 595;
+const DATA_TYPE_XSCREOP: u16 = 596;
+const DATA_TYPE_XSDETOP: u16 = 597;
+const DATA_TYPE_XSDESOP: u16 = 598;
+const DATA_TYPE_XSSETSP: u16 = 599;
+const DATA_TYPE_XSSIDP: u16 = 600;
+const DATA_TYPE_XSPRIN: u16 = 601;
+const DATA_TYPE_XSKVL: u16 = 602;
+const DATA_TYPE_XSSSDEF2: u16 = 603;
+const DATA_TYPE_XSNSOP2: u16 = 604;
+const DATA_TYPE_XSNS2: u16 = 605;
+const DATA_TYPE_IMPLRES: u16 = 611;
+const DATA_TYPE_OER19: u16 = 612;
+const DATA_TYPE_UB1ARRAY: u16 = 613;
+const DATA_TYPE_SESSSTATE: u16 = 614;
+const DATA_TYPE_AC_REPLAY: u16 = 615;
+const DATA_TYPE_AC_CONT: u16 = 616;
+const DATA_TYPE_KPDNREQ: u16 = 622;
+const DATA_TYPE_KPDNRNF: u16 = 623;
+const DATA_TYPE_KPNGNC: u16 = 624;
+const DATA_TYPE_KPNRI: u16 = 625;
+const DATA_TYPE_AQENQ: u16 = 626;
+const DATA_TYPE_AQDEQ: u16 = 627;
+const DATA_TYPE_AQJMS: u16 = 628;
+const DATA_TYPE_KPDNRPAY: u16 = 629;
+const DATA_TYPE_KPDNRACK: u16 = 630;
+const DATA_TYPE_KPDNRMP: u16 = 631;
+const DATA_TYPE_KPDNRDQ: u16 = 632;
+const DATA_TYPE_CHUNKINFO: u16 = 636;
+const DATA_TYPE_SCN: u16 = 637;
+const DATA_TYPE_SCN8: u16 = 638;
+const DATA_TYPE_UD21: u16 = 639;
+const DATA_TYPE_TNP: u16 = 640;
+const DATA_TYPE_OAC: u16 = 646;
+const DATA_TYPE_SESSSIGN: u16 = 647;
+const DATA_TYPE_OER: u16 = 652;
+const DATA_TYPE_PLEND: u16 = 660;
+const DATA_TYPE_PLBGN: u16 = 661;
+const DATA_TYPE_UDS: u16 = 663;
+const DATA_TYPE_PLOP: u16 = 665;
+const DATA_TYPE_KVE: u16 = 669;
+const DATA_TYPE_EUSC: u16 = 670;
+
+// data type representations
+const TYPE_REP_UNIVERSAL: u16 = 1;
+const TYPE_REP_ORACLE: u16 = 10;
+
+// flags
+const ENCODING_MULTI_BYTE: u8 = 0x01;
+const ENCODING_CONV_LENGTH: u8 = 0x02;
+
+// data type array
+const DATA_TYPES: [DataType; 322] = [
+    DataType(
+        constants::ORA_TYPE_NUM_VARCHAR,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_VARCHAR,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_NUMBER,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_LONG,
+        constants::ORA_TYPE_NUM_LONG,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_DATE,
+        constants::ORA_TYPE_NUM_DATE,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_RAW,
+        constants::ORA_TYPE_NUM_RAW,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_LONG_RAW,
+        constants::ORA_TYPE_NUM_LONG_RAW,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_UB2, DATA_TYPE_UB2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UB4, DATA_TYPE_UB4, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SB1, DATA_TYPE_SB1, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_SB2, DATA_TYPE_SB2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SB4, DATA_TYPE_SB4, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SWORD, DATA_TYPE_SWORD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UWORD, DATA_TYPE_UWORD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PTRB, DATA_TYPE_PTRB, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PTRW, DATA_TYPE_PTRW, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TIDDEF, DATA_TYPE_TIDDEF, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_ROWID,
+        constants::ORA_TYPE_NUM_ROWID,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_AMS, DATA_TYPE_AMS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_BRN, DATA_TYPE_BRN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CWD, DATA_TYPE_CWD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OAC122, DATA_TYPE_OAC122, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OER8, DATA_TYPE_OER8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FUN, DATA_TYPE_FUN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AUA, DATA_TYPE_AUA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RXH7, DATA_TYPE_RXH7, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_NA6, DATA_TYPE_NA6, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_BRP, DATA_TYPE_BRP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_BRV, DATA_TYPE_BRV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KVA, DATA_TYPE_KVA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CLS, DATA_TYPE_CLS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CUI, DATA_TYPE_CUI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DFN, DATA_TYPE_DFN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DQR, DATA_TYPE_DQR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSC, DATA_TYPE_DSC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_EXE, DATA_TYPE_EXE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FCH, DATA_TYPE_FCH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_GBV, DATA_TYPE_GBV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_GEM, DATA_TYPE_GEM, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_GIV, DATA_TYPE_GIV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OKG, DATA_TYPE_OKG, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_HMI, DATA_TYPE_HMI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_INO, DATA_TYPE_INO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_LNF, DATA_TYPE_LNF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ONT, DATA_TYPE_ONT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OPE, DATA_TYPE_OPE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OSQ, DATA_TYPE_OSQ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SFE, DATA_TYPE_SFE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SPF, DATA_TYPE_SPF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_VSN, DATA_TYPE_VSN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UD7, DATA_TYPE_UD7, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSA, DATA_TYPE_DSA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PIN, DATA_TYPE_PIN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PFN, DATA_TYPE_PFN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PPT, DATA_TYPE_PPT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_STO, DATA_TYPE_STO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ARC, DATA_TYPE_ARC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_MRS, DATA_TYPE_MRS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_MRT, DATA_TYPE_MRT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_MRG, DATA_TYPE_MRG, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_MRR, DATA_TYPE_MRR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_MRC, DATA_TYPE_MRC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_VER, DATA_TYPE_VER, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_LON2, DATA_TYPE_LON2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_INO2, DATA_TYPE_INO2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ALL, DATA_TYPE_ALL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UDB, DATA_TYPE_UDB, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQI, DATA_TYPE_AQI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ULB, DATA_TYPE_ULB, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ULD, DATA_TYPE_ULD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SID, DATA_TYPE_SID, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_NA7, DATA_TYPE_NA7, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AL7, DATA_TYPE_AL7, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_K2RPC, DATA_TYPE_K2RPC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XDP, DATA_TYPE_XDP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OKO8, DATA_TYPE_OKO8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UD12, DATA_TYPE_UD12, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AL8, DATA_TYPE_AL8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_LFOP, DATA_TYPE_LFOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FCRT, DATA_TYPE_FCRT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DNY, DATA_TYPE_DNY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OPR, DATA_TYPE_OPR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PLS, DATA_TYPE_PLS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XID, DATA_TYPE_XID, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TXN, DATA_TYPE_TXN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DCB, DATA_TYPE_DCB, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CCA, DATA_TYPE_CCA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_WRN, DATA_TYPE_WRN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TLH, DATA_TYPE_TLH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TOH, DATA_TYPE_TOH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FOI, DATA_TYPE_FOI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SID2, DATA_TYPE_SID2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TCH, DATA_TYPE_TCH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PII, DATA_TYPE_PII, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PFI, DATA_TYPE_PFI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PPU, DATA_TYPE_PPU, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PTE, DATA_TYPE_PTE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RXH8, DATA_TYPE_RXH8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_N12, DATA_TYPE_N12, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AUTH, DATA_TYPE_AUTH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KVAL, DATA_TYPE_KVAL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FGI, DATA_TYPE_FGI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSY, DATA_TYPE_DSY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYR8, DATA_TYPE_DSYR8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYH8, DATA_TYPE_DSYH8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYL, DATA_TYPE_DSYL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYT8, DATA_TYPE_DSYT8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYV8, DATA_TYPE_DSYV8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYP, DATA_TYPE_DSYP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYF, DATA_TYPE_DSYF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYK, DATA_TYPE_DSYK, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYY, DATA_TYPE_DSYY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYQ, DATA_TYPE_DSYQ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYC, DATA_TYPE_DSYC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYA, DATA_TYPE_DSYA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OT8, DATA_TYPE_OT8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYTY, DATA_TYPE_DSYTY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQE, DATA_TYPE_AQE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KV, DATA_TYPE_KV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQD, DATA_TYPE_AQD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQ8, DATA_TYPE_AQ8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RFS, DATA_TYPE_RFS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RXH10, DATA_TYPE_RXH10, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPN, DATA_TYPE_KPN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNR, DATA_TYPE_KPDNR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYD, DATA_TYPE_DSYD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYS, DATA_TYPE_DSYS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYR, DATA_TYPE_DSYR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYH, DATA_TYPE_DSYH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYT, DATA_TYPE_DSYT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DSYV, DATA_TYPE_DSYV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQM, DATA_TYPE_AQM, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OER11, DATA_TYPE_OER11, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQL, DATA_TYPE_AQL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OTC, DATA_TYPE_OTC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KFNO, DATA_TYPE_KFNO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KFNP, DATA_TYPE_KFNP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KGT8, DATA_TYPE_KGT8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RASB4, DATA_TYPE_RASB4, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RAUB2, DATA_TYPE_RAUB2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RAUB1, DATA_TYPE_RAUB1, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RATXT, DATA_TYPE_RATXT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RSSB4, DATA_TYPE_RSSB4, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RSUB2, DATA_TYPE_RSUB2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RSUB1, DATA_TYPE_RSUB1, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RSTXT, DATA_TYPE_RSTXT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RIDL, DATA_TYPE_RIDL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_GLRDD, DATA_TYPE_GLRDD, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_GLRDG, DATA_TYPE_GLRDG, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_GLRDC, DATA_TYPE_GLRDC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OKO, DATA_TYPE_OKO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DPP, DATA_TYPE_DPP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DPLS, DATA_TYPE_DPLS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DPMOP, DATA_TYPE_DPMOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_STAT, DATA_TYPE_STAT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RFX, DATA_TYPE_RFX, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FAL, DATA_TYPE_FAL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CKV, DATA_TYPE_CKV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DRCX, DATA_TYPE_DRCX, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KGH, DATA_TYPE_KGH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQO, DATA_TYPE_AQO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OKGT, DATA_TYPE_OKGT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPFC, DATA_TYPE_KPFC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_FE2, DATA_TYPE_FE2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SPFP, DATA_TYPE_SPFP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DPULS, DATA_TYPE_DPULS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQA, DATA_TYPE_AQA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPBF, DATA_TYPE_KPBF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TSM, DATA_TYPE_TSM, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_MSS, DATA_TYPE_MSS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPC, DATA_TYPE_KPC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CRS, DATA_TYPE_CRS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KKS, DATA_TYPE_KKS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KSP, DATA_TYPE_KSP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KSPTOP, DATA_TYPE_KSPTOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KSPVAL, DATA_TYPE_KSPVAL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PSS, DATA_TYPE_PSS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_NLS, DATA_TYPE_NLS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ALS, DATA_TYPE_ALS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KSDEVTVAL, DATA_TYPE_KSDEVTVAL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KSDEVTTOP, DATA_TYPE_KSDEVTTOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPSPP, DATA_TYPE_KPSPP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KOL, DATA_TYPE_KOL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_LST, DATA_TYPE_LST, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ACX, DATA_TYPE_ACX, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SCS, DATA_TYPE_SCS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RXH, DATA_TYPE_RXH, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNS, DATA_TYPE_KPDNS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDCN, DATA_TYPE_KPDCN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPNNS, DATA_TYPE_KPNNS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPNCN, DATA_TYPE_KPNCN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPS, DATA_TYPE_KPS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_APINF, DATA_TYPE_APINF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TEN, DATA_TYPE_TEN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSCS, DATA_TYPE_XSSCS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSSO, DATA_TYPE_XSSSO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSAO, DATA_TYPE_XSSAO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KSRPC, DATA_TYPE_KSRPC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KVL, DATA_TYPE_KVL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSDEF, DATA_TYPE_XSSDEF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PDQCINV, DATA_TYPE_PDQCINV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PDQIDC, DATA_TYPE_PDQIDC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDQCSTA, DATA_TYPE_KPDQCSTA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPRS, DATA_TYPE_KPRS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDQIDC, DATA_TYPE_KPDQIDC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_RTSTRM, DATA_TYPE_RTSTRM, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SESSGET, DATA_TYPE_SESSGET, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SESSREL, DATA_TYPE_SESSREL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SESSRET, DATA_TYPE_SESSRET, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SCN6, DATA_TYPE_SCN6, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KECPA, DATA_TYPE_KECPA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KECPP, DATA_TYPE_KECPP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SXA, DATA_TYPE_SXA, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KVARR, DATA_TYPE_KVARR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPNGN, DATA_TYPE_KPNGN, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_BINARY_INTEGER,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(DATA_TYPE_FLOAT, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_STR,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_VNU, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_PDN, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_VCS,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        DATA_TYPE_VBI,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_OAC9, DATA_TYPE_OAC9, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UIN, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_SLS, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_LVC,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_LVB, constants::ORA_TYPE_NUM_RAW, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_CHAR,
+        constants::ORA_TYPE_NUM_CHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_AVC, constants::ORA_TYPE_NUM_CHAR, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_BINARY_FLOAT,
+        constants::ORA_TYPE_NUM_BINARY_FLOAT,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_BINARY_DOUBLE,
+        constants::ORA_TYPE_NUM_BINARY_DOUBLE,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_CURSOR,
+        constants::ORA_TYPE_NUM_CURSOR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_RDD, constants::ORA_TYPE_NUM_ROWID, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OSL, DATA_TYPE_OSL, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_EXT_NAMED,
+        constants::ORA_TYPE_NUM_OBJECT,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_OBJECT,
+        constants::ORA_TYPE_NUM_OBJECT,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_EXT_REF, DATA_TYPE_INT_REF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_INT_REF, DATA_TYPE_INT_REF, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_CLOB,
+        constants::ORA_TYPE_NUM_CLOB,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_BLOB,
+        constants::ORA_TYPE_NUM_BLOB,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_BFILE,
+        constants::ORA_TYPE_NUM_BFILE,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_CFILE, DATA_TYPE_CFILE, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_RSET,
+        constants::ORA_TYPE_NUM_CURSOR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_JSON,
+        constants::ORA_TYPE_NUM_JSON,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_DJSON, DATA_TYPE_DJSON, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CLV, DATA_TYPE_CLV, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_DTR, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_DUN, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_DOP, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_VST,
+        constants::ORA_TYPE_NUM_VARCHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_ODT, constants::ORA_TYPE_NUM_DATE, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_DOL, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_TIME, DATA_TYPE_TIME, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TIME_TZ, DATA_TYPE_TIME_TZ, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_TIMESTAMP,
+        constants::ORA_TYPE_NUM_TIMESTAMP,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_TIMESTAMP_TZ,
+        constants::ORA_TYPE_NUM_TIMESTAMP_TZ,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_INTERVAL_YM,
+        constants::ORA_TYPE_NUM_INTERVAL_YM,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_INTERVAL_DS,
+        constants::ORA_TYPE_NUM_INTERVAL_DS,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_EDATE, constants::ORA_TYPE_NUM_DATE, TYPE_REP_ORACLE),
+    DataType(DATA_TYPE_ETIME, DATA_TYPE_ETIME, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ETTZ, DATA_TYPE_ETTZ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ESTAMP, DATA_TYPE_ESTAMP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_ESTZ, DATA_TYPE_ESTZ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_EIYM, DATA_TYPE_EIYM, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_EIDS, DATA_TYPE_EIDS, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_DCLOB,
+        constants::ORA_TYPE_NUM_CLOB,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        DATA_TYPE_DBLOB,
+        constants::ORA_TYPE_NUM_BLOB,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        DATA_TYPE_DBFILE,
+        constants::ORA_TYPE_NUM_BFILE,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_UROWID,
+        constants::ORA_TYPE_NUM_UROWID,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_TIMESTAMP_LTZ,
+        constants::ORA_TYPE_NUM_TIMESTAMP_LTZ,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        DATA_TYPE_ESITZ,
+        constants::ORA_TYPE_NUM_TIMESTAMP_LTZ,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_UB8, DATA_TYPE_UB8, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_PNTY,
+        constants::ORA_TYPE_NUM_OBJECT,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(
+        constants::ORA_TYPE_NUM_BOOLEAN,
+        constants::ORA_TYPE_NUM_BOOLEAN,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_XSNSOP, DATA_TYPE_XSNSOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSATTR, DATA_TYPE_XSATTR, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSNS, DATA_TYPE_XSNS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UB1ARRAY, DATA_TYPE_UB1ARRAY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SESSSTATE, DATA_TYPE_SESSSTATE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AC_REPLAY, DATA_TYPE_AC_REPLAY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AC_CONT, DATA_TYPE_AC_CONT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_IMPLRES, DATA_TYPE_IMPLRES, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OER19, DATA_TYPE_OER19, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TXT, DATA_TYPE_TXT, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSESSNS, DATA_TYPE_XSSESSNS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSATTOP, DATA_TYPE_XSATTOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSCREOP, DATA_TYPE_XSCREOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSDETOP, DATA_TYPE_XSDETOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSDESOP, DATA_TYPE_XSDESOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSETSP, DATA_TYPE_XSSETSP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSIDP, DATA_TYPE_XSSIDP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSPRIN, DATA_TYPE_XSPRIN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSKVL, DATA_TYPE_XSKVL, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSSSDEF2, DATA_TYPE_XSSSDEF2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSNSOP2, DATA_TYPE_XSNSOP2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_XSNS2, DATA_TYPE_XSNS2, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNREQ, DATA_TYPE_KPDNREQ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNRNF, DATA_TYPE_KPDNRNF, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPNGNC, DATA_TYPE_KPNGNC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPNRI, DATA_TYPE_KPNRI, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQENQ, DATA_TYPE_AQENQ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQDEQ, DATA_TYPE_AQDEQ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_AQJMS, DATA_TYPE_AQJMS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNRPAY, DATA_TYPE_KPDNRPAY, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNRACK, DATA_TYPE_KPDNRACK, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNRMP, DATA_TYPE_KPDNRMP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KPDNRDQ, DATA_TYPE_KPDNRDQ, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SCN, DATA_TYPE_SCN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SCN8, DATA_TYPE_SCN8, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_CHUNKINFO, DATA_TYPE_CHUNKINFO, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UD21, DATA_TYPE_UD21, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_UDS, DATA_TYPE_UDS, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_TNP, DATA_TYPE_TNP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OER, DATA_TYPE_OER, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_OAC, DATA_TYPE_OAC, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_SESSSIGN, DATA_TYPE_SESSSIGN, TYPE_REP_UNIVERSAL),
+    DataType(
+        constants::ORA_TYPE_NUM_VECTOR,
+        constants::ORA_TYPE_NUM_VECTOR,
+        TYPE_REP_UNIVERSAL,
+    ),
+    DataType(DATA_TYPE_PLEND, DATA_TYPE_PLEND, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PLBGN, DATA_TYPE_PLBGN, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_PLOP, DATA_TYPE_PLOP, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_KVE, DATA_TYPE_KVE, TYPE_REP_UNIVERSAL),
+    DataType(DATA_TYPE_EUSC, DATA_TYPE_EUSC, TYPE_REP_UNIVERSAL),
+];
+
+pub(crate) struct DataTypesMessage {
+    db_timezone_offset: OracleIntervalDS,
+}
+
+impl DataTypesMessage {
+    pub fn new() -> Self {
+        Self { db_timezone_offset: OracleIntervalDS::default() }
+    }
+}
+
+impl Message for DataTypesMessage {
+    fn deserialize_ttc_message(
+        &mut self,
+        _client: &Client,
+        resp: &mut Response,
+        buf: &mut ReadBuffer,
+        _row_sink: &mut impl RowSink,
+        ttc_message_type: u8,
+    ) -> Result<(), Error> {
+        if ttc_message_type != constants::TTC_MSG_TYPE_DATA_TYPES {
+            return Err(resp.unknown_ttc_message_type(buf, ttc_message_type));
+        }
+        self.db_timezone_offset = OracleIntervalDS::from_buf(
+            &buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?,
+        );
+        loop {
+            let data_type = buf.read_u16be()?;
+            if data_type == 0 {
+                break;
+            }
+            let conv_data_type = buf.read_u16be()?;
+            if conv_data_type != 0 {
+                buf.read_bytes(4)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_final_ttc_message_type(
+        &self,
+        _client: &Client,
+        _message_type: u8,
+    ) -> bool {
+        true
+    }
+
+    /// Called after the data sent by the database has been deserialized.
+    fn post_deserialize(
+        &mut self,
+        client: &mut Client,
+        _resp: &mut Response,
+        _row_sink: &mut impl RowSink,
+    ) -> Result<(), Error> {
+        client.set_db_timezone_offset(self.db_timezone_offset);
+        Ok(())
+    }
+
+    fn serialize(
+        &self,
+        client: &Client,
+        buf: &mut WriteBuffer,
+    ) -> Result<(), Error> {
+        buf.write_u8(constants::TTC_MSG_TYPE_DATA_TYPES);
+        buf.write_u16le(constants::CHARSET_ID_UTF8);
+        buf.write_u16le(constants::CHARSET_ID_UTF8);
+        buf.write_u8(ENCODING_MULTI_BYTE | ENCODING_CONV_LENGTH);
+        buf.write_bytes_with_length(client.get_compile_caps());
+        buf.write_bytes_with_length(client.get_runtime_caps());
+        let utc = OracleIntervalDS::default();
+        utc.to_buf(buf, crate::DB_TYPE_INTERVAL_DS, false)?;
+        for entry in DATA_TYPES.iter() {
+            buf.write_u16be(entry.0);
+            buf.write_u16be(entry.1);
+            buf.write_u16be(entry.2);
+            buf.write_u16be(0);
+        }
+        buf.write_u16be(0);
+        Ok(())
+    }
+}

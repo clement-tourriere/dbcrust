@@ -111,7 +111,7 @@ jobs:
         run: |
           cargo tree --locked -p dbcrust --no-default-features --features standard -e normal --prefix none \
             | awk '{print $1}' | sort -u > standard-crates.txt
-          if grep -xE '(mongodb|bson|clickhouse|elasticsearch|datafusion(-.*)?|arrow(-.*)?|parquet|bollard|genai|ratatui|arboard|redis|tiberius|duckdb|libduckdb-sys|aws-.*|dbcrust-(ai|docker|aws|driver-(mongodb|clickhouse|elasticsearch|white-dragon|redis|mssql|redshift|libsql|influxdb|s3|dynamodb|cloudwatch|duckdb|files)))' standard-crates.txt; then
+          if grep -xE '(mongodb|bson|clickhouse|elasticsearch|datafusion(-.*)?|arrow(-.*)?|parquet|bollard|genai|ratatui|arboard|redis|tiberius|duckdb|libduckdb-sys|oracledb|aws-.*|dbcrust-(ai|docker|aws|driver-(mongodb|clickhouse|elasticsearch|white-dragon|redis|mssql|redshift|libsql|influxdb|s3|dynamodb|cloudwatch|duckdb|oracle|files)))' standard-crates.txt; then
             echo "::error::the standard preset pulls in a crate that belongs to an opt-in feature"
             exit 1
           fi
@@ -126,7 +126,7 @@ jobs:
           fi
 
       - name: One TLS stack (rustls on ring) across root, AWS, and GUI trees
-        # The vendored tiberius (third_party/tiberius) and non-default AWS
+        # The vendored tiberius and oracledb (third_party/) and non-default AWS
         # features keep aws-lc-rs out; OpenSSL and native-tls stay out too.
         run: |
           cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all > /dev/null
@@ -137,6 +137,10 @@ jobs:
             fi
             if cargo tree --locked -p dbcrust --features aws --target all -i "$crate" > /dev/null 2>&1; then
               echo "::error::$crate is in the dependency tree of the aws feature"
+              exit 1
+            fi
+            if cargo tree --locked -p dbcrust --features oracle --target all -i "$crate" > /dev/null 2>&1; then
+              echo "::error::$crate is in the dependency tree of the oracle feature"
               exit 1
             fi
             if cargo tree --locked --manifest-path gui/Cargo.toml --workspace --target all -i "$crate" > /dev/null 2>&1; then
@@ -408,7 +412,7 @@ jobs:
           PYO3_NO_PYTHON: "1"
         run: cargo check --locked -p dbcrust --features aws
 
-  # All 24 feature sets in 3 sequential shards sharing a target dir per shard.
+  # All 25 feature sets in 3 sequential shards sharing a target dir per shard.
   # Shares the single list in .github/scripts/check_features.sh with mise.
   features:
     name: Rust · feature matrix (shard ${{ matrix.shard }}/3)

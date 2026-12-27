@@ -108,8 +108,8 @@ subcommand (`agents`, `config`) must be opened as `sqlite://./agents`.
 - `truncated:true` means rows were left out: the automatic `--max-rows` limit
   was reached **and the engine had at least one more row** (the statement runs
   with one row of headroom to know), or the engine's own ceiling cut the result
-  (its `max_rows` option on SQL Server, DuckDB, Redis, InfluxDB, S3, DynamoDB,
-  CloudWatch Logs; `datafusion_max_result_rows` / `datafusion_max_output_bytes`
+  (its `max_rows` option on SQL Server, DuckDB, Oracle, Redis, InfluxDB, S3,
+  DynamoDB, CloudWatch Logs; `datafusion_max_result_rows` / `datafusion_max_output_bytes`
   on files), or the 32 MiB output budget dropped rows. A statement with its own
   `LIMIT` is never marked truncated by `--max-rows`, and a result with exactly
   `--max-rows` rows and nothing behind them is `truncated:false`.
@@ -148,7 +148,7 @@ subcommand (`agents`, `config`) must be opened as `sqlite://./agents`.
   nothing in it is an empty result, not a sentence. `\ddl` is plain SQL text.
 - Statements with no result set (DDL/DML) print nothing — rely on the exit code.
   Exceptions: MongoDB `CREATE`/`DROP COLLECTION` print one message row, `COPY` on
-  files a `count` row, SQL Server and DuckDB a `Rows affected` or `Status` row.
+  files a `count` row, SQL Server, DuckDB and Oracle a `Rows affected` or `Status` row.
 - Diagnostics (logs) go to stderr, never stdout. `\er` and `\config show|get`
   are rows under `-o json|jsonl|csv`.
 - Several `-c`/`-f` are one session on one connection: `-c BEGIN -c "INSERT …"

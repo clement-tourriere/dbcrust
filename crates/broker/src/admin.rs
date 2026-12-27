@@ -148,6 +148,15 @@ pub fn validate_enrollment_url(url: &str) -> Result<EnrollTarget, BrokerError> {
                 .to_string(),
         ));
     }
+    if db_type == DatabaseType::Oracle {
+        // 19c has no session-level read-only, and a read-only transaction
+        // does not stop DDL: until enrollment can probe what the account may
+        // do, only the account itself limits an agent
+        return Err(BrokerError::UnsupportedEngine(
+            "Oracle enrollment for agents is not supported yet: the server offers no read-only session that could be enforced"
+                .to_string(),
+        ));
+    }
     if db_type == DatabaseType::LibSql {
         // A read-only token is the only server-side limit, and a client cannot
         // prove what a token allows without writing: until a read-only probe
@@ -876,6 +885,9 @@ pub(crate) mod tests {
     #[case("mssql+tls://sa@db.example")]
     #[case("redshift://awsuser@c.abc.eu-west-1.redshift.amazonaws.com:5439/dev")]
     #[case("redshift+tls://awsuser@c.example/dev")]
+    #[case("oracle://scott@db.example:1521/ORCLPDB1")]
+    #[case("oracle+tcps://scott@db.example/high")]
+    #[case("oracle://scott@db.example/?sid=ORCL")]
     #[case("libsql://my-db-org.turso.io")]
     #[case("turso://my-db-org.turso.io?authToken=x")]
     #[case("libsql+http://localhost:8080")]
@@ -922,6 +934,17 @@ pub(crate) mod tests {
                 if message.starts_with("Redshift enrollment for agents is not supported yet")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn oracle_enrollment_is_refused_without_echoing_the_password() {
+        let err = url("oracle://scott:canary-secret-123@db.example/ORCLPDB1").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("unsupported_engine: Oracle enrollment"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("canary-secret-123"));
     }
 
     #[test]

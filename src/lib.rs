@@ -43,8 +43,8 @@ pub use dbcrust_app::{config, db, features, myconf, pgpass, ssh_tunnel, vault_cl
 pub use dbcrust_core::{
     ai_config, cloudwatch_command, complex_display, ddl, docker_target, dynamodb_command,
     explain_plan, format, geojson_display, ident, json_display, model, mongodb_command,
-    mongodb_sql, options, output_format, password_sanitizer, performance_analyzer, redis_command,
-    regex_operators, s3_command, safety, tls, vector_display,
+    mongodb_sql, options, oracle_script, output_format, password_sanitizer, performance_analyzer,
+    redis_command, regex_operators, s3_command, safety, tls, vector_display,
 };
 
 // The AI assistant and Docker discovery/routing/relay moved to their own

@@ -1,0 +1,106 @@
+name: Oracle
+
+# The Oracle connector (`oracle` feature) is opt-in for users and opt-in here:
+# it is the only job that runs the driver against a real server. PRs run it when
+# the connector, the vendored client or this workflow changes; main and the
+# weekly run also on the shared code the connector relies on.
+#
+# The server is Oracle Database Free in `gvenzl/oracle-free`: a throwaway
+# instance, so the passwords below are not secrets. The tests connect as the
+# application user the image creates, never as SYS or SYSTEM.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "43 3 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "crates/driver-oracle/**"
+      - "third_party/oracledb/**"
+      - "crates/core/src/oracle_script.rs"
+      - "crates/core/src/safety/oracle.rs"
+      - "crates/core/src/database.rs"
+      - "crates/drivers/**"
+      - "crates/broker/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/oracle.yml"
+  pull_request:
+    paths:
+      - "crates/driver-oracle/**"
+      - "third_party/oracledb/**"
+      - "crates/core/src/oracle_script.rs"
+      - "crates/core/src/safety/oracle.rs"
+      - "crates/core/src/database.rs"
+      - "crates/drivers/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/oracle.yml"
+
+concurrency:
+  group: oracle-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  oracle:
+    name: Rust · Oracle connector
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23.26.4-slim-faststart
+        env:
+          ORACLE_RANDOM_PASSWORD: "yes"
+          APP_USER: dbcrust
+          APP_USER_PASSWORD: dbcrust-ci-only
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: oracle
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: clippy (driver, registry)
+        run: |
+          cargo clippy --locked -p dbcrust-driver-oracle --all-targets -- -D warnings
+          cargo clippy --locked -p dbcrust-drivers --features oracle --all-targets -- -D warnings
+      - name: driver and registry tests (offline and live)
+        env:
+          ORACLE_URL: oracle://dbcrust:dbcrust-ci-only@127.0.0.1:1521/FREEPDB1
+          # One server, shared objects: run the live tests one at a time
+          RUST_TEST_THREADS: "1"
+          RUST_TEST_MODE: "1"
+        run: |
+          cargo test --locked -p dbcrust-driver-oracle
+          cargo test --locked -p dbcrust-drivers --features oracle
+      - name: the CLI with the connector (standard preset + oracle)
+        env:
+          PYO3_NO_PYTHON: "1"
+        run: |
+          cargo clippy --locked -p dbcrust --no-default-features --features standard,oracle --all-targets -- -D warnings
+          cargo test --locked -p dbcrust --no-default-features --features standard,oracle
+      - name: still one TLS stack
+        run: |
+          for crate in aws-lc-rs aws-lc-sys openssl native-tls; do
+            if cargo tree --locked --workspace --target all -i "$crate" > /dev/null 2>&1; then
+              echo "::error::$crate is in the dependency tree"
+              exit 1
+            fi
+          done

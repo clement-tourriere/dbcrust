@@ -176,7 +176,7 @@ impl ConnectionSpec {
         match self.scheme.as_deref()? {
             "rediss" | "valkeys" | "redshift+tls" | "mssql+tls" | "sqlserver+tls" | "influxdbs"
             | "influxdb+https" | "influxdb2s" | "influxdb2+https" | "influxdb3s"
-            | "influxdb3+https" => Some(true),
+            | "influxdb3+https" | "oracle+tcps" => Some(true),
             "libsql+http" | "redis+unix" | "unix" => Some(false),
             _ => None,
         }
@@ -1355,6 +1355,9 @@ pub fn form_defaults(engine: &DatabaseType) -> FormDefaults {
             DatabaseType::InfluxDB => Some(
                 "The database (v1, v3) or bucket (v2) to open. The password field is the API token for v2 and v3.",
             ),
+            DatabaseType::Oracle => Some(
+                "The service name (for example ORCLPDB1). For a SID, leave this empty and add the option sid=ORCL.",
+            ),
             DatabaseType::S3 => Some("The bucket to open. Empty lists the account’s buckets."),
             DatabaseType::DynamoDB => Some("The table to open. Empty lists the account’s tables."),
             DatabaseType::CloudWatchLogs => {
@@ -1402,6 +1405,7 @@ pub fn engine_aliases(engine: &DatabaseType) -> &'static str {
         DatabaseType::CSV => "tsv file",
         DatabaseType::JSON => "jsonl ndjson file",
         DatabaseType::DuckDB => "ddb file",
+        DatabaseType::Oracle => "ora plsql oracle database pdb tcps",
     }
 }
 
@@ -1498,7 +1502,8 @@ mod tests {
     /// The connect form lists the engines compiled into the build, and the
     /// desktop app depends on `dbcrust` with the `bundled` preset: so every
     /// engine of that preset can connect, and only the opt-in connectors (the
-    /// AWS ones, and DuckDB unless built with `--features duckdb`) are left out.
+    /// AWS ones, and DuckDB and Oracle unless built with their feature) are
+    /// left out.
     #[test]
     fn the_desktop_build_compiles_every_engine_it_offers() {
         let offered = connectable_engines();
@@ -1511,6 +1516,7 @@ mod tests {
                     | DatabaseType::DynamoDB
                     | DatabaseType::CloudWatchLogs
                     | DatabaseType::DuckDB
+                    | DatabaseType::Oracle
             );
             if !opt_in {
                 assert!(
@@ -1521,11 +1527,16 @@ mod tests {
             if engine == DatabaseType::DuckDB {
                 assert_eq!(compiled, cfg!(feature = "duckdb"));
             }
+            if engine == DatabaseType::Oracle {
+                assert_eq!(compiled, cfg!(feature = "oracle"));
+            }
         }
     }
 
     #[rstest]
     #[case("rediss://app:pw@cache.internal:6380/2")]
+    #[case("oracle+tcps://scott:pw@db.internal:2484/ORCLPDB1")]
+    #[case("oracle://scott:pw@db.internal:1521?sid=ORCL")]
     #[case("influxdb3s://:token@metrics.internal/telegraf")]
     #[case("mongodb+srv://app:pw@cluster.example.net/shop")]
     #[case("libsql+http://localhost:8080")]
@@ -1534,6 +1545,13 @@ mod tests {
         let spec = parse_url(url).expect("parses");
         assert_eq!(build_url(&spec), url);
         ConnectionInfo::parse_url(&build_url(&spec)).expect("dbcrust parses the URL");
+    }
+
+    #[rstest]
+    #[case("oracle+tcps://scott@db.internal:2484/ORCLPDB1", true)]
+    #[case("oracle://scott@db.internal:1521/ORCLPDB1", false)]
+    fn oracle_says_tls_with_its_scheme(#[case] url: &str, #[case] encrypted: bool) {
+        assert_eq!(parse_url(url).expect("parses").tls_enabled(), encrypted);
     }
 
     #[rstest]

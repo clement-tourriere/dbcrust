@@ -1039,6 +1039,11 @@ impl CliCore {
             original_url.to_string()
         };
 
+        let initial_connection_url = match parsed_original_connection.as_ref() {
+            Some(info) => crate::config::add_stored_wallet_password(&initial_connection_url, info),
+            None => initial_connection_url,
+        };
+
         // First attempt: Try connection as-is, or with a configured password command.
         match self
             .database_from_url_with_explicit_tunnel(&initial_connection_url, ssh_tunnel_config)
@@ -1090,6 +1095,7 @@ impl CliCore {
             | crate::database::DatabaseType::ClickHouse
             | crate::database::DatabaseType::Redis
             | crate::database::DatabaseType::SqlServer
+            | crate::database::DatabaseType::Oracle
             | crate::database::DatabaseType::Redshift
             | crate::database::DatabaseType::LibSql
             | crate::database::DatabaseType::InfluxDB => {}
@@ -1142,6 +1148,10 @@ impl CliCore {
                     let url_with_password =
                         crate::config::strip_password_command_options_from_url(&url_with_password)
                             .map_err(CliError::ConnectionError)?;
+                    let url_with_password = crate::config::add_stored_secret_options(
+                        &url_with_password,
+                        &connection_info,
+                    );
 
                     // Try connection with looked-up password
                     match self
@@ -1188,6 +1198,8 @@ impl CliCore {
         let url_with_password =
             crate::config::strip_password_command_options_from_url(&url_with_password)
                 .map_err(CliError::ConnectionError)?;
+        let url_with_password =
+            crate::config::add_stored_secret_options(&url_with_password, &connection_info);
 
         match self
             .database_from_url_with_explicit_tunnel(&url_with_password, ssh_tunnel_config)
@@ -1261,8 +1273,15 @@ impl CliCore {
             return true;
         }
 
-        // Redis reply codes and the PostgreSQL SQLSTATE for a bad password.
-        if ["noauth", "wrongpass", "28p01"]
+        // Oracle: the connector's own refusal to connect without a password,
+        // which is what leads to the saved one and to the prompt
+        if msg.contains("oracle needs a password") {
+            return true;
+        }
+
+        // Redis reply codes, the PostgreSQL SQLSTATE for a bad password and
+        // Oracle's for a rejected login (01005: an empty password)
+        if ["noauth", "wrongpass", "28p01", "ora-01017", "ora-01005"]
             .iter()
             .any(|code| contains_token(&msg, code))
         {
@@ -1315,9 +1334,7 @@ impl CliCore {
             parsed_url.query_pairs_mut().append_pair("pass", password);
             return Ok(parsed_url.to_string());
         }
-        parsed_url
-            .set_password(Some(password))
-            .map_err(|_| url::ParseError::EmptyHost)?;
+        dbcrust_core::password_sanitizer::set_url_password(&mut parsed_url, password)?;
         Ok(parsed_url.to_string())
     }
 
@@ -1999,10 +2016,7 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements_for(
-                sql,
-                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
-            )
+            crate::sql_buffer::split_script_for(sql, database_type.as_ref())
         } else {
             vec![sql.to_string()]
         };
@@ -2022,6 +2036,7 @@ impl CliCore {
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
                         let format = database.output_format();
+                        let database_type = database.get_database_type();
                         let rendered = crate::format::render_query_results_checked(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
@@ -2034,6 +2049,11 @@ impl CliCore {
                         // csv has no `truncated`: say it on standard error
                         if rendered.cut && format == crate::cli::OutputFormat::Csv {
                             self.emit_stderr(crate::format::CSV_CUT_WARNING);
+                        }
+                        if let Some(warning) =
+                            crate::format::table_cut_warning(&database_type, format, rendered.cut)
+                        {
+                            self.emit_stderr(warning);
                         }
                     } else if let Some(output) = crate::format::render_empty_result(
                         database.output_format(),
@@ -2461,6 +2481,22 @@ impl CliCore {
         line_editor
             .with_history(self.build_history(db_arc))
             .with_completer(self.build_completer(db_arc, config_arc, full_line_buffer))
+            .with_validator(Self::build_validator(db_arc))
+    }
+
+    /// When Enter submits: it depends on how the connected engine ends a
+    /// statement.
+    fn build_validator(db_arc: &Arc<Mutex<Database>>) -> Box<dyn reedline::Validator> {
+        let oracle = db_arc
+            .lock()
+            .unwrap()
+            .get_connection_info()
+            .is_some_and(|info| info.database_type == crate::database::DatabaseType::Oracle);
+        if oracle {
+            Box::new(crate::sql_validator::OracleValidator)
+        } else {
+            Box::new(crate::sql_buffer::SqlValidator)
+        }
     }
 
     /// The SQL completer over the database `db_arc` currently holds (a fresh
@@ -2602,7 +2638,7 @@ impl CliCore {
             .with_highlighter(Box::new(highlighter))
             // Enter inserts a newline instead of submitting while a string,
             // dollar-quote, or block comment is still open
-            .with_validator(Box::new(crate::sql_buffer::SqlValidator))
+            .with_validator(Self::build_validator(&db_arc))
             .with_history(history);
 
         println!("Connected! Type \\h for help or \\q to quit.");
@@ -3003,10 +3039,7 @@ impl CliCore {
             // One command per line, or a Logs Insights query up to its `;` or a blank line
             crate::cloudwatch_command::split_script(sql)
         } else if splittable {
-            crate::sql_buffer::split_statements_for(
-                sql,
-                crate::sql_buffer::runs_executable_comments(database_type.as_ref()),
-            )
+            crate::sql_buffer::split_script_for(sql, database_type.as_ref())
         } else {
             vec![sql.to_string()]
         };
@@ -3108,6 +3141,14 @@ impl CliCore {
                     results_with_info.column_info.as_ref(),
                 );
                 Self::page_or_print(&formatted_output, &self.config)?;
+            }
+            let warning = crate::format::table_cut_warning(
+                &db_arc.lock().unwrap().get_database_type(),
+                crate::cli::OutputFormat::Table,
+                results_with_info.more_rows,
+            );
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
             }
         }
 
@@ -3649,6 +3690,11 @@ mod tests {
     #[case::http_401_status("HTTP status 401 for url")]
     #[case::mixed_case("Invalid Username Or Password")]
     #[case::wrapped("Failed to connect: Connection error: Login Incorrect")]
+    #[case::oracle_login("Oracle error: ORA-01017: invalid username/password; logon denied")]
+    #[case::oracle_empty_password("ORA-01005: null password given; logon denied")]
+    #[case::oracle_no_password(
+        "Connection error: Oracle needs a password: put it in the URL, save the session or use `vault://`"
+    )]
     fn authentication_errors_are_retried(#[case] message: &str) {
         assert!(CliCore::is_authentication_error(message), "{message}");
     }
@@ -3668,6 +3714,8 @@ mod tests {
     #[case::ssh("SSH tunnel failed: Permission denied (publickey).")]
     #[case::redis_noperm("NOPERM this user has no permissions to run the 'flushall' command")]
     #[case::http_403("request failed: 403 Forbidden")]
+    #[case::oracle_locked("ORA-28000: the account is locked")]
+    #[case::oracle_privilege("ORA-01031: insufficient privileges")]
     #[case::bare_unauthorized("operation unauthorized by policy")]
     #[case::timeout("connection timed out after 10s")]
     #[case::dns("failed to lookup address information: Name or service not known")]
@@ -3705,6 +3753,67 @@ mod tests {
                 && !error.contains("Password input error"),
             "{error}"
         );
+    }
+
+    /// An encrypted wallet's saved password is used when the database password
+    /// is given in the URL or by a command: nothing retries a wallet failure.
+    #[cfg(feature = "oracle")]
+    #[rstest::rstest]
+    #[case::password_in_url("oracle+tcps://scott:tiger@127.0.0.1:{port}/XE?wallet={wallet}")]
+    #[case::password_command(
+        "oracle+tcps://scott@127.0.0.1:{port}/XE?wallet={wallet}&password_command=echo%20tiger"
+    )]
+    fn a_saved_wallet_password_reaches_the_first_attempt(#[case] url: &str) {
+        let wallet = tempfile::tempdir().expect("wallet");
+        std::fs::write(
+            wallet.path().join("ewallet.pem"),
+            include_str!("../crates/driver-oracle/testdata/ewallet_encrypted.pem"),
+        )
+        .expect("write");
+        // answers the TCP connection and hangs up
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let url = url.replace("{port}", &port.to_string()).replace(
+            "{wallet}",
+            &wallet.path().to_string_lossy().replace('/', "%2F"),
+        );
+        let attempt = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(CliCore::new().connect_with_password_management(&url, None))
+                .map(|_| ())
+                .expect_err("no server")
+                .to_string()
+        };
+        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
+        dbcrust_secrets::with_store_override(store.clone(), || {
+            let error = attempt();
+            assert!(error.contains("wallet"), "{error}");
+
+            let binding = crate::config::connection_binding(
+                &crate::database::DatabaseType::Oracle,
+                "127.0.0.1",
+                port,
+                "XE",
+                "scott",
+                Some("tcps"),
+            )
+            .expect("binding");
+            store
+                .merge_connection_options(
+                    &binding,
+                    std::collections::BTreeMap::from([(
+                        "wallet_password".to_string(),
+                        zeroize::Zeroizing::new("wallet-secret".to_string()),
+                    )]),
+                )
+                .expect("stored");
+            let error = attempt();
+            assert!(!error.contains("password for wallet"), "{error}");
+        });
     }
 
     /// Round 4, item 12: under `-o json|jsonl` a connection failure prints no

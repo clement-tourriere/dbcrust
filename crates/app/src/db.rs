@@ -168,6 +168,8 @@ pub struct Database {
     /// printed result (cut on the rows where the SQL is not rewritten), not
     /// just the automatic LIMIT
     explicit_row_limit: bool,
+    /// Rows kept of the last structured result, when it was cut while read
+    structured_cut: Option<usize>,
     autocomplete_enabled: bool,
     explain_mode: bool,
     explain_tui_mode: bool, // TUI-based explain visualizer mode
@@ -726,6 +728,13 @@ impl Database {
         let (final_connection_info, ssh_tunnel) = if let Some(ref tunnel_config) = ssh_tunnel_config
         {
             if tunnel_config.enabled {
+                // The tunnel's address would take the database's place in the
+                // certificate check, and the Oracle client has no way to name
+                // the server it expects
+                if connection_info.database_type == DatabaseType::Oracle && connection_info.use_tls
+                {
+                    return Err("Oracle over TLS (oracle+tcps://) cannot go through an SSH tunnel yet: the server certificate would be checked against 127.0.0.1. Connect directly, or use oracle:// through the tunnel.".into());
+                }
                 // Establish SSH tunnel
                 let mut ssh_tunnel =
                     crate::ssh_tunnel::SSHTunnel::new().ok_or("Failed to create SSH tunnel")?;
@@ -782,6 +791,7 @@ impl Database {
             read_only: dbcrust_core::database::read_only_requested(),
             default_limit: default_limit.unwrap_or(100),
             explicit_row_limit: false,
+            structured_cut: None,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: config.explain_mode_default,
             explain_tui_mode: false,
@@ -908,6 +918,13 @@ impl Database {
                         )
                         .await
                         .map_err(|e| format!("Error listing PostgreSQL users: {e}").into()),
+                    dbcrust_core::database::DatabaseType::Oracle => self
+                        .catalogue_rows(
+                            "SELECT username, TO_CHAR(created, 'YYYY-MM-DD') AS created, \
+                             oracle_maintained FROM all_users ORDER BY username",
+                        )
+                        .await
+                        .map_err(|e| format!("Error listing Oracle users: {e}").into()),
                     dbcrust_core::database::DatabaseType::SqlServer => self
                         .execute_query(
                             "SELECT name, type_desc AS type, is_disabled \
@@ -993,6 +1010,16 @@ impl Database {
                             vec!["Use PostgreSQL's \\di command or".to_string()],
                             vec!["Query pg_indexes system view".to_string()],
                         ]);
+                    }
+                    dbcrust_core::database::DatabaseType::Oracle => {
+                        return self
+                            .catalogue_rows(
+                                "SELECT table_name, index_name, uniqueness FROM all_indexes \
+                                 WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') \
+                                 AND index_type <> 'LOB' ORDER BY table_name, index_name",
+                            )
+                            .await
+                            .map_err(|e| format!("Error listing Oracle indexes: {e}").into());
                     }
                     dbcrust_core::database::DatabaseType::SqlServer => {
                         return self
@@ -1573,6 +1600,7 @@ impl Database {
                     dbcrust_core::database::DatabaseType::PostgreSQL
                         | dbcrust_core::database::DatabaseType::SqlServer
                         | dbcrust_core::database::DatabaseType::Redshift
+                        | dbcrust_core::database::DatabaseType::Oracle
                 ) {
                     metadata_table_parts(&table_reference, &conn_info.database_type)
                 } else if matches!(
@@ -1661,14 +1689,59 @@ impl Database {
             return Ok(dbcrust_core::database::StructuredQueryResult::from_display_rows(results));
         }
 
+        self.structured_cut = None;
         if let Some(ref database_client) = self.database_client {
             let query_with_limit = self.maybe_add_limit(query);
-            Ok(database_client
-                .execute_query_structured(&query_with_limit)
-                .await?)
+            // Oracle text is never rewritten: the engine is told what to keep,
+            // and the probe row is cut here
+            let mut keep = None;
+            if self.get_database_type() == dbcrust_core::database::DatabaseType::Oracle {
+                keep = self.cut_on_read(query);
+                database_client.prepare_result(dbcrust_core::database::ResultRequest {
+                    rows: self.default_limit,
+                    machine: false,
+                    keep,
+                    explicit: self.explicit_row_limit,
+                });
+            }
+            let (mut result, engine_cut) = database_client
+                .execute_query_structured_cut(&query_with_limit)
+                .await?;
+            match keep {
+                Some(keep) if result.rows.len() > keep => {
+                    result.rows.truncate(keep);
+                    self.structured_cut = Some(keep);
+                }
+                _ if engine_cut => self.structured_cut = Some(result.rows.len()),
+                _ => {}
+            }
+            Ok(result)
         } else {
             Err("No database client available".into())
         }
+    }
+
+    /// The rows to keep of a result whose text got no `LIMIT`, or `None` to
+    /// keep them all.
+    fn cut_on_read(&self, query: &str) -> Option<usize> {
+        let db_type = self.get_database_type();
+        // An explicit `--max-rows N` bounds every result: whatever the text
+        // was not rewritten for (a grouped `count(`, `WITH …`, PartiQL, a
+        // LIMIT of the statement's own) is cut on the rows. Oracle has no
+        // LIMIT clause: the word is a name there
+        let explicit = self.explicit_row_limit
+            && (db_type == dbcrust_core::database::DatabaseType::Oracle || !has_own_limit(query));
+        (self.default_limit > 0
+            && self.default_limit < PROBE_LIMIT_CEILING
+            && (explicit || cut_on_the_rows(&db_type, query)))
+        .then_some(self.default_limit)
+    }
+
+    /// The rows kept of the last [`Self::execute_query_structured`] result,
+    /// when there were more: Oracle cuts while reading instead of adding a
+    /// `LIMIT` to the text.
+    pub fn structured_cut(&self) -> Option<usize> {
+        self.structured_cut
     }
 
     /// Test query execution without side effects (for validating named queries before saving)
@@ -1816,15 +1889,10 @@ impl Database {
             // A trailing clause the text cannot take a LIMIT after (FETCH FIRST,
             // FOR UPDATE, ClickHouse FORMAT/SETTINGS) is not rewritten; the cut
             // is made on the rows instead, with the same one-row probe
-            // An explicit `--max-rows N` bounds every result: whatever the
-            // text was not rewritten for (a grouped `count(`, `WITH …`,
-            // PartiQL, a LIMIT of the statement's own) is cut on the rows
-            let client_cut = (auto_limit.is_none()
-                && self.default_limit > 0
-                && self.default_limit < PROBE_LIMIT_CEILING
-                && ((self.explicit_row_limit && !has_own_limit(query))
-                    || cut_on_the_rows(&self.get_database_type(), query)))
-            .then_some(self.default_limit);
+            let client_cut = auto_limit
+                .is_none()
+                .then(|| self.cut_on_read(query))
+                .flatten();
             // What the engine may do with its own limits: a program reads
             // complete cells, and `--max-rows 0` (or a larger limit) is asked
             // for all of them
@@ -1837,6 +1905,8 @@ impl Database {
                             | dbcrust_core::output_format::OutputFormat::Jsonl
                             | dbcrust_core::output_format::OutputFormat::Csv
                     ),
+                keep: client_cut,
+                explicit: self.explicit_row_limit,
             });
             let run = database_client.execute_query_display(&query_to_run);
             let grace = database_client.timeout_grace(&query_to_run);
@@ -2381,11 +2451,21 @@ impl Database {
         schema: Option<&str>,
     ) -> std::result::Result<TableDetails, Box<dyn StdError>> {
         if let Some(ref database_client) = self.database_client {
+            let database_type = &database_client.get_connection_info().database_type;
+            // Oracle looks a table up exactly as named: fold what was typed
+            // as Oracle folds it
+            let (table_name, schema) =
+                if *database_type == dbcrust_core::database::DatabaseType::Oracle {
+                    let fold = |name: &str| metadata_table_parts(name, database_type).1;
+                    (fold(table_name), schema.map(fold))
+                } else {
+                    (table_name.to_string(), schema.map(str::to_string))
+                };
             TimedMetadata::new(
                 database_client.get_metadata_provider(),
                 self.explicit_metadata_timeout,
             )
-            .get_table_details(table_name, schema)
+            .get_table_details(&table_name, schema.as_deref())
             .await
             .map_err(|e| Box::new(e) as Box<dyn StdError>)
         } else {
@@ -2487,6 +2567,7 @@ impl Database {
             read_only: false,
             default_limit: 100,
             explicit_row_limit: false,
+            structured_cut: None,
             autocomplete_enabled: config.autocomplete_enabled,
             explain_mode: false,
             explain_tui_mode: false,
@@ -3109,6 +3190,10 @@ fn add_engine_default_limit(
         // Logs Insights queries are not SQL: they carry their own `limit` command
         // and the driver passes `max_rows` as the query's result limit
         dbcrust_core::database::DatabaseType::CloudWatchLogs => query.to_string(),
+        // Oracle text is never rewritten: `FETCH FIRST` needs 12c, `ROWNUM`
+        // limits before `ORDER BY`, and a wrapping subquery fails on two
+        // columns of one name. The rows are cut as they are read
+        dbcrust_core::database::DatabaseType::Oracle => query.to_string(),
         // Shell text takes `.limit(n)`; SQL goes through the SELECT path
         dbcrust_core::database::DatabaseType::MongoDB => {
             add_default_limit_mongodb(query, default_limit)
@@ -3127,9 +3212,58 @@ fn has_own_limit(query: &str) -> bool {
         .any(|t| t == "limit")
 }
 
+/// An Oracle query that says how many rows it wants: a `FETCH FIRST|NEXT` of
+/// its own, or `ROWNUM` in its `WHERE`. Parentheses group conditions unless
+/// they hold a subquery, whose bounds are not the query's.
+fn bounds_its_own_rows_oracle(query: &str) -> bool {
+    use dbcrust_core::oracle_script::{TokenKind, lex};
+    let (mut tokens, _) = lex(query);
+    tokens.retain(|token| token.kind != TokenKind::Comment);
+    // one entry per open parenthesis: whether it is inside a subquery
+    let mut subquery: Vec<bool> = Vec::new();
+    let mut started = false;
+    let mut after_where = false;
+    for (at, token) in tokens.iter().enumerate() {
+        let next_is = |word: &str| tokens.get(at + 1).is_some_and(|next| next.is_word(word));
+        let nested = subquery.last().copied().unwrap_or(false);
+        if token.is_punct('(') {
+            // `(SELECT …) UNION ALL (SELECT …)` starts with one of its own
+            subquery.push(nested || (started && (next_is("select") || next_is("with"))));
+            continue;
+        }
+        if token.is_punct(')') {
+            subquery.pop();
+            continue;
+        }
+        started = true;
+        if nested {
+            continue;
+        }
+        after_where |= token.is_word("where");
+        if after_where && token.is_word("rownum") {
+            return true;
+        }
+        if token.is_word("fetch") {
+            // `FETCH [APPROX | APPROXIMATE | EXACT] FIRST|NEXT` (vector search)
+            let bound = tokens[at + 1..].iter().find(|next| {
+                !["approx", "approximate", "exact"]
+                    .iter()
+                    .any(|word| next.is_word(word))
+            });
+            if bound.is_some_and(|next| next.is_word("first") || next.is_word("next")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Statements whose automatic limit is applied to the rows the engine sends
 /// back instead of to the text.
 fn cut_on_the_rows(db_type: &dbcrust_core::database::DatabaseType, query: &str) -> bool {
+    if *db_type == dbcrust_core::database::DatabaseType::Oracle {
+        return !bounds_its_own_rows_oracle(query);
+    }
     limit_blocked_by_trailing_clause(db_type, query)
         || (*db_type == dbcrust_core::database::DatabaseType::MongoDB
             && bare_mongodb_collection(query))
@@ -3488,6 +3622,37 @@ mod limit_and_timeout_tests {
         assert!(!cut_on_the_rows(&DatabaseType::PostgreSQL, query));
     }
 
+    #[rstest]
+    #[case::plain("SELECT * FROM big", true)]
+    #[case::fetch_first("SELECT * FROM big FETCH FIRST 500 ROWS ONLY", false)]
+    #[case::fetch_next(
+        "SELECT * FROM big OFFSET 1 ROWS FETCH /* c */ NEXT 500 ROWS ONLY",
+        false
+    )]
+    #[case::rownum("SELECT * FROM big WHERE ROWNUM <= 200", false)]
+    #[case::grouped_rownum("SELECT * FROM big WHERE (ROWNUM <= 200)", false)]
+    #[case::grouped_twice("SELECT * FROM big WHERE ((a = 1) AND (ROWNUM <= 200))", false)]
+    #[case::whole_query_in_parentheses("(SELECT * FROM big FETCH FIRST 5 ROWS ONLY)", false)]
+    #[case::subquery_fetch(
+        "SELECT * FROM big WHERE id IN (SELECT id FROM t FETCH FIRST 5 ROWS ONLY)",
+        true
+    )]
+    #[case::subquery_rownum(
+        "SELECT * FROM big WHERE EXISTS (SELECT 1 FROM t WHERE ROWNUM = 1)",
+        true
+    )]
+    #[case::rownum_column("SELECT ROWNUM, a FROM big", true)]
+    #[case::in_a_q_string("SELECT q'[it's fetch first]' FROM big", true)]
+    #[case::in_a_q_string_rownum("SELECT q'{it's where rownum}' FROM big", true)]
+    #[case::in_a_comment("SELECT * FROM big -- WHERE ROWNUM < 2", true)]
+    fn an_oracle_query_that_bounds_itself_is_not_cut(#[case] query: &str, #[case] cut: bool) {
+        assert_eq!(
+            cut_on_the_rows(&DatabaseType::Oracle, query),
+            cut,
+            "{query}"
+        );
+    }
+
     /// `--max-rows` past the largest bigint is "no limit" on every engine: the
     /// statement is sent as typed, never with a `LIMIT` the engine rejects.
     #[rstest]
@@ -3798,6 +3963,28 @@ mod tests {
 
     /// A library (the Python API) never prompts and never writes to stdout by
     /// itself; the CLI does both.
+    #[tokio::test]
+    async fn oracle_over_tls_is_not_tunnelled() {
+        let info = ConnectionInfo::parse_url("oracle+tcps://scott:pw@db.internal/ORCL").unwrap();
+        let tunnel = SSHTunnelConfig {
+            enabled: true,
+            ssh_host: "bastion.invalid".to_string(),
+            ..Default::default()
+        };
+        let error = Database::from_connection_info_with_config(
+            info,
+            None,
+            None,
+            Some(tunnel),
+            FrontendMode::Gui,
+            &crate::config::Config::default(),
+        )
+        .await
+        .err()
+        .expect("refused before anything connects");
+        assert!(error.to_string().contains("SSH tunnel"), "{error}");
+    }
+
     #[test]
     fn library_mode_has_no_prompts_and_no_stdout_status() {
         assert!(!FrontendMode::Library.allows_stdout_status());
@@ -4226,6 +4413,72 @@ mod tests {
 
     /// A database over a fake client whose catalog requests for the tables in
     /// `stall` never answer, with a short injected limit.
+    fn oracle_answering(rows: usize, explicit: Option<usize>) -> Database {
+        let mut db = Database::new_for_test();
+        db.database_client = Some(Box::new(FakeClient::oracle(FakeMeta::default(), rows)));
+        if let Some(limit) = explicit {
+            db.default_limit = limit;
+            db.explicit_row_limit = true;
+        }
+        db
+    }
+
+    /// Oracle text gets no `LIMIT`: the rows are cut here, on the path the
+    /// desktop app uses and on the printed one, and both say so.
+    #[rstest]
+    #[case::more_than_the_default("select * from t", 101, None, Some(100))]
+    #[case::exactly_the_default("select * from t", 100, None, None)]
+    #[case::its_own_bound("select * from t fetch first 200 rows only", 200, None, None)]
+    #[case::vector_search("select * from t fetch approx first 200 rows only", 200, None, None)]
+    #[case::exact_search("select * from t FETCH EXACT NEXT 200 ROWS ONLY", 200, None, None)]
+    #[case::explicit_over_fetch(
+        "select q'[it's limit]' from big fetch first 200 rows only",
+        200,
+        Some(5),
+        Some(5)
+    )]
+    #[case::exactly_the_explicit("select * from t", 5, Some(5), None)]
+    #[case::one_past_the_explicit("select * from t", 6, Some(5), Some(5))]
+    #[tokio::test]
+    async fn an_oracle_result_is_cut_on_the_rows(
+        #[case] query: &str,
+        #[case] rows: usize,
+        #[case] explicit: Option<usize>,
+        #[case] cut: Option<usize>,
+    ) {
+        let mut db = oracle_answering(rows, explicit);
+        let result = db.execute_query_structured(query).await.expect("rows");
+        assert_eq!(db.structured_cut(), cut);
+        assert_eq!(result.rows.len(), cut.unwrap_or(rows));
+
+        let printed = db
+            .execute_query_with_info(query)
+            .await
+            .expect("printed rows");
+        assert_eq!(printed.more_rows, cut.is_some());
+        // the header and the rows
+        assert_eq!(printed.data.len(), cut.unwrap_or(rows) + 1);
+    }
+
+    /// What a caller typed is folded as Oracle folds it, quoted names apart.
+    #[rstest]
+    #[case("emp", Some("hr"), "details:HR.EMP")]
+    #[case("\"emp\"", None, "details:-.emp")]
+    #[tokio::test]
+    async fn an_oracle_table_named_by_a_caller_is_folded(
+        #[case] table: &str,
+        #[case] schema: Option<&str>,
+        #[case] call: &str,
+    ) {
+        let meta = FakeMeta::default();
+        let mut db = Database::new_for_test();
+        db.database_client = Some(Box::new(FakeClient::oracle(meta.clone(), 1)));
+        db.get_table_details_in_schema(table, schema)
+            .await
+            .expect("details");
+        assert_eq!(meta.calls(), [call]);
+    }
+
     fn database_over(meta: &FakeMeta) -> Database {
         let mut db = Database::new_for_test();
         db.database_client = Some(Box::new(FakeClient::new(meta.clone())));

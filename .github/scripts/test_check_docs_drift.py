@@ -227,7 +227,7 @@ class ReferencePages(unittest.TestCase):
         page = " ".join(f"`{scheme}://`" for scheme in sorted(TRUTH["schemes"]))
         self.assertEqual(drift.check_url_page(page, TRUTH), [])
         self.assertEqual(len(drift.check_url_page(page.replace("`rediss://`", ""), TRUTH)), 1)
-        self.assertEqual(len(drift.check_url_page(page + " `oracle://`", TRUTH)), 1)
+        self.assertEqual(len(drift.check_url_page(page + " `firebird://`", TRUTH)), 1)
 
     def test_schemes_come_from_the_match_and_from_the_constants(self):
         for scheme in ("postgres", "redis+unix", "influxdb3+https", "ddb", "session", "vault"):
