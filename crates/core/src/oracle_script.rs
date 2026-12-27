@@ -334,7 +334,7 @@ pub fn without_comments(sql: &str) -> Option<String> {
     let mut copied = 0;
     for token in tokens.iter().filter(|t| t.kind == TokenKind::Comment) {
         if token.text.starts_with("--") {
-            let mut comment: &str = &token.text;
+            let mut comment = token.text;
             // the `\r` of a `\r\n` is the end of the line, not a break in it
             if sql[token.end()..].starts_with('\n') {
                 comment = comment.strip_suffix('\r').unwrap_or(comment);

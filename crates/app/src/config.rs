@@ -490,6 +490,19 @@ pub fn tls_mode_from_options(options: &HashMap<String, String>) -> Option<String
     })
 }
 
+/// The TLS mode an Oracle target's secrets are kept under, for a target
+/// described by hand (`\savepass`): the same one its URL would name.
+pub fn oracle_secret_mode(tls: bool, sid: bool) -> Option<String> {
+    let mut options = HashMap::from([(
+        "tls".to_string(),
+        if tls { "tcps" } else { "tcp" }.to_string(),
+    )]);
+    if sid {
+        options.insert("sid".to_string(), "true".to_string());
+    }
+    tls_mode_from_options(&options)
+}
+
 /// What was found for a connection target.
 #[derive(Default)]
 struct ConnectionLookup {
@@ -5763,6 +5776,23 @@ mod tests {
                 wallet_password
             );
         });
+    }
+
+    #[rstest]
+    #[case::service("oracle://scott@db/X", false, false)]
+    #[case::sid("oracle://scott@db?sid=X", false, true)]
+    #[case::tls("oracle+tcps://scott@db/X", true, false)]
+    #[case::tls_sid("oracle+tcps://scott@db?sid=X", true, true)]
+    fn a_password_saved_by_hand_is_found_by_its_url(
+        #[case] url: &str,
+        #[case] tls: bool,
+        #[case] sid: bool,
+    ) {
+        let info = ConnectionInfo::parse_url(url).unwrap();
+        assert_eq!(
+            oracle_secret_mode(tls, sid),
+            tls_mode_from_options(&info.options)
+        );
     }
 
     #[test]

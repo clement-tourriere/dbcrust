@@ -176,7 +176,7 @@ impl ConnectionSpec {
         match self.scheme.as_deref()? {
             "rediss" | "valkeys" | "redshift+tls" | "mssql+tls" | "sqlserver+tls" | "influxdbs"
             | "influxdb+https" | "influxdb2s" | "influxdb2+https" | "influxdb3s"
-            | "influxdb3+https" => Some(true),
+            | "influxdb3+https" | "oracle+tcps" => Some(true),
             "libsql+http" | "redis+unix" | "unix" => Some(false),
             _ => None,
         }
@@ -1545,6 +1545,13 @@ mod tests {
         let spec = parse_url(url).expect("parses");
         assert_eq!(build_url(&spec), url);
         ConnectionInfo::parse_url(&build_url(&spec)).expect("dbcrust parses the URL");
+    }
+
+    #[rstest]
+    #[case("oracle+tcps://scott@db.internal:2484/ORCLPDB1", true)]
+    #[case("oracle://scott@db.internal:1521/ORCLPDB1", false)]
+    fn oracle_says_tls_with_its_scheme(#[case] url: &str, #[case] encrypted: bool) {
+        assert_eq!(parse_url(url).expect("parses").tls_enabled(), encrypted);
     }
 
     #[rstest]
