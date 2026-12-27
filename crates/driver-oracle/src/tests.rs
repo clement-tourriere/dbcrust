@@ -9,7 +9,7 @@ use crate::conn::{Session, Settings};
 use crate::metadata::{column_type, listed_name};
 use crate::target::Target;
 use crate::transaction::{Control, TransactionState, Transactions, control};
-use crate::{OracleClient, created_unit, limits, sqlplus_hint, value};
+use crate::{OracleClient, created_unit, limits, sqlplus_hint, thin, value};
 use dbcrust_core::database::{
     ConnectionInfo, DatabaseClient, DatabaseError, ResultRequest, set_thread_interrupt_flag,
 };
@@ -1654,6 +1654,56 @@ async fn live_read_only() {
     rows(&writer, &format!("drop table {table} purge")).await;
 }
 
+/// The two layers behind the guard, each on its own: the guard is not asked.
+#[tokio::test]
+async fn live_the_server_refuses_what_gets_past_the_guard() {
+    let Some(writer) = live().await else {
+        return;
+    };
+    let table = unique("SV");
+    rows(&writer, &format!("create table {table} (id number)")).await;
+    let insert = format!("insert into {table} values (1)");
+    let url = std::env::var("ORACLE_URL").expect("set for a live test");
+    let mut connection = info(&url);
+    let target = Target::from_info(&connection).expect("target");
+
+    let mut plain = thin::connect(&target).expect("connect");
+    // the statement is a good one on an ordinary session
+    plain.backend.execute(&insert).expect("insert");
+    plain.backend.rollback().expect("rollback");
+    // the transaction DBCrust puts around each statement
+    let failure = Transactions::new(true, true, Arc::default())
+        .run(
+            &mut *plain.backend,
+            &insert,
+            NO_LIMITS,
+            &AtomicBool::new(false),
+        )
+        .expect_err("a write in a read-only transaction");
+    assert!(failure.message.contains("ORA-01456"), "{failure:?}");
+    plain.backend.close();
+
+    // the session setting, which 23ai and later have
+    let major = plain.server_version.split('.').next();
+    if major.and_then(|n| n.parse::<u32>().ok()) >= Some(23) {
+        connection.options.insert(
+            dbcrust_core::database::OPT_HARDEN_READ_ONLY.to_string(),
+            "1".to_string(),
+        );
+        let target = Target::from_info(&connection).expect("target");
+        let mut hardened = thin::connect(&target).expect("connect");
+        hardened
+            .backend
+            .execute(&insert)
+            .expect_err("a write on a read-only session");
+        hardened.backend.close();
+    }
+
+    let count = format!("select count(*) as n from {table}");
+    assert_eq!(rows(&writer, &count).await[1], ["0"]);
+    rows(&writer, &format!("drop table {table} purge")).await;
+}
+
 #[tokio::test]
 async fn live_a_failed_ddl_keeps_the_open_transaction() {
     let Some(client) = live().await else {
@@ -1664,8 +1714,10 @@ async fn live_a_failed_ddl_keeps_the_open_transaction() {
     rows(&client, "savepoint before_insert").await;
     rows(&client, &format!("insert into {table} values (1)")).await;
     assert!(client.execute_query("create table (").await.is_err());
-    rows(&client, "rollback").await;
+    // the row is still there to roll back
     let count = format!("select count(*) as n from {table}");
+    assert_eq!(rows(&client, &count).await[1], ["1"]);
+    rows(&client, "rollback").await;
     assert_eq!(rows(&client, &count).await[1], ["0"]);
     rows(&client, &format!("drop table {table} purge")).await;
 }
