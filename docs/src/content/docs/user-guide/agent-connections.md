@@ -34,7 +34,7 @@ The account you enroll is the real limit. The broker checks the text of each sta
 
 Create an account that can only read the tables the agent needs: [PostgreSQL](/dbcrust/user-guide/postgresql/#agents), [MySQL and MariaDB](/dbcrust/user-guide/mysql/#agents), [ClickHouse](/dbcrust/user-guide/clickhouse/#agents). For [SQLite](/dbcrust/user-guide/sqlite/#agents), give the broker a copy of the file that it can read and not write.
 
-You can enroll these engines, and local [DuckDB files](/dbcrust/user-guide/duckdb/#agents) read-only if your build has DuckDB. Every other engine is refused with `unsupported_engine`, because DBCrust cannot check from the client that the connection is limited to reads.
+You can enroll these engines, and local [DuckDB files](/dbcrust/user-guide/duckdb/#agents) read-only if your build has DuckDB. Every other engine, Oracle included, is refused with `unsupported_engine`, because DBCrust cannot check from the client that the connection is limited to reads.
 
 ## Set up service mode
 

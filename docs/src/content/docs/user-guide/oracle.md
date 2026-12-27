@@ -79,7 +79,7 @@ END;
 
 **Stopping.** Ctrl-C and `--timeout` interrupt the statement, and the session continues. If the server does not answer within a few seconds, DBCrust drops the connection, with its open transaction.
 
-There is no plan viewer: `EXPLAIN` and `\e` are not supported. `EXPLAIN PLAN FOR …` runs like any statement, and you can read the plan with `SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY)`, with `autocommit=false`.
+There is no plan viewer: `EXPLAIN` and `\e` are not supported. `EXPLAIN PLAN FOR …` runs like any statement, and you can then read the plan with `SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY)`.
 
 ## Browse
 
