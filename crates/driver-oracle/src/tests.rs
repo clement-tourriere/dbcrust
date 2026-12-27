@@ -1650,8 +1650,24 @@ async fn live_read_only() {
         assert!(reader.execute_query(&write).await.is_err(), "{write}");
     }
     let count = format!("select count(*) as n from {table}");
-    assert_eq!(rows(&reader, &count).await[1], ["0"]);
+    assert_eq!(read_only_rows(&reader, &count).await[1], ["0"]);
     rows(&writer, &format!("drop table {table} purge")).await;
+}
+
+/// A read-only transaction refuses a table created a moment ago with
+/// ORA-01466 until the server's SCN-to-time map moves past its creation: retry
+/// for a few seconds, as a user would.
+async fn read_only_rows(client: &OracleClient, sql: &str) -> Vec<Vec<String>> {
+    for _ in 0..20 {
+        match client.execute_query(sql).await {
+            Ok(rows) => return rows,
+            Err(error) if error.to_string().contains("ORA-01466") => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(error) => panic!("{sql}: {error}"),
+        }
+    }
+    panic!("{sql}: still ORA-01466 after 10 s")
 }
 
 /// The two layers behind the guard, each on its own: the guard is not asked.

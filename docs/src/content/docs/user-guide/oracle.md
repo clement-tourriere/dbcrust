@@ -132,6 +132,7 @@ dbc oracle://reporting@db.example.com/ORCLPDB1 --read-only
 
 1. DBCrust accepts one `SELECT` or `WITH … SELECT` at a time. It refuses the rest with exit code 4, including PL/SQL, `SELECT … FOR UPDATE`, `sequence.NEXTVAL`, database links and built-in packages that reach files, the network or the job queue (`DBMS_…`, `UTL_…`).
 2. Each statement runs inside `SET TRANSACTION READ ONLY` … `ROLLBACK`. DBCrust also asks the server for a read-only session, which only newer releases have.
+   A table created or altered a few seconds earlier can answer `ORA-01466` in a read-only transaction: run the query again a moment later.
 
 DBCrust also refuses text it cannot be sure to read as Oracle does: a string or comment that is not closed, a NUL character, a carriage return without a line feed outside a string, and spacing other than spaces, tabs and line breaks.
 
