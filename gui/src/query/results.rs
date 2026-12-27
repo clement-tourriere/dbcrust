@@ -631,29 +631,7 @@ fn results_body(
             .truncate(),
     );
     if let Some(Outcome::Rows(rs)) = current {
-        if let Some(limit) = rs.auto_limit {
-            let (label, help) = if rs.cut_while_reading {
-                (
-                    format!("First {limit} rows"),
-                    format!(
-                        "DBCrust stopped reading after {limit} rows: there are more. Narrow the query, or change the default row limit in Settings → Queries."
-                    ),
-                )
-            } else if rs.is_truncated() {
-                (
-                    format!("First {limit} rows — LIMIT {limit} added"),
-                    format!(
-                        "DBCrust added LIMIT {limit} to this statement and it was reached: more rows may exist. Add your own LIMIT, or change the default row limit in Settings → Queries."
-                    ),
-                )
-            } else {
-                (
-                    format!("LIMIT {limit} added"),
-                    format!(
-                        "DBCrust added LIMIT {limit} to this statement (the default row limit)."
-                    ),
-                )
-            };
+        if let Some((label, help)) = limit_badge(rs) {
             bar =
                 bar.child(
                     row()
@@ -1032,5 +1010,57 @@ fn row_copy(s: &mut App, host: Host, json: bool, tx: &mut Tx) {
         } else {
             "Copied the row"
         });
+    }
+}
+
+/// The status bar's word about the default row limit: its label and its help.
+fn limit_badge(rs: &ResultSet) -> Option<(String, String)> {
+    let limit = rs.auto_limit?;
+    Some(if rs.cut_while_reading {
+        (
+            format!("First {limit} rows"),
+            format!(
+                "DBCrust stopped reading after {limit} rows: there are more. Narrow the query, or change the default row limit in Settings → Queries."
+            ),
+        )
+    } else if rs.is_truncated() {
+        (
+            format!("First {limit} rows — LIMIT {limit} added"),
+            format!(
+                "DBCrust added LIMIT {limit} to this statement and it was reached: more rows may exist. Add your own LIMIT, or change the default row limit in Settings → Queries."
+            ),
+        )
+    } else {
+        (
+            format!("LIMIT {limit} added"),
+            format!("DBCrust added LIMIT {limit} to this statement (the default row limit)."),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_cut_while_it_was_read_claims_no_added_limit() {
+        let mut result = ResultSet {
+            columns: vec!["n".into()],
+            rows: vec![vec![Some("1".into())]; 3],
+            elapsed: std::time::Duration::ZERO,
+            auto_limit: Some(3),
+            cut_while_reading: true,
+            sql: "select n from t".into(),
+        };
+        let (label, help) = limit_badge(&result).expect("a badge");
+        assert_eq!(label, "First 3 rows");
+        assert!(!help.contains("LIMIT"), "{help}");
+        assert!(result.is_truncated(), "shown as a warning");
+
+        result.cut_while_reading = false;
+        let (label, _) = limit_badge(&result).expect("a badge");
+        assert_eq!(label, "First 3 rows — LIMIT 3 added");
+        result.auto_limit = None;
+        assert!(limit_badge(&result).is_none());
     }
 }
