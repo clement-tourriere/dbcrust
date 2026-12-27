@@ -2050,11 +2050,9 @@ impl CliCore {
                         if rendered.cut && format == crate::cli::OutputFormat::Csv {
                             self.emit_stderr(crate::format::CSV_CUT_WARNING);
                         }
-                        if let Some(warning) = crate::format::table_cut_warning(
-                            &database_type,
-                            format,
-                            rendered.cut,
-                        ) {
+                        if let Some(warning) =
+                            crate::format::table_cut_warning(&database_type, format, rendered.cut)
+                        {
                             self.emit_stderr(warning);
                         }
                     } else if let Some(output) = crate::format::render_empty_result(
