@@ -3,7 +3,8 @@
 //! rollbacks. These are the offline tests of the interrupt patch in
 //! `third_party/oracledb` (see its `DBCRUST_PATCH.md`).
 
-use crate::backend::FailureKind;
+use crate::backend::{Connector, FailureKind, Limits};
+use crate::conn::{Session, Settings};
 use crate::target::Target;
 use crate::thin;
 use dbcrust_core::database::ConnectionInfo;
@@ -13,6 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -124,20 +126,29 @@ impl Peer {
         self.send(DATA, &[&[0, 0], messages].concat());
     }
 
-    fn log_on(&mut self) {
+    fn read_connect(&mut self) {
         let connect = self.expect(CONNECT);
         // a long descriptor follows in a packet of its own
         if !connect.windows(12).any(|w| w == b"(DESCRIPTION") {
             self.expect(DATA);
         }
+    }
+
+    /// Accept the connection; `flags` carries what the server requires.
+    fn accept(&mut self, flags: u8) {
         let mut accept = 318_u16.to_be_bytes().to_vec(); // protocol version
         accept.extend([0; 12]);
-        accept.push(0); // no native network encryption
+        accept.push(flags);
         accept.extend([0; 9]);
         accept.extend(8192_u32.to_be_bytes()); // packet size
         accept.extend([0; 5]);
         accept.extend(0_u32.to_be_bytes()); // no fast authentication
         self.send(ACCEPT, &accept);
+    }
+
+    fn log_on(&mut self) {
+        self.read_connect();
+        self.accept(0);
         self.accepted = true;
 
         self.expect(DATA);
@@ -407,7 +418,15 @@ fn follow_redirect(protocol: &str, host: &str) -> (String, bool) {
         ))
         .expect("descriptor")
         .set_wallet_location(wallet.path().to_str().expect("utf-8"));
-    let Err(error) = oracledb::connect(config) else {
+    // without the refusal the second connection never ends
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(oracledb::connect(config).map(|_| ()));
+    });
+    let Err(error) = result
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the connection attempt hangs: the redirect was followed")
+    else {
         panic!("the redirect leads nowhere");
     };
     server.join().expect("peer");
@@ -435,4 +454,190 @@ fn a_redirect_to_an_unusable_name_is_an_error() {
     let (message, called) = follow_redirect("TCPS", "127.1");
     assert!(message.contains("TLS certificate"), "{message}");
     assert!(called, "the redirect was followed");
+}
+
+/// The description of one column of a result, as a 12.2 server writes it.
+fn column(ora_type: u8, name: &str) -> Vec<u8> {
+    let text = |value: &str| {
+        let mut out = number(u32::try_from(value.len()).expect("short"));
+        if !value.is_empty() {
+            out.push(u8::try_from(value.len()).expect("short"));
+            out.extend(value.as_bytes());
+        }
+        out
+    };
+    let mut out = vec![ora_type, 0, 0, 0];
+    out.extend(number(8)); // buffer size: not NULL by description
+    out.extend(number(0));
+    out.extend(number(0));
+    out.extend(number(0)); // no type id
+    out.extend(number(0));
+    out.extend(number(0));
+    out.push(1); // character set form
+    out.extend(number(8));
+    out.extend(number(0));
+    out.extend([1, 0]); // nullable
+    out.extend(text(name));
+    out.extend(text(""));
+    out.extend(text(""));
+    out.extend(number(0));
+    out.extend(number(0));
+    out
+}
+
+/// The description of a result set.
+fn description(columns: &[Vec<u8>]) -> Vec<u8> {
+    let count = u32::try_from(columns.len()).expect("few");
+    let mut out = number(0);
+    out.extend(number(count));
+    if count > 0 {
+        out.push(0);
+    }
+    out.extend(columns.concat());
+    for _ in 0..6 {
+        out.extend(number(0));
+    }
+    out
+}
+
+/// "No more rows".
+fn end_of_rows() -> Vec<u8> {
+    let message = b"ORA-01403: no data found";
+    let mut out = vec![4];
+    out.extend([number(0), number(0)].concat()); // status
+    for _ in 0..3 {
+        out.extend(number(0));
+    }
+    out.extend(number(0));
+    out.extend(number(1)); // cursor
+    out.extend(number(0));
+    out.extend([0; 6]);
+    out.extend([number(0), number(0), vec![0], number(0), number(0)].concat()); // rowid
+    out.extend(number(0));
+    out.extend([0, 0]);
+    for _ in 0..6 {
+        out.extend(number(0));
+    }
+    out.extend(number(1403));
+    out.extend(number(1));
+    out.push(u8::try_from(message.len()).expect("short"));
+    out.extend(message);
+    out
+}
+
+/// A `REF CURSOR` column that is NULL is shown as NULL, not as a cursor.
+#[test]
+fn a_null_cursor_is_null() {
+    const VARCHAR: u8 = 1;
+    const CURSOR: u8 = 102;
+    let (port, server) = peer(|peer| {
+        peer.expect(DATA);
+        let mut answer = vec![16, 0];
+        answer.extend(description(&[
+            column(CURSOR, "NOTHING"),
+            column(CURSOR, "SOMETHING"),
+            column(VARCHAR, "AFTER"),
+        ]));
+        answer.push(7); // one row
+        for cursor in [0, 5] {
+            answer.push(1);
+            answer.extend(description(&[]));
+            answer.extend(number(cursor));
+        }
+        answer.extend([1, b'x']);
+        answer.extend(end_of_rows());
+        peer.data(&answer);
+        peer.answer_until_closed();
+    });
+    let url = format!("oracle://scott:tiger@127.0.0.1:{port}/XE");
+    let target = Target::from_info(&ConnectionInfo::parse_url(&url).expect("url")).expect("target");
+    let mut opened = thin::connect(&target).expect("connect to the peer");
+    let outcome = opened
+        .backend
+        .statement(
+            "select nothing, something, after from t",
+            Limits {
+                rows: 0,
+                report_cut: false,
+                lob_bytes: 1024,
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("rows");
+    assert_eq!(outcome.columns, ["NOTHING", "SOMETHING", "AFTER"]);
+    assert_eq!(
+        outcome.rows,
+        [vec![
+            None,
+            Some("(cursor)".to_string()),
+            Some("x".to_string())
+        ]]
+    );
+    opened.backend.close();
+    drop(opened);
+    server.join().expect("peer");
+}
+
+/// A server that requires Oracle's own encryption is told apart, with what to
+/// do about it.
+#[test]
+fn required_network_encryption_says_to_use_tcps() {
+    const NA_REQUIRED: u8 = 0x10;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut peer = Peer {
+            stream: Box::new(stream),
+            accepted: false,
+        };
+        peer.read_connect();
+        peer.accept(NA_REQUIRED);
+        while peer.read().is_some() {}
+    });
+    let url = format!("oracle://scott:tiger@127.0.0.1:{port}/XE");
+    let target = Target::from_info(&ConnectionInfo::parse_url(&url).expect("url")).expect("target");
+    let Err(failure) = thin::connect(&target) else {
+        panic!("encryption is not supported");
+    };
+    assert!(
+        failure.message.contains("oracle+tcps://"),
+        "{}",
+        failure.message
+    );
+    server.join().expect("peer");
+}
+
+/// A server that accepts the login and then says nothing: the attempt that was
+/// given up does not stay.
+#[test]
+fn a_silent_server_after_the_login_is_left() {
+    let (port, server) = peer(|peer| {
+        peer.expect(DATA); // the first query, never answered
+        while peer.read().is_some() {}
+    });
+    let url = format!("oracle://scott:tiger@127.0.0.1:{port}/XE");
+    let target = Target::from_info(&ConnectionInfo::parse_url(&url).expect("url")).expect("target");
+    let settings = Settings {
+        place: "peer".to_string(),
+        autocommit: true,
+        read_only: false,
+        connect_timeout: Duration::from_millis(1500),
+        hardened_timeout: None,
+        interrupt_grace: Duration::from_millis(300),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let connector: Connector = Arc::new(move || thin::connect(&target));
+    let error = runtime
+        .block_on(Session::open(connector, settings))
+        .err()
+        .expect("no answer");
+    assert!(error.to_string().contains("connect_timeout"), "{error}");
+    // the peer ends when the client hangs up
+    let started = Instant::now();
+    server.join().expect("peer");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
