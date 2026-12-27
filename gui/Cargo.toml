@@ -65,7 +65,8 @@ default = []
 duckdb = ["dbcrust-gui-core/duckdb"]
 oracle = ["dbcrust-gui-core/oracle"]
 # Headless Rune tooling (`--snap`, `--tree`, `--script`) in release builds,
-# used by `mise run gui:screenshots`. Debug and test builds always include it.
+# used by `mise run gui:screenshots`. Every build needs it for those flags,
+# debug builds included (`--list-scenes` works without it).
 tooling = ["rune/tooling"]
 
 [dependencies]
@@ -229,6 +230,10 @@ opt-level = 2
 opt-level = 2
 
 [profile.gui-release.package.rune-render-fx]
+opt-level = 2
+
+# The CPU renderer: draws every frame on machines without Vulkan (and on lavapipe)
+[profile.gui-release.package.rune-cpu-boot]
 opt-level = 2
 
 # `mise run gui:dev`: dependencies (Rune, DataFusion…) optimised once
