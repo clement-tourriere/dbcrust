@@ -322,7 +322,9 @@ pub fn split_script(sql: &str) -> Vec<String> {
 }
 
 /// `sql` with each comment replaced by a space and the line breaks it held;
-/// `None` when the text ends inside a string, a name or a comment.
+/// `None` ("cannot tell") when the text ends inside a string, a name or a
+/// comment, or a `--` comment holds a break an editor shows as a new line
+/// although Oracle does not end the comment there.
 pub fn without_comments(sql: &str) -> Option<String> {
     let (tokens, open) = lex(sql);
     if open.is_some() {
@@ -331,6 +333,16 @@ pub fn without_comments(sql: &str) -> Option<String> {
     let mut out = String::with_capacity(sql.len());
     let mut copied = 0;
     for token in tokens.iter().filter(|t| t.kind == TokenKind::Comment) {
+        if token.text.starts_with("--") {
+            let mut comment: &str = &token.text;
+            // the `\r` of a `\r\n` is the end of the line, not a break in it
+            if sql[token.end()..].starts_with('\n') {
+                comment = comment.strip_suffix('\r').unwrap_or(comment);
+            }
+            if comment.contains(['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']) {
+                return None;
+            }
+        }
         out.push_str(&sql[copied..token.start]);
         out.push(' ');
         out.extend(token.text.chars().filter(|c| *c == '\n'));
@@ -494,5 +506,17 @@ mod tests {
     fn a_number_ends_before_a_name() {
         let kinds: Vec<_> = lex("1for .5e2 3fx").0.iter().map(|t| t.text).collect();
         assert_eq!(kinds, ["1f", "or", ".5e2", "3f", "x"]);
+    }
+
+    #[rstest]
+    #[case::unix("SELECT 1 -- a\nFROM dual", Some("SELECT 1  \nFROM dual"))]
+    #[case::windows("SELECT 1 -- a\r\nFROM dual", Some("SELECT 1  \nFROM dual"))]
+    #[case::lone_return("DELETE FROM t -- a\r\rcount_people", None)]
+    #[case::separator("DELETE FROM t -- a\u{2028}count_people", None)]
+    fn comments_an_editor_reads_otherwise_are_not_removed(
+        #[case] sql: &str,
+        #[case] stripped: Option<&str>,
+    ) {
+        assert_eq!(without_comments(sql).as_deref(), stripped);
     }
 }
