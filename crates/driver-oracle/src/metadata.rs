@@ -2,9 +2,10 @@
 //!
 //! Only schemas that Oracle does not maintain itself are listed (plus the
 //! current one). The names the user typed arrive folded as Oracle folds them
-//! (`metadata_table_parts`), and are looked up as given first, then
-//! upper-cased for callers that lost the difference. Names only ever travel as
-//! bound parameters.
+//! (`metadata_table_parts`), so a table is looked up exactly as named: `emp`
+//! in quotes is not `EMP`. Listings of a schema also try it upper-cased, for
+//! completion, which passes what was typed. Names only ever travel as bound
+//! parameters.
 
 use crate::backend::Cells;
 use crate::conn::Session;
@@ -146,36 +147,34 @@ impl OracleMetadataProvider {
         schema: Option<&str>,
     ) -> Result<(String, String), DatabaseError> {
         let owners = match schema {
-            Some(schema) => spellings(schema),
-            None => vec![self.session.current_schema(), "PUBLIC".to_string()],
+            Some(schema) => vec![schema.to_string()],
+            None => vec![self.session.live_schema().await?, "PUBLIC".to_string()],
         };
         for owner in &owners {
-            for name in spellings(table) {
-                let Some(kind) = self.object_type(owner, &name).await? else {
-                    continue;
-                };
-                if kind != "SYNONYM" {
-                    return Ok((owner.clone(), name));
-                }
-                let target = self
-                    .session
-                    .query(
-                        "SELECT table_owner, table_name, db_link FROM all_synonyms \
-                         WHERE owner = :1 AND synonym_name = :2",
-                        &[owner, &name],
-                    )
-                    .await?;
-                let Some(row) = target.first() else {
-                    continue;
-                };
-                let (owner, name, link) = (cell(row, 0), cell(row, 1), cell(row, 2));
-                if !link.is_empty() {
-                    return Err(DatabaseError::QueryError(format!(
-                        "'{table}' is a synonym for an object behind the database link {link}"
-                    )));
-                }
-                return Ok((owner, name));
+            let Some(kind) = self.object_type(owner, table).await? else {
+                continue;
+            };
+            if kind != "SYNONYM" {
+                return Ok((owner.clone(), table.to_string()));
             }
+            let target = self
+                .session
+                .query(
+                    "SELECT table_owner, table_name, db_link FROM all_synonyms \
+                     WHERE owner = :1 AND synonym_name = :2",
+                    &[owner, table],
+                )
+                .await?;
+            let Some(row) = target.first() else {
+                continue;
+            };
+            let (owner, name, link) = (cell(row, 0), cell(row, 1), cell(row, 2));
+            if !link.is_empty() {
+                return Err(DatabaseError::QueryError(format!(
+                    "'{table}' is a synonym for an object behind the database link {link}"
+                )));
+            }
+            return Ok((owner, name));
         }
         Err(DatabaseError::QueryError(format!(
             "Table '{table}' does not exist"
@@ -391,7 +390,7 @@ impl MetadataProvider for OracleMetadataProvider {
                 Ok(Vec::new())
             }
             None => {
-                let current = self.session.current_schema();
+                let current = self.session.live_schema().await?;
                 let rows = self
                     .session
                     .query(
@@ -430,7 +429,7 @@ impl MetadataProvider for OracleMetadataProvider {
     async fn get_functions(&self, schema: Option<&str>) -> Result<Vec<String>, DatabaseError> {
         let owners = match schema {
             Some(schema) => spellings(schema),
-            None => vec![self.session.current_schema()],
+            None => vec![self.session.live_schema().await?],
         };
         for owner in owners {
             let functions = self

@@ -275,7 +275,11 @@ pub(crate) fn failure(error: oracledb::Error) -> Failure {
         // an unknown state: the session is not used again
         _ => (FailureKind::Lost, with_causes(&error)),
     };
-    Failure { message, kind }
+    Failure {
+        message,
+        kind,
+        in_doubt: false,
+    }
 }
 
 /// What the client cannot do, and what to do about it where that is known.

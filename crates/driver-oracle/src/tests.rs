@@ -94,6 +94,8 @@ fn options_and_debug_output() {
 #[case("set role none", Control::Harmless)]
 #[case("alter session set nls_language = 'French'", Control::Harmless)]
 #[case("alter table t add c number", Control::Ddl)]
+#[case("alter system switch logfile", Control::Harmless)]
+#[case("ALTER SYSTEM SET ENCRYPTION KEY IDENTIFIED BY \"k\"", Control::Ddl)]
 #[case("-- x\n truncate table t", Control::Ddl)]
 #[case("(select 1 from dual)", Control::Harmless)]
 #[case("with a as (select 1 from dual) select * from a", Control::Harmless)]
@@ -105,7 +107,7 @@ fn statements_and_their_transaction(#[case] sql: &str, #[case] expected: Control
 
 /// What the fake server saw, and how it answers: a statement that contains
 /// `fail` fails, `lost` loses the session, `slow` runs until it is
-/// interrupted, `stuck` ignores the interrupt, `then-cancel` succeeds after
+/// interrupted, `busy` ignores the interrupt for a moment and succeeds, `stuck` ignores the interrupt, `then-cancel` succeeds after
 /// the caller gave up, `norollback` makes every later rollback lose the
 /// session, and `current_schema` changes the schema.
 #[derive(Clone, Default)]
@@ -118,13 +120,18 @@ struct Fake {
     /// Makes the current schema query sleep this long
     schema_delay: Duration,
     schema: Arc<Mutex<String>>,
-    /// How and how slowly `commit` answers
+    /// How and how slowly `commit` answers; only the first one fails
     commit_fails: Option<FailureKind>,
     commit_delay: Duration,
+    commits: Arc<Mutex<usize>>,
     rollback_broken: Arc<AtomicBool>,
     /// Answer catalog queries, and keep the parameters of the key lookup
     catalog: bool,
     key_lookups: Arc<Mutex<Vec<Vec<String>>>>,
+    /// `owner.name` of every object looked up
+    lookups: Arc<Mutex<Vec<String>>>,
+    /// The current schema query never answers until it is interrupted
+    schema_hangs: bool,
 }
 
 /// One constraint row as `all_constraints` gives it.
@@ -234,6 +241,9 @@ impl Backend for Fake {
         if sql.contains("stuck") {
             std::thread::sleep(Duration::from_millis(900));
         }
+        if sql.contains("busy") {
+            std::thread::sleep(Duration::from_millis(250));
+        }
         if sql.contains("lost") {
             return Err(Failure::lost(
                 "ORA-03113: end-of-file on communication channel",
@@ -268,6 +278,12 @@ impl Backend for Fake {
     ) -> Result<Vec<Cells>, Failure> {
         if sql.contains("CURRENT_SCHEMA') FROM dual") {
             std::thread::sleep(self.schema_delay);
+            if self.schema_hangs {
+                while !self.interrupted.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(Failure::interrupted());
+            }
             let schema = self.schema.lock().expect("schema").clone();
             return Ok(vec![vec![Some(schema)]]);
         }
@@ -277,6 +293,11 @@ impl Backend for Fake {
         if self.catalog {
             let one = |value: &str| Ok(vec![vec![Some(value.to_string())]]);
             if sql.starts_with("SELECT object_type FROM all_objects") {
+                self.lookups.lock().expect("log").push(params.join("."));
+                // there is no table spelled `emp`
+                if params[1] == "emp" {
+                    return Ok(Vec::new());
+                }
                 return one("TABLE");
             }
             if sql.contains("'FUNCTION', 'PROCEDURE'") && params[0] == "MySchema" {
@@ -310,10 +331,16 @@ impl Backend for Fake {
     fn commit(&mut self) -> Result<(), Failure> {
         self.record("<commit>");
         std::thread::sleep(self.commit_delay);
-        match self.commit_fails {
+        let first = {
+            let mut commits = self.commits.lock().expect("count");
+            *commits += 1;
+            *commits == 1
+        };
+        match self.commit_fails.filter(|_| first) {
             Some(kind) => Err(Failure {
                 message: "the commit failed".to_string(),
                 kind,
+                in_doubt: false,
             }),
             None => Ok(()),
         }
@@ -473,11 +500,47 @@ fn a_commit_the_server_refuses_is_rolled_back() {
     assert_eq!(log, ["insert a", "<commit>", "<rollback>"]);
 }
 
-#[test]
-fn an_interrupted_commit_of_the_users_is_in_doubt_too() {
-    let (failure, _) = failed(&mut Fake::default(), false, false, "commit interrupted");
+#[rstest]
+#[case::interrupted("commit interrupted")]
+#[case::lost("commit lost")]
+fn a_commit_of_the_users_without_an_answer_is_in_doubt(#[case] sql: &str) {
+    let (failure, _) = failed(&mut Fake::default(), false, false, sql);
     assert_eq!(failure.kind, FailureKind::Lost);
+    assert!(failure.in_doubt, "{failure:?}");
     assert!(failure.message.contains("not confirmed"), "{failure:?}");
+}
+
+/// Oracle commits the open changes before it runs DDL: losing the answer
+/// leaves their fate unknown.
+#[test]
+fn ddl_without_an_answer_is_in_doubt_when_changes_were_open() {
+    let mut fake = Fake::default();
+    let mut transactions = Transactions::new(false, false, Arc::default());
+    let cancel = AtomicBool::new(false);
+    transactions
+        .run(&mut fake, "insert a", NO_LIMITS, &cancel)
+        .expect("insert");
+    let failure = transactions
+        .run(&mut fake, "create table lost", NO_LIMITS, &cancel)
+        .expect_err("lost");
+    assert!(failure.in_doubt, "{failure:?}");
+    // with nothing open there is nothing of the user's to doubt
+    let (failure, _) = failed(&mut Fake::default(), true, false, "create table lost");
+    assert!(!failure.in_doubt, "{failure:?}");
+}
+
+#[test]
+fn alter_system_commits_nothing() {
+    let (log, lost) = replay(
+        true,
+        false,
+        &["savepoint a", "insert a", "alter system switch logfile"],
+    );
+    assert_eq!(
+        log,
+        ["savepoint a", "insert a", "alter system switch logfile"]
+    );
+    assert!(lost, "the changes are still open");
 }
 
 #[rstest]
@@ -752,8 +815,70 @@ async fn the_current_schema_follows_the_session() {
         .expect("alter");
     assert_eq!(schema().await, "HR");
     client.execute_query("select lost").await.expect_err("lost");
-    client.execute_query("select 1").await.expect("reconnected");
+    // before anything reconnects
     assert_eq!(schema().await, "SCOTT");
+}
+
+/// The first thing after a lost session is a catalog command: it means the
+/// schema of the new one.
+#[rstest]
+#[case::foreground(false)]
+#[case::dropped_request(true)]
+#[tokio::test]
+async fn catalog_commands_after_a_loss_use_the_new_schema(#[case] dropped: bool) {
+    let fake = Fake {
+        catalog: true,
+        ..Fake::default()
+    };
+    let client = client(&fake, URL).await;
+    client
+        .execute_query("alter session set current_schema = hr")
+        .await
+        .expect("alter");
+    if dropped {
+        let gone = tokio::time::timeout(
+            Duration::from_millis(50),
+            client.execute_query("select slow lost"),
+        )
+        .await;
+        assert!(gone.is_err());
+    } else {
+        client.execute_query("select lost").await.expect_err("lost");
+    }
+    client
+        .get_metadata_provider()
+        .get_columns("EMP", None)
+        .await
+        .expect("columns");
+    assert_eq!(fake.lookups.lock().expect("log")[0], "SCOTT.EMP");
+}
+
+/// A quoted name means that spelling: no other table takes its place.
+#[tokio::test]
+async fn a_table_is_looked_up_as_it_is_named() {
+    let fake = Fake {
+        catalog: true,
+        ..Fake::default()
+    };
+    let client = client(&fake, URL).await;
+    let provider = client.get_metadata_provider();
+    let error = provider
+        .get_table_details("emp", None)
+        .await
+        .expect_err("there is only EMP");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+    assert!(provider.get_columns("emp", Some("hr")).await.is_err());
+    assert_eq!(
+        *fake.lookups.lock().expect("log"),
+        ["SCOTT.emp", "PUBLIC.emp", "hr.emp"]
+    );
+}
+
+#[rstest]
+#[case::mle("CREATE OR REPLACE MLE MODULE m LANGUAGE JAVASCRIPT AS export function foo(x) {}")]
+#[case::java("CREATE JAVA SOURCE NAMED \"D\" AS public class D { static void type(){} }")]
+fn a_module_is_not_a_unit_with_compile_errors(#[case] sql: &str) {
+    assert_eq!(created_unit(sql), None);
 }
 
 #[rstest]
@@ -824,6 +949,232 @@ async fn a_connection_attempt_is_bounded() {
         .err()
         .expect("too slow");
     assert!(error.to_string().contains("db:1521/XE"), "{error}");
+}
+
+/// Both kinds of stop, for a request that waits for one whose caller left.
+#[rstest]
+#[case::ctrl_c(true)]
+#[case::timeout(false)]
+fn a_request_stopped_while_the_last_one_settles_never_runs(#[case] ctrl_c: bool) {
+    let flag = Arc::new(AtomicBool::new(false));
+    set_thread_interrupt_flag(Some(flag.clone()));
+    runtime().block_on(async {
+        let fake = Fake::default();
+        let mut settings = settings(true, false);
+        if !ctrl_c {
+            settings.hardened_timeout = Some(Duration::from_millis(100));
+        }
+        let session = Session::open(fake.connector(), settings)
+            .await
+            .expect("session");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(40),
+            session.run("select busy", NO_LIMITS),
+        )
+        .await;
+        assert!(dropped.is_err());
+        if ctrl_c {
+            let trigger = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                trigger.store(true, Ordering::Relaxed);
+            });
+        }
+        let error = session
+            .run("insert b", NO_LIMITS)
+            .await
+            .expect_err("stopped");
+        let expected = if ctrl_c { "interrupted" } else { "timed out" };
+        assert!(error.to_string().contains(expected), "{error}");
+        flag.store(false, Ordering::Relaxed);
+        // the first request is over by now
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        session
+            .run("insert c", NO_LIMITS)
+            .await
+            .expect("free again");
+        assert!(!fake.log().contains(&"insert b".to_string()));
+        assert_eq!(fake.connections(), 1);
+    });
+    set_thread_interrupt_flag(None);
+}
+
+#[test]
+fn a_request_stopped_while_it_reconnects_never_runs() {
+    runtime().block_on(async {
+        let fake = Fake {
+            connect_delay: Duration::from_millis(400),
+            ..Fake::default()
+        };
+        let mut settings = settings(true, false);
+        settings.hardened_timeout = Some(Duration::from_millis(100));
+        let session = Session::open(fake.connector(), settings)
+            .await
+            .expect("session");
+        session
+            .run("select lost", NO_LIMITS)
+            .await
+            .expect_err("lost");
+        fake.log();
+        let error = session
+            .run("insert b", NO_LIMITS)
+            .await
+            .expect_err("too slow");
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error}");
+        assert!(!fake.log().contains(&"insert b".to_string()));
+    });
+}
+
+#[test]
+fn a_timeout_stays_a_timeout_when_the_session_is_lost() {
+    runtime().block_on(async {
+        let fake = Fake::default();
+        let mut settings = settings(true, false);
+        settings.hardened_timeout = Some(Duration::from_millis(100));
+        let session = Session::open(fake.connector(), settings)
+            .await
+            .expect("session");
+        let error = session
+            .run("select slow lost", NO_LIMITS)
+            .await
+            .expect_err("slow");
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error}");
+        assert!(error.to_string().contains("ORA-03113"), "{error}");
+        assert!(error.to_string().contains("session was closed"), "{error}");
+    });
+}
+
+/// Under the default autocommit too: what follows a lost transaction does not
+/// run, and is committed, outside of it.
+#[tokio::test]
+async fn a_transaction_lost_in_front_of_the_user_stops_the_next_statement() {
+    let fake = Fake::default();
+    let session = fake.session(true, false).await;
+    session
+        .run("savepoint a", NO_LIMITS)
+        .await
+        .expect("savepoint");
+    session.run("insert a", NO_LIMITS).await.expect("insert");
+    session
+        .run("select lost", NO_LIMITS)
+        .await
+        .expect_err("lost");
+    fake.log();
+    let error = session
+        .run("insert b", NO_LIMITS)
+        .await
+        .expect_err("told first");
+    assert!(error.to_string().contains("rolled back"), "{error}");
+    assert!(fake.log().is_empty());
+    session.run("insert b", NO_LIMITS).await.expect("then runs");
+}
+
+#[rstest]
+#[case::interrupted("commit interrupted")]
+#[case::lost("commit lost")]
+#[tokio::test]
+async fn a_commit_in_doubt_is_never_called_rolled_back(#[case] commit: &str) {
+    let fake = Fake::default();
+    let session = fake.session(false, false).await;
+    session.run("insert a", NO_LIMITS).await.expect("insert");
+    let error = session
+        .run(commit, NO_LIMITS)
+        .await
+        .expect_err("no answer")
+        .to_string();
+    assert!(error.contains("not confirmed"), "{error}");
+    assert!(!error.contains("rolled back"), "{error}");
+    session
+        .run("select 1", NO_LIMITS)
+        .await
+        .expect("told already");
+}
+
+/// The caller leaves while a commit is on its way: the next statement says so.
+#[rstest]
+#[case::autocommit_interrupted(true, &[], "insert a", Some(FailureKind::Interrupted), 100)]
+#[case::own_commit_interrupted(false, &["insert a"], "commit slow", None, 0)]
+#[case::never_answers(true, &[], "insert a", None, 900)]
+#[tokio::test]
+async fn a_dropped_commit_is_reported_as_unknown(
+    #[case] autocommit: bool,
+    #[case] before: &[&str],
+    #[case] last: &str,
+    #[case] commit_fails: Option<FailureKind>,
+    #[case] delay: u64,
+) {
+    let fake = Fake {
+        commit_fails,
+        commit_delay: Duration::from_millis(delay),
+        ..Fake::default()
+    };
+    let session = fake.session(autocommit, false).await;
+    for sql in before {
+        session.run(sql, NO_LIMITS).await.expect(sql);
+    }
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(40), session.run(last, NO_LIMITS)).await;
+    assert!(dropped.is_err());
+    fake.log();
+    let error = session
+        .run("select 1", NO_LIMITS)
+        .await
+        .expect_err("told first")
+        .to_string();
+    assert!(error.contains("not confirmed"), "{error}");
+    assert!(!error.contains("rolled back"), "{error}");
+    assert!(!fake.log().contains(&"select 1".to_string()));
+    session.run("select 1", NO_LIMITS).await.expect("then runs");
+}
+
+/// A cancel that came too late: the user believes nothing happened.
+#[rstest]
+#[case::committed(true, "was committed")]
+#[case::left_open(false, "open transaction")]
+#[tokio::test]
+async fn a_dropped_statement_that_ran_is_reported(
+    #[case] autocommit: bool,
+    #[case] expected: &str,
+) {
+    let fake = Fake {
+        commit_delay: Duration::from_millis(100),
+        ..Fake::default()
+    };
+    let session = fake.session(autocommit, false).await;
+    let sql = if autocommit {
+        "insert a"
+    } else {
+        "insert busy"
+    };
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(40), session.run(sql, NO_LIMITS)).await;
+    assert!(dropped.is_err());
+    let error = session
+        .run("insert b", NO_LIMITS)
+        .await
+        .expect_err("told first");
+    assert!(error.to_string().contains(expected), "{error}");
+    session.run("insert b", NO_LIMITS).await.expect("then runs");
+}
+
+#[tokio::test]
+async fn an_attempt_given_up_after_the_login_is_not_left_waiting() {
+    let fake = Fake {
+        schema_hangs: true,
+        ..Fake::default()
+    };
+    let mut settings = settings(true, false);
+    settings.connect_timeout = Duration::from_millis(100);
+    let error = Session::open(fake.connector(), settings)
+        .await
+        .err()
+        .expect("too slow");
+    assert!(error.to_string().contains("connect_timeout"), "{error}");
+    let started = Instant::now();
+    while !fake.log().contains(&"<close>".to_string()) {
+        assert!(started.elapsed() < Duration::from_secs(5), "still waiting");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // -------------------------------------------------------------------- client

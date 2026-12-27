@@ -27,6 +27,8 @@ pub(crate) enum FailureKind {
 pub(crate) struct Failure {
     pub message: String,
     pub kind: FailureKind,
+    /// A commit was sent and its outcome is not known.
+    pub in_doubt: bool,
 }
 
 impl Failure {
@@ -34,6 +36,7 @@ impl Failure {
         Self {
             message: message.into(),
             kind: FailureKind::Statement,
+            in_doubt: false,
         }
     }
 
@@ -41,6 +44,7 @@ impl Failure {
         Self {
             message: "the call was interrupted".to_string(),
             kind: FailureKind::Interrupted,
+            in_doubt: false,
         }
     }
 
@@ -48,6 +52,7 @@ impl Failure {
         Self {
             message: message.into(),
             kind: FailureKind::Lost,
+            in_doubt: false,
         }
     }
 }

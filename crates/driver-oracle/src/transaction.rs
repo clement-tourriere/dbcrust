@@ -58,6 +58,13 @@ pub(crate) fn control(sql: &str) -> Control {
         Control::Begin
     } else if first.is_word("set") || (first.is_word("alter") && next_is("session")) {
         Control::Harmless
+    } else if first.is_word("alter") && next_is("system") {
+        // Oracle does not commit for it, except to set the encryption key
+        if tokens.iter().any(|token| token.is_word("encryption")) {
+            Control::Ddl
+        } else {
+            Control::Harmless
+        }
     } else if is(&[
         "create",
         "alter",
@@ -89,6 +96,8 @@ pub(crate) struct TransactionState {
     pub open: AtomicBool,
     /// A commit was sent and not answered.
     pub committing: AtomicBool,
+    /// The last statement ran and may have changed something.
+    pub changed: AtomicBool,
 }
 
 /// What is said when the answer to a commit never came.
@@ -129,7 +138,10 @@ fn stuck(first: Option<&Failure>, rollback: &Failure) -> Failure {
 }
 
 fn unconfirmed(cause: &Failure) -> Failure {
-    Failure::lost(format!("{COMMIT_UNKNOWN} ({})", cause.message))
+    Failure {
+        in_doubt: true,
+        ..Failure::lost(format!("{COMMIT_UNKNOWN} ({})", cause.message))
+    }
 }
 
 impl Transactions {
@@ -151,6 +163,7 @@ impl Transactions {
         limits: Limits,
         cancel: &AtomicBool,
     ) -> Result<Outcome, Failure> {
+        self.state.changed.store(false, Ordering::SeqCst);
         stop_if(cancel)?;
         let result = if self.read_only {
             Self::run_read_only(backend, sql, limits, cancel)
@@ -190,22 +203,37 @@ impl Transactions {
         cancel: &AtomicBool,
     ) -> Result<Outcome, Failure> {
         let control = control(sql);
-        let commits = control == Control::Commit;
+        // Oracle commits the open changes before it runs DDL
+        let commits = control == Control::Commit
+            || (control == Control::Ddl && (self.suspended || self.pending));
         self.state.committing.store(commits, Ordering::SeqCst);
         let mut result = backend.statement(sql, limits, cancel);
         self.state.committing.store(false, Ordering::SeqCst);
 
         match &result {
-            Ok(_) => match control {
-                Control::Commit | Control::Rollback | Control::Ddl => {
-                    self.suspended = false;
-                    self.pending = false;
+            Ok(_) => {
+                self.state.changed.store(
+                    !matches!(control, Control::Begin | Control::Harmless),
+                    Ordering::SeqCst,
+                );
+                match control {
+                    Control::Commit | Control::Rollback | Control::Ddl => {
+                        self.suspended = false;
+                        self.pending = false;
+                    }
+                    Control::Begin => self.suspended = true,
+                    Control::Change | Control::Partial => self.pending = true,
+                    Control::Harmless => {}
                 }
-                Control::Begin => self.suspended = true,
-                Control::Change | Control::Partial => self.pending = true,
-                Control::Harmless => {}
-            },
-            Err(failure) if commits && failure.kind == FailureKind::Interrupted => {
+            }
+            // no answer to a commit: interrupted, or the connection with it.
+            // DDL that was only interrupted keeps its own note below
+            Err(failure)
+                if commits
+                    && (failure.kind == FailureKind::Lost
+                        || (control == Control::Commit
+                            && failure.kind == FailureKind::Interrupted)) =>
+            {
                 return Err(unconfirmed(failure));
             }
             Err(_) => {}

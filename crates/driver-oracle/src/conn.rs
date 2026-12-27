@@ -18,6 +18,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tracing::warn;
 
 /// How often a waiting request looks at Ctrl-C and the deadline.
@@ -34,11 +35,18 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// What is added to the error when the session did not survive it.
 const SESSION_LOST: &str = "the session was closed (what was not committed is rolled back); \
                             the next statement reconnects";
-/// What the next statement gets when a transaction was lost without the user
-/// having seen it.
+/// What the next statement gets after a session was lost with a transaction
+/// open.
 const LOST_TRANSACTION: &str = "the previous Oracle session was lost with a transaction open: its \
                                 uncommitted changes were rolled back. Nothing was run: run the \
                                 statement again to go on in a new session";
+/// What the next statement gets when a commit was not confirmed and nobody was
+/// there to hear it.
+const UNHEARD_COMMIT: &str = "the previous Oracle statement was stopped while its commit was on \
+                              the way";
+/// What the next statement gets when a cancelled one had run all the same.
+const RAN_AFTER_CANCEL: &str = "the previous Oracle statement was cancelled too late: it had \
+                                already run";
 /// Run on every new session, before anything else.
 const CURRENT_SCHEMA: &str = "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual";
 
@@ -80,12 +88,90 @@ enum Message {
 
 type Answer = oneshot::Receiver<Result<Reply, Failure>>;
 
+/// The answer of the running request.
+struct Pending {
+    answer: Answer,
+    /// Since when a later request has been waiting for it.
+    waited: Option<Instant>,
+}
+
+/// What the next statement of the user's is told, once, before anything runs.
+/// Ordered by how much it matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Notice {
+    LostTransaction,
+    /// A cancelled statement ran; its changes are in the open transaction.
+    RanInTransaction,
+    /// A cancelled statement ran and was committed.
+    RanAndCommitted,
+    CommitUnknown,
+}
+
+impl Notice {
+    fn error(self) -> DatabaseError {
+        const AGAIN: &str = "Nothing was run: check, then run the statement again";
+        match self {
+            Self::LostTransaction => DatabaseError::ConnectionError(LOST_TRANSACTION.to_string()),
+            Self::CommitUnknown => DatabaseError::ConnectionError(format!(
+                "{UNHEARD_COMMIT}: {COMMIT_UNKNOWN}. {AGAIN}"
+            )),
+            Self::RanAndCommitted => {
+                DatabaseError::QueryError(format!("{RAN_AFTER_CANCEL} and was committed. {AGAIN}"))
+            }
+            Self::RanInTransaction => DatabaseError::QueryError(format!(
+                "{RAN_AFTER_CANCEL}, and its changes are in the open transaction (ROLLBACK \
+                 undoes it). {AGAIN}"
+            )),
+        }
+    }
+}
+
+/// When a request stops waiting: Ctrl-C, or its deadline.
+#[derive(Clone)]
+struct Watch {
+    /// `None` for a request Ctrl-C does not cut.
+    interrupt: Option<Arc<AtomicBool>>,
+    started: Instant,
+    limit: Option<Duration>,
+}
+
+impl Watch {
+    fn new(limit: Option<Duration>, interruptible: bool) -> Self {
+        Self {
+            interrupt: interruptible.then(interrupt_flag),
+            started: Instant::now(),
+            limit,
+        }
+    }
+
+    fn stop(&self) -> Option<Stop> {
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Some(Stop::Interrupted);
+        }
+        self.limit
+            .filter(|limit| self.started.elapsed() >= *limit)
+            .map(Stop::TimedOut)
+    }
+}
+
+/// What a connection attempt and the side that waits for it share, so that an
+/// attempt given up after it logged on stops its first query.
+#[derive(Default)]
+struct Attempt {
+    given_up: bool,
+    interrupt: Option<Arc<dyn Interrupt>>,
+}
+
 struct Worker {
     jobs: Sender<Message>,
     interrupt: Arc<dyn Interrupt>,
     /// The answer of the running request. It stays here until it is read, so
     /// the next request waits for one whose future was dropped.
-    pending: Option<Answer>,
+    pending: Option<Pending>,
     transaction: Arc<TransactionState>,
 }
 
@@ -105,10 +191,12 @@ pub(crate) struct Session {
     /// interrupt always belongs to the request that sends it.
     worker: tokio::sync::Mutex<Option<Worker>>,
     closed: AtomicBool,
-    /// A transaction was lost and nobody was told yet.
-    lost_transaction: AtomicBool,
+    /// What the user's next statement has to be told first.
+    notice: StdMutex<Option<Notice>>,
     server_version: StdMutex<String>,
     current_schema: StdMutex<String>,
+    /// The schema a new session starts in.
+    login_schema: StdMutex<String>,
 }
 
 /// Stops the request when the future waiting for it is dropped.
@@ -137,22 +225,36 @@ enum Stop {
 }
 
 impl Stop {
-    /// `lost`: the session did not survive; `committing`: and a commit was on
-    /// its way.
-    fn error(self, lost: bool, committing: bool) -> DatabaseError {
-        let suffix = match (lost, committing) {
-            (false, _) => String::new(),
-            (true, false) => format!("; {SESSION_LOST}"),
-            (true, true) => format!("; {COMMIT_UNKNOWN}; {SESSION_LOST}"),
+    /// `details`: what became of the session and of a commit.
+    fn with(self, details: &str) -> DatabaseError {
+        let details = if details.is_empty() {
+            String::new()
+        } else {
+            format!("; {details}")
         };
         match self {
-            Self::Interrupted => DatabaseError::QueryError(format!("query interrupted{suffix}")),
+            Self::Interrupted => DatabaseError::QueryError(format!("query interrupted{details}")),
             Self::TimedOut(limit) => DatabaseError::Timeout(format!(
-                "query timed out after {}s and was cancelled{suffix}",
+                "query timed out after {}s and was cancelled{details}",
                 limit.as_secs()
             )),
         }
     }
+
+    fn error(self) -> DatabaseError {
+        self.with("")
+    }
+}
+
+/// What a failure says, with what became of the session.
+fn lost_message(message: &str, in_doubt: bool) -> String {
+    // nothing is said to be rolled back when a commit may have gone through
+    let fate = if in_doubt {
+        "the session was closed; the next statement reconnects"
+    } else {
+        SESSION_LOST
+    };
+    format!("{message}; {fate}")
 }
 
 fn database_error(failure: Failure) -> DatabaseError {
@@ -160,7 +262,9 @@ fn database_error(failure: Failure) -> DatabaseError {
     match failure.kind {
         FailureKind::Statement => DatabaseError::QueryError(message),
         FailureKind::Interrupted => DatabaseError::QueryError("query interrupted".to_string()),
-        FailureKind::Lost => DatabaseError::ConnectionError(format!("{message}; {SESSION_LOST}")),
+        FailureKind::Lost => {
+            DatabaseError::ConnectionError(lost_message(&message, failure.in_doubt))
+        }
     }
 }
 
@@ -179,11 +283,12 @@ impl Session {
             settings,
             worker: tokio::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
-            lost_transaction: AtomicBool::new(false),
+            notice: StdMutex::new(None),
             server_version: StdMutex::new(String::new()),
             current_schema: StdMutex::new(String::new()),
+            login_schema: StdMutex::new(String::new()),
         };
-        let worker = session.spawn().await?;
+        let worker = session.spawn(None).await?;
         *session.worker.lock().await = Some(worker);
         Ok(session)
     }
@@ -205,10 +310,23 @@ impl Session {
         *lock(&self.current_schema) = schema;
     }
 
-    async fn spawn(&self) -> Result<Worker, DatabaseError> {
+    /// The schema of the session the next request runs on: the one cached is
+    /// not it when that session has just been lost.
+    pub(crate) async fn live_schema(&self) -> Result<String, DatabaseError> {
+        let mut slot = self.worker.lock().await;
+        self.check_open()?;
+        let watch = Watch::new(Some(METADATA_TIMEOUT), false);
+        self.ready(&mut slot, &watch).await?;
+        Ok(self.current_schema())
+    }
+
+    /// `watch`: the request a reconnection is made for.
+    async fn spawn(&self, watch: Option<&Watch>) -> Result<Worker, DatabaseError> {
         let (jobs, inbox) = channel();
         let (ready, mut opened) = oneshot::channel();
         let connector = self.connector.clone();
+        let attempt = Arc::new(StdMutex::new(Attempt::default()));
+        let shared = attempt.clone();
         let transaction = Arc::new(TransactionState::default());
         let transactions = Transactions::new(
             self.settings.autocommit,
@@ -217,7 +335,7 @@ impl Session {
         );
         std::thread::Builder::new()
             .name("dbcrust-oracle".to_string())
-            .spawn(move || worker(connector, transactions, inbox, ready))
+            .spawn(move || worker(connector, transactions, inbox, ready, &shared))
             .map_err(|error| {
                 DatabaseError::ConnectionError(format!(
                     "could not start the Oracle thread: {error}"
@@ -227,30 +345,38 @@ impl Session {
         let interrupt = interrupt_flag();
         // only a Ctrl-C from now on counts
         let was_interrupted = interrupt.load(Ordering::Relaxed);
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let limit = self.settings.connect_timeout;
         let outcome = loop {
             tokio::select! {
                 outcome = &mut opened => break outcome,
                 () = tokio::time::sleep(POLL_INTERVAL) => {
-                    if !was_interrupted && interrupt.load(Ordering::Relaxed) {
-                        return Err(DatabaseError::ConnectionError(
-                            "connection interrupted".to_string(),
-                        ));
-                    }
-                    if started.elapsed() >= limit {
-                        return Err(DatabaseError::ConnectionError(format!(
+                    let error = if let Some(stop) = watch.and_then(Watch::stop) {
+                        stop.error()
+                    } else if !was_interrupted && interrupt.load(Ordering::Relaxed) {
+                        DatabaseError::ConnectionError("connection interrupted".to_string())
+                    } else if started.elapsed() >= limit {
+                        DatabaseError::ConnectionError(format!(
                             "could not connect to {} within {}s (option connect_timeout)",
                             self.settings.place,
                             limit.as_secs()
-                        )));
+                        ))
+                    } else {
+                        continue;
+                    };
+                    let mut attempt = lock(&attempt);
+                    attempt.given_up = true;
+                    if let Some(handle) = attempt.interrupt.take() {
+                        handle.interrupt(self.settings.interrupt_grace);
                     }
+                    return Err(error);
                 }
             }
         };
         match outcome {
             Ok(Ok(hello)) => {
                 *lock(&self.server_version) = hello.server_version;
+                *lock(&self.login_schema) = hello.current_schema.clone();
                 *lock(&self.current_schema) = hello.current_schema;
                 Ok(Worker {
                     jobs,
@@ -319,31 +445,95 @@ impl Session {
         grace + grace.min(GIVE_UP_MARGIN)
     }
 
-    /// Forget a session that cannot be used any more. `told`: the caller gets
-    /// an error that says so.
-    fn discard(&self, slot: &mut Option<Worker>, told: bool) {
-        if let Some(worker) = slot.take()
-            && !told
-            && worker.transaction.open.load(Ordering::SeqCst)
-        {
-            self.lost_transaction.store(true, Ordering::SeqCst);
+    fn note(&self, notice: Notice) {
+        let mut kept = lock(&self.notice);
+        *kept = (*kept).max(Some(notice));
+    }
+
+    /// Forget a session that cannot be used any more, and keep what the next
+    /// statement has to be told. `in_doubt`: a commit was not confirmed;
+    /// `told`: the caller gets an error that says so.
+    fn discard(&self, slot: &mut Option<Worker>, in_doubt: bool, told: bool) {
+        let Some(worker) = slot.take() else {
+            return;
+        };
+        // a new session starts over
+        let login = lock(&self.login_schema).clone();
+        self.set_current_schema(login);
+        if in_doubt || worker.transaction.committing.load(Ordering::SeqCst) {
+            if !told {
+                self.note(Notice::CommitUnknown);
+            }
+        } else if worker.transaction.open.load(Ordering::SeqCst) {
+            // told or not, the next statement must not run outside of the
+            // transaction it belonged to
+            self.note(Notice::LostTransaction);
         }
     }
 
     /// Wait for a request whose caller went away: it was told to stop, and the
-    /// session is used again only if it did.
-    async fn settle(&self, slot: &mut Option<Worker>) {
-        let Some(answer) = slot.as_mut().and_then(|worker| worker.pending.as_mut()) else {
-            return;
+    /// session is used again only if it did. `watch` is the request that waits.
+    async fn settle(&self, slot: &mut Option<Worker>, watch: &Watch) -> Result<(), Stop> {
+        let Some(pending) = slot.as_mut().and_then(|worker| worker.pending.as_mut()) else {
+            return Ok(());
         };
-        let survived = matches!(
-            tokio::time::timeout(self.give_up(), answer).await,
-            Ok(Ok(result)) if !matches!(&result, Err(failure) if failure.kind == FailureKind::Lost)
-        );
-        match slot.as_mut() {
-            Some(worker) if survived => worker.pending = None,
-            _ => self.discard(slot, false),
+        let since = *pending.waited.get_or_insert_with(Instant::now);
+        let answer = loop {
+            let left = self.give_up().saturating_sub(since.elapsed());
+            tokio::select! {
+                answer = &mut pending.answer => break answer.ok(),
+                () = tokio::time::sleep(left.min(POLL_INTERVAL)) => {
+                    if let Some(stop) = watch.stop() {
+                        return Err(stop);
+                    }
+                    if left.is_zero() {
+                        break None;
+                    }
+                }
+            }
+        };
+        match answer {
+            Some(Err(failure)) if failure.kind == FailureKind::Lost => {
+                self.discard(slot, failure.in_doubt, false);
+            }
+            Some(answer) => {
+                if let Some(worker) = slot.as_mut() {
+                    worker.pending = None;
+                    // nobody heard that it succeeded
+                    if matches!(answer, Ok(Reply::Statement(_)))
+                        && worker.transaction.changed.load(Ordering::SeqCst)
+                    {
+                        self.note(if worker.transaction.open.load(Ordering::SeqCst) {
+                            Notice::RanInTransaction
+                        } else {
+                            Notice::RanAndCommitted
+                        });
+                    }
+                }
+            }
+            None => self.discard(slot, false, false),
         }
+        Ok(())
+    }
+
+    fn check_open(&self) -> Result<(), DatabaseError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(DatabaseError::ConnectionError(
+                "the Oracle session is closed".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Have a session that runs nothing, reconnecting if need be.
+    async fn ready(&self, slot: &mut Option<Worker>, watch: &Watch) -> Result<(), DatabaseError> {
+        self.settle(slot, watch).await.map_err(Stop::error)?;
+        if slot.is_none() {
+            let worker = self.spawn(Some(watch)).await?;
+            warn!("[Oracle] reconnected; settings made with ALTER SESSION are gone");
+            *slot = Some(worker);
+        }
+        Ok(())
     }
 
     async fn dispatch(
@@ -352,22 +542,27 @@ impl Session {
         deadline: Option<Duration>,
         interruptible: bool,
     ) -> Result<Reply, DatabaseError> {
+        // the user's deadline and Ctrl-C count from here; a catalog query's
+        // fixed one does not include waiting for the request before it
+        let mut watch = Watch::new(deadline, interruptible);
         let mut slot = self.worker.lock().await;
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(DatabaseError::ConnectionError(
-                "the Oracle session is closed".to_string(),
-            ));
+        if !interruptible {
+            watch.started = Instant::now();
         }
-        self.settle(&mut slot).await;
+        self.check_open()?;
+        self.settle(&mut slot, &watch).await.map_err(Stop::error)?;
+        if let Some(stop) = watch.stop() {
+            return Err(stop.error());
+        }
         // a catalog query leaves the news for the user's own statement
         let users = matches!(work, Work::Statement { .. });
-        if users && self.lost_transaction.swap(false, Ordering::SeqCst) {
-            return Err(DatabaseError::ConnectionError(LOST_TRANSACTION.to_string()));
+        if users && let Some(notice) = lock(&self.notice).take() {
+            return Err(notice.error());
         }
-        if slot.is_none() {
-            let worker = self.spawn().await?;
-            warn!("[Oracle] reconnected; settings made with ALTER SESSION are gone");
-            *slot = Some(worker);
+        self.ready(&mut slot, &watch).await?;
+        // nothing is sent for a request that is over already
+        if let Some(stop) = watch.stop() {
+            return Err(stop.error());
         }
         let Some(worker) = slot.as_mut() else {
             return Err(gone());
@@ -381,7 +576,7 @@ impl Session {
             reply,
         };
         if worker.jobs.send(Message::Run(job)).is_err() {
-            self.discard(&mut slot, users);
+            self.discard(&mut slot, false, true);
             return Err(gone());
         }
         let mut abandon = Abandon {
@@ -391,53 +586,57 @@ impl Session {
             armed: true,
         };
         let transaction = worker.transaction.clone();
-        let answer = worker.pending.insert(answer);
-        let interrupt = interrupt_flag();
-        let started = tokio::time::Instant::now();
+        let answer = &mut worker
+            .pending
+            .insert(Pending {
+                answer,
+                waited: None,
+            })
+            .answer;
         let finished = loop {
             tokio::select! {
                 done = &mut *answer => break Ok(done),
                 () = tokio::time::sleep(POLL_INTERVAL) => {
-                    if interruptible && interrupt.load(Ordering::Relaxed) {
-                        break Err(Stop::Interrupted);
-                    }
-                    if let Some(limit) = deadline {
-                        if started.elapsed() >= limit {
-                            break Err(Stop::TimedOut(limit));
-                        }
+                    if let Some(stop) = watch.stop() {
+                        break Err(stop);
                     }
                 }
             }
         };
 
+        // `lost`: the session goes; the flag says a commit is in doubt
         let (result, lost) = match finished {
-            Ok(Ok(Ok(reply))) => (Ok(reply), false),
+            Ok(Ok(Ok(reply))) => (Ok(reply), None),
             Ok(Ok(Err(failure))) => {
-                let lost = failure.kind == FailureKind::Lost;
+                let lost = (failure.kind == FailureKind::Lost).then_some(failure.in_doubt);
                 (Err(database_error(failure)), lost)
             }
-            Ok(Err(_)) => (Err(gone()), true),
+            Ok(Err(_)) => (Err(gone()), Some(false)),
             Err(stop) => {
                 abandon.cancel.store(true, Ordering::SeqCst);
                 abandon.interrupt.interrupt(self.settings.interrupt_grace);
                 match tokio::time::timeout(self.give_up(), answer).await {
                     // it finished all the same: say what happened
-                    Ok(Ok(Ok(reply))) => (Ok(reply), false),
+                    Ok(Ok(Ok(reply))) => (Ok(reply), None),
                     Ok(Ok(Err(failure))) if failure.kind != FailureKind::Lost => {
-                        (Err(stop.error(false, false)), false)
+                        (Err(stop.error()), None)
                     }
+                    // the worker knows why, a commit in doubt included
                     Ok(Ok(Err(failure))) => (
-                        // the worker knows why, a commit in doubt included
-                        Err(DatabaseError::ConnectionError(format!(
-                            "{}; {}",
-                            stop.error(false, false),
-                            database_error(failure)
+                        Err(stop.with(&lost_message(
+                            &redact_text(&failure.message),
+                            failure.in_doubt,
                         ))),
-                        true,
+                        Some(failure.in_doubt),
                     ),
                     _ => {
                         let committing = transaction.committing.load(Ordering::SeqCst);
-                        (Err(stop.error(true, committing)), true)
+                        let message = if committing {
+                            lost_message(COMMIT_UNKNOWN, true)
+                        } else {
+                            SESSION_LOST.to_string()
+                        };
+                        (Err(stop.with(&message)), Some(committing))
                     }
                 }
             }
@@ -446,8 +645,8 @@ impl Session {
         if let Some(worker) = slot.as_mut() {
             worker.pending = None;
         }
-        if lost {
-            self.discard(&mut slot, users);
+        if let Some(in_doubt) = lost {
+            self.discard(&mut slot, in_doubt, true);
         }
         result
     }
@@ -469,7 +668,7 @@ impl Session {
     }
 }
 
-fn lock(mutex: &StdMutex<String>) -> std::sync::MutexGuard<'_, String> {
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -482,17 +681,35 @@ fn worker(
     mut transactions: Transactions,
     inbox: Receiver<Message>,
     ready: Ready,
+    attempt: &StdMutex<Attempt>,
 ) {
     let opened = connector().and_then(|mut opened| {
+        {
+            let mut attempt = lock(attempt);
+            if attempt.given_up {
+                opened.backend.close();
+                return Err(Failure::interrupted());
+            }
+            attempt.interrupt = Some(opened.interrupt.clone());
+        }
         // part of connecting, so within `connect_timeout`
-        let rows = opened
+        let schema = opened
             .backend
-            .query(CURRENT_SCHEMA, &[], &AtomicBool::new(false))?;
-        let schema = rows
-            .into_iter()
-            .next()
-            .and_then(|row| row.into_iter().next());
-        Ok((opened, schema.flatten().unwrap_or_default()))
+            .query(CURRENT_SCHEMA, &[], &AtomicBool::new(false));
+        lock(attempt).interrupt = None;
+        match schema {
+            Ok(rows) => {
+                let schema = rows
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.into_iter().next());
+                Ok((opened, schema.flatten().unwrap_or_default()))
+            }
+            Err(failure) => {
+                opened.backend.close();
+                Err(failure)
+            }
+        }
     });
     let mut backend = match opened {
         Ok((
@@ -513,6 +730,8 @@ fn worker(
                 backend.close();
                 return;
             }
+            // an interrupt that came after the first query is not for the next
+            backend.reset_interrupt();
             backend
         }
         Err(failure) => {

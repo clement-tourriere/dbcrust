@@ -195,11 +195,24 @@ pub(crate) fn created_unit(statement: &str) -> Option<(Option<String>, String)> 
     if !tokens.first()?.is_word("create") || !is_plsql(&tokens) {
         return None;
     }
+    // the unit is what follows the modifiers: a Java or JavaScript module has
+    // functions in its body, which are not units of the schema
     let unit = tokens.iter().position(|token| {
-        ["procedure", "function", "package", "trigger", "type"]
-            .iter()
-            .any(|word| token.is_word(word))
+        [
+            "procedure",
+            "function",
+            "package",
+            "trigger",
+            "type",
+            "java",
+            "mle",
+        ]
+        .iter()
+        .any(|word| token.is_word(word))
     })?;
+    if tokens[unit].is_word("java") || tokens[unit].is_word("mle") {
+        return None;
+    }
     let mut rest = tokens[unit + 1..].iter().peekable();
     if rest.peek().is_some_and(|token| token.is_word("body")) {
         rest.next();
@@ -422,9 +435,11 @@ impl DatabaseClient for OracleClient {
 
     /// `\l`: the schemas (a service holds no databases to list).
     async fn list_databases(&self) -> Result<Vec<Vec<String>>, DatabaseError> {
+        let schemas = self.metadata_provider.get_schemas().await?;
+        // read after the query: it may have reconnected
         let current = self.session.current_schema();
         let mut table = vec![vec!["Name".to_string(), "Current".to_string()]];
-        for name in self.metadata_provider.get_schemas().await? {
+        for name in schemas {
             let marker = if name == current { "*" } else { "" };
             table.push(vec![name, marker.to_string()]);
         }
