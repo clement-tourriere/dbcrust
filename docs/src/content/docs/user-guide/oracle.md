@@ -46,7 +46,7 @@ dbc oracle+tcps://scott@db.example.com/ORCLPDB1
 
 Any other option is an error.
 
-`oracle+tcps://` checks the server certificate against the built-in certificate authorities, or against the wallet. Only PEM wallets (`ewallet.pem`) are read, not `cwallet.sso` or `ewallet.p12`.
+`oracle+tcps://` checks the server certificate against the built-in certificate authorities, or against the wallet. Only PEM wallets (`ewallet.pem`) are read, not `cwallet.sso` or `ewallet.p12`. A wallet password saved with a named session is used whenever you name that wallet for the same target without it.
 
 A listener can redirect a connection. With `oracle+tcps://`, a redirect to an address without TLS is refused. An SSH tunnel does not work with `oracle+tcps://`, because the certificate would be checked against `127.0.0.1`.
 
@@ -59,7 +59,7 @@ These do not work: names from `tnsnames.ora`, a `(DESCRIPTION=…)` text, the `u
 All statements of one session share one connection. DBCrust sends each statement as you typed it, one at a time.
 
 - A `;` or a line that holds only `/` ends a SQL statement.
-- PL/SQL (`BEGIN`, `DECLARE`, `CREATE … PROCEDURE`, `FUNCTION`, `PACKAGE`, `TRIGGER` or `TYPE`) holds `;` of its own. In the interactive prompt, end it with a line that holds only `/`.
+- PL/SQL (`BEGIN`, `DECLARE`, `CREATE … PROCEDURE`, `FUNCTION`, `PACKAGE`, `TRIGGER` or `TYPE`) holds `;` of its own. In the interactive prompt, end it with a line that holds only `/`. The same goes for `CREATE JAVA SOURCE` and `CREATE MLE MODULE`, whose body is read as text up to that line.
 
 ```sql
 CREATE OR REPLACE PROCEDURE raise_salary(who NUMBER) AS
@@ -77,12 +77,13 @@ END;
 
 - If a statement that changes a definition fails, DBCrust keeps the transaction open. If Oracle got as far as running it, the earlier changes are already committed.
 - If the connection is lost with a transaction open, its changes are rolled back. The next statement is not run: DBCrust says so once, and then you can run it again.
-- If the connection is lost, or you stop the statement, while Oracle is committing, DBCrust cannot know whether the change was kept. It says so: check before you run it again.
+- If the connection is lost, or you stop the statement, while Oracle is committing, DBCrust cannot know whether the change was kept. It says so, and never that it was rolled back: check before you run it again. This also covers a change of definition run over uncommitted changes.
+- A cancel can arrive after the statement has run, for example with **Stop** in the desktop app. DBCrust then says so with your next statement, which it does not run.
 
 **Limits.** DBCrust never adds a limit to your SQL; it stops reading rows instead.
 
 - A `SELECT` without `FETCH FIRST` or `ROWNUM` shows at most 100 rows at the prompt. [How the limit works](/dbcrust/guides/scripts/#get-all-the-rows).
-- One result holds at most `max_rows` rows, and DBCrust says when it cuts one. A row count you ask for with `--max-rows` takes its place.
+- One result holds at most `max_rows` rows. DBCrust says when it cuts a result. A row count you ask for with `--max-rows` takes its place.
 - A long `CLOB` or `BLOB` is shown in part: 64 KiB on screen, 16 MiB in JSON and CSV. The value ends with a note that gives its full length.
 
 **Stopping.** Ctrl-C and `--timeout` interrupt the statement, and the session continues. If the server does not answer within a few seconds, DBCrust drops the connection, with its open transaction.
