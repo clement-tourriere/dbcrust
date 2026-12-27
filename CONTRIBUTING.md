@@ -6,7 +6,7 @@ Found a security problem? Do not open an issue. Follow [SECURITY.md](SECURITY.md
 
 ## Set up
 
-You need [mise](https://mise.jdx.dev/) 2026.8.16 or later. It installs the pinned Rust toolchain (1.94 or later) and the other tools. Without mise, `./bin/mise` works the same way.
+You need [mise](https://mise.jdx.dev/) 2026.8.16 or later. It installs the pinned Rust toolchain (1.94 or later; the desktop app needs 1.99) and the other tools. Without mise, `./bin/mise` works the same way.
 
 ```bash
 git clone https://github.com/clement-tourriere/dbcrust.git

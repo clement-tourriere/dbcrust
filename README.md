@@ -116,7 +116,7 @@ Everything else is in the [documentation](https://clement-tourriere.github.io/db
 
 ## Development
 
-With [mise](https://mise.jdx.dev/) and Rust 1.94 or later:
+With [mise](https://mise.jdx.dev/) and Rust 1.94 or later (1.99 for the desktop app):
 
 ```bash
 mise install
