@@ -32,7 +32,10 @@ on:
       - "third_party/oracledb/**"
       - "crates/core/src/oracle_script.rs"
       - "crates/core/src/safety/oracle.rs"
+      - "crates/core/src/database.rs"
       - "crates/drivers/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/oracle.yml"
 
 concurrency:

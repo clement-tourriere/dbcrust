@@ -1104,11 +1104,34 @@ fn listed_names_say_the_schema_only_when_it_is_not_the_current_one() {
 
 /// `ORACLE_URL=oracle://user:password@localhost:1521/FREEPDB1`
 async fn live() -> Option<OracleClient> {
+    live_with(&[]).await
+}
+
+/// [`live`] with connection options added.
+async fn live_with(options: &[(&str, &str)]) -> Option<OracleClient> {
     let url = std::env::var("ORACLE_URL").ok()?;
+    let mut info = info(&url);
+    for (key, value) in options {
+        info.options.insert(key.to_string(), value.to_string());
+    }
     Some(
-        OracleClient::new(info(&url))
+        OracleClient::new(info)
             .await
             .expect("connect to ORACLE_URL"),
+    )
+}
+
+/// A name no other run and no existing object has: the live tests only ever
+/// drop what they created.
+fn unique(kind: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    format!(
+        "DBC_{kind}_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
     )
 }
 
@@ -1155,32 +1178,42 @@ async fn live_objects_and_catalog() {
     let Some(client) = live().await else {
         return;
     };
-    let _ = client.execute_query("drop table dbc_child purge").await;
-    let _ = client.execute_query("drop table dbc_parent purge").await;
+    let (parent_name, child_name) = (unique("P"), unique("C"));
+    let (check_name, procedure) = (unique("CK"), unique("PR"));
     rows(
         &client,
-        "create table dbc_parent (id number(10) primary key, name varchar2(40 char) not null)",
+        &format!(
+            "create table {parent_name} \
+             (id number(10) primary key, name varchar2(40 char) not null)"
+        ),
     )
     .await;
     rows(
         &client,
-        "create table dbc_child (id number(10), parent number(10) references dbc_parent, \
-         constraint dbc_child_positive check (id > 0))",
+        &format!(
+            "create table {child_name} (id number(10), \
+             parent number(10) references {parent_name}, \
+             constraint {check_name} check (id > 0))"
+        ),
     )
     .await;
-    rows(&client, "insert into dbc_parent values (1, 'one')").await;
+    rows(
+        &client,
+        &format!("insert into {parent_name} values (1, 'one')"),
+    )
+    .await;
     let provider = client.get_metadata_provider();
     let tables = provider.get_tables(None).await.expect("tables");
-    assert!(tables.iter().any(|name| name == "DBC_PARENT"), "{tables:?}");
+    assert!(tables.contains(&parent_name), "{tables:?}");
     let parent = provider
-        .get_table_details("dbc_parent", None)
+        .get_table_details(&parent_name, None)
         .await
         .expect("details");
     assert_eq!(parent.columns[0].data_type, "NUMBER(10)");
     assert!(parent.indexes.iter().any(|index| index.is_primary));
     assert_eq!(parent.referenced_by.len(), 1);
     let child = provider
-        .get_table_details("DBC_CHILD", None)
+        .get_table_details(&child_name, None)
         .await
         .expect("details");
     assert_eq!(child.foreign_keys.len(), 1);
@@ -1188,26 +1221,122 @@ async fn live_objects_and_catalog() {
 
     let errors = rows(
         &client,
-        "create or replace procedure dbc_broken as begin nope; end;",
+        &format!("create procedure {procedure} as begin nope; end;"),
     )
     .await;
     assert_eq!(errors[0][0], "Created with errors");
-    rows(&client, "drop procedure dbc_broken").await;
-    rows(&client, "drop table dbc_child purge").await;
-    rows(&client, "drop table dbc_parent purge").await;
+    rows(&client, &format!("drop procedure {procedure}")).await;
+    rows(&client, &format!("drop table {child_name} purge")).await;
+    rows(&client, &format!("drop table {parent_name} purge")).await;
 }
 
 #[tokio::test]
 async fn live_interrupt_keeps_the_session() {
-    let Some(client) = live().await else {
+    let Some(client) = live_with(&[("dbcrust_harden_timeout_secs", "2")]).await else {
         return;
     };
-    let slow =
-        client.execute_query("select count(*) from all_objects a, all_objects b, all_objects c");
+    let sid = "select sys_context('userenv', 'sid') as sid from dual";
+    let before = rows(&client, sid).await;
+    const SLOW: &str = "select count(*) from all_objects a, all_objects b, all_objects c";
+    // the driver's own timeout
+    let error = client.execute_query(SLOW).await.expect_err("too slow");
+    assert!(matches!(error, DatabaseError::Timeout(_)), "{error}");
+    assert_eq!(rows(&client, sid).await, before);
+    // and a caller that gives up
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), slow)
+        tokio::time::timeout(Duration::from_secs(1), client.execute_query(SLOW))
             .await
             .is_err()
     );
-    assert_eq!(rows(&client, "select 1 as one from dual").await[1], ["1"]);
+    assert_eq!(rows(&client, sid).await, before);
+}
+
+#[tokio::test]
+async fn live_read_only() {
+    let Some(writer) = live().await else {
+        return;
+    };
+    let Some(reader) = live_with(&[("dbcrust_harden_read_only", "1")]).await else {
+        return;
+    };
+    let table = unique("RO");
+    rows(&writer, &format!("create table {table} (id number)")).await;
+    for write in [
+        format!("insert into {table} values (1)"),
+        format!("begin insert into {table} values (1); commit; end;"),
+        format!("select 1 from dual -- a\r/*\n; insert into {table} values (1) -- */"),
+    ] {
+        assert!(reader.execute_query(&write).await.is_err(), "{write}");
+    }
+    let count = format!("select count(*) as n from {table}");
+    assert_eq!(rows(&reader, &count).await[1], ["0"]);
+    rows(&writer, &format!("drop table {table} purge")).await;
+}
+
+#[tokio::test]
+async fn live_a_failed_ddl_keeps_the_open_transaction() {
+    let Some(client) = live().await else {
+        return;
+    };
+    let table = unique("TX");
+    rows(&client, &format!("create table {table} (id number)")).await;
+    rows(&client, "savepoint before_insert").await;
+    rows(&client, &format!("insert into {table} values (1)")).await;
+    assert!(client.execute_query("create table (").await.is_err());
+    rows(&client, "rollback").await;
+    let count = format!("select count(*) as n from {table}");
+    assert_eq!(rows(&client, &count).await[1], ["0"]);
+    rows(&client, &format!("drop table {table} purge")).await;
+}
+
+#[tokio::test]
+async fn live_cut_rows_and_long_values() {
+    let Some(client) = live_with(&[("max_rows", "5")]).await else {
+        return;
+    };
+    let got = rows(
+        &client,
+        "select level as n from dual connect by level <= 20",
+    )
+    .await;
+    assert_eq!(got.len(), 6, "{got:?}");
+
+    // a LOB longer than a screen keeps, made of two-byte characters, from a
+    // function declared in the query
+    let got = rows(
+        &client,
+        "with function long_text return clob is c clob; begin \
+         for i in 1..10 loop c := c || rpad('é', 16000, 'é'); end loop; return c; end; \
+         select long_text() as c from dual",
+    )
+    .await;
+    assert!(got[1][0].contains("truncated"), "{}", got[1][0].len());
+    assert!(got[1][0].starts_with("éé"));
+
+    // several rows sharing one temporary LOB
+    let got = rows(
+        &client,
+        "select (select to_clob('x') from dual) as c from dual connect by level <= 5",
+    )
+    .await;
+    assert_eq!(got[1..], vec![vec!["x".to_string()]; 5]);
+}
+
+#[tokio::test]
+async fn live_null_values_without_a_text_form() {
+    let Some(client) = live().await else {
+        return;
+    };
+    let table = unique("NL");
+    rows(&client, &format!("create table {table} (b bfile)")).await;
+    rows(&client, &format!("insert into {table} values (null)")).await;
+    let got = rows(&client, &format!("select b from {table}")).await;
+    assert_eq!(got[1], ["NULL"]);
+    let got = rows(
+        &client,
+        "select cast(null as sys.odcivarchar2list) as o from dual",
+    )
+    .await;
+    assert_eq!(got[1], ["NULL"]);
+    rows(&client, &format!("drop table {table} purge")).await;
 }
