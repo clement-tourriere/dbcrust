@@ -641,3 +641,41 @@ fn a_silent_server_after_the_login_is_left() {
     server.join().expect("peer");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+/// Exactly the limit is a whole result; one row more says it was cut.
+#[rstest::rstest]
+#[case::exactly_the_limit(5, false)]
+#[case::one_more(6, true)]
+fn a_result_is_cut_only_past_the_limit(#[case] rows: usize, #[case] cut: bool) {
+    const VARCHAR: u8 = 1;
+    let (port, server) = peer(move |peer| {
+        peer.expect(DATA);
+        let mut answer = vec![16, 0];
+        answer.extend(description(&[column(VARCHAR, "N")]));
+        for _ in 0..rows {
+            answer.extend([7, 1, b'x']);
+        }
+        answer.extend(end_of_rows());
+        peer.data(&answer);
+        peer.answer_until_closed();
+    });
+    let url = format!("oracle://scott:tiger@127.0.0.1:{port}/XE");
+    let target = Target::from_info(&ConnectionInfo::parse_url(&url).expect("url")).expect("target");
+    let mut opened = thin::connect(&target).expect("connect to the peer");
+    let outcome = opened
+        .backend
+        .statement(
+            "select n from t",
+            Limits {
+                rows: 5,
+                report_cut: true,
+                lob_bytes: 1024,
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("rows");
+    assert_eq!((outcome.rows.len(), outcome.cut), (5, cut));
+    opened.backend.close();
+    drop(opened);
+    server.join().expect("peer");
+}

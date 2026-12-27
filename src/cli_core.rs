@@ -1039,6 +1039,11 @@ impl CliCore {
             original_url.to_string()
         };
 
+        let initial_connection_url = match parsed_original_connection.as_ref() {
+            Some(info) => crate::config::add_stored_wallet_password(&initial_connection_url, info),
+            None => initial_connection_url,
+        };
+
         // First attempt: Try connection as-is, or with a configured password command.
         match self
             .database_from_url_with_explicit_tunnel(&initial_connection_url, ssh_tunnel_config)
@@ -2031,6 +2036,7 @@ impl CliCore {
                         // never engage (it would hang piped/agent callers
                         // waiting on a keypress)
                         let format = database.output_format();
+                        let database_type = database.get_database_type();
                         let rendered = crate::format::render_query_results_checked(
                             &results_with_info.data,
                             results_with_info.column_info.as_ref(),
@@ -2043,6 +2049,13 @@ impl CliCore {
                         // csv has no `truncated`: say it on standard error
                         if rendered.cut && format == crate::cli::OutputFormat::Csv {
                             self.emit_stderr(crate::format::CSV_CUT_WARNING);
+                        }
+                        if let Some(warning) = crate::format::table_cut_warning(
+                            &database_type,
+                            format,
+                            rendered.cut,
+                        ) {
+                            self.emit_stderr(warning);
                         }
                     } else if let Some(output) = crate::format::render_empty_result(
                         database.output_format(),
@@ -3131,6 +3144,14 @@ impl CliCore {
                 );
                 Self::page_or_print(&formatted_output, &self.config)?;
             }
+            let warning = crate::format::table_cut_warning(
+                &db_arc.lock().unwrap().get_database_type(),
+                crate::cli::OutputFormat::Table,
+                results_with_info.more_rows,
+            );
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
         }
 
         Ok(())
@@ -3734,6 +3755,67 @@ mod tests {
                 && !error.contains("Password input error"),
             "{error}"
         );
+    }
+
+    /// An encrypted wallet's saved password is used when the database password
+    /// is given in the URL or by a command: nothing retries a wallet failure.
+    #[cfg(feature = "oracle")]
+    #[rstest::rstest]
+    #[case::password_in_url("oracle+tcps://scott:tiger@127.0.0.1:{port}/XE?wallet={wallet}")]
+    #[case::password_command(
+        "oracle+tcps://scott@127.0.0.1:{port}/XE?wallet={wallet}&password_command=echo%20tiger"
+    )]
+    fn a_saved_wallet_password_reaches_the_first_attempt(#[case] url: &str) {
+        let wallet = tempfile::tempdir().expect("wallet");
+        std::fs::write(
+            wallet.path().join("ewallet.pem"),
+            include_str!("../crates/driver-oracle/testdata/ewallet_encrypted.pem"),
+        )
+        .expect("write");
+        // answers the TCP connection and hangs up
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let url = url.replace("{port}", &port.to_string()).replace(
+            "{wallet}",
+            &wallet.path().to_string_lossy().replace('/', "%2F"),
+        );
+        let attempt = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(CliCore::new().connect_with_password_management(&url, None))
+                .map(|_| ())
+                .expect_err("no server")
+                .to_string()
+        };
+        let store = std::sync::Arc::new(dbcrust_secrets::SecretStore::in_memory());
+        dbcrust_secrets::with_store_override(store.clone(), || {
+            let error = attempt();
+            assert!(error.contains("wallet"), "{error}");
+
+            let binding = crate::config::connection_binding(
+                &crate::database::DatabaseType::Oracle,
+                "127.0.0.1",
+                port,
+                "XE",
+                "scott",
+                Some("tcps"),
+            )
+            .expect("binding");
+            store
+                .merge_connection_options(
+                    &binding,
+                    std::collections::BTreeMap::from([(
+                        "wallet_password".to_string(),
+                        zeroize::Zeroizing::new("wallet-secret".to_string()),
+                    )]),
+                )
+                .expect("stored");
+            let error = attempt();
+            assert!(!error.contains("password for wallet"), "{error}");
+        });
     }
 
     /// Round 4, item 12: under `-o json|jsonl` a connection failure prints no

@@ -268,6 +268,29 @@ pub fn add_stored_secret_options(
     url: &str,
     info: &dbcrust_core::database::ConnectionInfo,
 ) -> String {
+    add_stored_options(url, info, |key| key != SSH_PASSWORD_SECRET_OPTION)
+}
+
+/// `url` that names an Oracle wallet but not its password, with the one stored
+/// for the target. A wallet that cannot be opened is not a login failure, so
+/// no password retry follows: it has to be there on the first attempt.
+pub fn add_stored_wallet_password(
+    url: &str,
+    info: &dbcrust_core::database::ConnectionInfo,
+) -> String {
+    if !info.options.contains_key("wallet") {
+        return url.to_string();
+    }
+    add_stored_options(url, info, |key| key == "wallet_password")
+}
+
+/// `url` with the stored secret options of its target that `wanted` accepts
+/// and the URL does not name (Oracle only).
+fn add_stored_options(
+    url: &str,
+    info: &dbcrust_core::database::ConnectionInfo,
+    wanted: impl Fn(&str) -> bool,
+) -> String {
     let unchanged = || url.to_string();
     if info.database_type != DatabaseType::Oracle {
         return unchanged();
@@ -284,7 +307,7 @@ pub fn add_stored_secret_options(
     let missing: Vec<(String, String)> = credentials
         .secret_options
         .into_iter()
-        .filter(|(key, _)| key != SSH_PASSWORD_SECRET_OPTION && !info.options.contains_key(key))
+        .filter(|(key, _)| wanted(key) && !info.options.contains_key(key))
         .collect();
     let Ok(mut parsed) = Url::parse(url) else {
         return unchanged();

@@ -211,6 +211,21 @@ pub const CSV_CUT_WARNING: &str = "warning: the csv output is incomplete: the re
 (--max-rows, the engine's own row limit or the output size budget); raise the limit, narrow the \
 query, or use -o json, which reports `truncated`";
 
+/// The warning that goes with a table that holds only the first rows, where
+/// nothing else says so. Oracle results are cut while they are read (the
+/// default limit, `--max-rows` or `max_rows`): no `LIMIT` shows in the text.
+pub fn table_cut_warning(
+    database_type: &crate::database::DatabaseType,
+    format: OutputFormat,
+    cut: bool,
+) -> Option<&'static str> {
+    let table = matches!(format, OutputFormat::Table | OutputFormat::Expanded);
+    (cut && table && *database_type == crate::database::DatabaseType::Oracle).then_some(
+        "warning: not every row is shown: the result was cut (--max-rows sets the number, 0 \
+         removes the limit)",
+    )
+}
+
 /// A rendered result and whether it holds less than the query returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
@@ -1348,6 +1363,20 @@ mod empty_result_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_cut_oracle_table_needs_a_warning_of_its_own() {
+        use crate::database::DatabaseType::{Oracle, PostgreSQL};
+        for format in [OutputFormat::Table, OutputFormat::Expanded] {
+            assert!(table_cut_warning(&Oracle, format, true).is_some());
+            assert!(table_cut_warning(&Oracle, format, false).is_none());
+            assert!(table_cut_warning(&PostgreSQL, format, true).is_none());
+        }
+        // these say it themselves
+        for format in [OutputFormat::Csv, OutputFormat::Json, OutputFormat::Jsonl] {
+            assert!(table_cut_warning(&Oracle, format, true).is_none());
+        }
+    }
     use crate::database::{DisplayRows, StructuredQueryResult};
 
     #[test]
