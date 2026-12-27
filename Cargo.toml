@@ -172,6 +172,9 @@ files = ["dbcrust-drivers/files"]
 # DuckDB (embedded C++ engine, ~+20 MB, long cold build): opt-in, never in
 # `bundled`/`standard`
 duckdb = ["dbcrust-drivers/duckdb"]
+# Oracle Database (vendored thin client, 64-bit only): opt-in, never in
+# `bundled`/`standard`
+oracle = ["dbcrust-drivers/oracle"]
 # Add-ons
 docker = ["dep:dbcrust-docker", "dbcrust-app/docker"]
 ai = ["dep:dbcrust-ai", "dbcrust-app/ai"]
@@ -340,6 +343,7 @@ dbcrust-driver-dynamodb = { path = "crates/driver-dynamodb" }
 dbcrust-driver-cloudwatch = { path = "crates/driver-cloudwatch" }
 dbcrust-driver-files = { path = "crates/driver-files" }
 dbcrust-driver-duckdb = { path = "crates/driver-duckdb" }
+dbcrust-driver-oracle = { path = "crates/driver-oracle" }
 
 # Driver SDKs shared between the root crate (until its drivers move) and the
 # driver crates. Versions and the always-needed features live here; members add
@@ -351,6 +355,9 @@ reqwest = { version = "0.12.28", default-features = false }
 # DuckDB's engine version is encoded in the crate version (1.10506.x = DuckDB
 # 1.5.6); exact pin, features chosen by `dbcrust-driver-duckdb`
 duckdb = { version = "=1.10506.1", default-features = false }
+# Oracle Database: Oracle's thin client 26.0.0-beta.7, vendored with a ring-only
+# patch and an interrupt handle (third_party/oracledb/DBCRUST_PATCH.md)
+oracledb = { path = "third_party/oracledb", default-features = false }
 mongodb = { version = "3.9", default-features = false, features = ["rustls-tls", "compat-3-3-0", "bson-3"] }
 bson = { version = "3.1", default-features = false }
 elasticsearch = { version = "9.1.0-alpha.1", default-features = false, features = ["rustls-tls"] }

@@ -1,0 +1,769 @@
+//! Offline tests with a fake [`Backend`], and live tests that run when
+//! `ORACLE_URL` names a server (they create and drop their own objects, so
+//! give them a disposable user). The wire protocol side is in `peer_tests`.
+
+use crate::backend::{Backend, Cells, Connector, Failure, Interrupt, Limits, Opened, Outcome};
+use crate::conn::{Session, Settings};
+use crate::metadata::{column_type, listed_name};
+use crate::target::Target;
+use crate::transaction::{Control, Transactions, control};
+use crate::{OracleClient, created_unit, limits, sqlplus_hint, value};
+use dbcrust_core::database::{
+    ConnectionInfo, DatabaseClient, DatabaseError, ResultRequest, set_thread_interrupt_flag,
+};
+use rstest::rstest;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn info(url: &str) -> ConnectionInfo {
+    ConnectionInfo::parse_url(url).expect("url")
+}
+
+const URL: &str = "oracle://scott:tiger@db.example.com/sales-prod";
+
+// ---------------------------------------------------------------- the target
+
+#[rstest]
+#[case(
+    URL,
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example.com)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=sales-prod)))"
+)]
+#[case(
+    "oracle://scott:tiger@10.0.0.1:1600/?sid=ORCL",
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.1)(PORT=1600))(CONNECT_DATA=(SID=ORCL)))"
+)]
+#[case(
+    "oracle+tcps://scott:tiger@[::1]/FREEPDB1",
+    "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=::1)(PORT=2484))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))"
+)]
+fn a_url_becomes_a_full_descriptor(#[case] url: &str, #[case] descriptor: &str) {
+    let target = Target::from_info(&info(url)).expect("target");
+    assert_eq!(target.descriptor(), descriptor);
+}
+
+/// A `ConnectionInfo` can be built without the URL parser: nothing that means
+/// something in a descriptor gets through.
+#[rstest]
+#[case::parenthesis("db)(PORT=1", "XE")]
+#[case::equals("db=x", "XE")]
+#[case::space("db x", "XE")]
+#[case::non_ascii("dbé", "XE")]
+#[case::empty_host("", "XE")]
+#[case::service_parenthesis("db", "XE)(SERVER=DEDICATED")]
+#[case::service_non_ascii("db", "vént")]
+#[case::service_empty("db", "")]
+fn hostile_parts_are_refused(#[case] host: &str, #[case] service: &str) {
+    let mut info = info(URL);
+    info.host = Some(host.to_string());
+    info.database = Some(service.to_string());
+    assert!(Target::from_info(&info).is_err(), "{host:?} {service:?}");
+}
+
+#[rstest]
+#[case("oracle://db/XE", "user name")]
+#[case("oracle://scott@db/XE", "password")]
+fn credentials_are_required(#[case] url: &str, #[case] message: &str) {
+    let error = Target::from_info(&info(url)).expect_err("refused");
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[test]
+fn options_and_debug_output() {
+    let target = Target::from_info(&info(&format!(
+        "{URL}?connect_timeout=5&max_rows=0&autocommit=false"
+    )))
+    .expect("target");
+    assert_eq!(target.connect_timeout, Duration::from_secs(5));
+    assert_eq!(target.max_rows, 0);
+    assert!(!target.autocommit);
+    assert!(!format!("{target:?}").contains("tiger"));
+}
+
+// -------------------------------------------------------------- transactions
+
+#[rstest]
+#[case("commit", Control::End)]
+#[case("ROLLBACK WORK", Control::End)]
+#[case("rollback to savepoint a", Control::Partial)]
+#[case("rollback work to a", Control::Partial)]
+#[case("savepoint a", Control::Begin)]
+#[case("set transaction isolation level serializable", Control::Begin)]
+#[case("set role none", Control::Harmless)]
+#[case("alter session set nls_language = 'French'", Control::Harmless)]
+#[case("alter table t add c number", Control::Ddl)]
+#[case("-- x\n truncate table t", Control::Ddl)]
+#[case("(select 1 from dual)", Control::Harmless)]
+#[case("with a as (select 1 from dual) select * from a", Control::Harmless)]
+#[case("insert into t values (1)", Control::Change)]
+#[case("begin p; end;", Control::Change)]
+fn statements_and_their_transaction(#[case] sql: &str, #[case] expected: Control) {
+    assert_eq!(control(sql), expected);
+}
+
+/// What the fake server saw, and how it answers: a statement that contains
+/// `fail` fails, `lost` loses the session, `slow` runs until it is
+/// interrupted, `stuck` ignores the interrupt.
+#[derive(Clone, Default)]
+struct Fake {
+    log: Arc<Mutex<Vec<String>>>,
+    interrupted: Arc<AtomicBool>,
+    connections: Arc<Mutex<usize>>,
+    /// Makes `connect` sleep this long
+    connect_delay: Duration,
+}
+
+impl Fake {
+    fn log(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.lock().expect("log"))
+    }
+
+    fn record(&self, entry: &str) {
+        self.log.lock().expect("log").push(entry.to_string());
+    }
+
+    fn connections(&self) -> usize {
+        *self.connections.lock().expect("count")
+    }
+
+    fn connector(&self) -> Connector {
+        let fake = self.clone();
+        Arc::new(move || {
+            std::thread::sleep(fake.connect_delay);
+            *fake.connections.lock().expect("count") += 1;
+            Ok(Opened {
+                backend: Box::new(fake.clone()),
+                interrupt: Arc::new(fake.clone()),
+                server_version: "23.0.0.0.0".to_string(),
+            })
+        })
+    }
+
+    async fn session(&self, autocommit: bool, read_only: bool) -> Session {
+        Session::open(self.connector(), settings(autocommit, read_only))
+            .await
+            .expect("session")
+    }
+}
+
+fn settings(autocommit: bool, read_only: bool) -> Settings {
+    Settings {
+        place: "db:1521/XE".to_string(),
+        autocommit,
+        read_only,
+        connect_timeout: Duration::from_secs(5),
+        hardened_timeout: None,
+        interrupt_grace: Duration::from_millis(200),
+    }
+}
+
+impl Interrupt for Fake {
+    fn interrupt(&self, _grace: Duration) {
+        self.interrupted.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Backend for Fake {
+    fn statement(
+        &mut self,
+        sql: &str,
+        limits: Limits,
+        _cancel: &AtomicBool,
+    ) -> Result<Outcome, Failure> {
+        self.record(sql);
+        if sql.contains("slow") {
+            let start = Instant::now();
+            while !self.interrupted.load(Ordering::SeqCst) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "never interrupted"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Err(Failure::interrupted());
+        }
+        if sql.contains("stuck") {
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        if sql.contains("lost") {
+            return Err(Failure::lost(
+                "ORA-03113: end-of-file on communication channel",
+            ));
+        }
+        if sql.contains("fail") {
+            return Err(Failure::statement(
+                "ORA-00942: table or view does not exist",
+            ));
+        }
+        if sql.starts_with("select") {
+            return Ok(Outcome {
+                columns: vec!["N".to_string()],
+                rows: vec![vec![Some(limits.rows.to_string())]],
+                ..Outcome::default()
+            });
+        }
+        Ok(Outcome {
+            rows_affected: Some(1),
+            ..Outcome::default()
+        })
+    }
+
+    fn query(
+        &mut self,
+        sql: &str,
+        _params: &[String],
+        _cancel: &AtomicBool,
+    ) -> Result<Vec<Cells>, Failure> {
+        if sql.contains("CURRENT_SCHEMA') FROM dual") {
+            return Ok(vec![vec![Some("SCOTT".to_string())]]);
+        }
+        Ok(Vec::new())
+    }
+
+    fn parse(&mut self, sql: &str) -> Result<(), Failure> {
+        self.record(&format!("parse {sql}"));
+        Ok(())
+    }
+
+    fn execute(&mut self, sql: &str) -> Result<(), Failure> {
+        self.record(sql);
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), Failure> {
+        self.record("<commit>");
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), Failure> {
+        self.record("<rollback>");
+        Ok(())
+    }
+
+    fn reset_interrupt(&mut self) {
+        self.interrupted.store(false, Ordering::SeqCst);
+    }
+
+    fn close(&mut self) {
+        self.record("<close>");
+    }
+}
+
+const NO_LIMITS: Limits = Limits {
+    rows: 0,
+    report_cut: false,
+    lob_bytes: 1024,
+};
+
+/// Run `script` and return what reached the server.
+fn replay(autocommit: bool, read_only: bool, script: &[&str]) -> (Vec<String>, bool) {
+    let mut fake = Fake::default();
+    let mut transactions = Transactions::new(autocommit, read_only);
+    let cancel = AtomicBool::new(false);
+    for sql in script {
+        let _ = transactions.run(&mut fake, sql, NO_LIMITS, &cancel);
+    }
+    let log = fake.log();
+    let lost = transactions.close(&mut fake);
+    (log, lost)
+}
+
+#[test]
+fn every_statement_is_committed() {
+    let (log, lost) = replay(true, false, &["insert a", "select 1", "update fail"]);
+    assert_eq!(
+        log,
+        [
+            "insert a",
+            "<commit>",
+            "select 1",
+            "<commit>",
+            "update fail",
+            "<rollback>"
+        ]
+    );
+    assert!(!lost);
+}
+
+#[test]
+fn a_savepoint_or_set_transaction_holds_the_commit_back() {
+    let (log, _) = replay(
+        true,
+        false,
+        &[
+            "savepoint a",
+            "insert a",
+            "update fail",
+            "rollback to a",
+            "commit",
+            "insert b",
+        ],
+    );
+    assert_eq!(
+        log,
+        [
+            "savepoint a",
+            "insert a",
+            "update fail",
+            "rollback to a",
+            "commit",
+            "<commit>",
+            "insert b",
+            "<commit>"
+        ]
+    );
+    let (_, lost) = replay(true, false, &["set transaction name 'x'", "insert a"]);
+    assert!(lost, "an unfinished transaction is reported");
+}
+
+#[test]
+fn without_autocommit_the_user_commits() {
+    let (log, lost) = replay(false, false, &["insert a"]);
+    assert_eq!(log, ["insert a"]);
+    assert!(lost);
+    for end in ["commit", "rollback", "create table t (a number)"] {
+        let (_, lost) = replay(false, false, &["insert a", end]);
+        assert!(!lost, "{end}");
+    }
+    let (_, lost) = replay(false, false, &["select 1"]);
+    assert!(!lost);
+}
+
+#[test]
+fn read_only_runs_each_statement_in_a_read_only_transaction() {
+    let (log, _) = replay(true, true, &["select 1", "select fail"]);
+    let wrapped = |sql| ["<rollback>", "SET TRANSACTION READ ONLY", sql, "<rollback>"];
+    assert_eq!(log, [wrapped("select 1"), wrapped("select fail")].concat());
+}
+
+// ------------------------------------------------------------------- session
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+#[test]
+fn a_timeout_interrupts_and_keeps_the_session() {
+    runtime().block_on(async {
+        let fake = Fake::default();
+        let mut settings = settings(true, false);
+        settings.hardened_timeout = Some(Duration::from_millis(100));
+        let session = Session::open(fake.connector(), settings)
+            .await
+            .expect("session");
+        let error = session
+            .run("select slow", NO_LIMITS)
+            .await
+            .expect_err("slow");
+        assert!(matches!(error, DatabaseError::Timeout(_)), "{error}");
+        session.run("select 1", NO_LIMITS).await.expect("reused");
+        assert_eq!(fake.connections(), 1);
+    });
+}
+
+#[test]
+fn ctrl_c_interrupts_and_keeps_the_session() {
+    let flag = Arc::new(AtomicBool::new(false));
+    set_thread_interrupt_flag(Some(flag.clone()));
+    runtime().block_on(async {
+        let fake = Fake::default();
+        let session = fake.session(true, false).await;
+        let trigger = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let error = session
+            .run("select slow", NO_LIMITS)
+            .await
+            .expect_err("slow");
+        assert!(error.to_string().ends_with("query interrupted"), "{error}");
+        flag.store(false, Ordering::Relaxed);
+        session.run("select 1", NO_LIMITS).await.expect("reused");
+        assert_eq!(fake.connections(), 1);
+    });
+    set_thread_interrupt_flag(None);
+}
+
+#[test]
+fn a_server_that_does_not_answer_is_left_and_the_next_statement_reconnects() {
+    runtime().block_on(async {
+        let fake = Fake::default();
+        let mut settings = settings(true, false);
+        settings.hardened_timeout = Some(Duration::from_millis(100));
+        let session = Session::open(fake.connector(), settings)
+            .await
+            .expect("session");
+        let error = session
+            .run("select stuck", NO_LIMITS)
+            .await
+            .expect_err("stuck");
+        assert!(error.to_string().contains("session was closed"), "{error}");
+        session
+            .run("select 1", NO_LIMITS)
+            .await
+            .expect("new session");
+        assert_eq!(fake.connections(), 2);
+    });
+}
+
+#[test]
+fn a_dropped_request_is_interrupted() {
+    runtime().block_on(async {
+        let fake = Fake::default();
+        let session = fake.session(true, false).await;
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(50),
+            session.run("select slow", NO_LIMITS),
+        )
+        .await;
+        assert!(dropped.is_err());
+        session
+            .run("select 1", NO_LIMITS)
+            .await
+            .expect("free again");
+    });
+}
+
+#[tokio::test]
+async fn a_lost_session_reconnects_and_a_closed_one_does_not() {
+    let fake = Fake::default();
+    let session = fake.session(true, false).await;
+    let error = session
+        .run("select lost", NO_LIMITS)
+        .await
+        .expect_err("lost");
+    assert!(
+        matches!(error, DatabaseError::ConnectionError(_)),
+        "{error}"
+    );
+    session
+        .run("select 1", NO_LIMITS)
+        .await
+        .expect("reconnected");
+    assert_eq!(fake.connections(), 2);
+    fake.log();
+    session.close().await;
+    assert_eq!(fake.log(), ["<rollback>", "<close>"]);
+    assert!(session.run("select 1", NO_LIMITS).await.is_err());
+    assert_eq!(fake.connections(), 2);
+}
+
+#[tokio::test]
+async fn a_connection_attempt_is_bounded() {
+    let fake = Fake {
+        connect_delay: Duration::from_millis(600),
+        ..Fake::default()
+    };
+    let mut settings = settings(true, false);
+    settings.connect_timeout = Duration::from_millis(100);
+    let error = Session::open(fake.connector(), settings)
+        .await
+        .err()
+        .expect("too slow");
+    assert!(error.to_string().contains("db:1521/XE"), "{error}");
+}
+
+// -------------------------------------------------------------------- client
+
+async fn client(fake: &Fake, url: &str) -> OracleClient {
+    let info = info(url);
+    let target = Target::from_info(&info).expect("target");
+    OracleClient::open(info, target, fake.connector())
+        .await
+        .expect("client")
+}
+
+#[tokio::test]
+async fn one_statement_at_a_time_as_typed() {
+    let fake = Fake::default();
+    let client = client(&fake, URL).await;
+    client
+        .execute_query("select q'[a;b]' from dual;")
+        .await
+        .expect("one");
+    assert_eq!(fake.log()[0], "select q'[a;b]' from dual");
+    let error = client
+        .execute_query("select 1 from dual; select 2 from dual")
+        .await
+        .expect_err("two");
+    assert!(error.to_string().contains("one statement"), "{error}");
+    assert!(fake.log().is_empty());
+    let dml = client.execute_query("delete from t").await.expect("dml");
+    assert_eq!(dml, [["Rows affected"], ["1"]]);
+}
+
+#[tokio::test]
+async fn the_row_limit_reaches_the_fetch_and_only_one_statement_sees_it() {
+    let fake = Fake::default();
+    let client = client(&fake, &format!("{URL}?max_rows=50")).await;
+    client.prepare_result(ResultRequest {
+        rows: 10,
+        machine: false,
+        keep: Some(10),
+    });
+    let first = client.execute_query("select n").await.expect("first");
+    assert_eq!(first[1], ["11"]);
+    let next = client.execute_query("select n").await.expect("next");
+    assert_eq!(next[1], ["50"]);
+}
+
+#[tokio::test]
+async fn read_only_is_guarded_before_the_server() {
+    let fake = Fake::default();
+    let mut connection = info(URL);
+    connection.options.insert(
+        dbcrust_core::database::OPT_HARDEN_READ_ONLY.to_string(),
+        "1".to_string(),
+    );
+    let target = Target::from_info(&connection).expect("target");
+    let client = OracleClient::open(connection, target, fake.connector())
+        .await
+        .expect("client");
+    fake.log();
+    for write in [
+        "delete from t",
+        "select s.nextval from dual",
+        "begin null; end;",
+        "select * from t for update",
+    ] {
+        assert!(client.execute_query(write).await.is_err(), "{write}");
+    }
+    assert!(fake.log().is_empty());
+    client
+        .execute_query("select 1 from dual")
+        .await
+        .expect("read");
+}
+
+#[rstest]
+#[case(usize::MAX, None, 100, (100, true))]
+#[case(usize::MAX, None, 0, (0, false))]
+#[case(0, None, 100, (0, false))]
+#[case(1000, None, 100, (1001, true))]
+#[case(10, Some(10), 100, (11, false))]
+#[case(1000, Some(1000), 100, (1001, false))]
+#[case(0, Some(5), 0, (6, false))]
+fn row_limits(
+    #[case] asked: usize,
+    #[case] keep: Option<usize>,
+    #[case] max_rows: usize,
+    #[case] expected: (usize, bool),
+) {
+    let limits = limits(
+        ResultRequest {
+            rows: asked,
+            machine: false,
+            keep,
+        },
+        max_rows,
+    );
+    assert_eq!((limits.rows, limits.report_cut), expected);
+}
+
+#[rstest]
+#[case("exec dbms_stats.gather(1)", true)]
+#[case("EXECUTE p", true)]
+#[case("desc emp", true)]
+#[case("show errors", true)]
+#[case("set serveroutput on", true)]
+#[case("execute immediate 'x'", false)]
+#[case("set transaction read only", false)]
+#[case("select 'exec' from dual", false)]
+fn sqlplus_commands_get_a_hint(#[case] sql: &str, #[case] hinted: bool) {
+    assert_eq!(sqlplus_hint(sql).is_some(), hinted, "{sql}");
+}
+
+#[rstest]
+#[case("create procedure p as begin null; end;", Some((None, "P")))]
+#[case("CREATE OR REPLACE PACKAGE BODY hr.pkg AS END;", Some((Some("HR"), "PKG")))]
+#[case("create trigger \"MyTrg\" before insert on t begin null; end;", Some((None, "MyTrg")))]
+#[case("create table t (a number)", None)]
+#[case("begin null; end;", None)]
+fn created_units(#[case] sql: &str, #[case] expected: Option<(Option<&str>, &str)>) {
+    let expected = expected.map(|(owner, name)| (owner.map(str::to_string), name.to_string()));
+    assert_eq!(created_unit(sql), expected);
+}
+
+// ------------------------------------------------------------ values, names
+
+#[test]
+fn value_text() {
+    use oracledb::{OracleIntervalYM, OracleTimestamp};
+    let date = OracleTimestamp::new_date(2026, 3, 7).expect("date");
+    assert_eq!(value::timestamp(&date, 0), "2026-03-07 00:00:00");
+    let stamp = OracleTimestamp::new_timestamp(2026, 12, 27, 13, 5, 9, 1_200_000).expect("ts");
+    assert_eq!(value::timestamp(&stamp, 6), "2026-12-27 13:05:09.001200");
+    assert_eq!(value::timestamp(&stamp, 0), "2026-12-27 13:05:09");
+    let months = OracleIntervalYM::new(-1, -6);
+    assert_eq!(
+        value::interval_ym(months.years(), months.months()),
+        "-01-06"
+    );
+    assert_eq!(value::interval_ym(0, 3), "+00-03");
+    assert_eq!(value::hex(&[0, 0xab, 0xff]), "00ABFF");
+    assert_eq!(value::float(f64::NAN, "NaN".into()), "NaN");
+    assert_eq!(value::float(-f64::INFINITY, "-inf".into()), "-Infinity");
+    assert_eq!(value::float(1.5, "1.5".into()), "1.5");
+}
+
+#[test]
+fn json_keys_are_sorted_and_strings_escaped() {
+    use oracledb::JsonValue;
+    let value = JsonValue::JsonObject(
+        [
+            ("b".to_string(), JsonValue::Null),
+            (
+                "a".to_string(),
+                JsonValue::JsonArray(vec![
+                    JsonValue::Boolean(true),
+                    JsonValue::String("x\"\n".to_string()),
+                ]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut text = String::new();
+    value::json(&value, &mut text);
+    assert_eq!(text, r#"{"a":[true,"x\"\n"],"b":null}"#);
+}
+
+#[rstest]
+#[case(("NUMBER", "22", "", "", "0", ""), "NUMBER")]
+#[case(("NUMBER", "22", "", "0", "0", ""), "NUMBER(*,0)")]
+#[case(("NUMBER", "22", "10", "0", "0", ""), "NUMBER(10)")]
+#[case(("NUMBER", "22", "10", "2", "0", ""), "NUMBER(10,2)")]
+#[case(("VARCHAR2", "40", "", "", "10", "C"), "VARCHAR2(10 CHAR)")]
+#[case(("VARCHAR2", "40", "", "", "40", "B"), "VARCHAR2(40)")]
+#[case(("NVARCHAR2", "80", "", "", "40", "C"), "NVARCHAR2(40)")]
+#[case(("TIMESTAMP(6)", "11", "", "6", "0", ""), "TIMESTAMP(6)")]
+fn column_types(#[case] parts: (&str, &str, &str, &str, &str, &str), #[case] expected: &str) {
+    let (data_type, length, precision, scale, chars, used) = parts;
+    assert_eq!(
+        column_type(data_type, length, precision, scale, chars, used),
+        expected
+    );
+}
+
+#[test]
+fn listed_names_say_the_schema_only_when_it_is_not_the_current_one() {
+    assert_eq!(listed_name("SCOTT", "EMP", "SCOTT"), "EMP");
+    assert_eq!(listed_name("HR", "EMP", "SCOTT"), "HR.EMP");
+    assert_eq!(listed_name("SCOTT", "a.b", "SCOTT"), "\"a.b\"");
+}
+
+// ---------------------------------------------------------------------- live
+
+/// `ORACLE_URL=oracle://user:password@localhost:1521/FREEPDB1`
+async fn live() -> Option<OracleClient> {
+    let url = std::env::var("ORACLE_URL").ok()?;
+    Some(
+        OracleClient::new(info(&url))
+            .await
+            .expect("connect to ORACLE_URL"),
+    )
+}
+
+async fn rows(client: &OracleClient, sql: &str) -> Vec<Vec<String>> {
+    client
+        .execute_query(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+#[tokio::test]
+async fn live_values() {
+    let Some(client) = live().await else {
+        return;
+    };
+    let got = rows(
+        &client,
+        "select 0.1 as a, 12345678901234567890123456789012345678 as b, \
+                date '2026-12-27' as c, timestamp '2026-12-27 13:05:09.5' as d, \
+                hextoraw('00ff') as e, to_clob('héllo') as f, \
+                numtodsinterval(90, 'minute') as g, cast(null as varchar2(5)) as h, \
+                cast(1.5 as binary_double) as i from dual",
+    )
+    .await;
+    assert_eq!(got[0], ["A", "B", "C", "D", "E", "F", "G", "H", "I"]);
+    assert_eq!(
+        got[1],
+        [
+            "0.1",
+            "12345678901234567890123456789012345678",
+            "2026-12-27 00:00:00",
+            "2026-12-27 13:05:09.500000000",
+            "00FF",
+            "héllo",
+            "+00 01:30:00.000000000",
+            "NULL",
+            "1.5"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn live_objects_and_catalog() {
+    let Some(client) = live().await else {
+        return;
+    };
+    let _ = client.execute_query("drop table dbc_child purge").await;
+    let _ = client.execute_query("drop table dbc_parent purge").await;
+    rows(
+        &client,
+        "create table dbc_parent (id number(10) primary key, name varchar2(40 char) not null)",
+    )
+    .await;
+    rows(
+        &client,
+        "create table dbc_child (id number(10), parent number(10) references dbc_parent, \
+         constraint dbc_child_positive check (id > 0))",
+    )
+    .await;
+    rows(&client, "insert into dbc_parent values (1, 'one')").await;
+    let provider = client.get_metadata_provider();
+    let tables = provider.get_tables(None).await.expect("tables");
+    assert!(tables.iter().any(|name| name == "DBC_PARENT"), "{tables:?}");
+    let parent = provider
+        .get_table_details("dbc_parent", None)
+        .await
+        .expect("details");
+    assert_eq!(parent.columns[0].data_type, "NUMBER(10)");
+    assert!(parent.indexes.iter().any(|index| index.is_primary));
+    assert_eq!(parent.referenced_by.len(), 1);
+    let child = provider
+        .get_table_details("DBC_CHILD", None)
+        .await
+        .expect("details");
+    assert_eq!(child.foreign_keys.len(), 1);
+    assert_eq!(child.check_constraints.len(), 1);
+
+    let errors = rows(
+        &client,
+        "create or replace procedure dbc_broken as begin nope; end;",
+    )
+    .await;
+    assert_eq!(errors[0][0], "Created with errors");
+    rows(&client, "drop procedure dbc_broken").await;
+    rows(&client, "drop table dbc_child purge").await;
+    rows(&client, "drop table dbc_parent purge").await;
+}
+
+#[tokio::test]
+async fn live_interrupt_keeps_the_session() {
+    let Some(client) = live().await else {
+        return;
+    };
+    let slow =
+        client.execute_query("select count(*) from all_objects a, all_objects b, all_objects c");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), slow)
+            .await
+            .is_err()
+    );
+    assert_eq!(rows(&client, "select 1 as one from dual").await[1], ["1"]);
+}

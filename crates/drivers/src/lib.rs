@@ -87,6 +87,7 @@ connectors! {
     "dynamodb" => DynamoDB => dbcrust_driver_dynamodb::DynamoClient;
     "cloudwatch" => CloudWatchLogs => dbcrust_driver_cloudwatch::CloudWatchLogsClient;
     "duckdb" => DuckDB => dbcrust_driver_duckdb::DuckDbClient;
+    "oracle" => Oracle => dbcrust_driver_oracle::OracleClient;
 }
 
 /// The engines whose connector is part of this build, in `DatabaseType` order.
@@ -127,6 +128,7 @@ mod tests {
             "dynamodb",
             "cloudwatch",
             "duckdb",
+            "oracle",
             "files"
         );
         features
@@ -174,6 +176,7 @@ mod tests {
             "dynamodb",
             "cloudwatch",
             "duckdb",
+            "oracle",
             "files",
         ];
         for engine in DatabaseType::supported_types() {
@@ -221,8 +224,8 @@ mod tests {
     ))]
     #[test]
     fn a_full_build_has_every_engine() {
-        // The AWS connectors and DuckDB are opt-in: not part of the default
-        // feature set
+        // The AWS connectors, DuckDB and Oracle are opt-in: not part of the
+        // default feature set
         let expected: Vec<DatabaseType> = DatabaseType::supported_types()
             .into_iter()
             .filter(|engine| cfg!(feature = "s3") || *engine != DatabaseType::S3)
@@ -231,6 +234,7 @@ mod tests {
                 cfg!(feature = "cloudwatch") || *engine != DatabaseType::CloudWatchLogs
             })
             .filter(|engine| cfg!(feature = "duckdb") || *engine != DatabaseType::DuckDB)
+            .filter(|engine| cfg!(feature = "oracle") || *engine != DatabaseType::Oracle)
             .collect();
         assert_eq!(compiled_engines(), expected);
     }
@@ -305,6 +309,27 @@ mod tests {
             DatabaseType::DuckDB
         );
         assert_eq!(client.get_current_database(), "memory");
+    }
+
+    /// Without the feature an `oracle://` connection says which one to enable.
+    #[cfg(not(feature = "oracle"))]
+    #[tokio::test]
+    async fn oracle_without_its_feature_is_connector_not_built() {
+        let info = ConnectionInfo::parse_url("oracle://app:secret@db.internal/SALES").expect("url");
+        let Err(error) = create_database_client(info).await else {
+            panic!("Oracle must not connect in a build without the feature");
+        };
+        assert!(
+            matches!(
+                error,
+                DatabaseError::ConnectorNotBuilt {
+                    engine: DatabaseType::Oracle,
+                    feature: "oracle"
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(!is_compiled(&DatabaseType::Oracle));
     }
 
     #[cfg(feature = "sqlite")]

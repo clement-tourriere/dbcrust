@@ -36,6 +36,7 @@ dbcrust-driver-dynamodb = { workspace = true, optional = true }
 dbcrust-driver-cloudwatch = { workspace = true, optional = true }
 dbcrust-driver-files = { workspace = true, optional = true }
 dbcrust-driver-duckdb = { workspace = true, optional = true }
+dbcrust-driver-oracle = { workspace = true, optional = true }
 
 [features]
 # Standalone (`cargo test -p dbcrust-drivers`) the registry has every engine.
@@ -79,6 +80,9 @@ files = ["dep:dbcrust-driver-files"]
 # DuckDB: an embedded C++ engine (long cold build, +20 MB), so it is not in
 # `default` either: `cargo test -p dbcrust-drivers --features duckdb`
 duckdb = ["dep:dbcrust-driver-duckdb"]
+# Oracle Database: Oracle's thin client (a pre-release, vendored; 64-bit only),
+# so not in `default` either: `cargo test -p dbcrust-drivers --features oracle`
+oracle = ["dep:dbcrust-driver-oracle"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
