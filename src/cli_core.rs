@@ -1262,8 +1262,15 @@ impl CliCore {
             return true;
         }
 
-        // Redis reply codes and the PostgreSQL SQLSTATE for a bad password.
-        if ["noauth", "wrongpass", "28p01"]
+        // Oracle: the connector's own refusal to connect without a password,
+        // which is what leads to the saved one and to the prompt
+        if msg.contains("oracle needs a password") {
+            return true;
+        }
+
+        // Redis reply codes, the PostgreSQL SQLSTATE for a bad password and
+        // Oracle's for a rejected login (01005: an empty password)
+        if ["noauth", "wrongpass", "28p01", "ora-01017", "ora-01005"]
             .iter()
             .any(|code| contains_token(&msg, code))
         {
@@ -3660,6 +3667,11 @@ mod tests {
     #[case::http_401_status("HTTP status 401 for url")]
     #[case::mixed_case("Invalid Username Or Password")]
     #[case::wrapped("Failed to connect: Connection error: Login Incorrect")]
+    #[case::oracle_login("Oracle error: ORA-01017: invalid username/password; logon denied")]
+    #[case::oracle_empty_password("ORA-01005: null password given; logon denied")]
+    #[case::oracle_no_password(
+        "Connection error: Oracle needs a password: put it in the URL, save the session or use `vault://`"
+    )]
     fn authentication_errors_are_retried(#[case] message: &str) {
         assert!(CliCore::is_authentication_error(message), "{message}");
     }
@@ -3679,6 +3691,8 @@ mod tests {
     #[case::ssh("SSH tunnel failed: Permission denied (publickey).")]
     #[case::redis_noperm("NOPERM this user has no permissions to run the 'flushall' command")]
     #[case::http_403("request failed: 403 Forbidden")]
+    #[case::oracle_locked("ORA-28000: the account is locked")]
+    #[case::oracle_privilege("ORA-01031: insufficient privileges")]
     #[case::bare_unauthorized("operation unauthorized by policy")]
     #[case::timeout("connection timed out after 10s")]
     #[case::dns("failed to lookup address information: Name or service not known")]
