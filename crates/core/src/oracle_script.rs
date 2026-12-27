@@ -127,8 +127,68 @@ pub fn lex(sql: &str) -> (Vec<Token<'_>>, Option<&'static str>) {
             start: i,
         });
         i = end;
+        if starts_a_source_body(&tokens) {
+            // Java or JavaScript: its quotes and comments are not SQL's, so it
+            // is one piece up to the `/` line that ends it
+            let end = slash_line(sql, i);
+            let body = sql[i..end].trim_start();
+            if !body.is_empty() {
+                tokens.push(Token {
+                    kind: TokenKind::Text,
+                    text: body.trim_end(),
+                    start: end - body.len(),
+                });
+            }
+            i = end;
+        }
     }
     (tokens, open)
+}
+
+/// Whether the last token is the `AS` of `CREATE … JAVA SOURCE` or
+/// `CREATE … MLE MODULE`, after which the source text of the module starts.
+fn starts_a_source_body(tokens: &[Token<'_>]) -> bool {
+    if !tokens.last().is_some_and(|token| token.is_word("as")) {
+        return false;
+    }
+    let Some(create) = tokens.iter().rposition(|token| token.is_word("create")) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    for token in &tokens[create..] {
+        if token.is_punct('(') {
+            depth += 1;
+        } else if token.is_punct(')') {
+            depth -= 1;
+        } else if token.is_punct(';') || token.is_word("using") {
+            // another statement, or a body taken from a file or a query
+            return false;
+        }
+    }
+    let mut words = tokens[create + 1..]
+        .iter()
+        .filter(|token| token.kind != TokenKind::Comment)
+        .skip_while(|token| is_create_modifier(token));
+    depth == 0
+        && match words.next() {
+            Some(token) if token.is_word("java") => {
+                words.next().is_some_and(|next| next.is_word("source"))
+            }
+            Some(token) if token.is_word("mle") => {
+                words.next().is_some_and(|next| next.is_word("module"))
+            }
+            _ => false,
+        }
+}
+
+/// The byte where the first line after `from` that holds only `/` has it, or
+/// the end of the text.
+fn slash_line(sql: &str, from: usize) -> usize {
+    sql[from..]
+        .match_indices('/')
+        .map(|(at, _)| from + at)
+        .find(|&at| alone_on_its_line(sql, at))
+        .unwrap_or(sql.len())
 }
 
 /// A string literal starting at `i`: `Some(Some(end))`, `Some(None)` when it is
@@ -223,29 +283,31 @@ pub fn is_plsql(tokens: &[Token<'_>]) -> bool {
     if !first.is_word("create") {
         return false;
     }
-    let modifier = |token: &Token<'_>| {
-        [
-            "or",
-            "replace",
-            "editionable",
-            "noneditionable",
-            // `CREATE OR REPLACE AND COMPILE NOFORCE JAVA SOURCE …`
-            "and",
-            "resolve",
-            "compile",
-            "force",
-            "noforce",
-        ]
-        .iter()
-        .any(|word| token.is_word(word))
-    };
-    match words.find(|token| !modifier(token)) {
+    match words.find(|token| !is_create_modifier(token)) {
         // Java and JavaScript (23ai) bodies are full of `;`
         Some(token) if token.is_word("java") => true,
         Some(token) if token.is_word("mle") => words.next().is_some_and(|t| t.is_word("module")),
         Some(token) => unit(token),
         None => false,
     }
+}
+
+/// What may stand between `CREATE` and the kind of thing it creates.
+fn is_create_modifier(token: &Token<'_>) -> bool {
+    [
+        "or",
+        "replace",
+        "editionable",
+        "noneditionable",
+        // `CREATE OR REPLACE AND COMPILE NOFORCE JAVA SOURCE …`
+        "and",
+        "resolve",
+        "compile",
+        "force",
+        "noforce",
+    ]
+    .iter()
+    .any(|word| token.is_word(word))
 }
 
 /// The `;` that ends a `WITH FUNCTION … SELECT …;` query: the unit is read to
@@ -370,6 +432,31 @@ pub fn is_buffer_complete(buffer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module's source has its own quotes and comments.
+    #[test]
+    fn a_source_body_ends_at_its_slash_line_only() {
+        for unit in [
+            "CREATE JAVA SOURCE NAMED \"Demo\" AS public class Demo {\n  // don't split here\n  int n;\n}",
+            "CREATE OR REPLACE MLE MODULE m LANGUAGE JAVASCRIPT AS\n// it's here\nexport const a = '/';\n",
+            "create and compile java source named d as\n/* open ' */ class D {}",
+        ] {
+            let script = format!("{unit}\n/\nSELECT 1 FROM dual;\n");
+            assert_eq!(
+                split_script(&script),
+                [unit.trim_end(), "SELECT 1 FROM dual"],
+                "{unit}"
+            );
+        }
+        // a body taken from a query is SQL
+        assert_eq!(
+            split_script(
+                "CREATE JAVA CLASS USING BLOB (select b as x from t);\n/\nselect 2 from dual"
+            )
+            .len(),
+            2
+        );
+    }
     use rstest::rstest;
 
     #[rstest]
