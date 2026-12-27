@@ -49,6 +49,8 @@ These need [a build from source](/dbcrust/user-guide/development/#build-features
 | Scheme | Engine |
 |---|---|
 | `duckdb://` | [DuckDB and DuckLake](/dbcrust/user-guide/duckdb/) |
+| `oracle://` | [Oracle Database](/dbcrust/user-guide/oracle/), port 1521 |
+| `oracle+tcps://` | Oracle Database over TLS, port 2484 |
 | `s3://` | [Amazon S3](/dbcrust/user-guide/s3/) |
 | `r2://` | Cloudflare R2: `r2://ACCOUNT/BUCKET` |
 | `minio://` | MinIO: `minio://HOST:9000/BUCKET` |

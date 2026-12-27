@@ -9,7 +9,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parent / "check_features.sh"
 
-EXPECTED_24 = [
+EXPECTED_25 = [
     "",
     "standard",
     "standard,python",
@@ -22,6 +22,7 @@ EXPECTED_24 = [
     "white-dragon",
     "redis",
     "mssql",
+    "oracle",
     "redshift",
     "libsql",
     "influxdb",
@@ -44,15 +45,15 @@ class FeatureScriptTests(unittest.TestCase):
         )
         return out.splitlines()
 
-    def test_all_24_sets_present_and_partitioned_across_three_shards(self):
+    def test_all_25_sets_present_and_partitioned_across_three_shards(self):
         all_sets = self.list_sets()
-        self.assertEqual(len(all_sets), 24)
-        self.assertEqual(set(all_sets), set(EXPECTED_24))
+        self.assertEqual(len(all_sets), 25)
+        self.assertEqual(set(all_sets), set(EXPECTED_25))
 
         shards = [self.list_sets("--shard", str(i)) for i in (1, 2, 3)]
         combined = [item for shard in shards for item in shard]
         self.assertEqual(combined, all_sets)
-        self.assertEqual([len(s) for s in shards], [8, 8, 8])
+        self.assertEqual([len(s) for s in shards], [9, 8, 8])
 
     def test_shard_collects_failures_and_runs_remaining_sets(self):
         with tempfile.TemporaryDirectory() as tmp:

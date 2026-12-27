@@ -100,6 +100,7 @@ export default defineConfig({
           collapsed: true,
           items: [
             { label: 'DuckDB', slug: 'user-guide/duckdb', badge: { text: 'source build', variant: 'note' } },
+            { label: 'Oracle Database', slug: 'user-guide/oracle', badge: { text: 'source build', variant: 'note' } },
             { label: 'S3, R2 and MinIO', slug: 'user-guide/s3', badge: { text: 'source build', variant: 'note' } },
             { label: 'DynamoDB', slug: 'user-guide/dynamodb', badge: { text: 'source build', variant: 'note' } },
             { label: 'CloudWatch Logs', slug: 'user-guide/cloudwatch-logs', badge: { text: 'source build', variant: 'note' } },

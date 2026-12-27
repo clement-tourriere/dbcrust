@@ -1,9 +1,9 @@
 ---
 title: Build from source
-description: Build DBCrust yourself, to add DuckDB or an AWS service or to leave engines out.
+description: Build DBCrust yourself, to add DuckDB, Oracle or an AWS service or to leave engines out.
 ---
 
-Build from source to get DuckDB, S3, DynamoDB or CloudWatch Logs, which are not in the release programs, or a smaller program. For anything else, [the installer](/dbcrust/installation/) is faster.
+Build from source to get DuckDB, Oracle, S3, DynamoDB or CloudWatch Logs, which are not in the release programs, or a smaller program. For anything else, [the installer](/dbcrust/installation/) is faster.
 
 You need [Rust](https://rustup.rs/) 1.94 or later, and a C compiler.
 
@@ -23,6 +23,9 @@ Choose what goes in with Cargo features:
 # the released engines, and DuckDB
 cargo install --path . --locked --features duckdb
 
+# the released engines, and Oracle
+cargo install --path . --locked --features oracle
+
 # the released engines, and S3, DynamoDB and CloudWatch Logs
 cargo install --path . --locked --features aws
 
@@ -38,6 +41,7 @@ cargo install --path . --locked --no-default-features --features sqlite,clickhou
 | Feature | Adds | Needs |
 |---|---|---|
 | `duckdb` | [DuckDB and DuckLake](/dbcrust/user-guide/duckdb/) | A C++17 compiler. The first build takes several minutes more, and the program grows by about 20 MB. |
+| `oracle` | [Oracle Database](/dbcrust/user-guide/oracle/) | A 64-bit machine. No Oracle software. |
 | `s3` | [Amazon S3, R2 and MinIO](/dbcrust/user-guide/s3/) | Rust 1.94.1 or later |
 | `dynamodb` | [Amazon DynamoDB](/dbcrust/user-guide/dynamodb/) | Rust 1.94.1 or later |
 | `cloudwatch` | [Amazon CloudWatch Logs](/dbcrust/user-guide/cloudwatch-logs/) | Rust 1.94.1 or later |

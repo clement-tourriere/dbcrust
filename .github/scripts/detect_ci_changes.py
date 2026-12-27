@@ -116,6 +116,7 @@ GUARD_ONLY_EXACT = frozenset(
         ".github/workflows/duckdb.yml",
         ".github/workflows/macos-app.yml",
         ".github/workflows/nightly.yml",
+        ".github/workflows/oracle.yml",
         ".github/workflows/release.yml",
     }
 )
