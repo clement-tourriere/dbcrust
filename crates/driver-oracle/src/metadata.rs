@@ -1,8 +1,10 @@
 //! Catalog browsing: `\dt`, `\d`, `\l` and completion, from the `ALL_*` views.
 //!
 //! Only schemas that Oracle does not maintain itself are listed (plus the
-//! current one). Names are looked up as typed first, then upper-cased, the way
-//! Oracle folds an unquoted name. Names only ever travel as bound parameters.
+//! current one). The names the user typed arrive folded as Oracle folds them
+//! (`metadata_table_parts`), and are looked up as given first, then
+//! upper-cased for callers that lost the difference. Names only ever travel as
+//! bound parameters.
 
 use crate::backend::Cells;
 use crate::conn::Session;
@@ -36,9 +38,10 @@ fn spellings(name: &str) -> Vec<String> {
     }
 }
 
-/// A part of a listed `schema.table` name: quoted when it holds a dot.
+/// A part of a listed `schema.table` name: quoted when it holds a dot or a
+/// lower-case letter, which unquoted would be folded to another name.
 fn part(name: &str) -> String {
-    if name.contains('.') {
+    if name.contains('.') || name != name.to_uppercase() {
         format!("\"{name}\"")
     } else {
         name.to_string()
@@ -88,6 +91,17 @@ struct Constraint {
     delete_rule: String,
     referenced_owner: String,
     referenced_name: String,
+    /// The primary or unique key a foreign key points at, in the same owner.
+    referenced_key: String,
+}
+
+/// Whether a check constraint only says that a column is `NOT NULL`, which the
+/// column already shows.
+fn only_says_not_null(condition: &str) -> bool {
+    condition
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix("\" IS NOT NULL"))
+        .is_some_and(|column| !column.contains('"'))
 }
 
 pub struct OracleMetadataProvider {
@@ -185,7 +199,7 @@ impl OracleMetadataProvider {
         let sql = format!(
             "SELECT c.owner, c.table_name, c.constraint_name, c.constraint_type, \
                     cc.column_name, c.index_name, c.delete_rule, r.owner, r.table_name, \
-                    c.search_condition \
+                    c.r_constraint_name, c.search_condition \
              FROM all_constraints c \
              LEFT JOIN all_cons_columns cc \
                ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name \
@@ -217,7 +231,8 @@ impl OracleMetadataProvider {
                         delete_rule: cell(row, 6),
                         referenced_owner: cell(row, 7),
                         referenced_name: cell(row, 8),
-                        condition: cell(row, 9),
+                        referenced_key: cell(row, 9),
+                        condition: cell(row, 10),
                     },
                 )),
             }
@@ -227,17 +242,13 @@ impl OracleMetadataProvider {
 
     /// `FOREIGN KEY (a) REFERENCES OWNER.T(x) ON DELETE CASCADE`.
     async fn foreign_key_definition(&self, key: &Constraint) -> Result<String, DatabaseError> {
+        // the referenced key by owner and name: a foreign key's own name can
+        // exist in several schemas
         let referenced = self
             .names(
-                "SELECT cc.column_name FROM all_constraints c \
-                 JOIN all_constraints r \
-                   ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name \
-                 JOIN all_cons_columns cc \
-                   ON cc.owner = r.owner AND cc.constraint_name = r.constraint_name \
-                 WHERE c.constraint_name = :1 AND c.constraint_type = 'R' AND r.owner = :2 \
-                   AND r.table_name = :3 \
-                 ORDER BY cc.position",
-                &[&key.name, &key.referenced_owner, &key.referenced_name],
+                "SELECT column_name FROM all_cons_columns \
+                 WHERE owner = :1 AND constraint_name = :2 ORDER BY position",
+                &[&key.referenced_owner, &key.referenced_key],
             )
             .await?;
         let mut definition = format!(
@@ -417,14 +428,24 @@ impl MetadataProvider for OracleMetadataProvider {
     }
 
     async fn get_functions(&self, schema: Option<&str>) -> Result<Vec<String>, DatabaseError> {
-        let owner = schema.map_or_else(|| self.session.current_schema(), str::to_uppercase);
-        self.names(
-            "SELECT DISTINCT object_name FROM all_objects \
-             WHERE owner = :1 AND object_type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE') \
-             ORDER BY 1",
-            &[&owner],
-        )
-        .await
+        let owners = match schema {
+            Some(schema) => spellings(schema),
+            None => vec![self.session.current_schema()],
+        };
+        for owner in owners {
+            let functions = self
+                .names(
+                    "SELECT DISTINCT object_name FROM all_objects \
+                     WHERE owner = :1 AND object_type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE') \
+                     ORDER BY 1",
+                    &[&owner],
+                )
+                .await?;
+            if !functions.is_empty() {
+                return Ok(functions);
+            }
+        }
+        Ok(Vec::new())
     }
 
     async fn get_table_details(
@@ -470,7 +491,7 @@ impl MetadataProvider for OracleMetadataProvider {
                 }),
                 // NOT NULL is a check constraint too: the column says it
                 "C" if !(constraint.name.starts_with("SYS_C")
-                    && constraint.condition.ends_with("IS NOT NULL")) =>
+                    && only_says_not_null(&constraint.condition)) =>
                 {
                     check_constraints.push(CheckConstraintInfo {
                         definition: constraint.condition,

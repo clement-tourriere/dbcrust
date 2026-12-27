@@ -122,6 +122,28 @@ struct Fake {
     commit_fails: Option<FailureKind>,
     commit_delay: Duration,
     rollback_broken: Arc<AtomicBool>,
+    /// Answer catalog queries, and keep the parameters of the key lookup
+    catalog: bool,
+    key_lookups: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+/// One constraint row as `all_constraints` gives it.
+fn constraint(name: &str, kind: &str, condition: &str) -> Cells {
+    let reference = |value: &str| (kind == "R").then(|| value.to_string());
+    [
+        Some("APP_A".to_string()),
+        Some("ORDERS".to_string()),
+        Some(name.to_string()),
+        Some(kind.to_string()),
+        Some("COUNTRY_ID".to_string()),
+        None,
+        reference("NO ACTION"),
+        reference("SHARED"),
+        reference("COUNTRIES"),
+        reference("PK_COUNTRIES"),
+        Some(condition.to_string()),
+    ]
+    .to_vec()
 }
 
 impl Fake {
@@ -241,7 +263,7 @@ impl Backend for Fake {
     fn query(
         &mut self,
         sql: &str,
-        _params: &[String],
+        params: &[String],
         _cancel: &AtomicBool,
     ) -> Result<Vec<Cells>, Failure> {
         if sql.contains("CURRENT_SCHEMA') FROM dual") {
@@ -251,6 +273,26 @@ impl Backend for Fake {
         }
         if sql.contains("lost") {
             return Err(Failure::lost("ORA-03135: connection lost contact"));
+        }
+        if self.catalog {
+            let one = |value: &str| Ok(vec![vec![Some(value.to_string())]]);
+            if sql.starts_with("SELECT object_type FROM all_objects") {
+                return one("TABLE");
+            }
+            if sql.contains("'FUNCTION', 'PROCEDURE'") && params[0] == "MySchema" {
+                return one("DO_IT");
+            }
+            if sql.contains("FROM all_constraints c") && sql.contains("c.owner = :1") {
+                return Ok(vec![
+                    constraint("SYS_C01", "C", "\"ID\" IS NOT NULL"),
+                    constraint("SYS_C02", "C", "a IS NOT NULL OR b IS NOT NULL"),
+                    constraint("FK_COUNTRY", "R", ""),
+                ]);
+            }
+            if sql.starts_with("SELECT column_name FROM all_cons_columns") {
+                self.key_lookups.lock().expect("log").push(params.to_vec());
+                return one("ID");
+            }
         }
         Ok(Vec::new())
     }
@@ -917,6 +959,39 @@ fn created_units(#[case] sql: &str, #[case] expected: Option<(Option<&str>, &str
 
 // ------------------------------------------------------------ values, names
 
+#[tokio::test]
+async fn constraints_are_read_by_owner_and_name() {
+    let fake = Fake {
+        catalog: true,
+        ..Fake::default()
+    };
+    let client = client(&fake, URL).await;
+    let provider = client.get_metadata_provider();
+    let table = provider
+        .get_table_details("ORDERS", Some("APP_A"))
+        .await
+        .expect("details");
+    // the referenced key is looked up by its own owner and name
+    assert_eq!(
+        *fake.key_lookups.lock().expect("log"),
+        [["SHARED", "PK_COUNTRIES"]]
+    );
+    assert_eq!(
+        table.foreign_keys[0].definition,
+        "FOREIGN KEY (COUNTRY_ID) REFERENCES SHARED.COUNTRIES(ID)"
+    );
+    // only the NOT NULL of one column is the column's business
+    let checks: Vec<_> = table.check_constraints.iter().map(|c| &c.name).collect();
+    assert_eq!(checks, ["SYS_C02"]);
+    assert_eq!(
+        provider
+            .get_functions(Some("MySchema"))
+            .await
+            .expect("functions"),
+        ["DO_IT"]
+    );
+}
+
 /// A LOB that fails with invalid data, `every` time or when a whole chunk is
 /// asked for.
 struct BadText {
@@ -1021,6 +1096,8 @@ fn listed_names_say_the_schema_only_when_it_is_not_the_current_one() {
     assert_eq!(listed_name("SCOTT", "EMP", "SCOTT"), "EMP");
     assert_eq!(listed_name("HR", "EMP", "SCOTT"), "HR.EMP");
     assert_eq!(listed_name("SCOTT", "a.b", "SCOTT"), "\"a.b\"");
+    assert_eq!(listed_name("SCOTT", "MyTab", "SCOTT"), "\"MyTab\"");
+    assert_eq!(listed_name("Hr", "EMP", "SCOTT"), "\"Hr\".EMP");
 }
 
 // ---------------------------------------------------------------------- live

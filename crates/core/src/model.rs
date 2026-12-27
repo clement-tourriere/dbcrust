@@ -64,6 +64,16 @@ pub fn metadata_table_parts(
     if !supports_schemas {
         return (None, unquote_metadata_identifier(table_name));
     }
+    // Oracle folds an unquoted name to upper case: `emp` and `"emp"` are two
+    // tables there
+    let part = |raw: &str| {
+        let name = unquote_metadata_identifier(raw);
+        if *database_type == DatabaseType::Oracle && !raw.trim().starts_with('"') {
+            name.to_uppercase()
+        } else {
+            name
+        }
+    };
 
     let mut quote = None;
     let mut chars = table_name.char_indices().peekable();
@@ -95,15 +105,15 @@ pub fn metadata_table_parts(
             None if character == '"' || character == '`' => quote = Some(character),
             None if character == '[' => quote = Some(']'),
             None if character == '.' => {
-                let schema = unquote_metadata_identifier(&table_name[..index]);
-                let table = unquote_metadata_identifier(&table_name[index + 1..]);
+                let schema = part(&table_name[..index]);
+                let table = part(&table_name[index + 1..]);
                 return (Some(schema), table);
             }
             None => {}
         }
     }
 
-    (None, unquote_metadata_identifier(table_name))
+    (None, part(table_name))
 }
 
 /// Column filtering metadata to track when results are filtered
@@ -277,6 +287,10 @@ mod tests {
         "Order Items"
     )]
     #[case("[a.b].[c]]d]", DatabaseType::SqlServer, Some("a.b"), "c]d")]
+    #[case("emp", DatabaseType::Oracle, None, "EMP")]
+    #[case("\"emp\"", DatabaseType::Oracle, None, "emp")]
+    #[case("hr.\"MyTab\"", DatabaseType::Oracle, Some("HR"), "MyTab")]
+    #[case("\"Hr\".emp", DatabaseType::Oracle, Some("Hr"), "EMP")]
     #[case("[odd.name]", DatabaseType::SqlServer, None, "odd.name")]
     fn metadata_table_parts_respects_backend_and_identifier_quotes(
         #[case] input: &str,
