@@ -1696,10 +1696,7 @@ impl Database {
             // and the probe row is cut here
             let mut keep = None;
             if self.get_database_type() == dbcrust_core::database::DatabaseType::Oracle {
-                keep = (self.default_limit > 0
-                    && self.default_limit < PROBE_LIMIT_CEILING
-                    && cut_on_the_rows(&self.get_database_type(), query))
-                .then_some(self.default_limit);
+                keep = self.cut_on_read(query);
                 database_client.prepare_result(dbcrust_core::database::ResultRequest {
                     rows: self.default_limit,
                     machine: false,
@@ -1722,6 +1719,22 @@ impl Database {
         } else {
             Err("No database client available".into())
         }
+    }
+
+    /// The rows to keep of a result whose text got no `LIMIT`, or `None` to
+    /// keep them all.
+    fn cut_on_read(&self, query: &str) -> Option<usize> {
+        let db_type = self.get_database_type();
+        // An explicit `--max-rows N` bounds every result: whatever the text
+        // was not rewritten for (a grouped `count(`, `WITH …`, PartiQL, a
+        // LIMIT of the statement's own) is cut on the rows. Oracle has no
+        // LIMIT clause: the word is a name there
+        let explicit = self.explicit_row_limit
+            && (db_type == dbcrust_core::database::DatabaseType::Oracle || !has_own_limit(query));
+        (self.default_limit > 0
+            && self.default_limit < PROBE_LIMIT_CEILING
+            && (explicit || cut_on_the_rows(&db_type, query)))
+        .then_some(self.default_limit)
     }
 
     /// The rows kept of the last [`Self::execute_query_structured`] result,
@@ -1876,15 +1889,10 @@ impl Database {
             // A trailing clause the text cannot take a LIMIT after (FETCH FIRST,
             // FOR UPDATE, ClickHouse FORMAT/SETTINGS) is not rewritten; the cut
             // is made on the rows instead, with the same one-row probe
-            // An explicit `--max-rows N` bounds every result: whatever the
-            // text was not rewritten for (a grouped `count(`, `WITH …`,
-            // PartiQL, a LIMIT of the statement's own) is cut on the rows
-            let client_cut = (auto_limit.is_none()
-                && self.default_limit > 0
-                && self.default_limit < PROBE_LIMIT_CEILING
-                && ((self.explicit_row_limit && !has_own_limit(query))
-                    || cut_on_the_rows(&self.get_database_type(), query)))
-            .then_some(self.default_limit);
+            let client_cut = auto_limit
+                .is_none()
+                .then(|| self.cut_on_read(query))
+                .flatten();
             // What the engine may do with its own limits: a program reads
             // complete cells, and `--max-rows 0` (or a larger limit) is asked
             // for all of them
@@ -2443,11 +2451,21 @@ impl Database {
         schema: Option<&str>,
     ) -> std::result::Result<TableDetails, Box<dyn StdError>> {
         if let Some(ref database_client) = self.database_client {
+            let database_type = &database_client.get_connection_info().database_type;
+            // Oracle looks a table up exactly as named: fold what was typed
+            // as Oracle folds it
+            let (table_name, schema) =
+                if *database_type == dbcrust_core::database::DatabaseType::Oracle {
+                    let fold = |name: &str| metadata_table_parts(name, database_type).1;
+                    (fold(table_name), schema.map(fold))
+                } else {
+                    (table_name.to_string(), schema.map(str::to_string))
+                };
             TimedMetadata::new(
                 database_client.get_metadata_provider(),
                 self.explicit_metadata_timeout,
             )
-            .get_table_details(table_name, schema)
+            .get_table_details(&table_name, schema.as_deref())
             .await
             .map_err(|e| Box::new(e) as Box<dyn StdError>)
         } else {
@@ -3222,10 +3240,19 @@ fn bounds_its_own_rows_oracle(query: &str) -> bool {
             continue;
         }
         after_where |= token.is_word("where");
-        if (after_where && token.is_word("rownum"))
-            || (token.is_word("fetch") && (next_is("first") || next_is("next")))
-        {
+        if after_where && token.is_word("rownum") {
             return true;
+        }
+        if token.is_word("fetch") {
+            // `FETCH [APPROX | APPROXIMATE | EXACT] FIRST|NEXT` (vector search)
+            let bound = tokens[at + 1..].iter().find(|next| {
+                !["approx", "approximate", "exact"]
+                    .iter()
+                    .any(|word| next.is_word(word))
+            });
+            if bound.is_some_and(|next| next.is_word("first") || next.is_word("next")) {
+                return true;
+            }
         }
     }
     false
@@ -4386,6 +4413,72 @@ mod tests {
 
     /// A database over a fake client whose catalog requests for the tables in
     /// `stall` never answer, with a short injected limit.
+    fn oracle_answering(rows: usize, explicit: Option<usize>) -> Database {
+        let mut db = Database::new_for_test();
+        db.database_client = Some(Box::new(FakeClient::oracle(FakeMeta::default(), rows)));
+        if let Some(limit) = explicit {
+            db.default_limit = limit;
+            db.explicit_row_limit = true;
+        }
+        db
+    }
+
+    /// Oracle text gets no `LIMIT`: the rows are cut here, on the path the
+    /// desktop app uses and on the printed one, and both say so.
+    #[rstest]
+    #[case::more_than_the_default("select * from t", 101, None, Some(100))]
+    #[case::exactly_the_default("select * from t", 100, None, None)]
+    #[case::its_own_bound("select * from t fetch first 200 rows only", 200, None, None)]
+    #[case::vector_search("select * from t fetch approx first 200 rows only", 200, None, None)]
+    #[case::exact_search("select * from t FETCH EXACT NEXT 200 ROWS ONLY", 200, None, None)]
+    #[case::explicit_over_fetch(
+        "select q'[it's limit]' from big fetch first 200 rows only",
+        200,
+        Some(5),
+        Some(5)
+    )]
+    #[case::exactly_the_explicit("select * from t", 5, Some(5), None)]
+    #[case::one_past_the_explicit("select * from t", 6, Some(5), Some(5))]
+    #[tokio::test]
+    async fn an_oracle_result_is_cut_on_the_rows(
+        #[case] query: &str,
+        #[case] rows: usize,
+        #[case] explicit: Option<usize>,
+        #[case] cut: Option<usize>,
+    ) {
+        let mut db = oracle_answering(rows, explicit);
+        let result = db.execute_query_structured(query).await.expect("rows");
+        assert_eq!(db.structured_cut(), cut);
+        assert_eq!(result.rows.len(), cut.unwrap_or(rows));
+
+        let printed = db
+            .execute_query_with_info(query)
+            .await
+            .expect("printed rows");
+        assert_eq!(printed.more_rows, cut.is_some());
+        // the header and the rows
+        assert_eq!(printed.data.len(), cut.unwrap_or(rows) + 1);
+    }
+
+    /// What a caller typed is folded as Oracle folds it, quoted names apart.
+    #[rstest]
+    #[case("emp", Some("hr"), "details:HR.EMP")]
+    #[case("\"emp\"", None, "details:-.emp")]
+    #[tokio::test]
+    async fn an_oracle_table_named_by_a_caller_is_folded(
+        #[case] table: &str,
+        #[case] schema: Option<&str>,
+        #[case] call: &str,
+    ) {
+        let meta = FakeMeta::default();
+        let mut db = Database::new_for_test();
+        db.database_client = Some(Box::new(FakeClient::oracle(meta.clone(), 1)));
+        db.get_table_details_in_schema(table, schema)
+            .await
+            .expect("details");
+        assert_eq!(meta.calls(), [call]);
+    }
+
     fn database_over(meta: &FakeMeta) -> Database {
         let mut db = Database::new_for_test();
         db.database_client = Some(Box::new(FakeClient::new(meta.clone())));
