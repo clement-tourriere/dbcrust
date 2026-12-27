@@ -917,6 +917,46 @@ fn created_units(#[case] sql: &str, #[case] expected: Option<(Option<&str>, &str
 
 // ------------------------------------------------------------ values, names
 
+/// A LOB that fails with invalid data, `every` time or when a whole chunk is
+/// asked for.
+struct BadText {
+    every: bool,
+    reads: usize,
+    left: usize,
+}
+
+impl std::io::Read for BadText {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads += 1;
+        if self.every || (buf.len() % (1024 * 48) == 0 && self.left > 0) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        }
+        let read = self.left.min(3);
+        buf[..read].fill(b'a');
+        self.left -= read;
+        Ok(read)
+    }
+}
+
+#[test]
+fn a_lob_chunk_is_retried_once() {
+    // a surrogate pair cut in two: one unit less, and it reads
+    let mut split = BadText {
+        every: false,
+        reads: 0,
+        left: 3,
+    };
+    assert_eq!(value::read_text(&mut split, 100).expect("read"), b"aaa");
+    // text that is not text is not asked for thousands of times
+    let mut broken = BadText {
+        every: true,
+        reads: 0,
+        left: 3,
+    };
+    assert!(value::read_text(&mut broken, 100).is_err());
+    assert_eq!(broken.reads, 2);
+}
+
 #[test]
 fn value_text() {
     use oracledb::{OracleIntervalYM, OracleTimestamp};

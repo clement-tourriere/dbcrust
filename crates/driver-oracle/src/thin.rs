@@ -117,6 +117,7 @@ impl Backend for Thin {
                 .collect(),
             ..Outcome::default()
         };
+        let mut read_lobs = Vec::new();
         loop {
             if limits.rows > 0 && outcome.rows.len() == limits.rows {
                 if limits.report_cut {
@@ -134,7 +135,9 @@ impl Backend for Thin {
             let cells = metadata
                 .iter()
                 .enumerate()
-                .map(|(index, column)| value::cell(&mut row, index, column, limits.lob_bytes))
+                .map(|(index, column)| {
+                    value::cell(&mut row, index, column, limits.lob_bytes, &mut read_lobs)
+                })
                 .collect::<Result<Cells, _>>()?;
             outcome.rows.push(cells);
         }
@@ -154,6 +157,7 @@ impl Backend for Thin {
         let cursor = self.connection.query(sql, &params).map_err(failure)?;
         let metadata = cursor.columns().to_vec();
         let mut rows = Vec::new();
+        let mut read_lobs = Vec::new();
         for row in cursor {
             if cancel.load(Ordering::SeqCst) {
                 return Err(Failure::interrupted());
@@ -164,7 +168,13 @@ impl Backend for Thin {
                     .iter()
                     .enumerate()
                     .map(|(index, column)| {
-                        value::cell(&mut row, index, column, value::SCREEN_LOB_BYTES)
+                        value::cell(
+                            &mut row,
+                            index,
+                            column,
+                            value::SCREEN_LOB_BYTES,
+                            &mut read_lobs,
+                        )
                     })
                     .collect::<Result<Cells, _>>()?,
             );

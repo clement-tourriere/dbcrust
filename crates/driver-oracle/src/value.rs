@@ -26,11 +26,16 @@ pub(crate) const MACHINE_LOB_BYTES: usize = 16 * 1024 * 1024;
 const LOB_CHUNK: usize = 48 * 1024;
 
 /// The text of column `index` of `row`; `None` for NULL.
+///
+/// A LOB that was read is put into `read_lobs`, to be kept until the fetch
+/// ends: dropping it frees a temporary LOB on the server with the next round
+/// trip, and later rows can share it (ORA-22922).
 pub(crate) fn cell(
     row: &mut Row,
     index: usize,
     column: &Metadata,
     lob_bytes: usize,
+    read_lobs: &mut Vec<Lob>,
 ) -> Result<Option<String>, Failure> {
     let db_type = column.db_type();
     let is = |types: &[&oracledb::DbType]| types.contains(&db_type);
@@ -81,21 +86,35 @@ pub(crate) fn cell(
         take!(Vector).map(|value| vector(&value))
     } else if is(&[DB_TYPE_CLOB, DB_TYPE_NCLOB]) {
         match take!(Lob) {
-            Some(mut lob) => Some(text_lob(&mut lob, lob_bytes)?),
+            Some(mut lob) => {
+                let text = text_lob(&mut lob, lob_bytes)?;
+                read_lobs.push(lob);
+                Some(text)
+            }
             None => None,
         }
     } else if is(&[DB_TYPE_BLOB]) {
         match take!(Lob) {
-            // two hex digits a byte
-            Some(mut lob) => Some(binary_lob(&mut lob, lob_bytes / 2)?),
+            Some(mut lob) => {
+                // two hex digits a byte
+                let text = binary_lob(&mut lob, lob_bytes / 2)?;
+                read_lobs.push(lob);
+                Some(text)
+            }
             None => None,
         }
-    } else if is(&[DB_TYPE_BFILE]) {
-        Some("(BFILE)".to_string())
-    } else if is(&[DB_TYPE_CURSOR]) {
-        Some("(cursor)".to_string())
-    } else if is(&[DB_TYPE_OBJECT]) {
-        Some("(object)".to_string())
+    } else if is(&[DB_TYPE_BFILE, DB_TYPE_CURSOR, DB_TYPE_OBJECT]) {
+        // the value is not shown, but NULL is still NULL: asking for any
+        // type answers that before it tries to convert
+        let null = matches!(row.get::<Option<bool>>(index), Ok(None));
+        let marker = if db_type == DB_TYPE_BFILE {
+            "(BFILE)"
+        } else if db_type == DB_TYPE_CURSOR {
+            "(cursor)"
+        } else {
+            "(object)"
+        };
+        (!null).then(|| marker.to_string())
     } else {
         return Err(Failure::statement(format!(
             "column {} has a type this driver cannot show ({})",
@@ -274,32 +293,33 @@ fn truncated(mut text: String, total: usize, unit: &str) -> String {
     text
 }
 
-/// A CLOB or NCLOB, up to `cap` bytes of text.
-fn text_lob(lob: &mut Lob, cap: usize) -> Result<String, Failure> {
-    let size = lob.get_size().map_err(failure)?;
+/// The bytes of a CLOB read through `lob`, until past `cap`.
+pub(crate) fn read_text(lob: &mut impl Read, cap: usize) -> std::io::Result<Vec<u8>> {
     let mut text = Vec::new();
     // Room for three UTF-8 bytes per UTF-16 unit, the client's own rule
     let mut chunk = vec![0; LOB_CHUNK];
-    loop {
-        let mut length = chunk.len();
-        let read = loop {
-            match lob.read(&mut chunk[..length]) {
-                Ok(read) => break read,
-                // the chunk ended inside a surrogate pair: one unit less
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidData && length > 6 => {
-                    length -= 3;
-                }
-                Err(error) => return Err(lob_failure(error)),
+    while text.len() <= cap {
+        let read = match lob.read(&mut chunk) {
+            // the chunk ended inside a surrogate pair: one unit less. Only
+            // once: a value that is no text stays so, and every try is a
+            // round trip
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                lob.read(&mut chunk[..LOB_CHUNK - 3])?
             }
+            read => read?,
         };
         if read == 0 {
             break;
         }
         text.extend_from_slice(&chunk[..read]);
-        if text.len() > cap {
-            break;
-        }
     }
+    Ok(text)
+}
+
+/// A CLOB or NCLOB, up to `cap` bytes of text.
+fn text_lob(lob: &mut Lob, cap: usize) -> Result<String, Failure> {
+    let size = lob.get_size().map_err(failure)?;
+    let mut text = read_text(lob, cap).map_err(lob_failure)?;
     let complete = text.len() <= cap;
     text.truncate(cap);
     // The cut may split a character: drop its first bytes
